@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+Released on 24 December 2026. It repairs two faults that the day under load found in 0.5.0. The language has not changed.
+
+- **The supervisor of a server keeps no memory of workers that ended.** In 0.5.0 it lost the text of the line that says why a worker ended. The memory of a server whose workers crash or are killed again and again grew without end.
+- **An idle worker gives all free memory back.** In 0.5.0 it could overlook large blocks that a request released as its very last step, and keep up to 64 MiB until a later request. Answers were not affected.
+
 ## 0.5.0
 
 Released on 24 December 2026. The first version of this repository. [Production readiness](docs/production-readiness.md) says what has been tested, and [the open points](PENDING.md) say what is missing.

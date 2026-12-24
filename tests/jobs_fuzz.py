@@ -249,7 +249,8 @@ def check(before, after, command, answer, started):
             if job["key"]: seen[(name, job["key"])] = id
     elif op == "take":
         due = sorted((order(j), j["id"]) for j in before.values() if j["name"] == name and j["state"] in ("waiting", "running") and j["time"] <= started - 2)
-        maybe = {j["id"] for j in before.values() if j["name"] == name and j["state"] in ("waiting", "running") and j["time"] <= end}
+        # PostgreSQL rounds its time to whole milliseconds, so it can be one ahead.
+        maybe = {j["id"] for j in before.values() if j["name"] == name and j["state"] in ("waiting", "running") and j["time"] <= end + 1}
         got = answer["ok"]
         for when, id in due:
             job = before[id]

@@ -2835,6 +2835,75 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             time.sleep(.3)
             self.assertEqual(self.descriptors(proc), before)
 
+    def test_supervisor_keeps_no_memory(self):
+        """Every worker that ends leaves a line and nothing in the memory of the supervisor."""
+        code = '''use http
+fn handle(req: Request) -> Response { return Response { body: "x" } }
+fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 32) }'''
+        for ending in (signal.SIGKILL, signal.SIGALRM):
+            with self.subTest(ending), self.serving(code) as (_, proc):
+                def held():
+                    text = Path(f"/proc/{proc.pid}/smaps_rollup").read_text()
+                    return int(re.search(r"Anonymous:\s+(\d+)", text)[1])
+                ended = set()
+                def end(count):
+                    limit = len(ended) + count
+                    while len(ended) < limit:
+                        for pid in set(self.workers(proc)) - ended:
+                            os.kill(pid, ending)
+                            ended.add(pid)
+                        time.sleep(.01)
+                end(100)
+                before = held()
+                end(1000)
+                self.assertLess(held() - before, 32)
+
+    def test_websocket_ping(self):
+        """The server asks a quiet client after 30 seconds and drops it 10 seconds later, unless it answers."""
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net {
+    if openSocket(req, "a") { return Response { status: 200, contentType: "", body: "" } }
+    return Response { status: 403 }
+}
+fn message(m: Message) uses net { sendSocket(m.socket, m.data) }
+fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 2, 5, message) }'''
+        with self.serving(code) as (port, proc), open(f"/proc/{proc.pid}/mem", "r+b", 0) as memory:
+            def words(place, n):
+                memory.seek(place)
+                return struct.unpack(f"<{n}q", memory.read(8 * n))
+            # The memory that all processes of the pool share, with 16 words for each connection.
+            def settled(asked):
+                """Wait until both clients wait, so many of them for the answer to a ping."""
+                end = time.monotonic() + 10
+                while time.monotonic() < end:
+                    entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
+                    if [entries[i + 9] for i in range(0, len(entries), 16) if entries[i] == 1 and entries[i + 3] == 6].count(1) == asked and entries[::16].count(1) == 2:
+                        return
+                    time.sleep(.01)
+                self.fail("the server does not come to rest")
+            def later(seconds):
+                # The clock of the pool counts half seconds.
+                now = words(table + 16, 1)[0]
+                memory.seek(table + 16)
+                memory.write(struct.pack("<q", now + 2 * seconds))
+            (dumb, quiet, _), (good, answers, _) = self.join(port, "a"), self.join(port, "a")
+            table = words(268438912, 1)[0]
+            for client in dumb, good:
+                client.settimeout(10)
+            settled(0)
+            later(31)
+            self.assertEqual(self.next_frame(quiet), (9, b""))
+            self.assertEqual(self.next_frame(answers), (9, b""))
+            good.sendall(self.frame(10, b""))
+            settled(1)
+            later(11)
+            self.assertEqual(quiet.read(), b"")
+            good.sendall(self.frame(2, b"still here"))
+            self.assertEqual(self.next_frame(answers), (2, b"still here"))
+            dumb.close()
+            good.close()
+
     def test_http_websocket(self):
         code = '''use http
 use web
@@ -7725,6 +7794,34 @@ fn main() {
                 if heading and to.suffix == ".md": self.assertIn(heading, headings(to), f"{page.name}: {target}")
                 if page.resolve() in packed and to.is_file():
                     self.assertIn(to, packed, f"{page.name}: {target} is not in the package")
+
+    def test_idle_worker_returns_its_memory(self):
+        """A request that releases 40 MiB as its last step leaves nothing behind in a worker that waits."""
+        code = """use http
+
+fn answer(req: Request) -> Response {
+    var parts = emptyList<Bytes>()
+    for i in 0..40 { parts.push(bytes(1048576, i)) }
+    let good = Response { body: intText(parts.len) }
+    // The last use of the blocks comes after the answer is ready.
+    if parts[39][5] == 77 { return Response { status: 500 } }
+    return good
+}
+
+fn main() uses net, console {
+    print(listen(0)?)
+    serveHttp(answer, 1)
+}"""
+        with self.serving(code) as (port, server):
+            for _ in range(3):
+                link = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+                link.request("GET", "/")
+                self.assertEqual(link.getresponse().read(), b"40")
+                link.close()
+                # The runtime also trims within a request, but only once in a second.
+                time.sleep(1.2)
+                held = [int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{pid}/status").read_text())[1]) for pid in self.workers(server)]
+                self.assertLess(max(held), 1024)
 
     def test_one_version_everywhere(self):
         version = self.cli("--version").stdout.decode().split()[1]

@@ -92,7 +92,7 @@ class Client:
         self.finish()
 
     def fail(self, why):
-        self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1])}")
+        self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1])}, the server says {self.run.told()[:9]}")
         self.finish()
 
     def write(self):
@@ -346,7 +346,7 @@ class WebSocket(Client):
         return self.done
 
     def frames(self):
-        """The answer to the upgrade and then every whole frame but pings."""
+        """The answer to the upgrade and then every whole frame but pings, which get their answer here."""
         if not self.open:
             end = self.received.find(b"\r\n\r\n")
             if end < 0:
@@ -370,6 +370,9 @@ class WebSocket(Client):
                 self.fail(f"frame header {first}")
             elif first & 15 != 9:
                 yield first & 15, self.received[at-size:at]
+            elif self.code is None:
+                # A server drops a quiet client that does not answer. Nothing may follow a close frame.
+                self.out.append(self.frame(10, self.received[at-size:at]))
         self.received = self.received[at:]
 
     def parse(self):
@@ -505,6 +508,7 @@ class Run:
         self.port = int(self.server.stdout.readline())
         time.sleep(.3)
         self.descriptors, self.memory = self.usage()
+        self.start = self.own
         self.known = self.names()
 
     def workers(self):
@@ -566,12 +570,15 @@ class Run:
 
     def usage(self):
         """Open descriptors and proportional memory of the whole pool in KiB."""
-        memory = 0
+        self.each = []
         for pid in [self.server.pid, *self.workers()]:
             with contextlib.suppress(OSError):
                 lines = Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
-                memory += int(next(line.split()[1] for line in lines if line.startswith("Pss:")))
-        return len(list(Path(f"/proc/{self.server.pid}/fd").iterdir())), memory
+                self.each.append(int(next(line.split()[1] for line in lines if line.startswith("Pss:"))))
+                if pid == self.server.pid:
+                    # What belongs to it alone and to the workers that it starts.
+                    self.own = int(next(line.split()[1] for line in lines if line.startswith("Anonymous:")))
+        return len(list(Path(f"/proc/{self.server.pid}/fd").iterdir())), sum(self.each)
 
     def ask(self, path):
         with socket.create_connection(("127.0.0.1", self.port), timeout=10) as client:
@@ -640,7 +647,9 @@ class Run:
         if any(counts := self.shared()):
             self.problems.append("the server counts %d open connections and %d stored bytes" % counts)
         if memory > self.memory + 512 * len(self.workers()):
-            self.problems.append(f"memory grew from {self.memory} to {memory} KiB")
+            self.problems.append(f"memory grew from {self.memory} to {memory} KiB, in each process {self.each}")
+        if self.own > self.start + 128:
+            self.problems.append(f"the supervisor grew from {self.start} to {self.own} KiB")
         for key in self.stored:
             if self.ask(f"/load?{key}") != f"value of {key}".encode():
                 self.problems.append(f"confirmed write {key} is missing")

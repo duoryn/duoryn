@@ -297,11 +297,10 @@ fn __trimPages() {
     }
     __store(268499680, 0)
     __unmap(0, 0)
-    __store(268501976, __word(268437536))
 }
 
-// Whether there may be something to trim, because the program has taken blocks since
-// the last time.
+// Whether an idle worker may have something to trim, because it has taken blocks since
+// it was idle the last time. A request that trims on its way can release more after it.
 fn __canTrim() -> Bool { return __word(268501976) != __word(268437536) }
 
 // Collect neighbours, so that a large structure needs few system calls. An
@@ -4606,10 +4605,11 @@ fn __listenOn(host: Int, port: Int) -> Int {
     if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
     if code == 0 { code = __sys(51, fd, addr, addr + 16, 0, 0, 0) }
     if code != 0 {
-        var reason = __reason(code)
+        var reason = 0
         if code == -98 { reason = "another program uses this port" }
         if code == -99 { reason = "this machine does not have this address" }
         if code == -13 { reason = "permission denied, ports below 1024 need the right to use them" }
+        if reason == 0 { reason = __reason(code) }
         if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
         return __error(__join(__join(__join("cannot listen on ", host), __join(":", __intText(port))), __join(": ", reason)))
     }
@@ -6251,8 +6251,8 @@ fn __httpEnded(status: Int, slot: Int, job: Int) {
         __eprint(__join("time limit over while running ", work))
         return
     }
-    var why = __join(" was ended by the signal ", __intText(signal))
-    if signal == 9 { why = " was ended from outside, perhaps because the system had no memory left" }
+    var why = " was ended from outside, perhaps because the system had no memory left"
+    if signal != 9 { why = __join(" was ended by the signal ", __intText(signal)) }
     __eprint(__join(work, why))
 }
 
@@ -6316,6 +6316,7 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
         let n = __sys(232, queue, event, 1, wait, 0, 0)
         if n == 0 {
             __trimPages()
+            __store(268501976, __word(268437536))
             if __word(268439360) != 0 { __sys(28, __word(268439168), 1187840, 4, 0, 0, 0) }
             __store(268439360, 0)
         } else if n == 1 {
