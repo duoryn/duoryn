@@ -1,0 +1,1228 @@
+// The second part of the optimizer: what a function knows already. A value that
+// was worked out before, a word of memory that was read and has not changed
+// since, and a question whose answer is known are not worked out once more.
+//
+// The pass looks at each block once, behind those that lead to it. What it finds
+// in a block holds in all blocks to which every way passes this one. The blocks
+// form a tree of this kind, and a block stands above another one when it is on
+// each of those ways.
+//
+// The words of an object only change by what the function does itself: by its
+// own stores and by the few functions of the runtime that change an object in
+// place. All other functions work with values of their own. So each kind of
+// memory has a state, and behind every change it is a new one. The runtime also
+// talks to other processes over memory, so its functions read every word again.
+//
+// Notes of this pass in a node:
+//   14 for a call: the object whose words its result has as well, and 18 for
+//      which kinds of memory that holds. For a quotient or a remainder see
+//      divide.duo
+//   15 the state of the memory that it reads. For such a call, and for one in a
+//      rare way, the states before and behind it
+//   16 2 for a PHI that may be another address than the start of an object
+//   17 what comparisons tell about it, the last one first
+//   18 whether a sum always fits: 1 yes, 2 not known
+//   19 the next node with the same place in the table of values. For a call that gets
+//      a place, 1 + how far the items stand apart there, or 1 for a field
+// and in a block:
+//   12, 13 how far down it stands in the tree, and a block far above it
+//   14 the kinds of memory that change in the loop that starts here
+//   18 1 when no way leads to it any more
+//   19 the states of memory at its end
+
+const VALUES_SEEN = 3700066
+const WORDS_SEEN = 3700067
+const STATES = 3700068
+const STEPS = 3700069
+const ASKING = 3700070
+const ASKING_COUNT = 3700071
+const WAYS_CHANGED = 3700072
+
+// Kinds of memory: how many owners an object has, its length, where the bytes
+// of a buffer stand and in which parts, the items of lists, the cells of the
+// workspace, and words that stay once they have been read. Fields of records
+// have eight kinds by their places.
+const OWNERS_KIND = 0
+const LENGTH_KIND = 1
+const BYTES_KIND = 2
+const PARTS_KIND = 3
+const ITEM_KIND = 4
+const CELL_KIND = 5
+const FIXED_KIND = 6
+const FIELD_KIND = 8
+const KINDS = 16
+
+// Sets of them with a bit for each: what stands in lists and records, what a
+// function of the program can change for its caller, what STEADY and QUIET ones of
+// the runtime change, and everything except words that stay.
+const BODY_KINDS = 65296
+const CALL_KINDS = 41
+const STEADY_KINDS = 9
+const QUIET_KINDS = 1
+const ALL_KINDS = 65471
+
+// How far one question looks back
+const MOST_STEPS = 48
+
+fn orderedBlock(i: Int) -> Int uses workspace { return workGet(workGet(ORDER) + i) }
+
+// Whether every way to block b passes block a. A block has a link to one far above
+// it as well, so that a long way up takes few steps.
+fn isAbove(a: Int, b: Int) -> Bool uses workspace {
+    let goal = workGet(a + 9)
+    var x = b
+    while workGet(x + 9) > goal { x = if workGet(workGet(x + 13) + 9) >= goal { workGet(x + 13) } else { workGet(x + 8) } }
+    return x == a
+}
+
+// Put a block into the tree, below the one that stands in its cell 8.
+fn linkBlock(b: Int) uses workspace {
+    let above = workGet(b + 8)
+    let far = workGet(above + 13)
+    let farther = workGet(far + 13)
+    workSet(b + 12, workGet(above + 12) + 1)
+    workSet(b + 13, if workGet(above + 12) - workGet(far + 12) == workGet(far + 12) - workGet(farther + 12) { farther } else { above })
+}
+
+fn linkBlocks() uses workspace {
+    let first = orderedBlock(0)
+    workSet(first + 12, 0)
+    workSet(first + 13, first)
+    for i in 1..workGet(ORDERED) { linkBlock(orderedBlock(i)) }
+}
+
+// Ways that are never taken are gone, so a block may stand further down now.
+fn placeBlock(b: Int) uses workspace {
+    if workGet(WAYS_CHANGED) == 1 {
+        var above = 0
+        for j in 0..workGet(b + 7) {
+            let from = workGet(workGet(b + 6) + j)
+            if workGet(from + 9) < workGet(b + 9) { above = if above == 0 { from } else { meetingAbove(above, from) } }
+        }
+        workSet(b + 8, above)
+    }
+    linkBlock(b)
+}
+
+// Whether a value exists in every block that leads to this one.
+fn comesBefore(n: Int, b: Int) -> Bool uses workspace { return n == 0 || workGet(n + 9) == 0 || workGet(n + 9) != b && isAbove(workGet(n + 9), b) }
+
+fn replace(n: Int, value: Int) uses workspace {
+    if workGet(n) >= ADD && workGet(n) <= REM && workGet(n + 14) != 0 && workGet(value) >= ADD && workGet(value) <= REM && workGet(value + 14) == 0 {
+        workSet(value + 14, workGet(n + 14))
+        workSet(value + 15, workGet(n + 15))
+    }
+    workSet(n + 11, value)
+    takeOut(n)
+}
+
+// Whether a word that a function reads is one of its own values.
+fn ownsMemory() -> Bool uses workspace { return workGet(workGet(SUBJECT) + 10) != 1 }
+
+// Whether an address is where an object starts. A PHI that may be something else has
+// the note 2.
+fn startsObject(n: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    if op == PHI { return workGet(n + 16) != 2 }
+    if op == LOAD { return workGet(n + 5) != 16 || workGet(n + 2) != 0 || workGet(n + 1) == 0 }
+    if op == CALL { return !givesPlace(n) }
+    if op == CHOOSE { return startsObject(workGet(n + 3)) && startsObject(workGet(n + 4)) }
+    if op == ADD { return isNameOfVariant(n) }
+    return op == SECOND || op == PARAMETER || op == LITERAL || op == CONSTANT || op == CALL_VALUE || op == UNKNOWN
+}
+
+// The names of the variants of an enum stand in the program one behind the other, each
+// as a text of the same size, so that the number of a variant leads to its name.
+fn isNameOfVariant(n: Int) -> Bool uses workspace {
+    if workGet(n) != ADD || workGet(standsFor(workGet(n + 1))) != LITERAL { return false }
+    let place = standsFor(workGet(n + 2))
+    return workGet(place) == MUL && isConstant(standsFor(workGet(place + 2))) && workGet(standsFor(workGet(place + 2)) + 5) >= 32
+}
+
+// Whether a call of the runtime gives the address of an item or a field.
+fn givesPlace(n: Int) -> Bool uses workspace { return workGet(n) == CALL && hasTrait(calledBy(n), GIVES_PLACE) }
+
+fn findStarts() uses workspace {
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..workGet(ORDERED) {
+            var n = workGet(orderedBlock(i) + 2)
+            while n != 0 && workGet(n) == PHI {
+                for j in 0..workGet(n + 2) {
+                    if workGet(n + 16) != 2 && !startsObject(workGet(workGet(n + 1) + j)) {
+                        workSet(n + 16, 2)
+                        changed = true
+                    }
+                }
+                n = workGet(n + 7)
+            }
+        }
+    }
+}
+
+// The kind of memory behind an address, or -1 when nobody knows.
+fn kindAt(base: Int, index: Int, factor: Int, offset: Int) -> Int uses workspace {
+    if offset >= 553648128 { return CELL_KIND }
+    if base == 0 { return if index == 0 && (offset == 268500400 || offset >= 268500992) { FIXED_KIND } else { -1 } }
+    if !startsObject(base) || offset % 8 != 0 { return -1 }
+    // list[i + 1] and list[i - 1] have the 8 bytes in the offset.
+    if index != 0 { return if factor == 8 { ITEM_KIND } else { -1 } }
+    if offset < 0 { return -1 }
+    if offset >= 32 { return FIELD_KIND + (offset - 32) / 8 % 8 }
+    return if offset == 0 { LENGTH_KIND } else if offset == 8 { OWNERS_KIND } else if offset == 16 { BYTES_KIND } else { PARTS_KIND }
+}
+
+fn kindOf(n: Int) -> Int uses workspace { return kindAt(workGet(n + 1), workGet(n + 2), workGet(n + 6), workGet(n + 5)) }
+
+// Set the cells BASE, INDEX, FACTOR and OFFSET to the place that a call gets as its
+// argument, and return its kind. A constant index becomes a part of the offset, as if
+// it were a field. So the first look notes how far the items stand apart, and the index
+// comes back from there.
+fn placeOfCall(n: Int) -> Int uses workspace, console {
+    takeApart(standsFor(workGet(workGet(n + 1))))
+    if workGet(n + 19) == 0 { workSet(n + 19, if workGet(INDEX) == 0 { 1 } else { 1 + workGet(FACTOR) }) }
+    let step = workGet(n + 19) - 1
+    if step > 0 && workGet(INDEX) == 0 {
+        workSet(INDEX, known((workGet(OFFSET) - 32) / step))
+        workSet(FACTOR, step)
+        workSet(OFFSET, 32)
+    }
+    return kindAt(workGet(BASE), workGet(INDEX), workGet(FACTOR), workGet(OFFSET))
+}
+
+// Take an address apart: base + index * factor + offset. The two sides of a sum can have
+// changed places.
+fn takeApart(address: Int) uses workspace {
+    var base = address
+    var offset = 0
+    workSet(INDEX, 0)
+    workSet(FACTOR, 1)
+    while workGet(base) == ADD && smallConstant(standsFor(workGet(base + 2))) {
+        offset += workGet(standsFor(workGet(base + 2)) + 5)
+        base = standsFor(workGet(base + 1))
+    }
+    if workGet(base) == ADD {
+        let left = standsFor(workGet(base + 1))
+        let right = standsFor(workGet(base + 2))
+        base = if isScaled(left) { right } else { left }
+        workSet(INDEX, if isScaled(left) { left } else { right })
+        if isScaled(workGet(INDEX)) {
+            workSet(FACTOR, workGet(standsFor(workGet(workGet(INDEX) + 2)) + 5))
+            workSet(INDEX, standsFor(workGet(workGet(INDEX) + 1)))
+        }
+    }
+    workSet(BASE, base)
+    workSet(OFFSET, offset)
+}
+
+fn isScaled(n: Int) -> Bool uses workspace { return workGet(n) == MUL && smallConstant(standsFor(workGet(n + 2))) }
+
+// The kinds of memory that a node changes. An address that nobody knows can lead to
+// every word of an object.
+fn changedKinds(n: Int) -> Int uses workspace, console {
+    let op = workGet(n)
+    if op == STORE {
+        let kind = kindOf(n)
+        if kind >= 0 { return shiftLeft(1, kind) }
+        if workGet(n + 1) == 0 && workGet(n + 2) == 0 { return 0 }
+        return if workGet(n + 1) != 0 && givesPlace(workGet(n + 1)) { BODY_KINDS } else { ALL_KINDS }
+    }
+    if op < CALL || op > SWAP { return 0 }
+    if op == CALL_VALUE { return CALL_KINDS }
+    if op != CALL { return ALL_KINDS }
+    let f = calledBy(n)
+    if endless(f) { return 0 }
+    if workGet(f + 10) != 1 { return CALL_KINDS }
+    if hasTrait(f, QUIET) { return QUIET_KINDS }
+    if hasTrait(f, STEADY) { return STEADY_KINDS }
+    if !hasTrait(f, OWNS_PLACE) { return ALL_KINDS }
+    let kind = placeOfCall(n)
+    return 1 + if kind > 0 { shiftLeft(1, kind) } else { BODY_KINDS }
+}
+
+// Find what changes in each loop, and the calls whose results are like one of their
+// arguments. Other processes may share the workspace, so each round of a loop reads
+// its cells again.
+fn noteMemoryChanges() uses workspace, console {
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        var set = if workGet(b + 10) != 0 { shiftLeft(1, CELL_KIND) } else { 0 }
+        var n = workGet(b + 2)
+        while n != 0 {
+            set = bitOr(set, changedKinds(n))
+            if workGet(n) == CALL && hasTrait(calledBy(n), COPIES + SAME_LENGTH) {
+                workSet(n + 14, workGet(workGet(n + 1)))
+                workSet(n + 18, if hasTrait(calledBy(n), COPIES) { BODY_KINDS + 2 } else { 2 })
+            }
+            n = workGet(n + 7)
+        }
+        var loop = workGet(b + 10)
+        while loop != 0 {
+            workSet(loop + 14, bitOr(workGet(loop + 14), set))
+            loop = workGet(loop + 17)
+        }
+    }
+}
+
+// A new state of memory: its block, whether it only says that several ways meet
+// there, each with a state of its own, and the call that has made it.
+fn newState(b: Int, meets: Bool, call: Int) -> Int uses workspace, console {
+    let state = irSpace(3)
+    workSet(state, b)
+    workSet(state + 1, if meets { 1 } else { 0 })
+    workSet(state + 2, call)
+    return state
+}
+
+fn renew(set: Int, b: Int, call: Int) uses workspace, console { for kind in 0..KINDS { if inSet(set, kind) { workSet(workGet(STATES) + kind, newState(b, false, call)) } } }
+
+fn stateNow(kind: Int) -> Int uses workspace { return workGet(workGet(STATES) + kind) }
+
+// The states at the start of a block.
+fn enterStates(b: Int) uses workspace, console {
+    for kind in 0..KINDS {
+        var state = -1
+        var several = false
+        for j in 0..workGet(b + 7) {
+            let from = workGet(workGet(b + 6) + j)
+            if workGet(from + 9) < workGet(b + 9) {
+                let there = workGet(workGet(from + 19) + kind)
+                if state < 0 { state = there } else if state != there { several = true }
+            }
+        }
+        if inSet(workGet(b + 14), kind) { state = newState(b, false, 0) } else if several { state = newState(b, true, 0) } else if state < 0 { state = 0 }
+        workSet(workGet(STATES) + kind, state)
+    }
+}
+
+fn keepStates(b: Int) uses workspace, console { workSet(b + 19, copiedStates()) }
+
+fn copiedStates() -> Int uses workspace, console {
+    let copy = irSpace(KINDS)
+    for kind in 0..KINDS { workSet(copy + kind, stateNow(kind)) }
+    return copy
+}
+
+// A word that a block knows has 8 cells: the next one with the same place in
+// the table, base, index, offset, state, value, block, and kind and factor.
+fn wordBucket(kind: Int, base: Int, index: Int, offset: Int) -> Int uses workspace { return workGet(WORDS_SEEN) + bitAnd(base / 20 * 7 + index / 20 * 13 + offset / 8 + 31 * kind, 255) }
+
+fn noteWord(kind: Int, base: Int, index: Int, factor: Int, offset: Int, state: Int, value: Int, b: Int) uses workspace, console {
+    let bucket = wordBucket(kind, base, index, offset)
+    let word = irSpace(8)
+    workSet(word, workGet(bucket))
+    workSet(word + 1, base)
+    workSet(word + 2, index)
+    workSet(word + 3, offset)
+    workSet(word + 4, state)
+    workSet(word + 5, value)
+    workSet(word + 6, b)
+    workSet(word + 7, 16 * kind + factor)
+    workSet(bucket, word)
+}
+
+// What stands in a word at the end of block q, when its memory has this state
+// there. Returns 0 when nobody knows. A way around a loop leads back to a question
+// that is still open: -1 - k says that the word is what question k asks for.
+fn knownWord(kind: Int, base: Int, index: Int, factor: Int, offset: Int, state: Int, q: Int, depth: Int) -> Int uses workspace, console {
+    workSet(STEPS, workGet(STEPS) + 1)
+    if depth > 12 || workGet(STEPS) > MOST_STEPS { return 0 }
+    var word = workGet(wordBucket(kind, base, index, offset))
+    while word != 0 {
+        if workGet(word + 1) == base && workGet(word + 2) == index && workGet(word + 3) == offset && workGet(word + 4) == state && workGet(word + 7) == 16 * kind + factor && isAbove(workGet(word + 6), q) { return standsFor(workGet(word + 5)) }
+        word = workGet(word)
+    }
+    if base != 0 && workGet(base) == CALL && workGet(base + 14) != 0 && inSet(workGet(base + 18), kind) {
+        // The states of a call further down in a loop are not known yet.
+        let states = workGet(base + 15)
+        let like = standsFor(workGet(base + 14))
+        if states != 0 { if workGet(states + KINDS + kind) == state { return knownWord(kind, like, index, factor, offset, workGet(states + kind), workGet(base + 9), depth + 1) } } else if !inSet(changedKinds(base), kind) { return knownWord(kind, like, index, factor, offset, state, workGet(base + 9), depth + 1) }
+        return 0
+    }
+    if kind == OWNERS_KIND && state != 0 && workGet(state + 2) != 0 {
+        let call = workGet(state + 2)
+        if !staysOwned(base, call) { return 0 }
+        let one = knownWord(kind, base, index, factor, offset, workGet(workGet(call + 15) + kind), workGet(call + 9), depth + 1)
+        return if one > 0 && isConstant(one) && workGet(one + 5) == 1 { one } else { 0 }
+    }
+    // Look at the ways that meet: the last place where the address or the state
+    // depends on them.
+    var meeting = 0
+    if base != 0 && workGet(base) == PHI { meeting = workGet(base + 9) }
+    if index != 0 && workGet(index) == PHI && (meeting == 0 || isAbove(meeting, workGet(index + 9))) { meeting = workGet(index + 9) }
+    let made = if state == 0 { orderedBlock(0) } else { workGet(state) }
+    if meeting == 0 || meeting == made || !isAbove(made, meeting) {
+        if state == 0 || workGet(state + 1) == 0 { return 0 }
+        meeting = made
+    }
+    let ways = workGet(meeting + 7)
+    if ways > 16 || !(comesBefore(base, meeting) || workGet(base) == PHI && workGet(base + 9) == meeting) || !(comesBefore(index, meeting) || workGet(index) == PHI && workGet(index + 9) == meeting) { return 0 }
+    let asking = workGet(ASKING)
+    let asked = workGet(ASKING_COUNT)
+    for i in 0..asked { if workGet(asking + 5 * i) == base && workGet(asking + 5 * i + 1) == index && workGet(asking + 5 * i + 2) == meeting && workGet(asking + 5 * i + 3) == offset && workGet(asking + 5 * i + 4) == state { return -1 - i } }
+    workSet(asking + 5 * asked, base)
+    workSet(asking + 5 * asked + 1, index)
+    workSet(asking + 5 * asked + 2, meeting)
+    workSet(asking + 5 * asked + 3, offset)
+    workSet(asking + 5 * asked + 4, state)
+    workSet(ASKING_COUNT, asked + 1)
+    let found = irSpace(ways)
+    var value = 0
+    var several = false
+    var open = false
+    var missing = false
+    for i in 0..ways {
+        if !missing {
+            let from = workGet(workGet(meeting + 6) + i)
+            let there = if workGet(from + 19) == 0 { state } else { workGet(workGet(from + 19) + kind) }
+            let wayBase = arrivingFrom(base, meeting, i)
+            let wayIndex = arrivingFrom(index, meeting, i)
+            var arrives = knownWord(kind, wayBase, wayIndex, factor, offset, there, from, depth + 1)
+            if arrives == 0 { arrives = readAgain(kind, wayBase, wayIndex, factor, offset, from, depth + 1) }
+            if arrives < 0 { open = true } else { arrives = onWay(arrives, from, meeting) }
+            if arrives == 0 { missing = true } else if arrives != -1 - asked {
+                if value == 0 { value = arrives } else if value != arrives { several = true }
+                workSet(found + i, arrives)
+            }
+        }
+    }
+    workSet(ASKING_COUNT, asked)
+    if missing || several && open { return 0 }
+    if value <= 0 { return value }
+    if several { value = joined(meeting, found, ways) }
+    noteWord(kind, base, index, factor, offset, state, value, meeting)
+    return value
+}
+
+// The object in which another one stands, when it was read from there, or 0
+fn holderOf(n: Int) -> Int uses workspace, console {
+    let op = workGet(n)
+    if op == LOAD { return if kindOf(n) == ITEM_KIND || kindOf(n) >= FIELD_KIND { standsFor(workGet(n + 1)) } else { 0 } }
+    if op == CALL && hasTrait(calledBy(n), OWNS_PLACE) {
+        let _ = placeOfCall(n)
+        return workGet(BASE)
+    }
+    if op != PHI || workGet(n + 2) != 2 { return 0 }
+    let first = standsFor(workGet(workGet(n + 1)))
+    let second = standsFor(workGet(workGet(n + 1) + 1))
+    if workGet(first) == PHI || workGet(second) == PHI { return 0 }
+    let holder = holderOf(first)
+    return if holder == holderOf(second) { holder } else { 0 }
+}
+
+// __ownAt takes an owner from the object in its slot when that has several, and
+// gives one more to each of its parts. So an object keeps its only owner when the
+// slot is in it or further inside. The same holds for one that stands next to the
+// slot or next to an object around it: its owner is not the object in the slot.
+fn staysOwned(n: Int, call: Int) -> Bool uses workspace, console {
+    let _ = placeOfCall(call)
+    var around = workGet(BASE)
+    let holder = holderOf(n)
+    for i in 0..4 {
+        if around == 0 { return false }
+        if n == around || holder == around { return true }
+        around = holderOf(around)
+    }
+    return false
+}
+
+// At the end of a rare way, read a word that was known in front of its call, or one
+// in front of the items of the object that the call has made. So the usual way
+// need not read it once more. Returns 0 when the word may not be there.
+fn readAgain(kind: Int, base: Int, index: Int, factor: Int, offset: Int, b: Int, depth: Int) -> Int uses workspace, console {
+    if workGet(b + 15) == 0 || workGet(b + 19) == 0 || base == 0 || workGet(b + 5) != 0 { return 0 }
+    var call = workGet(b + 3)
+    while call != 0 && workGet(call) != CALL { call = workGet(call + 8) }
+    if call == 0 || workGet(call + 15) == 0 || !hasTrait(calledBy(call), OWNED + KEEPS_ALL) { return 0 }
+    let made = base == call && hasTrait(calledBy(call), OWNED) && index == 0 && offset < 32
+    if !made && (base == call || index == call || knownWord(kind, base, index, factor, offset, workGet(workGet(call + 15) + kind), b, depth) <= 0) { return 0 }
+    let n = newNode(LOAD, base, index)
+    let last = workGet(b + 3)
+    workSet(n + 5, offset)
+    workSet(n + 6, factor)
+    workSet(n + 8, last)
+    workSet(n + 9, b)
+    workSet(last + 7, n)
+    workSet(b + 3, n)
+    noteWord(kind, base, index, factor, offset, workGet(workGet(b + 19) + kind), n, b)
+    return n
+}
+
+// What a value is when the way with this number leads to a block.
+fn arrivingFrom(n: Int, b: Int, way: Int) -> Int uses workspace {
+    if n == 0 || workGet(n) != PHI || workGet(n + 9) != b { return n }
+    return standsFor(workGet(workGet(n + 1) + way))
+}
+
+// The only block in front of this one that leads to it, or 0. The other ways to the
+// first block of a loop come from its own rounds.
+fn onlyWayInto(b: Int) -> Int uses workspace {
+    var from = 0
+    for i in 0..workGet(b + 7) {
+        let one = workGet(workGet(b + 6) + i)
+        if workGet(one + 9) < workGet(b + 9) {
+            if from != 0 { return 0 }
+            from = one
+        }
+    }
+    return from
+}
+
+// The condition under which a block goes on to another one, or -1.
+fn conditionOf(from: Int, to: Int) -> Int uses workspace {
+    let n = workGet(from + 3)
+    if n == 0 || workGet(n) != BRANCH || workGet(from + 5) == 0 { return -1 }
+    return if workGet(from + 4) == to { workGet(n + 5) } else { bitXor(workGet(n + 5), 1) }
+}
+
+// A value on the way from one block to another one: a constant when the way is
+// only taken for this one.
+fn onWay(n: Int, from: Int, to: Int) -> Int uses workspace {
+    if n == 0 || isConstant(n) || conditionOf(from, to) != 4 { return n }
+    let left = standsFor(workGet(workGet(from + 3) + 1))
+    let right = standsFor(workGet(workGet(from + 3) + 2))
+    if left == n && isConstant(right) { return right }
+    if right == n && isConstant(left) { return left }
+    return n
+}
+
+// The PHI that stands for these values at the start of a block.
+fn joined(b: Int, values: Int, ways: Int) -> Int uses workspace, console {
+    var n = workGet(b + 2)
+    var tries = 0
+    while n != 0 && workGet(n) == PHI && tries < 32 {
+        var same = true
+        for i in 0..ways { if standsFor(workGet(workGet(n + 1) + i)) != workGet(values + i) { same = false } }
+        if same { return n }
+        n = workGet(n + 7)
+        tries += 1
+    }
+    let phi = newNode(PHI, values, ways)
+    let first = workGet(b + 2)
+    workSet(phi + 7, first)
+    workSet(phi + 9, b)
+    if first == 0 { workSet(b + 3, phi) } else { workSet(first + 8, phi) }
+    workSet(b + 2, phi)
+    for i in 0..ways { if !startsObject(workGet(values + i)) { workSet(phi + 16, 2) } }
+    return phi
+}
+
+// Words that are the same in every run: those in front of a text in the program,
+// the owners of the few objects that nobody owns, and what None and variants without
+// values are.
+fn fixedWord(base: Int, index: Int, offset: Int) -> Int uses workspace, console {
+    if base == 0 || index != 0 { return 0 }
+    if offset == 32 && isFixed(base) { return tagOf(base) }
+    if offset < 0 || offset > 16 || offset % 8 != 0 { return 0 }
+    if workGet(base) == LITERAL { return known(longAt(workGet(base + 5) - workGet(RAW) + offset)) }
+    if isConstant(base) && offset == 8 && workGet(base + 5) >= 268435456 && workGet(base + 5) < 268500992 { return known(0) }
+    return 0
+}
+
+fn lookAtLoad(n: Int, b: Int) uses workspace, console {
+    let fixed = fixedWord(workGet(n + 1), workGet(n + 2), workGet(n + 5))
+    if fixed != 0 {
+        replace(n, fixed)
+        return
+    }
+    let kind = kindOf(n)
+    if kind < 0 { return }
+    let offset = workGet(n + 5)
+    let state = if kind == FIXED_KIND { 0 } else { stateNow(kind) }
+    workSet(n + 15, state)
+    workSet(STEPS, 0)
+    let value = knownWord(kind, workGet(n + 1), workGet(n + 2), workGet(n + 6), offset, state, b, 0)
+    if value != 0 { replace(n, value) } else if kind != FIXED_KIND || offset == 268500400 || offset % 16 != 0 { noteWord(kind, workGet(n + 1), workGet(n + 2), workGet(n + 6), offset, state, n, b) }
+}
+
+fn lookAtStore(n: Int, b: Int) uses workspace, console {
+    renew(changedKinds(n), b, 0)
+    let kind = kindOf(n)
+    if kind >= 0 && kind != FIXED_KIND { noteWord(kind, workGet(n + 1), workGet(n + 2), workGet(n + 6), workGet(n + 5), stateNow(kind), workGet(n + 3), b) }
+}
+
+// What a call changes, and what its result has in common with its operands.
+fn lookAtCall(n: Int, b: Int) uses workspace, console {
+    let set = changedKinds(n)
+    if workGet(n) != CALL {
+        renew(set, b, 0)
+        return
+    }
+    let f = calledBy(n)
+    let both = irSpace(2 * KINDS)
+    for kind in 0..KINDS { workSet(both + kind, stateNow(kind)) }
+    if hasTrait(f, OWNS_PLACE) {
+        let kind = placeOfCall(n)
+        let base = workGet(BASE)
+        let index = workGet(INDEX)
+        let factor = workGet(FACTOR)
+        let offset = workGet(OFFSET)
+        workSet(STEPS, 0)
+        let old = if kind > 0 { knownWord(kind, base, index, factor, offset, stateNow(kind), b, 0) } else { 0 }
+        renew(set, b, n)
+        if old > 0 {
+            workSet(n + 14, old)
+            workSet(n + 18, BODY_KINDS + 2)
+        }
+        if kind > 0 { noteWord(kind, base, index, factor, offset, stateNow(kind), n, b) }
+    } else { renew(set, b, 0) }
+    if hasTrait(f, GIVES_LENGTH) { noteWord(LENGTH_KIND, n, 0, 1, 0, stateNow(LENGTH_KIND), workGet(workGet(n + 1)), b) }
+    if hasTrait(f, OWNED) { noteWord(OWNERS_KIND, n, 0, 1, 8, stateNow(OWNERS_KIND), known(1), b) }
+    for kind in 0..KINDS { workSet(both + KINDS + kind, stateNow(kind)) }
+    workSet(n + 15, both)
+}
+
+// The word that tells whether a constant is ready says so where the call that
+// made it ready meets the way around this call.
+fn noteReady(b: Int) uses workspace, console {
+    if workGet(b + 7) != 2 { return }
+    for i in 0..2 {
+        let last = workGet(workGet(workGet(b + 6) + i) + 3)
+        let from = workGet(workGet(b + 6) + 1 - i)
+        if last != 0 && workGet(last) == CALL && workGet(calledBy(last) + 48) / 2 == 1 && conditionOf(from, b) == 4 {
+            let state = standsFor(workGet(workGet(from + 3) + 1))
+            if workGet(state) == LOAD && workGet(state + 1) == 0 && workGet(state + 5) == constantCell(calledBy(last)) { noteWord(FIXED_KIND, 0, 0, workGet(state + 6), workGet(state + 5), 0, known(1), b) }
+        }
+    }
+}
+
+// What a comparison tells about its two sides: the next note, the block from
+// which on it holds, the condition and the other side.
+fn noteFact(b: Int, condition: Int, left: Int, right: Int) uses workspace, console {
+    noteSide(b, condition, left, right)
+    noteSide(b, mirrored(condition), right, left)
+}
+
+fn noteSide(b: Int, condition: Int, n: Int, other: Int) uses workspace, console {
+    if workGet(n) < PHI && workGet(n) != PARAMETER { return }
+    let fact = irSpace(4)
+    workSet(fact, workGet(n + 17))
+    workSet(fact + 1, b)
+    workSet(fact + 2, condition)
+    workSet(fact + 3, other)
+    workSet(n + 17, fact)
+}
+
+// The same, and what follows for numbers with a sign.
+fn learn(b: Int, condition: Int, left: Int, right: Int) uses workspace, console {
+    noteFact(b, condition, left, right)
+    if condition == 2 || condition == 6 {
+        // An index below a length is not negative.
+        if surely(0, right, 0, b) {
+            noteFact(b, condition + if condition == 2 { 10 } else { 8 }, left, right)
+            noteFact(b, 13, left, known(0))
+        }
+    } else if condition == 7 || condition == 3 { learnBelow(b, condition, left, right) } else if condition == 4 && isConstant(right) && workGet(left) == LOAD && ownsMemory() {
+        // The word itself is known as well as long as nothing changes it.
+        let kind = kindOf(left)
+        if kind >= 0 && kind != FIXED_KIND && stateNow(kind) == workGet(left + 15) { noteWord(kind, workGet(left + 1), workGet(left + 2), workGet(left + 6), workGet(left + 5), stateNow(kind), right, b) }
+    }
+}
+
+fn learnBelow(b: Int, condition: Int, left: Int, right: Int) uses workspace, console {
+    if surely(0, left, 0, b) {
+        noteFact(b, condition + if condition == 7 { 8 } else { 10 }, left, right)
+        noteFact(b, 13, right, known(0))
+    }
+}
+
+// The least and the greatest number that a value can be by the way it is made.
+// Outside of these limits nothing is known.
+const FAR = 2305843009213693952
+
+fn greatest(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op == LOAD_BYTE { return 255 }
+    if op == SET || op == FLOAT_SET || op == EXCEEDS || op == SWAP { return 1 }
+    if op == LOAD && ownsMemory() && kindOf(n) == LENGTH_KIND { return 1152921504606846976 }
+    if remainderBy(n) > 0 { return min(remainderBy(n) - 1, FAR) }
+    let right = if op == AND || op == SHR { standsFor(workGet(n + 2)) } else { 0 }
+    if right == 0 || !isConstant(right) { return FAR }
+    let k = workGet(right + 5)
+    if op == AND && k >= 0 { return min(k, FAR) }
+    if op == SHR && k > 1 && k < 64 { return min(shiftRight(-1, k), FAR) }
+    return FAR
+}
+
+fn least(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op == LOAD_BYTE || op == SET || op == FLOAT_SET || op == EXCEEDS || op == SWAP { return 0 }
+    if op == LITERAL { return 1 }
+    if op == LOAD && ownsMemory() {
+        if workGet(n + 5) == 268500400 && workGet(n + 1) == 0 { return 8388608 }
+        if kindOf(n) == LENGTH_KIND { return 0 }
+    }
+    let right = if op == AND || op == SHR { standsFor(workGet(n + 2)) } else { 0 }
+    if right != 0 && isConstant(right) {
+        let k = workGet(right + 5)
+        if op == AND && k >= 0 || op == SHR && k > 0 && k < 64 { return 0 }
+    }
+    return if remainderBy(n) > 0 { max(1 - remainderBy(n), -FAR) } else { -FAR }
+}
+
+// Whether a <= b + room for sure where block q ends, or on its way to another
+// block when `to` is not 0. A side that is 0 stands for the number 0.
+fn atMost(a: Int, b: Int, distance: Int, q: Int, to: Int, depth: Int) -> Bool uses workspace, console {
+    workSet(STEPS, workGet(STEPS) + 1)
+    if depth > 10 || workGet(STEPS) > MOST_STEPS { return false }
+    var left = a
+    var right = b
+    var room = distance
+    if left != 0 && isConstant(left) {
+        if workGet(left + 5) > FAR || workGet(left + 5) < -FAR { return false }
+        room -= workGet(left + 5)
+        left = 0
+    }
+    if right != 0 && isConstant(right) {
+        if workGet(right + 5) > FAR || workGet(right + 5) < -FAR { return false }
+        room += workGet(right + 5)
+        right = 0
+    }
+    if room > 2 * FAR || room < -2 * FAR { return false }
+    if left == right { return room >= 0 }
+    let top = if left == 0 { 0 } else { greatest(left) }
+    let bottom = if right == 0 { 0 } else { least(right) }
+    if top < FAR && bottom > -FAR && top <= bottom + room { return true }
+    // Comparisons on the way here
+    if left != 0 {
+        var fact = workGet(left + 17)
+        var seen = 0
+        while fact != 0 && seen < 12 {
+            if isAbove(workGet(fact + 1), q) && follows(workGet(fact + 2), workGet(fact + 3), right, room, q, to, depth) { return true }
+            fact = workGet(fact)
+            seen += 1
+        }
+    }
+    if right != 0 {
+        var fact = workGet(right + 17)
+        var seen = 0
+        while fact != 0 && seen < 12 {
+            if isAbove(workGet(fact + 1), q) && precedes(workGet(fact + 2), left, workGet(fact + 3), room, q, to, depth) { return true }
+            fact = workGet(fact)
+            seen += 1
+        }
+    }
+    let condition = if to == 0 { -1 } else { conditionOf(q, to) }
+    if condition >= 0 {
+        let x = standsFor(workGet(workGet(q + 3) + 1))
+        let y = standsFor(workGet(workGet(q + 3) + 2))
+        if left != 0 && x == left && follows(condition, y, right, room, q, to, depth) { return true }
+        if left != 0 && y == left && follows(mirrored(condition), x, right, room, q, to, depth) { return true }
+        if right != 0 && x == right && precedes(condition, left, y, room, q, to, depth) { return true }
+        if right != 0 && y == right && precedes(mirrored(condition), left, x, room, q, to, depth) { return true }
+    }
+    // How the two sides are made
+    if left != 0 {
+        let op = workGet(left)
+        let x = if op >= ADD && op < SET { standsFor(workGet(left + 1)) } else { 0 }
+        let y = if op >= ADD && op < SET && workGet(left + 2) != 0 { standsFor(workGet(left + 2)) } else { 0 }
+        if (op == ADD || op == SUB) && alwaysFits(left) {
+            if isConstant(y) && workGet(y + 5) <= FAR && workGet(y + 5) >= -FAR {
+                if atMost(x, right, if op == ADD { room - workGet(y + 5) } else { room + workGet(y + 5) }, q, to, depth + 1) { return true }
+            } else if op == SUB && atMost(0, y, 0, q, to, depth + 1) && atMost(x, right, room, q, to, depth + 1) { return true }
+        }
+        if op == MUL && right == 0 && room >= 0 && isConstant(y) && workGet(y + 5) > 0 && alwaysFits(left) && atMost(x, 0, room / workGet(y + 5), q, to, depth + 1) { return true }
+        let whole = dividendOf(left)
+        if whole != 0 && atMost(0, whole, 0, q, to, depth + 1) && atMost(whole, right, room, q, to, depth + 1) { return true }
+        if op == PHI && everyWayAtMost(left, right, room, true, depth) { return true }
+        if op == CHOOSE && atMost(standsFor(workGet(left + 3)), right, room, q, to, depth + 1) && atMost(standsFor(workGet(left + 4)), right, room, q, to, depth + 1) { return true }
+    }
+    if right != 0 {
+        let op = workGet(right)
+        let x = if op >= ADD && op < SET { standsFor(workGet(right + 1)) } else { 0 }
+        let y = if op >= ADD && op < SET && workGet(right + 2) != 0 { standsFor(workGet(right + 2)) } else { 0 }
+        if (op == ADD || op == SUB) && alwaysFits(right) {
+            if isConstant(y) && workGet(y + 5) <= FAR && workGet(y + 5) >= -FAR {
+                if atMost(left, x, if op == ADD { room + workGet(y + 5) } else { room - workGet(y + 5) }, q, to, depth + 1) { return true }
+            } else if left == 0 {
+                if op == SUB && atMost(y, x, room, q, to, depth + 1) { return true }
+                if op == ADD && room >= 0 && atMost(0, x, 0, q, to, depth + 1) && atMost(0, y, 0, q, to, depth + 1) { return true }
+            }
+        }
+        if left == 0 && room >= 0 {
+            if op == MUL && isConstant(y) && workGet(y + 5) > 0 && alwaysFits(right) && atMost(0, x, 0, q, to, depth + 1) { return true }
+            let whole = dividendOf(right)
+            if whole != 0 && atMost(0, whole, 0, q, to, depth + 1) { return true }
+        }
+        if op == PHI && everyWayAtMost(right, left, room, false, depth) { return true }
+        if op == CHOOSE && atMost(left, standsFor(workGet(right + 3)), room, q, to, depth + 1) && atMost(left, standsFor(workGet(right + 4)), room, q, to, depth + 1) { return true }
+    }
+    return false
+}
+
+// The left side has this condition to another value. Is it at most right + room?
+fn follows(condition: Int, other: Int, right: Int, room: Int, q: Int, to: Int, depth: Int) -> Bool uses workspace, console {
+    if condition == 12 { return atMost(standsFor(other), right, room + 1, q, to, depth + 1) }
+    return (condition == 14 || condition == 4) && atMost(standsFor(other), right, room, q, to, depth + 1)
+}
+
+// The right side has this condition to another value. Is it at least left - room?
+fn precedes(condition: Int, left: Int, other: Int, room: Int, q: Int, to: Int, depth: Int) -> Bool uses workspace, console {
+    if condition == 15 { return atMost(left, standsFor(other), room + 1, q, to, depth + 1) }
+    return (condition == 13 || condition == 4) && atMost(left, standsFor(other), room, q, to, depth + 1)
+}
+
+// The same for a PHI: every way has to bring a value that is at most, or at
+// least, the other side. In a loop this holds when it holds at the start and
+// each round keeps it.
+fn everyWayAtMost(phi: Int, other: Int, room: Int, upper: Bool, depth: Int) -> Bool uses workspace, console {
+    let b = workGet(phi + 9)
+    if !comesBefore(other, b) { return false }
+    let side = if upper { 0 } else { 1 }
+    let asking = workGet(ASKING)
+    let asked = workGet(ASKING_COUNT)
+    for i in 0..asked { if workGet(asking + 5 * i) == phi && workGet(asking + 5 * i + 1) == other && workGet(asking + 5 * i + 2) == side { return room >= workGet(asking + 5 * i + 3) } }
+    workSet(asking + 5 * asked, phi)
+    workSet(asking + 5 * asked + 1, other)
+    workSet(asking + 5 * asked + 2, side)
+    workSet(asking + 5 * asked + 3, room)
+    workSet(ASKING_COUNT, asked + 1)
+    var all = true
+    for i in 0..workGet(phi + 2) {
+        let value = standsFor(workGet(workGet(phi + 1) + i))
+        let from = workGet(workGet(b + 6) + i)
+        if all && value != phi { all = if upper { atMost(value, other, room, from, b, depth + 1) } else { atMost(other, value, room, from, b, depth + 1) } }
+    }
+    workSet(ASKING_COUNT, asked)
+    return all
+}
+
+// Whether a sum, a difference or a product is the true one. What follows from an
+// open question is no answer for later ones.
+fn alwaysFits(n: Int) -> Bool uses workspace, console {
+    if workGet(n + 6) != 0 || workGet(n + 18) == 1 { return true }
+    if workGet(n + 18) == 2 { return false }
+    workSet(n + 18, 2)
+    let fits = cannotExceed(n, workGet(n + 9))
+    if fits || workGet(ASKING_COUNT) > 0 { workSet(n + 18, if fits && workGet(ASKING_COUNT) == 0 { 1 } else { 0 }) }
+    return fits
+}
+
+fn staysBelow(n: Int, limit: Int, b: Int) -> Bool uses workspace, console { return atMost(n, 0, limit, b, 0, 0) && atMost(0, n, limit, b, 0, 0) }
+
+fn cannotExceed(n: Int, b: Int) -> Bool uses workspace, console {
+    let op = workGet(n)
+    let x = standsFor(workGet(n + 1))
+    if op == NEG { return atMost(0, x, FAR, b, 0, 0) }
+    let y = standsFor(workGet(n + 2))
+    if op == MUL {
+        if !isConstant(y) || workGet(y + 5) > 1048576 || workGet(y + 5) < 1 { return false }
+        return staysBelow(x, FAR / workGet(y + 5), b)
+    }
+    if isConstant(y) && workGet(y + 5) <= FAR && workGet(y + 5) >= -FAR {
+        let k = if op == ADD { workGet(y + 5) } else { -workGet(y + 5) }
+        if k <= 0 { return atMost(0, x, FAR, b, 0, 0) }
+        return k == 1 && belowAnother(x, b) || atMost(x, 0, FAR, b, 0, 0)
+    }
+    return staysBelow(x, FAR, b) && staysBelow(y, FAR, b)
+}
+
+// Whether a value is less than some other one, so that it can grow by 1.
+fn belowAnother(n: Int, b: Int) -> Bool uses workspace, console {
+    var fact = workGet(n + 17)
+    var seen = 0
+    while fact != 0 && seen < 12 {
+        if isAbove(workGet(fact + 1), b) && workGet(fact + 2) == 12 { return true }
+        fact = workGet(fact)
+        seen += 1
+    }
+    if workGet(n) != PHI { return false }
+    // The end of a loop compares the next value with its limit.
+    let home = workGet(n + 9)
+    for i in 0..workGet(n + 2) {
+        let from = workGet(workGet(home + 6) + i)
+        let condition = conditionOf(from, home)
+        if condition >= 0 {
+            let x = standsFor(workGet(workGet(from + 3) + 1))
+            let y = standsFor(workGet(workGet(from + 3) + 2))
+            let value = standsFor(workGet(workGet(n + 1) + i))
+            if condition == 12 && x == value && atMost(n, y, -1, b, 0, 0) { return true }
+            if condition == 15 && y == value && atMost(n, x, -1, b, 0, 0) { return true }
+        }
+    }
+    return false
+}
+
+// Two numbers compared with a condition of the processor
+fn comparesTo(condition: Int, a: Int, b: Int) -> Bool {
+    let signs = condition >= 12 || condition / 2 == 2
+    let x = if signs { a } else { bitXor(a, shiftLeft(1, 63)) }
+    let y = if signs { b } else { bitXor(b, shiftLeft(1, 63)) }
+    return bitAnd(outcomes(condition), if x < y { 1 } else if x == y { 2 } else { 4 }) != 0
+}
+
+// For which orders a condition holds: 1 less, 2 equal, 4 greater
+const OUTCOMES: List<Int> = [0, 0, 1, 6, 2, 5, 3, 4, 0, 0, 0, 0, 1, 6, 3, 4]
+
+fn outcomes(condition: Int) -> Int { return OUTCOMES[condition] }
+
+// What one condition between two values says about another one: 1 it holds, 0 it does
+// not, -1 it can be both.
+fn tells(told: Int, condition: Int) -> Int {
+    if (told >= 12) != (condition >= 12) && told / 2 != 2 && condition / 2 != 2 { return -1 }
+    return if bitAnd(outcomes(told), bitXor(outcomes(condition), 7)) == 0 { 1 } else if bitAnd(outcomes(told), outcomes(condition)) == 0 { 0 } else { -1 }
+}
+
+// Whether a <= b + room at the end of a block, as a question of its own
+fn surely(a: Int, b: Int, room: Int, q: Int) -> Bool uses workspace, console { return surelyOn(a, b, room, q, 0) }
+
+// The same on the way from this block to another one, or 0 for its end
+fn surelyOn(a: Int, b: Int, room: Int, q: Int, to: Int) -> Bool uses workspace, console {
+    workSet(STEPS, 0)
+    return atMost(a, b, room, q, to, 0)
+}
+
+// Whether a condition holds between two values at the end of a block, or on the way
+// from there to another one: 1 yes, 0 no, -1 nobody knows.
+fn verdict(condition: Int, a: Int, b: Int, q: Int, to: Int) -> Int uses workspace, console {
+    if isConstant(a) && isConstant(b) { return if comparesTo(condition, workGet(a + 5), workGet(b + 5)) { 1 } else { 0 } }
+    if workGet(a) == UNKNOWN || workGet(b) == UNKNOWN { return -1 }
+    if a == b { return if bitAnd(outcomes(condition), 2) != 0 { 1 } else { 0 } }
+    if isConstant(a) { return verdict(mirrored(condition), b, a, q, to) }
+    var fact = workGet(a + 17)
+    var seen = 0
+    while fact != 0 && seen < 24 {
+        if standsFor(workGet(fact + 3)) == b && isAbove(workGet(fact + 1), q) {
+            let found = tells(workGet(fact + 2), condition)
+            if found >= 0 { return found }
+        }
+        fact = workGet(fact)
+        seen += 1
+    }
+    let asked = if to == 0 { -1 } else { conditionOf(q, to) }
+    if asked >= 0 {
+        let x = standsFor(workGet(workGet(q + 3) + 1))
+        let y = standsFor(workGet(workGet(q + 3) + 2))
+        let found = if x == a && y == b { tells(asked, condition) } else if x == b && y == a { tells(mirrored(asked), condition) } else { -1 }
+        if found >= 0 { return found }
+    }
+    let possible = outcomes(condition)
+    if condition < 12 && condition / 2 != 2 {
+        // Without a sign, but the same for two sides that are not negative
+        if surelyOn(0, a, 0, q, to) {
+            if possible == 1 && surelyOn(a, b, -1, q, to) || possible == 3 && surelyOn(a, b, 0, q, to) { return 1 }
+            if possible == 4 && surelyOn(a, b, 0, q, to) || possible == 6 && surelyOn(a, b, -1, q, to) { return 0 }
+        }
+        if surelyOn(0, b, 0, q, to) {
+            if possible == 6 && surelyOn(b, a, 0, q, to) || possible == 4 && surelyOn(b, a, -1, q, to) { return 1 }
+            if possible == 1 && surelyOn(b, a, 0, q, to) || possible == 3 && surelyOn(b, a, -1, q, to) { return 0 }
+        }
+        return -1
+    }
+    if surelyOn(a, b, -1, q, to) { return if bitAnd(possible, 1) != 0 { 1 } else { 0 } }
+    if surelyOn(b, a, -1, q, to) { return if bitAnd(possible, 4) != 0 { 1 } else { 0 } }
+    if (possible == 1 || possible == 6) && surelyOn(b, a, 0, q, to) { return if possible == 6 { 1 } else { 0 } }
+    if (possible == 3 || possible == 4) && surelyOn(a, b, 0, q, to) { return if possible == 3 { 1 } else { 0 } }
+    return -1
+}
+
+// The result of an operation on two constants, when it is known and fits
+fn computed(op: Int, a: Int, b: Int) -> Result<Int> {
+    if op == ADD { return tryAdd(a, b) }
+    if op == SUB { return trySub(a, b) }
+    if op == MUL { return tryMul(a, b) }
+    if op == AND { return Ok(bitAnd(a, b)) }
+    if op == OR { return Ok(bitOr(a, b)) }
+    if op == XOR { return Ok(bitXor(a, b)) }
+    if op == SHL && b >= 0 && b < 64 { return Ok(shiftLeft(a, b)) }
+    if (op == SHR || op == SAR && a >= 0) && b >= 0 && b < 64 { return Ok(shiftRight(a, b)) }
+    if op == DIV && b > 0 { return Ok(a / b) }
+    if op == REM && b > 0 { return Ok(a % b) }
+    return Err("only the program knows it")
+}
+
+// Another value that is the same as this one but simpler, or 0. The node itself
+// can also change.
+fn simplified(n: Int, b: Int) -> Int uses workspace, console {
+    let op = workGet(n)
+    if op == ADD || op == MUL || op == AND || op == OR || op == XOR { if isConstant(workGet(n + 1)) || !isConstant(workGet(n + 2)) && workGet(n + 1) > workGet(n + 2) { swapOperands(n) } }
+    let left = workGet(n + 1)
+    let right = workGet(n + 2)
+    if op == SET || op == CHOOSE {
+        askLowBits(n)
+        let found = verdict(workGet(n + 5), workGet(n + 1), right, b, 0)
+        if op == CHOOSE {
+            if workGet(n + 3) == workGet(n + 4) { return workGet(n + 3) }
+            return if found == 1 { workGet(n + 3) } else if found == 0 { workGet(n + 4) } else { 0 }
+        }
+        if found >= 0 { return known(found) }
+        if isConstant(right) && workGet(right + 5) == 0 && workGet(n + 5) / 2 == 2 && (workGet(left) == SET || workGet(left) == FLOAT_SET) {
+            if workGet(n + 5) == 5 { return left }
+            becomeInverse(n, left)
+        }
+        return 0
+    }
+    if op == NEG { return if isConstant(left) && workGet(left + 5) > -FAR { known(-workGet(left + 5)) } else { 0 } }
+    if op > REM || op == HIGH { return 0 }
+    if left == right {
+        if op == SUB || op == XOR { return known(0) }
+        if op == AND || op == OR { return left }
+    }
+    if !isConstant(right) { return 0 }
+    let k = workGet(right + 5)
+    if isConstant(left) {
+        match computed(op, workGet(left + 5), k) {
+            Ok(result) { return known(result) }
+            Err(_reason) { return 0 }
+        }
+    }
+    if k == 0 && op != MUL && op != AND && op != DIV && op != REM { return left }
+    if k == 0 && (op == MUL || op == AND) { return right }
+    if k == 1 && (op == MUL || op == DIV) { return left }
+    if k == 1 && op == REM { return known(0) }
+    if op == AND {
+        // All bits below the highest one are set when each has the next one below it.
+        let lower = shiftRight(k, 1)
+        if k == -1 || k >= 0 && bitAnd(k, lower) == lower && greatest(left) <= k && least(left) >= 0 { return left }
+        if workGet(left) == AND && isConstant(standsFor(workGet(left + 2))) {
+            workSet(n + 1, standsFor(workGet(left + 1)))
+            workSet(n + 2, known(bitAnd(k, workGet(standsFor(workGet(left + 2)) + 5))))
+            return 0
+        }
+    }
+    if op == XOR && k == 1 && (workGet(left) == SET || workGet(left) == FLOAT_SET) {
+        becomeInverse(n, left)
+        return 0
+    }
+    if (op == SHR && k == 63 || op == SAR) && surely(0, left, 0, b) {
+        if k == 63 { return known(0) }
+        workSet(n, SHR)
+    }
+    return 0
+}
+
+// The node asks the opposite of another question from here on.
+fn becomeInverse(n: Int, question: Int) uses workspace {
+    workSet(n, workGet(question))
+    workSet(n + 1, standsFor(workGet(question + 1)))
+    workSet(n + 2, standsFor(workGet(question + 2)))
+    workSet(n + 5, bitXor(workGet(question + 5), 1))
+}
+
+// An equal value that was worked out before, or 0.
+fn seenBefore(n: Int, b: Int) -> Int uses workspace {
+    let bucket = workGet(VALUES_SEEN) + bitAnd(workGet(n + 1) / 20 * 5 + workGet(n + 2) / 20 * 11 + 37 * workGet(n) + workGet(n + 5), 255)
+    var other = workGet(bucket)
+    while other != 0 {
+        if other == n { return 0 }
+        if workGet(other) == workGet(n) && isAbove(workGet(other + 9), b) && (workGet(n + 6) == 0 || workGet(other + 6) != 0 || workGet(other + 18) == 1) {
+            var same = true
+            for i in 1..6 { if workGet(other + i) != workGet(n + i) { same = false } }
+            if same { return other }
+        }
+        other = workGet(other + 19)
+    }
+    workSet(n + 19, workGet(bucket))
+    workSet(bucket, n)
+    return 0
+}
+
+fn lookAtPhi(n: Int, b: Int) uses workspace {
+    for i in 0..workGet(n + 2) { workSet(workGet(n + 1) + i, standsFor(workGet(workGet(n + 1) + i))) }
+    if dropPhi(n) { return }
+    var other = workGet(b + 2)
+    var tries = 0
+    while other != n && tries < 32 {
+        var same = true
+        for i in 0..workGet(n + 2) { if standsFor(workGet(workGet(other + 1) + i)) != workGet(workGet(n + 1) + i) { same = false } }
+        if same {
+            replace(n, other)
+            return
+        }
+        other = workGet(other + 7)
+        tries += 1
+    }
+}
+
+// Look at a node and return the one with which the walk goes on.
+fn lookAtNode(n: Int, b: Int) -> Int uses workspace, console {
+    let next = workGet(n + 7)
+    let op = workGet(n)
+    if op == PHI {
+        lookAtPhi(n, b)
+        return next
+    }
+    for i in 0..operandsOf(n) {
+        let cell = operandCell(n, i)
+        if workGet(cell) != 0 { workSet(cell, standsFor(workGet(cell))) }
+    }
+    if op >= ADD && op <= FLOAT_SET {
+        var value = simplified(n, b)
+        if value == 0 && dividesByConstant(n) {
+            let before = workGet(n + 8)
+            divide(n)
+            return if before == 0 { workGet(b + 2) } else { workGet(before + 7) }
+        }
+        if value == 0 { value = seenBefore(n, b) }
+        if value != 0 { replace(n, value) } else if workGet(n + 6) != 0 && op <= NEG {
+            workSet(STEPS, 0)
+            if cannotExceed(n, b) {
+                workSet(n + 6, 0)
+                workSet(n + 18, 1)
+            }
+        }
+    } else if op == CHECK {
+        askLowBits(n)
+        let left = workGet(n + 1)
+        let right = workGet(n + 2)
+        if verdict(workGet(n + 5), left, right, b, 0) == 0 { takeOut(n) } else { learn(b, bitXor(workGet(n + 5), 1), left, right) }
+    } else if ownsMemory() { if op == LOAD { lookAtLoad(n, b) } else if op == STORE { lookAtStore(n, b) } else if op >= CALL && op <= SWAP { lookAtCall(n, b) } }
+    return next
+}
+
+// The question at the end of a block, in its simplest form. When the answer is
+// known, only one way is left.
+fn decideWay(b: Int) uses workspace, console {
+    let n = workGet(b + 3)
+    if n == 0 || workGet(b + 5) == 0 { return }
+    while workGet(n) == BRANCH && isConstant(workGet(n + 2)) && workGet(workGet(n + 2) + 5) == 0 && workGet(n + 5) / 2 == 2 && (workGet(workGet(n + 1)) == SET || workGet(workGet(n + 1)) == FLOAT_SET) {
+        let question = workGet(n + 1)
+        let condition = workGet(n + 5)
+        becomeInverse(n, question)
+        if condition == 5 { workSet(n + 5, workGet(question + 5)) }
+        workSet(n, if workGet(question) == SET { BRANCH } else { FLOAT_BRANCH })
+    }
+    if workGet(n) != BRANCH { return }
+    askLowBits(n)
+    let found = verdict(workGet(n + 5), workGet(n + 1), workGet(n + 2), b, 0)
+    if found < 0 { return }
+    let yes = workGet(b + 4)
+    let no = workGet(b + 5)
+    takeOut(n)
+    workSet(b + 5, 0)
+    if found == 0 { workSet(b + 4, no) }
+    let left = if found == 1 { no } else { yes }
+    removeWay(placeOfWay(b, left), left)
+}
+
+// The number of a way in the list of the block to which it leads
+fn placeOfWay(from: Int, to: Int) -> Int uses workspace {
+    var i = 0
+    while workGet(workGet(to + 6) + i) != from { i += 1 }
+    return i
+}
+
+// The way with this number does not lead to the block any more.
+fn removeWay(at: Int, to: Int) uses workspace {
+    let list = workGet(to + 6)
+    let ways = workGet(to + 7)
+    for i in at..ways - 1 { workSet(list + i, workGet(list + i + 1)) }
+    var phi = workGet(to + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        for i in at..ways - 1 { workSet(workGet(phi + 1) + i, workGet(workGet(phi + 1) + i + 1)) }
+        workSet(phi + 2, ways - 1)
+        phi = workGet(phi + 7)
+    }
+    workSet(to + 7, ways - 1)
+    workSet(WAYS_CHANGED, 1)
+}
+
+// Whether some way still leads to a block from one before it.
+fn isReached(b: Int) -> Bool uses workspace {
+    for i in 0..workGet(b + 7) { if workGet(workGet(workGet(b + 6) + i) + 9) < workGet(b + 9) { return true } }
+    return false
+}
+
+fn forgetBlock(b: Int) uses workspace {
+    workSet(b + 18, 1)
+    for next in [workGet(b + 4), workGet(b + 5)] { if next != 0 { removeWay(placeOfWay(b, next), next) } }
+    workSet(b + 4, 0)
+    workSet(b + 5, 0)
+}
+
+// Look at the whole function. A second look finds more where ways have become shorter,
+// and in loops where ways have fallen away: at their start the first look can not see
+// yet that a round leaves a word as it was.
+fn leaveOutKnown() uses workspace, console {
+    lookAtAll()
+    var rounds = 1
+    while rounds < 3 && (shortenWays() || workGet(WAYS_CHANGED) == 1 && hasLoops()) {
+        lookAtAll()
+        rounds += 1
+    }
+}
+
+fn hasLoops() -> Bool uses workspace {
+    for i in 0..workGet(ORDERED) { if workGet(orderedBlock(i) + 10) != 0 { return true } }
+    return false
+}
+
+// Whether a value is still a part of the function. The operands of one that is not say
+// nothing any more.
+fn isWorkedOut(n: Int) -> Bool uses workspace { return workGet(n) < PHI || workGet(n + 10) > 0 && workGet(workGet(n + 9) + 16) != 0 }
+
+// Old notes do not count any more, and neither does the one about a division when what
+// was divided is gone.
+fn startAfresh() uses workspace {
+    for i in 0..workGet(workGet(SUBJECT) + 3) { workSet(workGet(workGet(PARAMETERS) + i) + 17, 0) }
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        for cell in [14, 18, 19] { workSet(b + cell, 0) }
+        var n = workGet(b + 2)
+        while n != 0 {
+            workSet(n + 17, 0)
+            if workGet(n) == CALL { for cell in [14, 15, 18] { workSet(n + cell, 0) } } else {
+                if workGet(n + 18) == 2 { workSet(n + 18, 0) }
+                if workGet(n) >= ADD && workGet(n) <= REM && workGet(n + 14) != 0 && !isWorkedOut(standsFor(workGet(n + 14))) { workSet(n + 14, 0) }
+            }
+            n = workGet(n + 7)
+        }
+    }
+}
+
+fn lookAtAll() uses workspace, console {
+    let owns = ownsMemory()
+    let count = workGet(ORDERED)
+    linkBlocks()
+    startAfresh()
+    if owns {
+        for i in 0..count {
+            var n = workGet(orderedBlock(i) + 2)
+            while n != 0 {
+                if workGet(n) >= LOAD && workGet(n) <= STORE_BYTE { foldAddress(n) }
+                n = workGet(n + 7)
+            }
+        }
+        findStarts()
+        noteMemoryChanges()
+        workSet(WORDS_SEEN, cleared(256))
+        workSet(STATES, cleared(KINDS))
+    }
+    workSet(VALUES_SEEN, cleared(256))
+    workSet(ASKING, irSpace(5 * (MOST_STEPS + 1)))
+    workSet(ASKING_COUNT, 0)
+    workSet(WAYS_CHANGED, 0)
+    for i in 0..count {
+        let b = orderedBlock(i)
+        if i > 0 && !isReached(b) { forgetBlock(b) } else {
+            if i > 0 { placeBlock(b) }
+            if owns {
+                enterStates(b)
+                noteReady(b)
+            }
+            let from = onlyWayInto(b)
+            let condition = if from == 0 { -1 } else { conditionOf(from, b) }
+            if condition >= 0 { learn(b, condition, workGet(workGet(from + 3) + 1), workGet(workGet(from + 3) + 2)) }
+            var n = workGet(b + 2)
+            while n != 0 { n = lookAtNode(n, b) }
+            decideWay(b)
+            if owns { keepStates(b) }
+        }
+    }
+    if workGet(WAYS_CHANGED) == 1 {
+        var used = 0
+        for i in 0..count {
+            let b = orderedBlock(i)
+            if workGet(b + 18) == 1 { workSet(b + 16, 0) } else {
+                workSet(workGet(ORDER) + used, b)
+                workSet(b + 9, used)
+                used += 1
+            }
+        }
+        workSet(ORDERED, used)
+    }
+    settle()
+    keepUsed()
+    if workGet(WAYS_CHANGED) == 1 { findLoops() }
+}

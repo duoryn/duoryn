@@ -1,0 +1,678 @@
+// The second part of the optimizer: which values the program needs, where its
+// loops are, and which values belong into the address or the operand of the
+// instruction that uses them.
+//
+// Notes in a node from here on:
+//   12 the time of an access to memory, later the first range in which it lives
+//   13 1 for a value that stands in the instruction of its only user
+//   14 1 for an Int register, 2 for a vector register
+//   15 where it lives: 0..15 a register, 16..31 a vector register, from 64 on a
+//      word of the frame, below 0 a word that the caller has pushed
+//   16 its position in the finished order
+//   17, 18 the group with which it shares its place, and the next one in it
+//   19 what it costs to have it in memory
+
+// Whether the operands stand in a list.
+fn hasList(op: Int) -> Bool { return op == PHI || op >= CALL && op <= SYSTEM || op == EXPOSE || op == MAKE }
+
+fn operandsOf(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if !hasList(op) { return 4 }
+    return if op == CALL_VALUE { workGet(n + 2) + 1 } else { workGet(n + 2) }
+}
+
+// The cell that names an operand.
+fn operandCell(n: Int, i: Int) -> Int uses workspace {
+    if !hasList(workGet(n)) { return n + 1 + i }
+    return if i < workGet(n + 2) { workGet(n + 1) + i } else { n + 3 }
+}
+
+// Whether a node does more than work out a value.
+fn acts(n: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    return op >= STORE && op != EXPOSE && op != MAKE && op != SECOND || op <= NEG && op >= ADD && workGet(n + 6) != 0
+}
+
+// Every node names those that stand for its operands now, and nodes that nobody
+// needs leave their blocks.
+fn keepUsed() uses workspace, console {
+    let blocks = workGet(ORDERED)
+    var count = 0
+    for i in 0..blocks {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            workSet(n + 10, 0)
+            workSet(n + 12, 0)
+            count += 1
+            n = workGet(n + 7)
+        }
+    }
+    let mark = workGet(41)
+    let waiting = irSpace(count + 1)
+    var used = 0
+    for i in 0..blocks {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            if workGet(n + 12) == 0 && acts(n) {
+                workSet(n + 12, 1)
+                workSet(waiting, n)
+                used = 1
+            }
+            while used > 0 {
+                used -= 1
+                let user = workGet(waiting + used)
+                for j in 0..operandsOf(user) {
+                    let cell = operandCell(user, j)
+                    if workGet(cell) != 0 {
+                        let value = standsFor(workGet(cell))
+                        workSet(cell, value)
+                        workSet(value + 10, workGet(value + 10) + 1)
+                        if workGet(value) >= PHI && workGet(value + 12) == 0 {
+                            workSet(value + 12, 1)
+                            workSet(waiting + used, value)
+                            used += 1
+                        }
+                    }
+                }
+            }
+            n = workGet(n + 7)
+        }
+    }
+    workSet(41, mark)
+    for i in 0..blocks {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            let next = workGet(n + 7)
+            if workGet(n + 12) == 0 { takeOut(n) }
+            n = next
+        }
+    }
+}
+
+// The innermost block that every way to two blocks passes.
+fn meetingAbove(a: Int, b: Int) -> Int uses workspace {
+    var left = a
+    var right = b
+    while left != right {
+        while workGet(left + 9) > workGet(right + 9) { left = workGet(left + 8) }
+        while workGet(right + 9) > workGet(left + 9) { right = workGet(right + 8) }
+    }
+    return left
+}
+
+// The blocks above each block, and the loops. A loop is entered only at its
+// first block, so one pass over the order is enough.
+fn findLoops() uses workspace, console {
+    let count = workGet(ORDERED)
+    let first = workGet(workGet(ORDER))
+    workSet(first + 8, first)
+    for i in 0..count {
+        let b = workGet(workGet(ORDER) + i)
+        workSet(b + 10, 0)
+        workSet(b + 17, 0)
+        if i > 0 {
+            var above = 0
+            for j in 0..workGet(b + 7) {
+                let from = workGet(workGet(b + 6) + j)
+                if workGet(from + 9) < i { above = if above == 0 { from } else { meetingAbove(above, from) } }
+            }
+            workSet(b + 8, above)
+        }
+    }
+    let mark = workGet(41)
+    let waiting = irSpace(2 * count + 2)
+    for k in 0..count {
+        let b = workGet(workGet(ORDER) + count - 1 - k)
+        var used = 0
+        for j in 0..workGet(b + 7) {
+            let from = workGet(workGet(b + 6) + j)
+            if workGet(from + 9) >= workGet(b + 9) {
+                workSet(b + 10, b)
+                if from != b {
+                    workSet(waiting + used, from)
+                    used += 1
+                }
+            }
+        }
+        while used > 0 {
+            used -= 1
+            var x = workGet(waiting + used)
+            // A block of a loop inside of this one stands for that whole loop.
+            if workGet(x + 10) != 0 && x != b {
+                x = workGet(x + 10)
+                while workGet(x + 17) != 0 && x != b { x = workGet(x + 17) }
+            }
+            if x != b {
+                if workGet(x + 10) == x { workSet(x + 17, b) } else { workSet(x + 10, b) }
+                for j in 0..workGet(x + 7) {
+                    let from = workGet(workGet(x + 6) + j)
+                    if (workGet(from + 9) < workGet(x + 9) || workGet(x + 10) != x) && from != b {
+                        if used > 2 * count { failure("The optimizer has found a strange loop in " + fullName(workGet(workGet(SUBJECT)))) }
+                        workSet(waiting + used, from)
+                        used += 1
+                    }
+                }
+            }
+        }
+    }
+    workSet(41, mark)
+    for i in 0..count {
+        let b = workGet(workGet(ORDER) + i)
+        let loop = workGet(b + 10)
+        if loop == b {
+            let outer = workGet(b + 17)
+            workSet(b + 11, if outer == 0 { 1 } else { 1 + workGet(outer + 11) })
+        } else { workSet(b + 11, if loop == 0 { 0 } else { workGet(loop + 11) }) }
+    }
+}
+
+// Blocks that always follow each other become one, as where a small function has
+// taken the place of its call.
+fn joinBlocks() uses workspace, console {
+    var joined = false
+    for i in 0..workGet(ORDERED) {
+        let b = workGet(workGet(ORDER) + i)
+        while workGet(b + 16) != 0 && joinsNext(b) {
+            joinNext(b)
+            joined = true
+        }
+    }
+    if joined {
+        renumberBlocks()
+        findLoops()
+    }
+}
+
+fn joinsNext(b: Int) -> Bool uses workspace {
+    let next = workGet(b + 4)
+    return next != 0 && next != b && workGet(b + 5) == 0 && workGet(next + 7) == 1 && workGet(next + 15) == workGet(b + 15) && (workGet(next + 2) == 0 || workGet(workGet(next + 2)) != PHI)
+}
+
+fn joinNext(b: Int) uses workspace {
+    let next = workGet(b + 4)
+    var n = workGet(next + 2)
+    if n != 0 {
+        let last = workGet(b + 3)
+        workSet(n + 8, last)
+        if last == 0 { workSet(b + 2, n) } else { workSet(last + 7, n) }
+        workSet(b + 3, workGet(next + 3))
+    }
+    while n != 0 {
+        workSet(n + 9, b)
+        n = workGet(n + 7)
+    }
+    workSet(b + 4, workGet(next + 4))
+    workSet(b + 5, workGet(next + 5))
+    workSet(next + 16, 0)
+    for to in [workGet(b + 4), workGet(b + 5)] {
+        if to != 0 { for i in workGet(to + 6)..workGet(to + 6) + workGet(to + 7) { if workGet(i) == next { workSet(i, b) } } }
+    }
+}
+
+// How often a block probably runs, compared with the start of the function.
+fn heat(b: Int) -> Int uses workspace {
+    var n = 64
+    for i in 0..workGet(b + 11) { if i < 6 { n *= 8 } }
+    return if workGet(b + 15) == 1 { n / 64 } else { n }
+}
+
+// Whether a block starts a rare way: the first call for a value that has several
+// owners. Such functions keep all registers, and their calls stand alone on their
+// way.
+fn startsRareWay(b: Int) -> Bool uses workspace {
+    if workGet(b + 7) != 1 { return false }
+    let last = workGet(workGet(workGet(b + 6)) + 3)
+    if last == 0 || workGet(last) != BRANCH || workGet(workGet(last + 1)) != LOAD && workGet(workGet(last + 2)) != LOAD { return false }
+    var n = workGet(b + 2)
+    while n != 0 {
+        if workGet(n) == CALL { return hasTrait(calledBy(n), KEEPS_ALL) }
+        n = workGet(n + 7)
+    }
+    return false
+}
+
+// Find the ways that hardly ever run, and those that always end the program.
+fn findRare() uses workspace {
+    let count = workGet(ORDERED)
+    for k in 0..count {
+        let b = workGet(workGet(ORDER) + count - 1 - k)
+        let yes = workGet(b + 4)
+        let no = workGet(b + 5)
+        var rare = workGet(b + 1) == 1 || startsRareWay(b)
+        if yes == 0 { if workGet(b + 3) == 0 || workGet(workGet(b + 3)) != RETURN { rare = true } } else if workGet(yes + 9) > workGet(b + 9) && workGet(yes + 15) == 1 && (no == 0 || workGet(no + 9) > workGet(b + 9) && workGet(no + 15) == 1) { rare = true }
+        workSet(b + 15, if rare { 1 } else { 0 })
+    }
+    for i in 1..count {
+        let b = workGet(workGet(ORDER) + i)
+        var rare = true
+        for j in 0..workGet(b + 7) {
+            let from = workGet(workGet(b + 6) + j)
+            if workGet(from + 9) < i && workGet(from + 15) == 0 { rare = false }
+        }
+        if rare { workSet(b + 15, 1) }
+    }
+}
+
+fn fitsWord(n: Int) -> Bool { return n >= -2147483648 && n <= 2147483647 }
+
+// An operand that is a constant which an instruction can hold
+fn smallConstant(n: Int) -> Bool uses workspace { return n != 0 && workGet(n) == CONSTANT && fitsWord(workGet(n + 5)) }
+
+fn swapOperands(n: Int) uses workspace {
+    let a = workGet(n + 1)
+    workSet(n + 1, workGet(n + 2))
+    workSet(n + 2, a)
+}
+
+// The condition for the same comparison with its sides exchanged
+fn mirrored(condition: Int) -> Int {
+    if condition == 2 { return 7 }
+    if condition == 7 { return 2 }
+    if condition == 3 { return 6 }
+    if condition == 6 { return 3 }
+    if condition == 12 { return 15 }
+    if condition == 15 { return 12 }
+    if condition == 13 { return 14 }
+    if condition == 14 { return 13 }
+    return condition
+}
+
+fn comparesInts(op: Int) -> Bool { return op == SET || op == CHOOSE || op == CHECK || op == BRANCH }
+
+// A node names another operand from here on.
+fn useInstead(cell: Int, value: Int) uses workspace {
+    let old = workGet(cell)
+    workSet(value + 10, workGet(value + 10) + 1)
+    workSet(old + 10, workGet(old + 10) - 1)
+    workSet(cell, value)
+}
+
+// Whether a node is a sum that may go into an address: one without a check.
+fn sumInside(n: Int) -> Bool uses workspace { return n != 0 && workGet(n) >= ADD && workGet(n) <= SHL && workGet(n + 6) == 0 }
+
+// Whether a node only multiplies by 2, 4 or 8. Returns the factor or 0.
+fn factorOf(n: Int) -> Int uses workspace {
+    if !sumInside(n) || !isConstant(workGet(n + 2)) { return 0 }
+    let k = workGet(workGet(n + 2) + 5)
+    if workGet(n) == MUL && (k == 2 || k == 4 || k == 8) { return k }
+    if workGet(n) == SHL && k > 0 && k < 4 { return shiftLeft(1, k) }
+    return 0
+}
+
+// Take sums and products into the address of an access: a base, an index with a
+// factor and a number.
+fn foldAddress(n: Int) uses workspace, console {
+    var more = true
+    while more {
+        more = false
+        let base = workGet(n + 1)
+        let index = workGet(n + 2)
+        let offset = workGet(n + 5)
+        let factor = if index == 0 { 1 } else { workGet(n + 6) }
+        if smallConstant(base) && index != 0 && offset + workGet(base + 5) >= 0 && fitsWord(offset + workGet(base + 5)) {
+            workSet(n + 5, offset + workGet(base + 5))
+            workSet(base + 10, workGet(base + 10) - 1)
+            workSet(n + 1, 0)
+            more = true
+        } else if sumInside(base) && (workGet(base) == ADD || workGet(base) == SUB) && smallConstant(workGet(base + 2)) {
+            let k = workGet(workGet(base + 2) + 5)
+            let sum = if workGet(base) == ADD { offset + k } else { offset - k }
+            if fitsWord(sum) {
+                workSet(n + 5, sum)
+                stepInto(n + 1, base)
+                more = true
+            }
+        } else if sumInside(base) && workGet(base) == ADD && index == 0 {
+            let right = workGet(base + 2)
+            workSet(right + 10, workGet(right + 10) + 1)
+            // The sum could read this value from memory itself. The access comes
+            // later, when something else may stand there.
+            workSet(right + 13, 0)
+            workSet(n + 2, right)
+            workSet(n + 6, 1)
+            stepInto(n + 1, base)
+            more = true
+        } else if index != 0 && factor * factorOf(index) > 0 && factor * factorOf(index) <= 8 {
+            workSet(n + 6, factor * factorOf(index))
+            stepInto(n + 2, index)
+            more = true
+        } else if index != 0 && factor == 1 && (base == 0 || factorOf(base) > 0) {
+            // An index alone is a base.
+            swapOperands(n)
+            workSet(n + 6, 1)
+            more = base != 0
+        } else if index != 0 && sumInside(index) && (workGet(index) == ADD || workGet(index) == SUB) && smallConstant(workGet(index + 2)) {
+            let k = workGet(workGet(index + 2) + 5)
+            let sum = if workGet(index) == ADD { offset + k * factor } else { offset - k * factor }
+            if fitsWord(sum) {
+                workSet(n + 5, sum)
+                stepInto(n + 2, index)
+                more = true
+            }
+        }
+    }
+}
+
+// Constant parts of an address belong into its number.
+fn foldPlace(n: Int) uses workspace {
+    let base = workGet(n + 1)
+    let index = workGet(n + 2)
+    if smallConstant(index) && fitsWord(workGet(n + 5) + workGet(index + 5) * workGet(n + 6)) {
+        workSet(n + 5, workGet(n + 5) + workGet(index + 5) * workGet(n + 6))
+        workSet(index + 10, workGet(index + 10) - 1)
+        workSet(n + 2, 0)
+    }
+    if workGet(n + 2) == 0 && smallConstant(base) && workGet(n + 5) + workGet(base + 5) >= 0 && fitsWord(workGet(n + 5) + workGet(base + 5)) {
+        workSet(n + 5, workGet(n + 5) + workGet(base + 5))
+        workSet(base + 10, workGet(base + 10) - 1)
+        workSet(n + 1, 0)
+    }
+}
+
+// An operand becomes the first operand of the node that it names. The node goes
+// when nobody else needs it.
+fn stepInto(cell: Int, node: Int) uses workspace {
+    let inner = workGet(node + 1)
+    workSet(inner + 10, workGet(inner + 10) + 1)
+    workSet(cell, inner)
+    release(node)
+}
+
+// One user less. A node that only works out a value goes with the last one.
+fn release(n: Int) uses workspace {
+    workSet(n + 10, workGet(n + 10) - 1)
+    if workGet(n + 10) > 0 || workGet(n) <= PHI || hasList(workGet(n)) || acts(n) { return }
+    takeOut(n)
+    for i in n + 1..n + 5 { if workGet(i) != 0 { release(workGet(i)) } }
+}
+
+// A value that its only user can read from memory itself: nothing between them
+// writes there. The runtime also talks to other processes over memory, so its
+// reads keep their order among each other.
+fn mayHold(value: Int, user: Int, now: Int) -> Bool uses workspace {
+    return value != 0 && (workGet(value) == LOAD) && workGet(value + 10) == 1 && workGet(value + 9) == workGet(user + 9) && workGet(value + 12) == now
+}
+
+fn hold(value: Int) uses workspace { workSet(value + 13, 1) }
+
+// Choose the form of every instruction, from the first to the last one.
+fn foldOperands() uses workspace, console {
+    let volatile = workGet(workGet(SUBJECT) + 10) == 1
+    var now = 1
+    for i in 0..workGet(ORDERED) {
+        let b = workGet(workGet(ORDER) + i)
+        now += 1
+        var n = workGet(b + 2)
+        while n != 0 {
+            let next = workGet(n + 7)
+            let op = workGet(n)
+            if op == LOAD || op == LOAD_BYTE || op == STORE || op == STORE_BYTE {
+                foldAddress(n)
+                foldPlace(n)
+            }
+            if op == CHOOSE { foldChoice(n) }
+            if comparesInts(op) { foldComparison(n, now) } else if op == ADD || op == MUL || op == AND || op == OR || op == XOR {
+                if isConstant(workGet(n + 1)) || !isConstant(workGet(n + 2)) && mayHold(workGet(n + 1), n, now) && !mayHold(workGet(n + 2), n, now) { swapOperands(n) }
+                if mayHold(workGet(n + 2), n, now) { hold(workGet(n + 2)) }
+            } else if op == SUB || op == FSUB || op == FDIV || op == DIV || op == REM {
+                if mayHold(workGet(n + 2), n, now) { hold(workGet(n + 2)) }
+            } else if op == FADD || op == FMUL {
+                if isConstant(workGet(n + 1)) || !isConstant(workGet(n + 2)) && mayHold(workGet(n + 1), n, now) && !mayHold(workGet(n + 2), n, now) { swapOperands(n) }
+                if mayHold(workGet(n + 2), n, now) { hold(workGet(n + 2)) }
+            } else if op == FLOATED || op == ROOT || op == TRUNCATED {
+                if mayHold(workGet(n + 1), n, now) { hold(workGet(n + 1)) }
+            } else if op == FLOAT_SET || op == FLOAT_BRANCH {
+                if mayHold(workGet(n + 2), n, now) { hold(workGet(n + 2)) }
+            } else if op == STORE { foldUpdate(n, now) }
+            if op == LOAD || op == LOAD_BYTE {
+                if volatile { now += 1 }
+                workSet(n + 12, now)
+            } else if op >= STORE && op != CHECK && op < BRANCH { now += 1 }
+            n = next
+        }
+    }
+}
+
+// Comparisons with a condition, with 0 or 1, or with something in memory
+fn foldComparison(n: Int, now: Int) uses workspace, console {
+    if isConstant(workGet(n + 1)) && !isConstant(workGet(n + 2)) {
+        swapOperands(n)
+        workSet(n + 5, mirrored(workGet(n + 5)))
+    }
+    let left = workGet(n + 1)
+    let right = workGet(n + 2)
+    if smallConstant(right) {
+        if workGet(right + 5) == 0 && workGet(left) == AND && workGet(left + 10) == 1 && workGet(left + 9) == workGet(n + 9) && workGet(left + 13) == 0 && workGet(n + 5) / 2 == 2 {
+            // TEST works out the same without a register for the result, unless
+            // the AND reads memory at an earlier time.
+            let inner = workGet(left + 2)
+            if workGet(inner + 13) == 0 || workGet(inner + 12) == now { hold(left) }
+            return
+        }
+        if mayHold(left, n, now) { hold(left) }
+        return
+    }
+    if mayHold(right, n, now) { hold(right) } else if mayHold(left, n, now) { hold(left) }
+}
+
+// The second value of a choice goes into the register first, and the other one takes its
+// place when the condition holds. Only the second one can be an address of the program.
+fn foldChoice(n: Int) uses workspace {
+    let first = workGet(n + 3)
+    if !isAddress(first) { return }
+    workSet(n + 3, workGet(n + 4))
+    workSet(n + 4, first)
+    workSet(n + 5, bitXor(workGet(n + 5), 1))
+}
+
+fn isAddress(n: Int) -> Bool uses workspace { return workGet(n) == LITERAL || workGet(n) == FUNCTION }
+
+// A word in memory that only changes by an operation: ADD [place], value.
+fn foldUpdate(n: Int, now: Int) uses workspace {
+    let value = workGet(n + 3)
+    let op = workGet(value)
+    if op != ADD && op != SUB && op != AND && op != OR && op != XOR { return }
+    if workGet(value + 10) != 1 || workGet(value + 9) != workGet(n + 9) { return }
+    if (op != SUB) && workGet(value + 13) == 0 && samePlace(workGet(value + 2), n) && !samePlace(workGet(value + 1), n) { swapOperands(value) }
+    let old = workGet(value + 1)
+    if !samePlace(old, n) || !mayHold(old, n, now) || workGet(old + 13) == 1 { return }
+    let other = workGet(value + 2)
+    if workGet(other + 13) == 1 { workSet(other + 13, 0) }
+    if other == old { return }
+    hold(old)
+    hold(value)
+}
+
+fn samePlace(load: Int, store: Int) -> Bool uses workspace {
+    if load == 0 || workGet(load) != LOAD { return false }
+    for i in [1, 2, 5] { if workGet(load + i) != workGet(store + i) { return false } }
+    return workGet(load + 2) == 0 || workGet(load + 6) == workGet(store + 6)
+}
+
+fn takesFloats(op: Int) -> Bool { return op >= FADD && op <= ROOT || op == TRUNCATED || op == FLOAT_SET || op == FLOAT_BRANCH }
+
+// Whether a value stands in a vector register. Floats that only pass from one
+// place in memory to another need none, and nobody asks twice.
+fn chooseClasses() uses workspace {
+    var changed = true
+    var rounds = 0
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            let op = workGet(n)
+            workSet(n + 14, if op >= FADD && op <= FLOATED || op == CALL && returnsVector(calledBy(n)) { 2 } else if op == LOAD || op == PHI { 0 } else { 1 })
+            n = workGet(n + 7)
+        }
+    }
+    let f = workGet(SUBJECT)
+    for i in 0..workGet(f + 3) { workSet(workGet(workGet(PARAMETERS) + i) + 14, if inVector(f, i) { 2 } else { 1 }) }
+    // Users with a wish come first, then the ways of a PHI agree.
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            if takesFloats(workGet(n)) { for j in n + 1..n + 3 { if workGet(j) != 0 && workGet(workGet(j) + 14) == 0 { workSet(workGet(j) + 14, 2) } } }
+            n = workGet(n + 7)
+        }
+    }
+    while changed && rounds < 8 {
+        changed = false
+        rounds += 1
+        for i in 0..workGet(ORDERED) {
+            var n = workGet(workGet(workGet(ORDER) + i) + 2)
+            while n != 0 && workGet(n) == PHI {
+                for j in 0..workGet(n + 2) {
+                    let value = workGet(workGet(n + 1) + j)
+                    if workGet(n + 14) == 0 && workGet(value + 14) == 2 {
+                        workSet(n + 14, 2)
+                        changed = true
+                    }
+                    if workGet(n + 14) == 2 && workGet(value + 14) == 0 && workGet(value) != CONSTANT {
+                        workSet(value + 14, 2)
+                        changed = true
+                    }
+                }
+                n = workGet(n + 7)
+            }
+        }
+    }
+}
+
+// A COPY brings a value to the other kind of registers when its user needs it
+// there. Moves for calls, PHI nodes and stores can do that on their own.
+fn alignClasses() uses workspace, console {
+    for i in 0..workGet(ORDERED) {
+        let b = workGet(workGet(ORDER) + i)
+        var n = workGet(b + 2)
+        while n != 0 {
+            let op = workGet(n)
+            workSet(n + 19, 0)
+            if op != PHI && op != RETURN && op != COPY && !hasList(op) {
+                for j in n + 1..n + 5 {
+                    let value = workGet(j)
+                    if value != 0 && workGet(value + 13) == 0 && (workGet(value) >= PHI || workGet(value) == PARAMETER) && !(op == STORE && j == n + 3) {
+                        let wanted = if takesFloats(op) { 2 } else { 1 }
+                        if (workGet(value + 14) == 2) != (wanted == 2) { useInstead(j, copyBefore(n, value, wanted)) }
+                    }
+                }
+            }
+            n = workGet(n + 7)
+        }
+    }
+}
+
+// The copy of a value in the other kind of registers. A block needs only one.
+fn copyBefore(n: Int, value: Int, class: Int) -> Int uses workspace, console {
+    let noted = workGet(value + 19)
+    if noted != 0 && workGet(noted + 9) == workGet(n + 9) { return noted }
+    let copy = newNode(COPY, value, 0)
+    workSet(value + 10, workGet(value + 10) + 1)
+    workSet(copy + 14, class)
+    placeBefore(copy, n)
+    workSet(value + 19, copy)
+    return copy
+}
+
+fn placeBefore(n: Int, next: Int) uses workspace {
+    let b = workGet(next + 9)
+    let last = workGet(next + 8)
+    workSet(n + 9, b)
+    workSet(n + 8, last)
+    workSet(n + 7, next)
+    workSet(next + 8, n)
+    if last == 0 { workSet(b + 2, n) } else { workSet(last + 7, n) }
+}
+
+// Whether a node only works out a value from its operands.
+fn isPure(n: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    return op >= ADD && op <= FLOAT_SET && op != COPY && !acts(n)
+}
+
+// Note in cell 12 the values that other ways than rare ones use, looking from the
+// last user back to the first.
+fn findUsualValues() uses workspace {
+    for k in 0..workGet(ORDERED) {
+        let b = workGet(workGet(ORDER) + workGet(ORDERED) - 1 - k)
+        var n = workGet(b + 3)
+        while n != 0 {
+            if workGet(n) == PHI {
+                for i in 0..workGet(n + 2) { if workGet(workGet(workGet(b + 6) + i) + 15) == 0 { workSet(workGet(workGet(n + 1) + i) + 12, 1) } }
+            } else if workGet(b + 15) == 0 && (workGet(n + 12) == 1 || !isPure(n)) {
+                for i in 0..operandsOf(n) { if workGet(operandCell(n, i)) != 0 { workSet(workGet(operandCell(n, i)) + 12, 1) } }
+            }
+            n = workGet(n + 8)
+        }
+    }
+}
+
+fn isLate(value: Int) -> Bool uses workspace { return value != 0 && isPure(value) && workGet(value + 12) == 0 && workGet(workGet(value + 9) + 15) == 0 }
+
+// A copy of a value for a node in a rare way, in front of it. The values behind it
+// come along when they are not needed elsewhere either.
+fn workedOutLate(value: Int, n: Int, depth: Int) -> Int uses workspace, console {
+    let noted = workGet(value + 19)
+    if noted != 0 && workGet(noted + 9) == workGet(n + 9) { return noted }
+    let late = newNode(workGet(value), workGet(value + 1), workGet(value + 2))
+    for i in 3..7 { workSet(late + i, workGet(value + i)) }
+    placeBefore(late, n)
+    for i in 1..5 {
+        let operand = workGet(late + i)
+        if operand != 0 {
+            workSet(operand + 10, workGet(operand + 10) + 1)
+            if depth < 8 && isLate(operand) { useInstead(late + i, workedOutLate(operand, late, depth + 1)) }
+        }
+    }
+    workSet(value + 19, late)
+    return late
+}
+
+// What only a rare way needs is worked out there: mostly the address of a slot
+// whose object has several owners.
+fn moveIntoRareWays() uses workspace, console {
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            workSet(n + 12, 0)
+            workSet(n + 19, 0)
+            n = workGet(n + 7)
+        }
+    }
+    findUsualValues()
+    for i in 0..workGet(ORDERED) {
+        let b = workGet(workGet(ORDER) + i)
+        var n = if workGet(b + 15) == 1 { workGet(b + 2) } else { 0 }
+        while n != 0 {
+            if workGet(n) != PHI { for j in 0..operandsOf(n) { if isLate(workGet(operandCell(n, j))) { useInstead(operandCell(n, j), workedOutLate(workGet(operandCell(n, j)), n, 0)) } } }
+            n = workGet(n + 7)
+        }
+    }
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(workGet(workGet(ORDER) + workGet(ORDERED) - 1 - i) + 3)
+        while n != 0 {
+            let before = workGet(n + 8)
+            if workGet(n + 10) == 0 && isPure(n) {
+                for j in 1..5 { if workGet(n + j) != 0 { workSet(workGet(n + j) + 10, workGet(workGet(n + j) + 10) - 1) } }
+                takeOut(n)
+            }
+            workSet(n + 12, 0)
+            workSet(n + 19, 0)
+            n = before
+        }
+    }
+}
+
+// Drop every PHI node that only stands for one value, until none is left.
+fn settle() uses workspace {
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..workGet(ORDERED) {
+            var n = workGet(workGet(workGet(ORDER) + i) + 2)
+            while n != 0 && workGet(n) == PHI {
+                let next = workGet(n + 7)
+                if dropPhi(n) { changed = true }
+                n = next
+            }
+        }
+    }
+}

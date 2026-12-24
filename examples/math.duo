@@ -1,0 +1,23 @@
+/// Runs without allocating a dynamic payload.
+fn fib(n: Int) -> Int noalloc uses none {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    print(fib(20))
+}
+
+test "recursive Fibonacci" {
+    assert(fib(10) == 55)
+}
+
+test "range and accumulator" {
+    var sum = 0
+    for i in 1..11 {
+        sum += i
+    }
+    assert(sum == 55)
+}

@@ -1,0 +1,81 @@
+test "bounded input and recoverable paths" uses files {
+    match readFile("src/core.duo", 10) {
+        Ok(inputData) { assert(false) }
+        Err(reason) { assert(reason == "longer than the limit of 10 bytes: src/core.duo") }
+    }
+    match readFile("") {
+        Ok(inputData) { assert(false) }
+        Err(reason) { assert(reason.len > 0) }
+    }
+}
+
+test "JSON strings retain their wire types" uses none {
+    let msg = "{\"id\":\"07\",\"value\":7}"
+    match jsonRaw(msg, "/id") {
+        Ok(id) { assert(id == "\"07\"") }
+        Err(reason) { assert(false) }
+    }
+    match jsonRaw(msg, "/value") {
+        Ok(n) { assert(n == "7") }
+        Err(reason) { assert(false) }
+    }
+    match jsonGet(msg, "/id") {
+        Ok(id) { assert(id == "07") }
+        Err(reason) { assert(false) }
+    }
+}
+
+test "workspace reads in a test executable" uses workspace {
+    workSet(8388607, 42)
+    assert(workGet(8388607) == 42)
+}
+
+fn invalidJson(document: Text, pointer: Text) uses none {
+    match jsonGet(document, pointer) {
+        Ok(unexpected) { assert(false) }
+        Err(reason) { assert(reason.len > 0) }
+    }
+    match jsonRaw(document, pointer) {
+        Ok(unexpected) { assert(false) }
+        Err(reason) { assert(reason.len > 0) }
+    }
+}
+
+test "JSON validates the entire document before returning an early field" uses none {
+    for tail in ["[1,]", "01", "-1e", "true false", "\"\\uD800\"", "\"\\uDC00\"", "\"\\x41\""] {
+        invalidJson("{\"id\":7,\"tail\":" + tail + "}", "/id")
+    }
+    invalidJson("{\"id\":7} trailing", "/id")
+    invalidJson("{\"id\":7}", "id")
+    invalidJson("{\"id\":7}", "/~2")
+    invalidJson("[7]", "/01")
+    invalidJson("[7]", "/-1")
+    invalidJson("[7]", "/1")
+    assert(memoryLive() == 0)
+}
+
+test "nested JSON and unescaped pointer segments preserve Unicode and embedded zero bytes" uses none {
+    let value = "A\u0000🌐\n\t\"\\π"
+    let key = "/a~1b/~0/0"
+    let message = "{\"a/b\":{\"~\":[" + jsonQuote(value) + "]}}"
+    match jsonGet(message, key) {
+        Ok(text) { assert(text == value) }
+        Err(reason) { assert(false) }
+    }
+    match jsonRaw(message, key) {
+        Ok(text) { assert(text == jsonQuote(value)) }
+        Err(reason) { assert(false) }
+    }
+    assert(memoryLive() == 0)
+}
+
+test "JSON nesting is bounded and a rejected document cannot affect the next read" uses none {
+    var nested = "7"
+    for level in 0..128 { nested = "[" + nested + "]" }
+    invalidJson("[" + nested + "]", "")
+    match jsonRaw(nested, "") {
+        Ok(accepted) { assert(accepted == nested) }
+        Err(reason) { assert(false) }
+    }
+    assert(memoryLive() == 0)
+}

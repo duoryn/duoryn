@@ -1,0 +1,47 @@
+/// A program and its arguments. No shell takes part: every argument arrives as
+/// it is, whatever characters it has. `folder` is where the program runs, ""
+/// for the current one. `variables` are NAME=value entries on top of the
+/// environment of this process. Without other limits the program may run for
+/// 30 seconds and write 16 MiB.
+record Command {
+    program: Text
+    arguments: List<Text> = []
+    input: Bytes = ""
+    folder: Text = ""
+    variables: List<Text> = []
+    timeoutMillis: Int = 30000
+    maxBytes: Int = 16777216
+}
+
+/// The exit status, or 128 plus the number of the signal that ended the
+/// program, and everything it wrote.
+record CommandResult {
+    status: Int = 0
+    output: Bytes = ""
+    errors: Bytes = ""
+}
+
+/// A command without input and with the usual limits.
+fn command(program: Text, arguments: List<Text>) -> Command { return Command { program: program, arguments: arguments } }
+
+/// Run a program to its end. A name without a slash is looked up in PATH.
+/// Every status is a success here. The result is an error when the program
+/// cannot start, takes longer than `timeoutMillis` or writes more than
+/// `maxBytes` to its output or its errors. It is then ended together with the
+/// programs that it has started.
+fn runCommand(c: Command) -> Result<CommandResult> uses process {
+    let found = runProgram([c.program] + c.arguments, c.variables, c.folder, c.input, c.timeoutMillis, c.maxBytes)?
+    return Ok(CommandResult { status: parseInt(found[0].asText())?, output: found[1], errors: found[2] })
+}
+
+/// The output of a program as text, without the line ending at its end. A
+/// status other than 0 is an error with what the program wrote about it.
+fn outputOf(program: Text, arguments: List<Text>) -> Result<Text> uses process {
+    let done = runCommand(command(program, arguments))?
+    if done.status != 0 {
+        let reason = tryText(done.errors).getOr("").trim()
+        return Err(program + " ended with status " + intText(done.status) + if reason == "" { "" } else { ": " + reason })
+    }
+    let text = tryText(done.output)?
+    return Ok(if text.endsWith("\n") { text.slice(0, text.len - 1) } else { text })
+}

@@ -1,0 +1,78 @@
+// The program under test for postgres_fuzz.py. Each line of input says what to
+// ask the server for, each line of output what came of it.
+use postgres
+
+record Ask {
+    url: Text
+    kind: Text
+    millis: Int
+    statements: List<Text>
+    value: Option<Text>
+}
+
+record Line {
+    a: Option<Int>
+    b: Option<Text>
+    c: Option<Float>
+    d: Option<Bool>
+}
+
+record Got {
+    millis: Int
+    results: List<Text>
+}
+
+fn shown<T>(answer: Result<T>) -> Text {
+    return match answer {
+        Ok(value) { "+" + toJson(value) }
+        Err(reason) { "-" + reason }
+    }
+}
+
+fn answers(ask: Ask) -> List<Text> uses connect, files, clock, random {
+    var results = emptyList<Text>()
+    match postgresAt(ask.url) {
+        Ok(found) {
+            var db = found
+            db.timeoutMillis = ask.millis
+            let values = if ask.value == None { emptyList<Option<Text>>() } else { [ask.value] }
+            match ask.kind {
+                "texts" { for sql in ask.statements { results.push(shown(pgQuery(db, sql, values))) } }
+                "records" { for sql in ask.statements { results.push(shown(pgSelect<Line>(db, sql, values))) } }
+                else {
+                    for answer in pgQueryAll(db, ask.statements.map(sql => pgStatement(sql, values))) {
+                        // The value of a cell goes through the columns, as in a program.
+                        match answer {
+                            Ok(rows) { for i in 0..rows.rows.len { for name in rows.columns { let _value = pgValue(rows, i, name) } } }
+                            Err(_reason) {}
+                        }
+                        results.push(if ask.kind == "all" { shown(answer) } else { shown(pgRecords<Line>(answer)) })
+                    }
+                }
+            }
+        }
+        Err(reason) { results.push("-" + reason) }
+    }
+    return results
+}
+
+fn main() uses console, input, connect, files, clock, random {
+    var more = true
+    while more {
+        more = false
+        match readLine().getOr(None) {
+            Some(text) {
+                match fromJson<Ask>(text) {
+                    Ok(ask) {
+                        let start = monotonicNanos()
+                        let results = answers(ask)
+                        print(toJson(Got { millis: (monotonicNanos() - start) / 1000000, results: results }))
+                        more = true
+                    }
+                    Err(reason) { eprint(reason) }
+                }
+            }
+            None {}
+        }
+    }
+}

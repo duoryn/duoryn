@@ -1,0 +1,41 @@
+fn winding(n: Int) -> Int {
+    if n < 3 { return n }
+    return 2 + winding(n - 2)
+}
+
+fn main() {
+    assert(winding(101) == 101 && winding(-7) == -7)
+    var data = bytes(32)
+    for i in 0..32 { data[i] = i }
+    assert(data[31] == 31)
+    for i in 0..40 {
+        let x = i - 20
+        let d = i - i + 4
+        assert((x % 4 == 0) == (x % d == 0))
+        assert((x % 4 != 0) == (x % d != 0))
+        assert((1 + x % 4 == 0) == (1 + x % d == 0))
+        assert((x % 4 == 0 + 1) == (x % d == 1))
+        assert(x / 2 == x / (d - 2))
+    }
+    assert(trim(" \t\n café \r") == "café")
+    assert(trim(" \n") == "")
+    let parts = split("a😀😀b😀", "😀")
+    assert(parts.len == 4 && parts[0] == "a" && parts[1] == "" && parts[2] == "b" && parts[3] == "")
+    assert(split("", ",").len == 1)
+    assert("a" < "aa" && "π" > "z" && "e" >= "e" && "" <= "x")
+    let inputList = [4, -3, 1, 4, 100, 1]
+    let list = sorted(inputList)
+    assert(list[0] == -3 && list[5] == 100 && inputList[0] == 4)
+    let names = sorted(["z", "", "😀", "a"])
+    assert(names[0] == "" && names[3] == "😀")
+    var m = emptyMap<Text, Text>()
+    for i in 0..800 { m.put(intText(i), intText(i * 5)) }
+    let old = m
+    m.remove("42")
+    assert(m.get("42") == None && m.len == 799)
+    m.put("0", "new")
+    m.put("", "empty")
+    assert(m.len == 800 && m["0"] == "new" && m[""] == "empty")
+    for i in 0..800 { assert(old.get(intText(i)) == Some(intText(i * 5))) }
+    assert(old.len == 800 && !old.has(""))
+}

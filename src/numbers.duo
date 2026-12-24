@@ -1,0 +1,52 @@
+// Operations of Int and Float whose names a program may also give to its own
+// functions. The arguments are on the stack and the result is in RAX.
+fn numberCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if sig == 11 && (named(id, "min") || named(id, "max")) {
+        emit("59 58 48 39 c8")
+        if named(id, "min") { emit("48 0f 4f c1") } else { emit("48 0f 4c c1") }
+        return 1
+    }
+    if sig == 1 && named(id, "abs") {
+        // The smallest Int has no positive counterpart.
+        emit("58 48 99 48 31 d0 48 29 d0")
+        overflow()
+        return 1
+    }
+    if sig == 55 && (named(id, "min") || named(id, "max")) {
+        if named(id, "min") { emit("6a 00") } else { emit("6a 01") }
+        runtime("__lesserFloat")
+        return 5
+    }
+    if sig == 5 && named(id, "abs") {
+        emit("58 48 d1 e0 48 d1 e8")
+        return 5
+    }
+    if sig == 5 && named(id, "sqrt") {
+        emit("58 66 48 0f 6e c0 f2 0f 51 c0 66 48 0f 7e c0")
+        return 5
+    }
+    if sig == 5 && (named(id, "floor") || named(id, "ceil") || named(id, "round")) {
+        if named(id, "floor") { emit("6a 00") } else if named(id, "ceil") { emit("6a 01") } else { emit("6a 02") }
+        runtime("__wholeFloat")
+        return 5
+    }
+    if sig == 5 && named(id, "toInt") {
+        runtime("__wholeInt")
+        return 1
+    }
+    if sig == 51 && named(id, "fixed") {
+        effect(64)
+        runtime("__fixed")
+        return 3
+    }
+    // The same 64 bits, read as the other type
+    if sig == 5 && named(id, "floatBits") {
+        out(88)
+        return 1
+    }
+    if sig == 1 && named(id, "floatFromBits") {
+        out(88)
+        return 5
+    }
+    return -1
+}

@@ -1,0 +1,666 @@
+// Which read of a variable is its last one. The value of a list, a text or a
+// record then moves on without a second owner, and whoever gets it can change it
+// in place.
+//
+// The first pass notes every use of a variable with the block that it stands in:
+// a part of an if or a match, the body of a loop, or a part of an expression that
+// does not always run. Between the passes a walk from the last use of a variable
+// to its first one finds out for each read whether any way from there needs the
+// value again. A part of a variable that somebody wants as a whole, such as
+// state.items, gets a walk of its own. The second pass looks the answers up.
+//
+// Cells of a block:
+//   0 the block around it, 1 its kind, 2 the place of its first own variable
+//   3 the statement around it if it belongs to a value, else 0, 4 its choice
+//   5 how its last statement leaves it, else 0, and 6 the token of this statement
+//   7 and 8 its first and its last token, 9 its depth
+//   10 for a walk: the next block on the way in
+// Only a loop has these:
+//   11 every break and continue in it, the last one first, 12 the next of them
+//   for a walk, 13 the loop around, 14 what the walk knows behind the loop
+// Cells of a choice, which is an if or a match:
+//   0 and 1 its first and its last token, 2 how many parts reach their end
+//   3 whether it can be passed by without a part. The rest belongs to a walk:
+//   4 its number, 5 what it knows behind the choice, 6 what the parts so far say
+//   for the place in front of them, 7 how many of these reach their end
+// Cells of a use:
+//   0 the next use of the variable, 1 its token, 2 what it is, see useIR, 3 and 4
+//   details, 5 the use before it and its block, 6 the notes
+// The notes of a read are how it is the last one of the variable: 0 not at all, 1
+// on the only way, 2 on one of several. Then follow in further digits how the
+// value of a part can leave (see wantedPart), whether it may, whether a walk was
+// there, and the token behind the path of this part.
+
+const ARM_BLOCK = 1
+const LOOP_BLOCK = 2
+const MAYBE_BLOCK = 3
+
+const BY_RETURN = 1
+const BY_BREAK = 2
+const BY_CONTINUE = 3
+// All ways through the last statement leave, or it never ends.
+const NOT_AT_ALL = 4
+
+// Three uses that only a walk looks at: a new value for the variable, a change of
+// it, and an arm that asks whether anybody needs the value again.
+const NEW_VALUE = 10
+const CHANGED = 11
+const ASKED = 12
+
+// The place of a value without contents and without owner: 32 bytes that are
+// always 0. A variable or a part of one that has given its value away holds it.
+const NOTHING = 268500560
+
+// Other objects that nobody owns: None, and the empty lists of values with owners and of
+// plain ones. The start of a program fills them in.
+const NONE = 268499088
+const NO_ITEMS = 268438320
+const NO_NUMBERS = 268499728
+
+// First pass: a block starts at the cursor.
+fn openBlock(form: Int, choice: Int, inValue: Bool) uses workspace, console {
+    if workGet(40) != 1 { return }
+    let around = workGet(OPEN_BLOCK)
+    let size = if form == LOOP_BLOCK { 15 } else { 11 }
+    let block = irSpace(size)
+    for i in 0..size { workSet(block + i, 0) }
+    workSet(block, around)
+    workSet(block + 1, form)
+    workSet(block + 2, local(locals()))
+    if inValue { workSet(block + 3, workGet(STATEMENT)) }
+    workSet(block + 4, choice)
+    workSet(block + 7, cursor())
+    if around != 0 { workSet(block + 9, workGet(around + 9) + 1) }
+    workSet(OPEN_BLOCK, block)
+}
+
+fn closeBlock() uses workspace {
+    if workGet(40) != 1 { return }
+    let block = workGet(OPEN_BLOCK)
+    let choice = workGet(block + 4)
+    workSet(block + 8, cursor() - 1)
+    if choice != 0 && workGet(block + 5) == 0 { workSet(choice + 2, workGet(choice + 2) + 1) }
+    workSet(OPEN_BLOCK, workGet(block))
+}
+
+// First pass: the parts of an if or a match start at the cursor.
+fn openChoice() -> Int uses workspace, console {
+    if workGet(40) != 1 { return 0 }
+    let choice = irSpace(8)
+    for i in 0..8 { workSet(choice + i, 0) }
+    workSet(choice, cursor())
+    return choice
+}
+
+fn closeChoice(choice: Int, open: Bool) uses workspace {
+    if workGet(40) != 1 { return }
+    workSet(choice + 1, cursor() - 1)
+    if open { workSet(choice + 3, 1) }
+}
+
+// First pass: the last statement of the block starts at a token and leaves it.
+fn blockLeaves(how: Int, at: Int) uses workspace, console {
+    let block = workGet(OPEN_BLOCK)
+    if workGet(40) != 1 || workGet(block + 5) != 0 { return }
+    workSet(block + 5, how)
+    workSet(block + 6, at)
+    if how != BY_BREAK && how != BY_CONTINUE { return }
+    var loop = block
+    while loop != 0 && workGet(loop + 1) != LOOP_BLOCK { loop = workGet(loop) }
+    if loop == 0 { return }
+    let leave = irSpace(3)
+    workSet(leave, workGet(loop + 11))
+    workSet(leave + 1, at)
+    workSet(leave + 2, block)
+    workSet(loop + 11, leave)
+}
+
+// First pass: the statement at a token changes a variable. A part of a value can
+// do that while the expression around it still works with the old value. Such a
+// variable must not lend its value to this expression. The note has the variable,
+// the start of the statement with the outermost part that the variable comes
+// from outside of, and the last such token in it.
+fn changesHere(p: Int, at: Int) uses workspace, console {
+    if workGet(40) != 1 { return }
+    var start = 0
+    var block = workGet(OPEN_BLOCK)
+    while block != 0 && p < workGet(block + 2) {
+        if workGet(block + 3) != 0 { start = workGet(block + 3) }
+        block = workGet(block)
+    }
+    if start == 0 { return }
+    var entry = workGet(CHANGES)
+    while entry != 0 && workGet(entry + 2) == start {
+        if workGet(entry + 1) == p {
+            workSet(entry + 3, at)
+            return
+        }
+        entry = workGet(entry)
+    }
+    entry = irSpace(4)
+    workSet(entry, workGet(CHANGES))
+    workSet(entry + 1, p)
+    workSet(entry + 2, start)
+    workSet(entry + 3, at)
+    workSet(CHANGES, entry)
+}
+
+// Second pass: whether a variable keeps its value until the statement at the
+// cursor has ended, as far as the parts of its values are concerned.
+fn steady(p: Int) -> Bool uses workspace {
+    var entry = workGet(CHANGES)
+    while entry != 0 {
+        if workGet(entry + 1) == p && workGet(entry + 2) <= cursor() && cursor() <= workGet(entry + 3) { return false }
+        entry = workGet(entry)
+    }
+    return true
+}
+
+// First pass: somebody wants the whole value at the end of a path, with the
+// cursor behind it. If the path has only fields (1), the value can leave its
+// record when nobody needs this field again. Behind an index or a key (2) it
+// leaves only when the same place gets a new value further down.
+fn wantedPart(use: Int, plain: Bool, t: Int) uses workspace, console {
+    var end = cursor()
+    var how = if plain { 1 } else { 2 }
+    if isMap(t) && managed(workGet(t + 1)) && token(end) == 46 && token(end + 2) == 40 && nextStep(end) > end {
+        end = nextStep(end)
+        how = 2
+        if token(end) == 91 || token(end) == 46 && token(end + 2) != 40 { return }
+    }
+    var steps = 0
+    var at = workGet(use + 1) + 1
+    while at < end {
+        at = nextStep(at)
+        steps += 1
+    }
+    // An update goes at most 23 steps down, see placeSteps.
+    if steps > 0 && (how == 1 || steps < 24) { workSet(use + 6, 4 * how + 64 * end) }
+}
+
+// First pass: the statement in front of the cursor has given a variable a new
+// value, or it has changed a part of it. The path to this part starts at a token,
+// and put has the last step of it as its first argument. Without a path, any part
+// of the variable can be another one now.
+fn changed(p: Int, op: Int, start: Int, end: Int, key: Int, replaces: Bool) uses workspace, console {
+    if workGet(40) != 1 || !managed(workGet(p + 1)) { return }
+    var keyTokens = 0
+    if key != 0 { keyTokens = behindKey(key - 3) - key }
+    useIR(p, cursor() - 1, op, start + (end - start) * 4294967296, (if replaces { 1 } else { 0 }) + key * 2 + keyTokens * 4294967296)
+}
+
+// Between the passes: find the last reads of all variables of a function.
+fn planMoves(f: Int) uses workspace, console {
+    workSet(PATIENCE, 500000)
+    var node = workGet(irTable(f))
+    while node != 0 {
+        // The cells of noteIR have no name.
+        if workGet(node + 2) != 0 { planVariable(node) }
+        node = workGet(node)
+    }
+}
+
+fn planVariable(node: Int) uses workspace, console {
+    walkUses(node, 0)
+    var replaced = false
+    var u = workGet(node + 3)
+    while u != 0 {
+        if workGet(u + 2) == CHANGED && workGet(u + 4) % 2 == 1 { replaced = true }
+        u = workGet(u)
+    }
+    u = workGet(node + 3)
+    // A part that stays where it is costs one copy at most. That is better than
+    // minutes for a function with thousands of parts.
+    while u != 0 && workGet(PATIENCE) > 0 {
+        let how = pathKind(u)
+        if how != 0 && workGet(u + 6) / 32 % 2 == 0 && (how == 1 || replaced) { walkUses(node, u) }
+        u = workGet(u)
+    }
+}
+
+// What wantedPart has found out about the path of a use, or 0.
+fn pathKind(u: Int) -> Int uses workspace { return workGet(u + 6) / 4 % 4 }
+
+// Walk from the last use of a variable to its first one. The walk is about the
+// whole variable, or about the part of it that a read wants. Its cell LATER tells
+// what the ways from here on do with the value: -1 some need it, 0 none does, and
+// otherwise none does and the part gets a new value on some. Then the number has
+// the starts of the first and of the last statement that does so.
+fn walkUses(node: Int, part: Int) uses workspace, console {
+    let home = workGet(node + 11)
+    workSet(WALK, workGet(WALK) + 1)
+    workSet(WHERE, home)
+    workSet(LATER, 0)
+    workSet(UNTIL, home)
+    workSet(NEAREST_LOOP, 0)
+    var u = workGet(node + 4)
+    while u != 0 {
+        workSet(PATIENCE, workGet(PATIENCE) - 1)
+        let effect = effectOf(u, part)
+        if effect != 0 {
+            walkTo(workGet(u + 5) % 268435456, workGet(u + 1))
+            if effect == 3 {
+                let start = if workGet(u + 2) == CHANGED { startOfPath(u) } else { 0 }
+                workSet(LATER, start * 4294967297)
+                workSet(UNTIL, workGet(WHERE))
+            } else {
+                if effect != 1 { answer(u, part) }
+                if effect != 4 { workSet(LATER, -1) }
+            }
+        }
+        u = workGet(u + 5) / 268435456
+    }
+}
+
+// What a use does to the value of a walk: 0 nothing, 1 it needs the value, 2 it
+// is a read that could take the value, 3 the value is new behind it, 4 it only
+// asks whether anybody needs the value.
+fn effectOf(u: Int, part: Int) -> Int uses workspace, console {
+    let op = workGet(u + 2)
+    // The start of an assignment or an update. Its end is a use of its own.
+    if op == 8 || op == 7 && workGet(u + 3) == 1 { return 0 }
+    if op == NEW_VALUE { return 3 }
+    if part == 0 {
+        if op == ASKED { return if pathKind(u) == 0 { 4 } else { 0 } }
+        return if op == CHANGED { 1 } else { 2 }
+    }
+    let way = if op == ASKED && pathKind(u) == 0 { 0 } else { waysMeet(part, u) }
+    if way == 0 { return 0 }
+    if op == ASKED { return if way == 1 { 4 } else { 0 } }
+    if op == CHANGED { return if way < 3 && workGet(u + 4) % 2 == 1 { 3 } else { 1 } }
+    return if way == 1 && pathKind(u) != 0 { 2 } else { 1 }
+}
+
+// Note the answer for a read, or for an arm that asks.
+fn answer(u: Int, part: Int) uses workspace, console {
+    let later = workGet(LATER)
+    let notes = workGet(u + 6)
+    if part == 0 {
+        if later < 0 { return }
+        let block = workGet(WHERE)
+        // Behind a return nothing follows, see startReturn.
+        let only = workGet(UNTIL) == block || workGet(UNTIL) == -block && workGet(u + 1) > workGet(block + 6)
+        workSet(u + 6, notes + if only { 1 } else { 2 })
+        return
+    }
+    let free = later >= 0 && (pathKind(u) == 1 || later > 0 && sameWay(u, later))
+    workSet(u + 6, notes + 32 + if free { 16 } else { 0 })
+}
+
+// What two ways together mean for the value in front of them.
+fn either(a: Int, b: Int) -> Int {
+    if a < 0 || b < 0 { return -1 }
+    if a == 0 || b == 0 { return a + b }
+    return min(a % 4294967296, b % 4294967296) + max(a, b) / 4294967296 * 4294967296
+}
+
+// Go on with the walk at a token in a block.
+fn walkTo(block: Int, at: Int) uses workspace {
+    while workGet(NEAREST_LOOP) != 0 && !within(workGet(NEAREST_LOOP), block) { moveTo(workGet(workGet(NEAREST_LOOP)), at) }
+    if workGet(NEAREST_LOOP) != 0 { waysOut(workGet(NEAREST_LOOP), block, at) }
+    moveTo(block, at)
+}
+
+fn moveTo(block: Int, at: Int) uses workspace {
+    while !within(workGet(WHERE), block) { walkOut(block) }
+    while workGet(WHERE) != block {
+        var next = block
+        while next != workGet(WHERE) {
+            workSet(workGet(next) + 10, next)
+            next = workGet(next)
+        }
+        var straight = true
+        while straight && workGet(WHERE) != block {
+            next = workGet(workGet(WHERE) + 10)
+            walkIn(next)
+            if workGet(next + 1) == LOOP_BLOCK {
+                waysOut(next, block, at)
+                while !within(workGet(WHERE), block) { walkOut(block) }
+                straight = false
+            }
+        }
+    }
+}
+
+// The ways out of a loop that the walk meets before it comes to a token. One of
+// them changes nothing when the walk goes past it, from a place behind it where
+// the value is needed anyway to a place in front of it where this holds as well.
+fn waysOut(loop: Int, block: Int, at: Int) uses workspace {
+    var leave = workGet(loop + 12)
+    while leave != 0 && workGet(leave + 1) > at {
+        workSet(PATIENCE, workGet(PATIENCE) - 1)
+        workSet(loop + 12, workGet(leave))
+        let from = workGet(leave + 2)
+        if workGet(LATER) >= 0 || !within(workGet(WHERE), from) || !within(block, from) || !reachesEnd(block) { moveTo(from, workGet(leave + 1)) }
+        leave = workGet(leave)
+    }
+}
+
+// Whether what follows the place of the walk also follows a block inside of it. A
+// block that ends with a return can still go on with the loop, for a part of the
+// returned value can leave with break.
+fn reachesEnd(block: Int) -> Bool uses workspace {
+    var inner = block
+    while !within(inner, workGet(WHERE)) {
+        if workGet(inner + 5) != 0 { return false }
+        inner = workGet(inner)
+    }
+    return true
+}
+
+fn within(outer: Int, block: Int) -> Bool uses workspace {
+    return outer == block || workGet(outer + 9) < workGet(block + 9) && workGet(outer + 7) <= workGet(block + 7) && workGet(block + 8) <= workGet(outer + 8)
+}
+
+// The walk comes into a block from behind.
+fn walkIn(block: Int) uses workspace {
+    let choice = workGet(block + 4)
+    let leaves = workGet(block + 5)
+    if choice != 0 {
+        if workGet(choice + 4) != workGet(WALK) {
+            workSet(choice + 4, workGet(WALK))
+            workSet(choice + 5, workGet(LATER))
+            workSet(choice + 6, 0)
+            workSet(choice + 7, 0)
+        }
+        if leaves == 0 { workSet(choice + 7, workGet(choice + 7) + 1) }
+    }
+    if workGet(block + 1) == LOOP_BLOCK {
+        workSet(block + 12, workGet(block + 11))
+        workSet(block + 13, workGet(NEAREST_LOOP))
+        workSet(block + 14, workGet(LATER))
+        workSet(NEAREST_LOOP, block)
+    }
+    // The next round of a loop starts like this one, so it needs the value. What
+    // does not always run leaves the value where it is.
+    var later = -1
+    if leaves == BY_RETURN || leaves == NOT_AT_ALL { later = 0 }
+    if leaves == BY_BREAK || leaves == BY_CONTINUE {
+        // The end of the loop in which the variable stands is its end as well.
+        let loop = workGet(NEAREST_LOOP)
+        if loop == 0 { later = 0 } else if leaves == BY_BREAK { later = workGet(loop + 14) }
+    }
+    if leaves == 0 && choice != 0 { later = workGet(choice + 5) }
+    workSet(LATER, later)
+    workSet(UNTIL, if leaves == BY_RETURN { -block } else { 0 })
+    workSet(WHERE, block)
+}
+
+// The walk leaves a block at its start, on the way to another one.
+fn walkOut(target: Int) uses workspace {
+    let block = workGet(WHERE)
+    let around = workGet(block)
+    let choice = workGet(block + 4)
+    var later = -1
+    if choice != 0 {
+        later = either(workGet(choice + 6), workGet(LATER))
+        workSet(choice + 6, later)
+        let another = workGet(choice) <= workGet(target + 7) && workGet(target + 8) <= workGet(choice + 1) && workGet(around + 9) < workGet(target + 9)
+        // Some way can go through the choice without any use.
+        if !another && (workGet(choice + 7) < workGet(choice + 2) || workGet(choice + 3) == 1) { later = either(later, workGet(choice + 5)) }
+    }
+    if workGet(block + 1) == LOOP_BLOCK { workSet(NEAREST_LOOP, workGet(block + 13)) }
+    workSet(LATER, later)
+    workSet(UNTIL, 0)
+    workSet(WHERE, around)
+}
+
+// The token of the variable in front of the path of a use.
+fn startOfPath(u: Int) -> Int uses workspace {
+    if workGet(u + 2) == CHANGED { return workGet(u + 3) % 4294967296 }
+    return if workGet(u + 2) == ASKED { workGet(u + 3) } else { workGet(u + 1) }
+}
+
+// The token behind the step of a path that starts at a token, or the same token
+// when no step starts there.
+fn nextStep(at: Int) -> Int uses workspace {
+    if token(at) == 91 { return closing(at, 91, 93) }
+    if token(at) != 46 { return at }
+    if token(at + 2) != 40 { return at + 2 }
+    if named(token(at + 1), "getOr") && !mayBeOwn(token(at + 1)) { return closing(at + 2, 40, 41) }
+    return at
+}
+
+// The first token of the index or the key in a step, and the token behind it.
+fn keyOfStep(at: Int) -> Int uses workspace { return if token(at) == 91 { at + 1 } else { at + 3 } }
+
+fn behindKey(at: Int) -> Int uses workspace {
+    if token(at) == 91 { return closing(at, 91, 93) - 1 }
+    var depth = 0
+    var i = at + 3
+    while token(i) != 0 && (depth > 0 || token(i) != 44) {
+        let c = token(i)
+        if c == 40 || c == 91 || c == 123 { depth += 1 }
+        if c == 41 || c == 93 || c == 125 { depth -= 1 }
+        i += 1
+    }
+    return i
+}
+
+// How the path of a use lies to the one of a part: 0 they never meet, 1 both are
+// the same, 2 the use is about something around the part, 3 it looks into the
+// part or nobody knows.
+fn waysMeet(part: Int, u: Int) -> Int uses workspace, console {
+    var a = startOfPath(part) + 1
+    let endA = workGet(part + 6) / 64
+    var b = startOfPath(u) + 1
+    // A change without a path, see changed.
+    if b == 1 { return 3 }
+    var endB = workGet(u + 6) / 64
+    var key = 0
+    var keyEnd = 0
+    if workGet(u + 2) == CHANGED {
+        endB = b - 1 + workGet(u + 3) / 4294967296
+        key = workGet(u + 4) / 2 % 2147483648
+        keyEnd = key + workGet(u + 4) / 4294967296
+    }
+    while true {
+        let next = if endB == 0 || b < endB { nextStep(b) } else { b }
+        if next == b && b < endB { return 3 }
+        let more = next > b || key > 0
+        if a >= endA { return if more { 3 } else { 1 } }
+        if !more { return 2 }
+        let fieldA = token(a) == 46 && token(a + 2) != 40
+        let fieldB = next > b && token(b) == 46 && token(b + 2) != 40
+        if fieldA && fieldB {
+            if token(a + 1) != token(b + 1) { return 0 }
+        } else if fieldA || fieldB {
+            // The length of a list says nothing about its items.
+            return if fieldB && token(a) == 91 && named(token(b + 1), "len") { 0 } else { 3 }
+        } else {
+            let one = keyOfStep(a)
+            let other = if next > b { keyOfStep(b) } else { key }
+            let n = behindKey(a) - one
+            let m = if next > b { behindKey(b) } else { keyEnd } - other
+            if m != n || !sameKeys(one, other, n) {
+                // getOr can add its key, and the order of the keys counts.
+                return if n == 1 && m == 1 && token(a) == 91 && otherLiteral(one, other) { 0 } else { 3 }
+            }
+            // The key of put is the last step.
+            if next == b { key = 0 }
+        }
+        a = nextStep(a)
+        b = next
+    }
+    return 3
+}
+
+fn sameToken(a: Int, b: Int) -> Bool uses workspace {
+    if token(a) != token(b) { return false }
+    if token(a) >= 1120000 { return true }
+    let size = end(a) - begin(a)
+    if end(b) - begin(b) != size { return false }
+    for j in 0..size { if source(begin(a) + j) != source(begin(b) + j) { return false } }
+    return true
+}
+
+// Whether two keys of n tokens have the same value as long as no variable in
+// them changes. A call could give another value each time, and the comma in types
+// such as <Text, Int> could end this part too early.
+fn sameKeys(a: Int, b: Int, n: Int) -> Bool uses workspace {
+    for j in 0..n { if token(a + j) == 40 || token(a + j) == 60 || !sameToken(a + j, b + j) { return false } }
+    return true
+}
+
+// Whether two tokens are literals with different values.
+fn otherLiteral(a: Int, b: Int) -> Bool uses workspace, console {
+    if token(a) != token(b) { return false }
+    if token(a) == 128 { return literalAt(a) != literalAt(b) }
+    if token(a) != 129 || sameToken(a, b) { return false }
+    // Several escapes can mean the same character.
+    for at in [a, b] { for i in begin(at)..end(at) { if source(i) == 92 { return false } } }
+    return true
+}
+
+// Whether the names in the indexes and keys of a path mean the same for a read
+// and for the statements that give this part a new value, see walkUses.
+fn sameWay(u: Int, statements: Int) -> Bool uses workspace {
+    let at = workGet(u + 1)
+    let end = workGet(u + 6) / 64
+    let from = min(statements % 4294967296 + 1, end)
+    let to = max(statements / 4294967296, at)
+    for i in at + 1..end {
+        if token(i) >= 1120000 && token(i - 1) != 46 {
+            workSet(PATIENCE, workGet(PATIENCE) - (to - from))
+            if workGet(PATIENCE) <= 0 { return false }
+            for j in from..to { if token(j) == token(i) && token(j - 1) != 46 && (bindsHere(j, true) || changesName(j)) { return false } }
+        }
+    }
+    return true
+}
+
+// Whether the name at a token starts a statement that changes its variable.
+fn changesName(at: Int) -> Bool uses workspace {
+    var i = at + 1
+    while nextStep(i) > i { i = nextStep(i) }
+    if assignment(token(i)) { return true }
+    if token(i) != 46 || token(i + 2) != 40 { return false }
+    for word in ["push", "put", "remove", "dropLast", "insert"] { if named(token(i + 1), word) { return true } }
+    return false
+}
+
+// Second pass: the read of a variable at a token, or the question of an arm there.
+// The answer is 0 while the expression around works with a value that still
+// belongs to a variable, for then nothing may move.
+fn readAt(p: Int, at: Int, question: Bool) -> Int uses workspace {
+    if workGet(40) != 2 || workGet(53) != 0 || borrowed(p) { return 0 }
+    let node = binding(p)
+    var u = workGet(node + 12)
+    if u == 0 || workGet(u + 1) > at { u = workGet(node + 3) }
+    while u != 0 && workGet(u + 1) <= at {
+        if workGet(u + 1) == at && (question && workGet(u + 2) == ASKED || !question && workGet(u + 2) < NEW_VALUE) {
+            workSet(node + 12, u)
+            return u
+        }
+        u = workGet(u)
+    }
+    return 0
+}
+
+// How a read is the last one: 0 not at all, 1 on the only way, 2 on one of several.
+fn lastRead(use: Int) -> Int uses workspace { return if use == 0 { 0 } else { workGet(use + 6) % 4 } }
+
+// How the value at the end of the path of a read may leave the variable, or 0.
+fn freePart(use: Int) -> Int uses workspace { return if use == 0 || workGet(use + 6) / 16 % 2 == 0 { 0 } else { pathKind(use) } }
+
+// The value in RAX still belongs to a variable, which has just counted it for the
+// expression. This is the last thing that the code does.
+fn lends(p: Int) uses workspace {
+    if workGet(40) != 2 { return }
+    workSet(28, pc())
+    workSet(LENDER, p)
+    workSet(GIVEN, 0)
+}
+
+// The variable gives the value in RAX to the expression. On the only way it is
+// empty from now on. On one of several ways it holds nothing instead, so that all
+// ways find the same state further down.
+fn giveAway(p: Int, how: Int) uses workspace, console {
+    workSet(GIVEN_AT, pc())
+    if how == 1 {
+        workSet(p + 3, 0)
+        if workGet(GONE) != 0 {
+            let gone = irSpace(2)
+            workSet(gone, workGet(GONE))
+            workSet(gone + 1, p)
+            workSet(GONE, gone)
+        }
+    } else {
+        emit("48 c7")
+        operand(0, p)
+        bits(NOTHING, 4)
+    }
+    lends(p)
+    workSet(GIVEN, how)
+}
+
+// The last read of a variable has only looked at its value, as xs.len does in
+// add(xs, xs.len). When an earlier read of this statement has taken the value,
+// the variable ends here, so that nobody else owns the value any more.
+fn endsHere(p: Int, use: Int) uses workspace, console {
+    if lastRead(use) == 0 || workGet(p + 3) != 1 { return }
+    var u = workGet(use + 5) / 268435456
+    while u != 0 && workGet(u + 1) >= workGet(STATEMENT) {
+        let at = workGet(u + 1) + 1
+        let starts = workGet(u + 2) == 8 || workGet(u + 2) == 7 && workGet(u + 3) == 1
+        if !starts && workGet(u + 2) < NEW_VALUE && (pathKind(u) != 0 || nextStep(at) == at) {
+            pushValue()
+            dropLocal(p)
+            giveAway(p, lastRead(use))
+            emit("58")
+            return
+        }
+        u = workGet(u + 5) / 268435456
+    }
+}
+
+// A return gives variables away that the other ways still own. So it keeps a list
+// of them. The answer is the list of a return around this one.
+fn startReturn() -> Int uses workspace {
+    let around = workGet(GONE)
+    workSet(GONE, 1)
+    return around
+}
+
+fn endReturn(around: Int) uses workspace {
+    var gone = workGet(GONE)
+    while gone > 1 {
+        workSet(workGet(gone + 1) + 3, 1)
+        gone = workGet(gone)
+    }
+    workSet(GONE, around)
+}
+
+// The value in RAX is a field of a variable, and nobody needs this field again.
+// The places lead to it from record to record. It leaves the last one, which
+// holds nothing there from now on. If anybody else has one of the records, the
+// value gets one more owner instead.
+fn takePart(p: Int, use: Int, places: List<Int>) uses workspace, console {
+    if places.len == 0 {
+        // Each record on the way has only this one field and is stored as it.
+        giveAway(p, if lastRead(use) == 1 { 1 } else { 2 })
+        return
+    }
+    workSet(GIVEN_AT, pc())
+    pushValue()
+    loadInto(0, p)
+    handOver(places)
+    save(p)
+    emit("58")
+    lends(p)
+    workSet(GIVEN, 2)
+}
+
+// Whether the value in RAX belongs to a variable that keeps it until the
+// statement has ended. Whoever only looks at the value needs no owner of its own,
+// so the count disappears, or the variable has its value back.
+fn lent() -> Bool uses workspace, console {
+    if workGet(40) != 2 || workGet(28) != pc() || !steady(workGet(LENDER)) { return false }
+    if workGet(GIVEN) == 0 { rewind(pc() - 1) } else if workGet(GIVEN) == 1 { workSet(workGet(LENDER) + 3, 1) } else { rewind(workGet(GIVEN_AT)) }
+    workSet(28, -1)
+    return true
+}
+
+// The same for a value whose parts live on. When the variable has given it away,
+// nobody else owns them, and it stays so.
+fn lentAgain() -> Bool uses workspace, console { return workGet(GIVEN) == 0 && lent() }

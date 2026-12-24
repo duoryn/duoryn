@@ -1,0 +1,177 @@
+// The stages of the optimizer in their order, for each function that a program
+// needs. values.duo explains what they do.
+
+// Give the functions from a number on their finished code: those that the
+// program needs, or all of them. The calls of their simple code start with the
+// given number, and those of the finished code take their place.
+fn optimize(first: Int, calls: Int, all: Bool) uses workspace, console {
+    let before = workGet(CODE_LAST)
+    let end = workGet(10)
+    label()
+    // The analysis is over, so its memory is free again.
+    workSet(41, workGet(1020))
+    // A function has here the range of its calls, whether its address is a value,
+    // what callers know about it, where its simple code stands, the next call to
+    // look at, the function whose code comes next, and how much code its objects take.
+    for i in first..workGet(6) { for j in 1..9 { workSet(irTable(func(i)) + j, 0) } }
+    if all { noteTraits() }
+    workSet(DROP, workGet(symbol("__drop") + 4))
+    workSet(OWNER, workGet(symbol("__own") + 4))
+    workSet(OWNER_AT, workGet(symbol("__ownAt") + 4))
+    workSet(RECORD, workGet(symbol("__record") + 4))
+    workSet(TRIMMER, workGet(symbol("__trimFields") + 4))
+    workSet(ADDER, workGet(symbol("__dup") + 4))
+    for i in calls..end {
+        let caller = irTable(workGet(callCells(i)))
+        if workGet(caller + 2) == 0 { workSet(caller + 1, i) }
+        workSet(caller + 2, i + 1)
+        // LEA in front of the address of a function
+        let place = workGet(1016) + workGet(callCells(i) + 2)
+        if workGet(place - 1) == 5 && workGet(place - 2) == 141 {
+            let table = irTable(workGet(callCells(i) + 1))
+            assert(workGet(table + 4) / LENT % LOOKS_AT == 0)
+            workSet(table + 3, 1)
+        }
+    }
+    packSimple(first)
+    workSet(NOW, cleared(2 * MOST_VARIABLES))
+    workSet(WRITTEN, irSpace(MOST_VARIABLES))
+    workSet(SERIAL, 0)
+    let base = workGet(41)
+    let waiting = irSpace(workGet(6) - first)
+    for i in first..workGet(6) { if all || workGet(func(i) + 12) == 1 { orderCalls(func(i), first, waiting) } }
+    var f = if before == 0 { workGet(CODE_FIRST) } else { workGet(irTable(before) + 7) }
+    while f != 0 {
+        workSet(41, base)
+        optimizeFunction(f)
+        f = workGet(irTable(f) + 7)
+    }
+    assert(!all || endless(workGet(symbol("__fail") + 4)))
+    let count = workGet(10) - end
+    for i in 0..count { for j in 0..5 { workSet(callCells(calls + i) + j, workGet(callCells(end + i) + j)) } }
+    workSet(10, calls + count)
+    if !all { findLive() }
+}
+
+// What callers may know about functions of the runtime. Functions take the objects
+// among their arguments over, or they only read them, so nothing that the caller
+// still uses changes, with two exceptions: the number of owners, and that a large
+// buffer shares its pages with a part of it. This is true for STEADY functions, and
+// for QUIET ones that never make parts. Bytes that wait in a file move to memory
+// when they are read for the first time. Code that does not know it yet calls the
+// runtime for each of them, which gives the same bytes.
+fn noteTraits() uses workspace, console {
+    giveTrait(ENDLESS, "__fail")
+    // Helpers for rare cases. They give back every register as they found it, so
+    // the code around their calls need not care about them.
+    giveTrait(KEEPS_ALL, "__own __ownAt __peek __put")
+    giveTrait(QUIET, "__drop __own __peek __listPush __listReplace __replacePair __listInsert __listRemove __dropLast __listSlice __tryListSlice __listJoin __listGet __listFind __roomLike __filledList __reversed")
+    giveTrait(QUIET, "__field __record __group __packed __references __add __bytes __len __at __tryByte __tryToInt")
+    giveTrait(QUIET, "__isText __same __sameDrop __sameValues __orderText __checkedDivision __arithmeticError __lesserFloat __wholeFloat __wholeInt __intText __floatText __fixed")
+    giveTrait(STEADY, "__put __retain __retainOne __join __joinAll __slice __trySlice __textPart __tryTextPart __take __trim __split __lines __chars __replaceAll __repeat __pad __otherCase __joinList")
+    giveTrait(STEADY, "__indexOf __findPart __contains __hasEdge __utf8 __tryText __parseInt __parseFloat __quote __quoted __sorted __sortedBy __listSeek")
+    giveTrait(STEADY, "__emptyMap __mapPut __mapRemove __mapSize __mapHas __mapGet __mapItem __mapValue __mapEither __mapList")
+    // The result has the content, or only the length, of the first argument, or this
+    // argument is its length.
+    giveTrait(COPIES, "__own")
+    giveTrait(SAME_LENGTH, "__put __listReplace __replacePair __retain __retainOne")
+    giveTrait(GIVES_LENGTH, "__bytes __filledList")
+    giveTrait(OWNED, "__own __ownAt __put __listPush __listReplace __replacePair __bytes")
+    // Places inside of objects: as the result, or as the argument, where the value
+    // gets a single owner.
+    giveTrait(GIVES_PLACE, "__mapAt __mapMade __mapValue")
+    giveTrait(OWNS_PLACE, "__ownAt")
+    // They give an Option or a Result back as two words, see objects.duo. With REASON
+    // only the reason of a failure has an owner.
+    giveTrait(PAIR, "__parseInt __parseFloat __checkedDivision __arithmeticError __tryToInt __tryByte __trySlice __tryTextPart __tryListSlice __tryText")
+    giveTrait(REASON, "__parseInt __parseFloat __checkedDivision __arithmeticError __tryToInt __tryByte")
+    // The last argument is a value that goes into the first one.
+    giveTrait(TAKES_LAST, "__listPush __listInsert __listReplace __mapPut")
+}
+
+fn giveTrait(trait: Int, names: Text) uses workspace, console {
+    for name in names.split(" ") {
+        let id = symbol(name)
+        assert(id != 0 && workGet(id + 4) != 0)
+        let cell = irTable(workGet(id + 4)) + 4
+        workSet(cell, workGet(cell) + trait)
+    }
+}
+
+// The code of a function stands behind all others so far.
+fn placeBehind(f: Int) uses workspace {
+    if workGet(CODE_LAST) == 0 { workSet(CODE_FIRST, f) } else { workSet(irTable(workGet(CODE_LAST)) + 7, f) }
+    workSet(irTable(f) + 7, 0)
+    workSet(CODE_LAST, f)
+}
+
+// Functions come behind those that they call, because their code depends on what
+// is known about them. Where functions call each other in a circle, one of them
+// has to come first.
+fn orderCalls(start: Int, first: Int, waiting: Int) uses workspace {
+    if workGet(irTable(start) + 6) != 0 { return }
+    var used = 1
+    workSet(waiting, start)
+    workSet(irTable(start) + 6, workGet(irTable(start) + 1) + 1)
+    while used > 0 {
+        let f = workGet(waiting + used - 1)
+        let next = workGet(irTable(f) + 6) - 1
+        if next < workGet(irTable(f) + 2) {
+            workSet(irTable(f) + 6, next + 2)
+            let g = workGet(callCells(next) + 1)
+            if g >= func(first) && workGet(irTable(g) + 6) == 0 {
+                workSet(waiting + used, g)
+                workSet(irTable(g) + 6, workGet(irTable(g) + 1) + 1)
+                used += 1
+            }
+        } else {
+            used -= 1
+            if workGet(f + 13) > workGet(f + 5) { placeBehind(f) }
+        }
+    }
+}
+
+// The simple code of all functions makes room for the finished one: eight bytes
+// of it wait in each cell.
+fn packSimple(first: Int) uses workspace, console {
+    var start = pc()
+    for i in first..workGet(6) { if workGet(func(i) + 13) > workGet(func(i) + 5) { start = min(start, workGet(func(i) + 5)) } }
+    while (pc() - start) % 8 != 0 { out(0) }
+    let code = workGet(1016)
+    var from = code + start
+    var to = from
+    while from < code + pc() {
+        var word = 0
+        for i in 0..8 { word += shiftLeft(workGet(from + i), 8 * i) }
+        workSet(to, word)
+        from += 8
+        to += 1
+    }
+    workSet(SIMPLE, start)
+    workSet(9, to - code)
+}
+
+fn optimizeFunction(f: Int) uses workspace, console {
+    let start = workGet(f + 5)
+    let size = workGet(f + 13) - start
+    workSet(bodyCell(f), start * 16777216 + size)
+    readValues(f, start, size)
+    takeCalls()
+    if workGet(MADE) == 1 { openObjects() }
+    lendObjects()
+    expandOwners()
+    settle()
+    keepUsed()
+    findLoops()
+    findRare()
+    leaveOutKnown()
+    joinBlocks()
+    findRare()
+    leaveOutJumps()
+    moveIntoRareWays()
+    foldOperands()
+    chooseClasses()
+    alignClasses()
+    assignPlaces()
+    writeFunction()
+}

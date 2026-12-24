@@ -1,0 +1,485 @@
+// Questions that need no jump. The answer to a question often depends on the way
+// that leads to it: behind an expression that gives a Bool or an Option, most ways
+// bring a constant. Such a way goes straight to its goal and passes by the block that
+// asks. What this block works out becomes a variable for all that comes behind.
+//
+// A choice between two simple values needs no jump either. When a jump depends on the
+// data, the processor often guesses wrong, and each time it loses about twenty steps.
+
+// How many steps a block that only asks can have, and how many values
+const MOST_ASKED = 4
+const MOST_BROUGHT = 64
+
+// How many steps can run for nothing on each side of a choice, and how many values
+// can depend on it
+const MOST_SPENT = 2
+const MOST_CHOSEN = 2
+
+// The number of the way that is followed, and the last value that one has brought along
+const ROUTE = 3700086
+const BROUGHT = 3700087
+
+// In cell 19 of a block in place of a number: one of its ways goes to its goal already.
+const TAKEN = -1
+
+// Send each way whose answers are known to its goal. The result tells whether there
+// was one.
+fn shortenWays() -> Bool uses workspace, console {
+    let count = workGet(ORDERED)
+    var asking = emptyList<Int>()
+    for i in 0..count {
+        let b = orderedBlock(i)
+        workSet(b + 14, 0)
+        workSet(b + 19, 0)
+        if i > 0 && onlyAsks(b) { asking.push(b) }
+    }
+    if asking.len == 0 { return false }
+    for i in 0..count {
+        workSet(SERIAL, workGet(SERIAL) + 1)
+        workSet(orderedBlock(i) + 16, workGet(SERIAL))
+    }
+    for b in asking {
+        noteOutsideUses(b)
+        workSet(b + 14, 1)
+    }
+    workSet(NEXT_VARIABLE, FRAME_WORDS)
+    workSet(ROUTE, 0)
+    workSet(BROUGHT, 0)
+    // All answers come from the function as it is now, before the first way changes.
+    var taken = emptyList<Int>()
+    for b in asking { for i in 0..workGet(b + 7) { taken = followWay(b, i, taken) } }
+    if taken.len == 0 { return false }
+    takeWays(taken)
+    useVariables(count)
+    return true
+}
+
+// Whether a block does nothing but ask. The first block of a loop does not count:
+// a way behind it would be a second one into the loop.
+fn onlyAsks(b: Int) -> Bool uses workspace {
+    let last = workGet(b + 3)
+    if last == 0 || workGet(last) != BRANCH || workGet(b + 5) == 0 || workGet(b + 10) == b { return false }
+    var n = workGet(b + 2)
+    var steps = 0
+    var values = 0
+    while n != last {
+        let op = workGet(n)
+        if op != PHI {
+            if op != LOAD && op != LOAD_BYTE && !isPure(n) { return false }
+            steps += 1
+        }
+        values += 1
+        n = workGet(n + 7)
+    }
+    return steps <= MOST_ASKED && values <= MOST_BROUGHT
+}
+
+// Note in cell 12 which nodes of a block others need as well.
+fn noteOutsideUses(b: Int) uses workspace {
+    var n = workGet(b + 2)
+    while n != 0 {
+        workSet(n + 12, workGet(n + 10))
+        n = workGet(n + 7)
+    }
+    n = workGet(b + 2)
+    while n != 0 {
+        if workGet(n) != PHI {
+            for i in 0..operandsOf(n) {
+                let value = workGet(operandCell(n, i))
+                if value != 0 && workGet(value) >= PHI && workGet(value + 9) == b { workSet(value + 12, workGet(value + 12) - 1) }
+            }
+        }
+        n = workGet(n + 7)
+    }
+    n = workGet(b + 2)
+    while n != 0 {
+        workSet(n + 12, min(workGet(n + 12), 1))
+        n = workGet(n + 7)
+    }
+}
+
+// Follow one way to a block as far as the answers are known, and note it: where it
+// begins, the block that asks, the goal, what it brings to each PHI there, and pairs of
+// a variable and its value, with 0 at the end. What other blocks need of a block that
+// the way passes by is a variable.
+fn followWay(b: Int, i: Int, taken: List<Int>) -> List<Int> uses workspace, console {
+    let from = workGet(workGet(b + 6) + i)
+    workSet(ROUTE, workGet(ROUTE) + 1)
+    var passed = emptyList<Int>()
+    var goal = b
+    var place = i
+    var next = wayThrough(b, i, from, b)
+    while next != 0 {
+        passed.push(goal)
+        place = placeOfWay(goal, next)
+        goal = next
+        next = if workGet(goal + 14) == 1 { wayThrough(goal, place, from, b) } else { 0 }
+    }
+    if passed.len == 0 || workGet(NEXT_VARIABLE) + MOST_BROUGHT * passed.len > MOST_VARIABLES { return taken }
+    var more = taken
+    for block in [from, b, goal] { more.push(block) }
+    var phi = workGet(goal + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        more.push(onRoute(workGet(workGet(phi + 1) + place)))
+        phi = workGet(phi + 7)
+    }
+    for block in passed {
+        var n = workGet(block + 2)
+        while n != 0 {
+            if workGet(n + 12) != 0 {
+                if workGet(n + 12) < FRAME_WORDS {
+                    workSet(n + 12, workGet(NEXT_VARIABLE))
+                    workSet(NEXT_VARIABLE, workGet(NEXT_VARIABLE) + 1)
+                    define(block, workGet(n + 12), 1, n)
+                }
+                more.push(workGet(n + 12))
+                more.push(workGet(n + 19))
+            }
+            n = workGet(n + 7)
+        }
+    }
+    more.push(0)
+    return more
+}
+
+// What a node is on the way that is followed, or 0 when only the program knows it
+fn onRoute(n: Int) -> Int uses workspace {
+    let value = standsFor(n)
+    return if workGet(value) >= PHI && workGet(workGet(value + 9) + 19) == workGet(ROUTE) { workGet(value + 19) } else { value }
+}
+
+// Where the way goes on behind a block that only asks, or 0 when that is open. It has
+// begun between two other blocks.
+fn wayThrough(b: Int, place: Int, from: Int, to: Int) -> Int uses workspace, console {
+    let last = workGet(b + 3)
+    workSet(b + 19, workGet(ROUTE))
+    var n = workGet(b + 2)
+    var open = false
+    while n != last {
+        let value = if workGet(n) == PHI { onRoute(workGet(workGet(n + 1) + place)) } else { workedOut(n, from, to) }
+        workSet(n + 19, value)
+        if value == 0 && workGet(n + 12) != 0 { open = true }
+        n = workGet(n + 7)
+    }
+    let left = onRoute(workGet(last + 1))
+    let right = onRoute(workGet(last + 2))
+    let answer = if open || left == 0 || right == 0 { -1 } else { verdict(workGet(last + 5), left, right, from, to) }
+    if answer < 0 { workSet(b + 19, 0) }
+    return if answer == 1 { workGet(b + 4) } else if answer == 0 { workGet(b + 5) } else { 0 }
+}
+
+// The value of a node on this way, when it is known there
+fn workedOut(n: Int, from: Int, to: Int) -> Int uses workspace, console {
+    let op = workGet(n)
+    let left = if workGet(n + 1) == 0 { 0 } else { onRoute(workGet(n + 1)) }
+    if left == 0 { return 0 }
+    if op == LOAD { return if ownsMemory() { fixedWord(left, workGet(n + 2), workGet(n + 5)) } else { 0 } }
+    let right = if op >= FADD || workGet(n + 2) == 0 { 0 } else { onRoute(workGet(n + 2)) }
+    if right == 0 { return 0 }
+    if op == SET || op == CHOOSE {
+        let answer = verdict(workGet(n + 5), left, right, from, to)
+        if answer < 0 { return 0 }
+        return if op == SET { known(answer) } else { onRoute(workGet(n + if answer == 1 { 3 } else { 4 })) }
+    }
+    if !isConstant(left) || !isConstant(right) { return 0 }
+    match computed(op, workGet(left + 5), workGet(right + 5)) {
+        Ok(k) { return known(k) }
+        Err(_reason) { return 0 }
+    }
+}
+
+// Let the noted ways go to their goals.
+fn takeWays(taken: List<Int>) uses workspace, console {
+    var at = 0
+    while at < taken.len {
+        let from = taken[at]
+        let b = taken[at + 1]
+        let goal = taken[at + 2]
+        at += 3
+        let first = workGet(from + 4) == b
+        // The two ways from one block can only bring different values to a goal, or to the
+        // same variable, when one of them has a block of its own.
+        var origin = from
+        if workGet(from + 19) == TAKEN || workGet(from + if first { 5 } else { 4 }) == goal {
+            origin = blockBehind(from, from)
+            comesFrom(origin, from)
+            workSet(origin + 4, goal)
+            workSet(origin + 9, workGet(from + 9))
+        }
+        workSet(from + 19, TAKEN)
+        removeWay(placeOfWay(from, b), b)
+        workSet(from + if first { 4 } else { 5 }, if origin == from { goal } else { origin })
+        let way = addWay(origin, goal)
+        var phi = workGet(goal + 2)
+        while phi != 0 && workGet(phi) == PHI {
+            workSet(workGet(phi + 1) + way, taken[at])
+            at += 1
+            phi = workGet(phi + 7)
+        }
+        while taken[at] != 0 {
+            let value = newNode(COPY, taken[at + 1], 0)
+            workSet(value + 8, workGet(BROUGHT))
+            workSet(value + 9, origin)
+            workSet(BROUGHT, value)
+            define(origin, taken[at], 1, value)
+            at += 2
+        }
+        at += 1
+    }
+}
+
+// One way more to a block, and its number
+fn addWay(from: Int, to: Int) -> Int uses workspace, console {
+    let ways = workGet(to + 7)
+    let room = if ways < workGet(to + 18) { 0 } else { ways + ways / 2 + 4 }
+    if room > 0 {
+        workSet(to + 18, room)
+        workSet(to + 6, longerList(workGet(to + 6), ways, room))
+    }
+    workSet(workGet(to + 6) + ways, from)
+    workSet(to + 7, ways + 1)
+    var phi = workGet(to + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        if room > 0 { workSet(phi + 1, longerList(workGet(phi + 1), ways, room)) }
+        workSet(phi + 2, ways + 1)
+        phi = workGet(phi + 7)
+    }
+    return ways
+}
+
+fn longerList(list: Int, count: Int, room: Int) -> Int uses workspace, console {
+    let longer = irSpace(room)
+    for i in 0..count { workSet(longer + i, workGet(list + i)) }
+    return longer
+}
+
+// Put the blocks in order again, and let each node read the variables.
+fn useVariables(count: Int) uses workspace, console {
+    for i in 1..count { if !isReached(orderedBlock(i)) { abandon(orderedBlock(i)) } }
+    renumberBlocks()
+    findLoops()
+    for i in 0..workGet(ORDERED) { workSet(orderedBlock(i) + 13, 0) }
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        var n = workGet(b + 2)
+        while n != 0 {
+            for j in 0..operandsOf(n) {
+                let cell = operandCell(n, j)
+                if workGet(cell) != 0 {
+                    let value = standsFor(workGet(cell))
+                    if isVariable(value) {
+                        if workGet(n) == PHI { workSet(cell, leaving(workGet(workGet(b + 6) + j), workGet(value + 12))) } else if workGet(value + 9) != b { workSet(cell, arriving(b, workGet(value + 12))) }
+                    }
+                }
+            }
+            if workGet(n) >= ADD && workGet(n) <= REM && workGet(n + 14) != 0 { workSet(n + 14, dividendIn(b, standsFor(workGet(n + 14)))) }
+            n = workGet(n + 7)
+        }
+    }
+    var brought = workGet(BROUGHT)
+    while brought != 0 {
+        let value = standsFor(workGet(brought + 1))
+        workSet(brought + 11, if isVariable(value) && workGet(value + 9) != workGet(brought + 9) { leaving(workGet(brought + 9), workGet(value + 12)) } else { value })
+        brought = workGet(brought + 8)
+    }
+    settle()
+    keepUsed()
+}
+
+// What was divided, for the note in the last step of a division. Nobody else outside of
+// a block needs it when a way passes by the block and it is no variable. Then this way
+// does not tell what it is.
+fn dividendIn(b: Int, n: Int) -> Int uses workspace, console {
+    if workGet(n) < PHI || workGet(n + 9) == b { return n }
+    return if isVariable(n) { arriving(b, workGet(n + 12)) } else if workGet(workGet(n + 9) + 14) == 1 { 0 } else { n }
+}
+
+fn isVariable(n: Int) -> Bool uses workspace { return workGet(n) >= PHI && workGet(n + 12) >= FRAME_WORDS }
+
+// No way leads to this block any more, nor to a new block behind it, which only has
+// the number of this one.
+fn abandon(b: Int) uses workspace {
+    let ways = [workGet(b + 4), workGet(b + 5)]
+    forgetBlock(b)
+    workSet(b + 16, 0)
+    for next in ways { if next != 0 && orderedBlock(workGet(next + 9)) != next { abandon(next) } }
+}
+
+// Choose between two values without a jump, where both ways only work out something
+// small for the block in which they meet.
+fn leaveOutJumps() uses workspace, console {
+    var asked = false
+    var changed = false
+    for k in 0..workGet(ORDERED) {
+        let b = orderedBlock(workGet(ORDERED) - 1 - k)
+        while workGet(b + 16) != 0 && meetingBehind(b) != 0 {
+            if !asked { chooseClasses() }
+            asked = true
+            if !chooseAt(b, meetingBehind(b)) { break }
+            changed = true
+        }
+    }
+    if changed {
+        renumberBlocks()
+        findLoops()
+        settle()
+        keepUsed()
+        findRare()
+    }
+}
+
+// The block in which both ways behind a question meet, or 0
+fn meetingBehind(b: Int) -> Int uses workspace {
+    let last = workGet(b + 3)
+    let yes = workGet(b + 4)
+    let no = workGet(b + 5)
+    if last == 0 || workGet(last) != BRANCH || no == 0 || workGet(b + 15) == 1 { return 0 }
+    let behindYes = goalOfSide(yes)
+    let behindNo = goalOfSide(no)
+    let goal = if behindYes == no { no } else if behindNo == yes { yes } else if behindYes == behindNo { behindYes } else { 0 }
+    return if goal == 0 || workGet(goal + 15) == 1 { 0 } else { goal }
+}
+
+// Where a block goes on that only works out a few simple values, or 0
+fn goalOfSide(b: Int) -> Int uses workspace {
+    if workGet(b + 7) != 1 || workGet(b + 5) != 0 || workGet(b + 15) == 1 { return 0 }
+    var n = workGet(b + 2)
+    var steps = 0
+    while n != 0 {
+        let op = workGet(n)
+        if op < ADD || op > CHOOSE || op == HIGH || op == DIV || op == REM || acts(n) && op != ADD && op != SUB { return 0 }
+        steps += 1
+        n = workGet(n + 7)
+    }
+    return if steps <= MOST_SPENT { workGet(b + 4) } else { 0 }
+}
+
+fn chooseAt(b: Int, goal: Int) -> Bool uses workspace, console {
+    let question = workGet(b + 3)
+    let yes = workGet(b + 4)
+    let no = workGet(b + 5)
+    let first = placeOfWay(if yes == goal { b } else { yes }, goal)
+    let second = placeOfWay(if no == goal { b } else { no }, goal)
+    var chosen = 0
+    var phi = workGet(goal + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        let one = standsFor(workGet(workGet(phi + 1) + first))
+        let other = standsFor(workGet(workGet(phi + 1) + second))
+        if one != other {
+            // A choice can load one address of the program, but not two.
+            if workGet(phi + 14) == 2 || isAddress(one) && isAddress(other) { return false }
+            chosen += 1
+        }
+        phi = workGet(phi + 7)
+    }
+    if chosen > MOST_CHOSEN { return false }
+    if yes != goal && !onlyUpdates(yes, goal, first, second) || no != goal && !onlyUpdates(no, goal, second, first) { return false }
+    // Cell 12 tells on which side a step has stood: 2 when the condition holds, 3 when not.
+    if yes != goal { moveSteps(yes, question, 2) }
+    if no != goal { moveSteps(no, question, 3) }
+    phi = workGet(goal + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        let left = standsFor(workGet(workGet(phi + 1) + first))
+        let right = standsFor(workGet(workGet(phi + 1) + second))
+        var value = left
+        if left != right {
+            if workGet(left + 12) == 2 && updates(left, right) { updateWhen(question, workGet(question + 5), left, right) } else if workGet(right + 12) == 3 && updates(right, left) {
+                updateWhen(question, bitXor(workGet(question + 5), 1), right, left)
+                value = right
+            } else { value = choiceBefore(question, question, workGet(question + 5), left, right) }
+        }
+        workSet(workGet(phi + 1) + first, value)
+        phi = workGet(phi + 7)
+    }
+    workSet(workGet(goal + 6) + first, b)
+    removeWay(second, goal)
+    for i in 1..3 {
+        let asked = standsFor(workGet(question + i))
+        workSet(asked + 10, workGet(asked + 10) - 1)
+    }
+    takeOut(question)
+    workSet(b + 4, goal)
+    workSet(b + 5, 0)
+    if workGet(goal + 7) == 1 { leaveOutPhis(goal) }
+    if joinsNext(b) { joinNext(b) }
+    return true
+}
+
+// Whether a sum only adds to a word that the other way leaves as it is
+fn updates(n: Int, old: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    if op != ADD && op != SUB && op != OR && op != XOR || workGet(n + 10) != 1 { return false }
+    return standsFor(workGet(n + 1)) == old || op != SUB && standsFor(workGet(n + 2)) == old
+}
+
+// Whether each step of a side that can end the program is such a sum. Adding 0 never
+// ends it, so the sum can stand in front of the question.
+fn onlyUpdates(side: Int, goal: Int, place: Int, other: Int) -> Bool uses workspace, console {
+    var n = workGet(side + 2)
+    while n != 0 {
+        if acts(n) {
+            var phi = workGet(goal + 2)
+            while phi != 0 && workGet(phi) == PHI && standsFor(workGet(workGet(phi + 1) + place)) != n { phi = workGet(phi + 7) }
+            if phi == 0 || workGet(phi) != PHI || !updates(n, standsFor(workGet(workGet(phi + 1) + other))) { return false }
+        }
+        n = workGet(n + 7)
+    }
+    return true
+}
+
+fn moveSteps(side: Int, next: Int, mark: Int) uses workspace {
+    var n = workGet(side + 2)
+    while n != 0 {
+        let behindIt = workGet(n + 7)
+        placeBefore(n, next)
+        workSet(n + 12, mark)
+        n = behindIt
+    }
+    workSet(side + 2, 0)
+    workSet(side + 3, 0)
+    workSet(side + 4, 0)
+    workSet(side + 16, 0)
+}
+
+// Add something only when the condition holds, and 0 otherwise.
+fn updateWhen(question: Int, condition: Int, n: Int, old: Int) uses workspace, console {
+    let cell = if standsFor(workGet(n + 1)) == old { n + 2 } else { n + 1 }
+    let amount = standsFor(workGet(cell))
+    workSet(amount + 10, workGet(amount + 10) - 1)
+    let changed = choiceBefore(n, question, condition, amount, known(0))
+    workSet(changed + 10, 1)
+    workSet(cell, changed)
+}
+
+fn isNumber(n: Int, k: Int) -> Bool uses workspace { return isConstant(n) && workGet(n + 5) == k }
+
+// One of two values, worked out in front of a node: the first one when the condition
+// of the question holds
+fn choiceBefore(next: Int, question: Int, condition: Int, first: Int, second: Int) -> Int uses workspace, console {
+    let one = isNumber(first, 1) && isNumber(second, 0)
+    let zero = isNumber(first, 0) && isNumber(second, 1)
+    let n = newNode(if one || zero { SET } else { CHOOSE }, standsFor(workGet(question + 1)), standsFor(workGet(question + 2)))
+    workSet(n + 5, if zero { bitXor(condition, 1) } else { condition })
+    if !one && !zero {
+        workSet(n + 3, first)
+        workSet(n + 4, second)
+    }
+    for i in 1..5 { if workGet(n + i) != 0 { workSet(workGet(n + i) + 10, workGet(workGet(n + i) + 10) + 1) } }
+    workSet(n + 10, 1)
+    workSet(n + 14, 1)
+    placeBefore(n, next)
+    return n
+}
+
+// Only one way leads to this block, so each PHI is what this way brings.
+fn leaveOutPhis(b: Int) uses workspace {
+    var phi = workGet(b + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        let next = workGet(phi + 7)
+        let value = standsFor(workGet(workGet(phi + 1)))
+        workSet(value + 10, workGet(value + 10) + workGet(phi + 10) - 1)
+        workSet(phi + 11, value)
+        takeOut(phi)
+        phi = next
+    }
+}

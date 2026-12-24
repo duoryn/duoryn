@@ -1,0 +1,126 @@
+fn maintainDatabase() uses database, files, args, console {
+    let verify = argCount() == 3 && arg(1) == "verify"
+    if !verify && (argCount() != 4 || arg(1) != "backup" && arg(1) != "recover") {
+        wrongUse("db")
+    }
+    let store = arg(2)
+    if !verify && arg(1) == "recover" {
+        match dbRecover(store) {
+            Ok(parts) {
+                done(createFile(arg(3), parts[0]))
+                for i in 1..parts.len { eprint(store + ": " + parts[i].asText()) }
+                print("saved in " + arg(3) + ", compare it with a backup before you use it")
+            }
+            Err(reason) { failure(reason) }
+        }
+        return
+    }
+    match dbBackup(store) {
+        Ok(data) {
+            if verify { print("no damage in " + store + ", its current data take " + intText(data.len) + " bytes") return }
+            done(createFile(arg(3), data))
+            print("saved in " + arg(3) + " with " + intText(data.len) + " bytes")
+        }
+        Err(reason) { failure(reason) }
+    }
+}
+
+// The contents of a file, or nothing.
+fn holds(path: Text) -> Bytes uses files {
+    return readFile(path, 67108864).getOr("")
+}
+
+fn manageInstall(update: Bool) uses console, args, files, executable {
+    if argCount() < 2 || argCount() > 3 || !update && argCount() != 3 {
+        wrongUse(arg(0))
+    }
+    let root = arg(1)
+    let slot = if argCount() == 3 { arg(2) } else { VERSION }
+    var fine = slot != "" && slot.len <= 64 && slot != "current" && !slot.startsWith(".")
+    for c in slot.asBytes() { if !letter(c) && !digit(c) && c != 46 && c != 45 { fine = false } }
+    if !fine { failure("the name of an installation has up to 64 letters, digits, dots, minus signs and underscores, starts with no dot and is not current: " + slot) }
+    let marker = root + "/.duoryn-install"
+    let format = "Duoryn local installation v1\n"
+    if update && newFolder(root) {
+        done(createFile(marker, format))
+    } else if holds(marker) != format {
+        failure("expected the folder of an installation, choose a new name or one that duoryn install has made: " + root)
+    }
+    let dir = root + "/" + slot + "/"
+    if update {
+        if !newFolder(dir) { failure("this installation exists already, choose another name for the new one: " + root + "/" + slot) }
+        let _ = newFolder(dir + "std")
+        let from = appDirectory()
+        let compiler = holds(from + "duoryn")
+        if compiler.len == 0 { failure("cannot read the compiler " + from + "duoryn") }
+        done(writeExecutable(dir + "duoryn", compiler))
+        // This write keeps the rights of the file and waits for the disk.
+        done(writeFile(dir + "duoryn", compiler))
+        if holds(dir + "duoryn") != compiler { failure("cannot write the compiler " + dir + "duoryn") }
+        for module in standardNames() {
+            let path = "std/" + module + ".duo"
+            done(createFile(dir + path, standardModule(module)))
+        }
+        done(createFile(dir + ".complete", format))
+    }
+    if holds(dir + ".complete") != format || holds(dir + "duoryn").len == 0 || holds(dir + "std/math.duo").len == 0 || holds(dir + "std/http.duo").len == 0 {
+        failure("this installation is incomplete or missing: " + root + "/" + slot)
+    }
+    done(activateSlot(root, slot))
+    print(root + "/current/duoryn -> " + slot)
+}
+
+// Pin the actual imported source bytes. This works offline, has no hash
+// collisions, and stays valid when the entire project is relocated.
+fn dependencyLock(path: Text, checking: Bool, optional: Bool) uses workspace, files, console {
+    let dest = directory(path) + "duoryn.lock"
+    let head = "Duoryn dependency snapshot 1\n"
+    var data = bytes(0)
+    match readFile(dest, 67108864) {
+        Ok(found) {
+            data = found
+            if data.take(head.len) != head { failure("this file is no copy of sources, move it away: " + dest) }
+        }
+        Err(reason) {
+            let missing = reason == "no such file or folder: " + dest
+            if missing && optional { return }
+            if checking || !missing { failure(if missing { reason + ", duoryn lock " + path + " makes it" } else { reason }) }
+        }
+    }
+    var lock = head
+    var changed = ""
+    var p = workGet(1012)
+    while p < workGet(22) {
+        let start = workGet(p)
+        let next = nextFile(p)
+        var endPos = workGet(1)
+        if next < workGet(22) { endPos = workGet(next) }
+        if p != workGet(1012) {
+            let copy = intText(endPos - start - 1) + "\n" + spanText(start, endPos - 1) + "\n"
+            if changed == "" && data.slice(min(lock.len, data.len), min(lock.len + copy.len, data.len)) != copy { changed = pathOf(p) }
+            lock += copy
+        }
+        p = next
+    }
+    if data != lock {
+        if checking {
+            let what = if changed == "" { "a file that the program no longer imports" } else { "another text of " + changed }
+            failure(dest + " has " + what + ". When the change is right, duoryn lock " + path + " takes it over")
+        }
+        done(if data.len == 0 { createFile(dest, lock) } else { writeFile(dest, lock) })
+    }
+    if !optional { print("OK   " + dest) }
+}
+
+fn writeBuild(dest: Text, data: Bytes) uses files, console, executable {
+    match readFile(dest, 67108864) {
+        Ok(old) {
+            let marker = "\nDuoryn ELF v1\n".asBytes()
+            if old.len < 256 || old.take(16) != data.take(16) || word32(old, 96) != old.len || old.slice(old.len - marker.len, old.len) != marker {
+                failure("another file has this name, choose a new one with -o: " + dest)
+            }
+            if old != data { replaceProgram(dest, data) }
+        }
+        Err(issue) { done(writeExecutable(dest, data)) }
+    }
+}

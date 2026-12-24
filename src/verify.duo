@@ -1,0 +1,67 @@
+// Release check. Each compilation starts with fresh mutable tables.
+// Run generated programs in child processes, so runtime errors and
+// payload state are isolated from subsequent tests.
+fn checkExample(path: Text, tests: Bool) uses workspace, console, files, executable {
+    resetCompiler()
+    if tests { workSet(17, 1) }
+    compile(path, standardCore(), true)
+    link()
+    if testImage(image()) != 0 {
+        eprint("Failed " + path)
+        exitProgram(1)
+    }
+}
+
+// A file of the source folder of the compiler, where this command runs.
+fn ownFile(path: Text) -> Bytes uses files, console {
+    let data = readFile(path)
+    match data { Ok(_) {} Err(reason) { failure(reason) } }
+    return data.getOr("")
+}
+
+fn verifyCompiler() uses workspace, console, files, executable {
+    if guidePage() != ownFile("docs/ai-guide.md") { failure("Stale embedded docs/ai-guide.md") }
+    for name in standardNames() {
+        if standardModule(name) != ownFile("std/" + name + ".duo") { failure("Stale embedded module " + name) }
+    }
+    resetCompiler()
+    workSet(36, 1)
+    compile("src/compiler.duo", ownFile("src/core.duo"), true)
+    link()
+    let rebuilt = image()
+    if rebuilt != ownFile("duoryn") {
+        eprint("The installed compiler differs from the sources. Rebuild before verifying.")
+        exitProgram(1)
+    }
+    print("Compiler reproduced byte for byte")
+}
+
+fn verifyProject() uses workspace, console, files, executable {
+    verifyCompiler()
+    checkExample("tests/selftest.duo", false)
+    checkExample("tests/values.duo", false)
+    checkExample("tests/collections.duo", false)
+    checkExample("tests/standard.duo", true)
+    checkExample("tests/library.duo", false)
+    checkExample("tests/vectors.duo", false)
+    checkExample("tests/ciphers.duo", false)
+    checkExample("tests/applications.duo", true)
+    checkExample("tests/contracts.duo", false)
+    checkExample("tests/future.duo", false)
+    checkExample("examples/future.duo", false)
+    checkExample("examples/hello.duo", false)
+    checkExample("examples/retention.duo", false)
+    checkExample("examples/blocks.duo", false)
+    checkExample("examples/shop.duo", false)
+    checkExample("examples/generic.duo", false)
+    checkExample("examples/math.duo", true)
+    checkExample("examples/ai.duo", true)
+    checkExample("examples/parallel.duo", false)
+    checkExample("examples/parallel.duo", true)
+    checkExample("examples/server.duo", true)
+    resetCompiler()
+    compile("examples/storage.duo", standardCore(), false)
+    resetCompiler()
+    compile("examples/read.duo", standardCore(), false)
+    print("Duoryn verification passed")
+}

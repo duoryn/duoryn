@@ -1,0 +1,42 @@
+// Bundle the tagged compiler, standard library and the same instruction translator
+// used by the playground. Only builds need Bun. The generated module uses Node.
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { translate } from "./translate";
+
+const [source, version, output] = process.argv.slice(2);
+if (!source || !version || !output)
+	throw Error("Expected source tree, version and output directory");
+const wasm = translate(readFileSync(join(source, "duoryn")));
+await WebAssembly.compile(wasm);
+const library = Object.fromEntries(
+	readdirSync(join(source, "std")).filter((name) => name.endsWith(".duo")).sort().map((name) => {
+		const file = "std/" + name;
+		return ["/" + file, readFileSync(join(source, file), "utf8")];
+	}),
+);
+
+async function bundle(file: string, values: Record<string, unknown> = {}) {
+	const result = await Bun.build({
+		entrypoints: [join(import.meta.dir, file)],
+		target: "node",
+		format: "esm",
+		minify: { whitespace: true, syntax: true, identifiers: false },
+		define: Object.fromEntries(
+			Object.entries(values).map(([key, v]) => [key, JSON.stringify(v)]),
+		),
+	});
+	if (!result.success || result.outputs.length !== 1)
+		throw Error(result.logs.join("\n"));
+	return result.outputs[0].text();
+}
+
+const runtime = await bundle("app.ts");
+const cli = await bundle("main.ts", {
+	COMPILER: Buffer.from(wasm).toString("base64"),
+	VERSION: version,
+	LIBRARY: library,
+	APP_RUNTIME: runtime,
+});
+writeFileSync(join(output, "duoryn.mjs"), cli);
+writeFileSync(join(output, "compiler.wasm"), wasm);

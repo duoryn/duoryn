@@ -1,0 +1,92 @@
+// Distinct markers catch swapped or misplaced reads that a uniform fill hides.
+fn packetSum(packet: Bytes) -> Int noalloc uses none {
+    var sum = 0
+    for byte in packet { sum += byte }
+    return sum
+}
+
+fn lastPair(packet: Bytes) -> Int noalloc uses none {
+    return packet[packet.len - 2] * 256 + packet[packet.len - 1]
+}
+
+fn checkPositions(packet: Bytes, size: Int, marker: Int) {
+    assert(packetSum(packet) == 6 * marker + 21)
+    assert(memoryLive() == 6)
+    // Reuse released storage before reading any of the original positions.
+    let replacement = bytes(size, 255)
+    assert(memoryLive() == size + 6)
+    assert(packet.len == size)
+    assert(packet[4096] == marker + 4)
+    assert(packet[0] == marker + 1)
+    assert(lastPair(packet) == (marker + 5) * 256 + marker + 6)
+    assert(packet[4095] == marker + 3)
+    assert(packet[1] == marker + 2)
+    assert(memoryLive() == size)
+    assert(packetSum(replacement) == 255 * size)
+}
+
+fn checkDynamic(packet: Bytes, index: Int, marker: Int) {
+    assert(packetSum(packet) == 6 * marker + 21)
+    assert(memoryLive() == packet.len)
+    assert(packet[index] == marker + 4)
+}
+
+fn markedPacket(size: Int, marker: Int) -> Bytes {
+    var packet = bytes(size)
+    packet[0] = marker + 1
+    packet[1] = marker + 2
+    packet[4095] = marker + 3
+    packet[4096] = marker + 4
+    packet[size - 2] = marker + 5
+    packet[size - 1] = marker + 6
+    return packet
+}
+
+// An independent reader can still need the original after a callee reduces its view.
+fn endpoints(packet: Bytes) -> Int {
+    assert(packetSum(packet) > 0)
+    return packet[0] + packet[packet.len - 1]
+}
+
+fn sharedRead(packet: Bytes, marker: Int, index: Int, inspect: Bool) {
+    if inspect { assert(endpoints(packet) == 2 * marker + 7) }
+    assert(memoryLive() == packet.len)
+    assert(packet[index] == marker + 3)
+}
+
+fn checkSizeBoundary(size: Int, expected: Int) {
+    let packet = bytes(size, 3)
+    assert(packetSum(packet) == size * 3)
+    assert(memoryLive() == expected)
+    assert(packet[0] == 3 && packet[packet.len - 1] == 3)
+}
+
+fn checkPositionBudget() {
+    let exact = bytes(8192, 5)
+    assert(packetSum(exact) == 40960)
+    assert(memoryLive() == 64)
+    assert(packetSum(exact.take(64)) == 320)
+    assert(memoryLive() == 0)
+    let over = bytes(8192, 7)
+    assert(packetSum(over) == 57344)
+    assert(memoryLive() == 8192)
+    assert(packetSum(over.take(65)) == 455)
+}
+
+fn checkProjection() {
+    checkSizeBoundary(2016, 2016)
+    checkSizeBoundary(2017, 2)
+    checkPositionBudget()
+    assert(memoryLive() == 0)
+    for seed in 0..256 {
+        let size = 8191 + seed % 3 + (seed % 5) * 4096
+        let marker = seed % 250
+        checkPositions(markedPacket(size, marker), size, marker)
+        assert(memoryLive() == 0)
+        checkDynamic(markedPacket(size, marker), 4096, marker)
+        assert(memoryLive() == 0)
+        sharedRead(markedPacket(size, marker), marker, 4095, seed % 2 == 0)
+        assert(memoryLive() == 0)
+    }
+    print("Fixed and dynamic read checks passed")
+}

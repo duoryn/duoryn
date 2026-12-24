@@ -1,0 +1,23 @@
+use math
+
+/// One neuron with three inputs, a bias and a ReLU activation.
+fn predict(features: List<Float>, weights: List<Float>, bias: Float) -> Float noalloc {
+    return relu(dot(features, weights) + bias)
+}
+
+fn main() {
+    let x = [1.0, 2.0, 3.0]
+    let weights = [0.5, -1.0, 2.0]
+    print(predict(x, weights, -0.5))
+}
+
+test "negative values become zero" {
+    assert(predict([2.0], [-1.0], 0.0) == 0.0)
+}
+
+test "vector helpers" {
+    let x = [1.0, 4.0, 4.0]
+    assert(argmax(x) == 1)
+    assert(mean(x) == 3.0)
+    assert(clamp(-3.0, 0.0, 1.0) == 0.0)
+}

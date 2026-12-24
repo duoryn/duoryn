@@ -1,0 +1,9 @@
+/build/
+/dist/
+*.tmp
+*.duoryn-tmp
+*.db
+__pycache__/
+/duoryn.next
+/duoryn.check
+__pycache__/

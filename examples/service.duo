@@ -1,0 +1,30 @@
+// Run: duoryn run examples/service.duo
+// Then: curl -d '{"items": [{"name": "tea", "cents": 250, "count": 2}]}' localhost:8080
+use http
+
+record Item { name: Text, cents: Int, count: Int = 1 }
+record Order { items: List<Item> }
+
+fn total(order: Order) -> Int { return order.items.sum(item => item.cents * item.count) }
+
+// The question mark returns the error of a failed step to the caller.
+fn readOrder(body: Bytes) -> Result<Order> {
+    return fromJson<Order>(tryText(body)?)
+}
+
+fn handle(req: Request) -> Response {
+    match readOrder(req.body) {
+        Ok(order) { return jsonResponse(200, toJson(total(order))) }
+        Err(reason) { return jsonResponse(400, toJson(reason)) }
+    }
+}
+
+fn main() uses net {
+    listen(8080)?
+    serveHttp(handle, 4)
+}
+
+test "an item without a count counts once" {
+    let order = """{"items": [{"name": "tea", "cents": 250}]}"""
+    assert(handle(Request { path: "/", body: order }).body == "250")
+}

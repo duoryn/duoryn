@@ -1,0 +1,397 @@
+// Advice for people and assistants who arrive with the habits of another
+// language. The compiler looks here only after something has already failed.
+
+// The Duoryn word for a name that is common in other languages.
+fn otherWord(name: Text) -> Text {
+    return adviceFor(name, [
+        "append add push_back: push",
+        "println printf echo puts log: print",
+        "length size count: len",
+        "repr inspect quote quoteText: quoted",
+        "str toString string itoa to_string String toText asString: intText",
+        "int atoi parseint stoi Int toNumber: parseInt",
+        "atof strtod parseDouble parse_float: parseFloat",
+        "float Float float64 double toDouble: toFloat",
+        "substring substr: slice",
+        "sleep: sleepMillis",
+        "setInterval schedule cron everyMillis: runEvery",
+        "system exec spawn subprocess popen Popen execSync shell: runCommand",
+        "clientAddress peerAddress remoteAddress remoteAddr clientIp client_ip remote_addr: requestAddress",
+        "listenAny listenAll bind: listenOn",
+        "bufferedAmount socketWaits: socketBacklog",
+        "tempDir temp_dir tmpdir mkdtemp TempDir tempFolder testDir: testFolder",
+        "characters runes codePoints graphemes toCharArray: chars",
+        "is_some isPresent has_value hasValue: isSome",
+        "is_none isEmptyOption isNull: isNone",
+        "is_ok isSuccess: isOk",
+        "is_err isError isFailure: isErr",
+        "now time: unixMillis",
+        "getenv env: environment",
+        "exit: exitProgram",
+        "open readFileSync read_file read_to_string ReadFile readTextFile readLines read_lines loadFile: readText",
+        "writeFileSync write_file WriteFile writeText writeTextFile fwrite saveFile: writeFile",
+        "appendFileSync append_file appendText: appendFile",
+        "mkdir mkdirs makedirs createFolder createDirectory create_dir_all MkdirAll: createDir",
+        "rename moveFile move_file mv: renameFile",
+        "unlink removeFile remove_file unlinkSync rm: deleteFile",
+        "rmdir removeDir rmtree: deleteDir",
+        "readdir readDir listFiles list_dir scandir ReadDir: listDir",
+        "exists fileExists file_exists isFile isDir stat: fileInfo",
+        "input raw_input readln getLine gets: readLine",
+        "truncate trunc: toInt",
+        "hex hexdigest toHex encodeHex to_hex: hexText",
+        "httpGet http_get requests axios curl: fetch",
+        "null nil undefined none NULL: None<T>()",
+        "True TRUE: true",
+        "False FALSE: false",
+        "panic: assert",
+        "error Error: Err",
+        "dict Map HashMap: emptyMap<Text, Int>()",
+        "Set HashSet: textSet",
+        "sort: sorted",
+        "strip: trim",
+        "stringify dumps marshal to_json encodeJson toJSON: toJson",
+        "parseJson loads unmarshal from_json decodeJson parseJSON: fromJson<T>(text)",
+        "toLowerCase toLower lowercase: lower",
+        "toUpperCase toUpper uppercase: upper",
+        "includes has_substring: contains",
+        "replaceAll: replace",
+        "starts_with startswith hasPrefix: startsWith",
+        "ends_with endswith hasSuffix: endsWith",
+        "concat extend append_all: +",
+        "splitlines splitLines: lines",
+        "pop removeLast: dropLast",
+        "sort_by sortBy orderBy: sortedBy",
+        "reverse: reversed",
+        "delete removeAt del: remove",
+        "containsKey hasKey contains_key: has",
+        "sprintf format fmt: intText",
+        "md5 sha: sha256",
+        "random rand: randomBytes",
+        "args argv: arg",
+        "nanos nanoTime time_ns perf_counter performance: monotonicNanos",
+        "counterValue getCounter counters: readCounters",
+        "incCounter increment incrementCounter: addCounter"
+    ])
+}
+
+// Entries look like "word word: advice". The result is the advice behind the
+// entry that lists this name, or else one that differs only in its spelling.
+fn adviceFor(name: Text, entries: List<Text>) -> Text {
+    if name == "" { return "" }
+    let plain = plainWord(name)
+    var other = ""
+    for entry in entries {
+        let at = entry.indexOf(":", 0)
+        for word in entry.slice(0, at).split(" ") {
+            if word == name { return entry.slice(at + 2, entry.len) }
+            if other == "" && plainWord(word) == plain { other = entry.slice(at + 2, entry.len) }
+        }
+    }
+    return other
+}
+
+// read_file, readFile and ReadFile are the same word.
+fn plainWord(word: Text) -> Text { return word.replace("_", "").lower() }
+
+// What stands behind an unknown name when one of these looks like it.
+fn meant(word: Text, names: List<Text>) -> Text {
+    var most = 3
+    if word.len < 9 { most = 2 }
+    if word.len < 6 { most = 1 }
+    var best = ""
+    let plain = plainWord(word)
+    for name in names {
+        var far = 0
+        if plainWord(name) != plain { far = distance(word.asBytes(), name.asBytes()) }
+        // A short word becomes any other one in a few steps.
+        if far <= most && far * 2 < word.len && name != word {
+            best = name
+            most = far - 1
+        }
+    }
+    if best == "" { return "" }
+    return ", did you mean " + best + "?"
+}
+
+// How many letters have to be added, left out, changed or swapped with the next
+// one to make one word of another.
+fn distance(a: Bytes, b: Bytes) -> Int {
+    if a.len - b.len > 3 || b.len - a.len > 3 { return 4 }
+    var before = emptyList<Int>()
+    var above = filledList(b.len + 1, 0)
+    for j in 0..above.len { above[j] = j }
+    for i in 0..a.len {
+        var row = filledList(b.len + 1, i + 1)
+        for j in 0..b.len {
+            let change = if a[i] == b[j] { 0 } else { 1 }
+            var least = min(min(row[j], above[j + 1]) + 1, above[j] + change)
+            if i > 0 && j > 0 && a[i] == b[j - 1] && a[i - 1] == b[j] { least = min(least, before[j - 1] + 1) }
+            row[j + 1] = least
+        }
+        before = above
+        above = row
+    }
+    return above[b.len]
+}
+
+// The names that could be meant by an unknown one.
+fn knownNames(what: Text) -> List<Text> uses workspace {
+    var names = emptyList<Text>()
+    if what == "E210 unknown type" || what == "E210 unknown record" {
+        names = ["Int", "Text", "Bool", "Bytes", "Float", "List", "Map", "Option", "Result"]
+        for i in 0..workGet(19) { if declaredType(i) { names.push(spelling(workGet(typeAt(i) + 1))) } }
+        if what == "E210 unknown type" { return names }
+    }
+    if what == "E205 unknown variable" { for i in 0..locals() { if workGet(local(i)) != 0 { names.push(spelling(workGet(local(i)))) } } }
+    for i in workGet(32)..workGet(6) {
+        let id = workGet(func(i))
+        if id != 0 && workGet(func(i) + 48) != 4 && !privateEntry(id) { names.push(spelling(id)) }
+    }
+    for word in ["return", "while", "for", "if", "else", "let", "var", "match", "break", "continue", "true", "false"] { names.push(word) }
+    for name in operationNames() { names.push(name) }
+    return names
+}
+
+fn advice(message: Text) -> Text uses workspace {
+    let text = adviceHere(message)
+    if text == "" { return "" }
+    return ", " + text
+}
+
+fn nameAt(i: Int) -> Text uses workspace {
+    if token(i) < 1120000 { return "" }
+    return spelling(token(i))
+}
+
+// The name in front of the parenthesis around this place, or 0.
+fn calleeAround(at: Int) -> Int uses workspace {
+    var depth = 0
+    var j = at - 1
+    while j > 0 && depth >= 0 && token(j) != 123 && token(j) != 125 {
+        if token(j) == 41 { depth += 1 }
+        if token(j) == 40 { depth -= 1 }
+        j -= 1
+    }
+    if depth >= 0 || token(j) < 1120000 { return 0 }
+    return j
+}
+
+// What is wrong in the arguments of an unknown function says less than its name.
+fn blameCallee(at: Int) uses workspace, console {
+    let callee = calleeAround(at)
+    if callee == 0 || !canName(token(callee)) || called(token(callee)) != 0 || formsOf(nameAt(callee)) != "" { return }
+    if enumNamed(token(callee)) != 0 || token(callee - 1) == 46 || lookup(token(callee)) != 0 { return }
+    workSet(2, callee)
+    unknownName("E205 unknown function", token(callee))
+}
+
+// What to write instead of a method of other languages.
+fn methodAdvice(name: Text) -> Text {
+    return adviceFor(name, [
+        "reduce fold inject: write a for loop, or items.sum(item => item.price) for a sum",
+        "forEach each foreach: write a for loop",
+        "flatMap flatten: write a for loop with all += part",
+        "pop shift: read the item and call remove(i) or dropLast()",
+        "last: write items[items.len - 1]",
+        "some: write any(item => item.price > 5)",
+        "every: write all(item => item.price > 5)",
+        "findIndex: write a for loop with a counter, or find(item => item.id == 5) for the item itself",
+        "first: write items[0], or find(item => item.id == 5)",
+        "select: write map(item => item.name)",
+        "where: write filter(item => item.price > 5)",
+        "sumBy sumOf: write sum(item => item.price)",
+        "countIf countBy: write count(item => item.price > 5)",
+        "unwrap expect: take it apart with match, or write getOr(value) with the value for a missing one",
+        "unwrapOr unwrap_or orElse valueOr or_else orDefault getOrElse: write getOr(value)",
+        "join: a list of texts has join(separator), add others in a for loop",
+        "entries items: loop over map.keys() and read map.getOr(key, value)",
+        "contains includes: a list has contains(value)"
+    ])
+}
+
+// What to write in place of the arrow behind this name.
+fn arrowAdvice(at: Int) -> Text uses workspace {
+    var p = at - 1
+    while p > 1 && token(p) == 40 { p -= 1 }
+    if token(p) >= 1120000 && token(p - 1) == 46 {
+        let method = methodAdvice(spelling(token(p)))
+        if method != "" { return "unknown function: " + spelling(token(p)) + ", " + method }
+    }
+    return "=> stands only in map, filter, find, any, all, count, sum and sortedBy of a list"
+}
+
+fn adviceHere(message: Text) -> Text uses workspace {
+    let p = cursor()
+    let name = nameAt(p)
+    let before = token(p - 1)
+    let c = source(begin(p))
+    let next = source(begin(p) + 1)
+    let code = errorCode(message)
+    if token(p) == SIGN { return "a - that starts a line and touches its value is a sign, write - with a blank behind it to subtract from the line before" }
+    if code == "E103" {
+        if c == 35 || c == 47 { return "a comment starts with //" }
+        return adviceFor(name, [
+            "let val final readonly: a constant is written const limit = 5 or const sizes: List<Int> = [1, 2]",
+            "var global: a program has no variables outside of functions, so pass values as parameters or keep them in a store",
+            "import from include require using package mod: a module is loaded with use name",
+            "func function def fun proc sub void int: a function starts with fn",
+            "class struct interface object data: a data type is written record Name { field: Int }",
+            "union sealed variant oneof: a choice between shapes is written enum Name { First(value: Int) Second }",
+            "type typedef alias: there are no type aliases",
+            "impl trait extension: functions stand on their own and a.f(b) calls f(a, b)",
+            "pub export public: every declaration is open to other files, private in front of it keeps it to its own",
+            "protected internal static: private in front of a declaration keeps it to its file",
+            "private: it stands before fn, const, record or enum",
+            "async extern inline: functions take no modifiers"
+        ])
+    }
+    if code == "E104" {
+        if c == 39 || c == 96 { return "a text needs double quotes" }
+        if c == 35 || c == 47 && next == 42 { return "a comment starts with //" }
+        if c == 123 { return "a record is written Name { field: value } and a map starts with emptyMap<Text, Int>()" }
+        if c == 61 && before == 46 * 256 + 46 { return "a range excludes its end, so write 0..n + 1" }
+        if c == 61 && (before == 61 * 256 + 61 || before == 33 * 256 + 61) { return "compare with == and !=" }
+        if c == 43 && before == 43 { return "write i += 1" }
+        if before == 45 && token(p - 2) == 45 { return "write i -= 1" }
+        if c == 124 || c == 38 || c == 94 || c == 126 || c == 60 && before == 60 || c == 62 && before == 62 { return "bits are combined with bitAnd, bitOr, bitXor, shiftLeft and shiftRight" }
+        if c == 64 { return "there are no decorators" }
+        if c == 46 { return "a decimal starts with a digit, such as 0.5" }
+        if message.contains("choose another") { return "" }
+        return adviceFor(name, [
+            "fn: a function stands outside of all others, and a small expression is written items.map(item => item.name)",
+            "let var: a loop is written for i in 0..n { } or while condition { }",
+            "else: it stands only right behind the last brace of an if"
+        ])
+    }
+    if code == "E100" && startsAt(message.asBytes(), 0, "E100 expected in ") {
+        if c == 44 { return "a loop has one name, write for i in 0..items.len { } and read items[i]" }
+        return "a loop is written for item in items { } or for i in 0..n { }"
+    }
+    if code == "E100" {
+        if c == 61 && next == 62 { return "an arm is written Ok(value) { } without an arrow" }
+        if workGet(684) == 123 {
+            if name == "and" || name == "or" { return "conditions use &&, || and !" }
+            if c == 61 { return "a comparison is written ==" }
+            return "a body stands in braces { }"
+        }
+        if workGet(684) == 129 && named(before, "test") { return "the name of a test is a text, such as test \"adds numbers\" { }" }
+        if c == 63 { return "a value that can be missing has a type such as Option<Text>" }
+        if c == 124 { return "several cases are separated by commas" }
+        if c == 61 { return "a parameter has no default value" }
+        if c == 44 && (nameAt(p - 2) == "let" || nameAt(p - 2) == "var") { return "declare one name at a time" }
+        if c == 44 { return "there are no tuples, use a record" }
+        if c == 46 && next == 46 { return "a part of Bytes is data.slice(from, to)" }
+        if c == 46 { return "functions stand on their own and a.f(b) calls f(a, b)" }
+        if c == 41 && before >= 1120000 && (token(p - 2) == 40 || token(p - 2) == 44) { return "a parameter needs a type, such as x: Int" }
+        if nameAt(p - 2) == "let" || nameAt(p - 2) == "var" { return "a variable needs its first value, such as var x = 0" }
+        if name == "" || before < 1120000 { return "" }
+        if workGet(0) == 0 || !named(token(workGet(0)), "fn") { return "a field is written name: Type" }
+        if token(p - 2) == 40 || token(p - 2) == 44 { return "a parameter is written name: Type" }
+        return ""
+    }
+    if code == "E105" && c == 58 { return "the type of the result follows ->" }
+    if startsAt(message.asBytes(), 0, "E206 print requires ") { return "join several values with + and intText(n), toJson(value) shows any other value" }
+    if message == "E206 match requires a Result, an Option, an enum, an Int or a Text" { return "compare other values with if" }
+    if startsAt(message.asBytes(), 0, "E210 unknown type") {
+        return adviceFor(name, [
+            "int integer Integer i32 i64 long number u8 u32 u64 usize uint: the type is Int",
+            "float double f32 f64 decimal Double Number: the type is Float",
+            "bool boolean Boolean: the type is Bool",
+            "string str String char: the type is Text",
+            "array Array vec Vec slice list Slice: the type is List<Int>",
+            "map Map dict Dict HashMap: the type is Map<Text, V> or Map<Int, V>",
+            "buffer Buffer bytes ByteArray: the type is Bytes"
+        ])
+    }
+    let unknown = startsAt(message.asBytes(), 0, "E205 unknown ")
+    if unknown && name != "" {
+        let owner = enumWith(token(p))
+        if owner != 0 { return "write " + spelling(workGet(owner + 1)) + "." + name }
+    }
+    if unknown || startsAt(message.asBytes(), 0, "E210 unknown record: ") {
+        let after = token(p + 1)
+        if arrow(p + 1) || after == 41 && arrow(p + 2) || after == 44 && token(p + 3) == 41 && arrow(p + 4) { return arrowAdvice(p) }
+        if name == "f" && token(p + 1) == 129 { return "join texts with + and intText(n)" }
+        if before == 128 && end(p - 1) == begin(p) { return "numbers are written in decimal" }
+        if before == 46 && unknown {
+            let method = methodAdvice(name)
+            if method != "" { return method }
+        }
+        return adviceFor(name, [
+            "elif elsif elseif: write else if",
+            "console System: write print(text)",
+            "and or not: conditions use &&, || and !",
+            "switch case when: match does this, such as match state { Open { 1 } else { 2 } }",
+            "try catch throw raise except finally: return a Result and take it apart with match",
+            "new: leave out new",
+            "as: convert with toFloat(n) or x.toInt()",
+            "async await: a call always waits for its result",
+            "self this: pass the value as an ordinary parameter",
+            "lambda: write items.map(item => item.name), or the name of a function that is declared at the top level",
+            "do loop foreach until repeat: a loop is written for i in 0..n { } or while condition { }",
+            "func function def: a function is declared at the top level with fn",
+            "const val: a name inside a function is declared with let",
+            "range: a loop is written for i in 0..n { }",
+            "_: _ takes a value that nobody needs, give it a name to use it",
+            "unwrap expect: take a Result apart with match, or write getOr(value)"
+        ])
+    }
+    return ""
+}
+
+// The expression in front of the cursor gives no value. It is a call of a function
+// without a result.
+fn givesNothing() uses workspace, console {
+    let end = cursor() - 1
+    let callee = calleeAround(end)
+    if token(end) != 41 || callee == 0 { stop("E206 a value is missing here") }
+    workSet(2, callee)
+    stop("E206 " + nameAt(callee) + " gives no value")
+}
+
+// A type with its article.
+fn oneOf(t: Int) -> Text uses workspace {
+    let name = describeType(t)
+    if t == 4 { return name }
+    if "AEIOU".contains(name.slice(0, 1)) { return "an " + name }
+    return "a " + name
+}
+
+// How to get at the value inside of a Result or an Option.
+fn howToOpen(t: Int) -> Text uses workspace {
+    if kind(t) == 2 { return ", a ? behind the call passes its failure on, getOr(value) replaces it and match handles it" }
+    return ", take the Option apart with match or getOr(value)"
+}
+
+// The same when the value inside has items, otherwise an empty text.
+fn openForItems(t: Int) -> Text uses workspace {
+    if kind(t) != 2 && kind(t) != 5 { return "" }
+    let inner = workGet(t + 1)
+    return if inner == 4 || kind(inner) == 1 || isMap(inner) { howToOpen(t) } else { "" }
+}
+
+// How to turn a value of one type into the expected one.
+fn conversion(expected: Int, got: Int) -> Text uses workspace {
+    if expected == 3 && got == 1 { return ", intText(n) makes a Text" }
+    if expected == 3 && got == 5 { return ", floatText(x) makes a Text" }
+    if expected == 3 && got == 4 { return ", tryText(data) makes a Text, readText(path) reads a file as one" }
+    if expected == 5 && got == 1 { return ", toFloat(n) makes a Float" }
+    if expected == 1 && got == 5 { return ", x.toInt() makes an Int without the decimals, toFloat(n) a Float" }
+    if expected == 1 && got == 3 { return ", parseInt(text) reads a number" }
+    if expected == 2 && got == 1 { return ", a condition compares, such as n != 0" }
+    if expected == 2 && got == 3 { return ", a condition compares, such as text != \"\"" }
+    if expected == 2 && (kind(got) == 1 || isMap(got)) { return ", a condition compares, such as items.len > 0" }
+    if kind(got) == 2 || kind(got) == 5 {
+        let more = conversion(expected, workGet(got + 1))
+        if more != "" || suits(workGet(got + 1), expected) { return howToOpen(got) + more }
+    }
+    if kind(expected) == 2 && workGet(expected + 1) == got { return ", wrap the value in Ok(...)" }
+    if kind(expected) == 5 && workGet(expected + 1) == got { return ", wrap the value in Some(...)" }
+    return ""
+}
+
+fn noItems(t: Int) uses workspace, console {
+    if t == 3 { stop("E206 a Text has no items, use text.asBytes()[i]") }
+    stop("E206 only List, Map and Bytes have items, got " + describeType(t) + openForItems(t))
+}

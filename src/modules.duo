@@ -1,0 +1,168 @@
+// Files are appended once to a flat module. Keep their source ranges
+// and file names for diagnostics. No dependency code runs on import.
+fn spanText(lo: Int, hi: Int) -> Text uses workspace {
+    var value = bytes(hi - lo)
+    for i in lo..hi {
+        value[i - lo] = source(i)
+    }
+    return value.asText()
+}
+
+fn spelling(id: Int) -> Text uses workspace {
+    let start = workGet(id)
+    return spanText(start, start + workGet(id + 1))
+}
+
+// A file in the table of paths: where its source starts, the length of its
+// path, its first token, the last line that loads a module, the name of the
+// module, 1 for a module of the compiler or 2 when the program has a file of
+// that name, its last declaration, and the path.
+fn nextFile(file: Int) -> Int uses workspace { return file + 7 + workGet(file + 1) }
+
+fn pathOf(file: Int) -> Text uses workspace {
+    var data = bytes(workGet(file + 1))
+    for i in 0..data.len { data[i] = workGet(file + 7 + i) }
+    return data.asText()
+}
+
+// The file of a position in the source. Most questions are about the same file
+// as the one before or about the next one.
+fn fileAt(position: Int) -> Int uses workspace {
+    var file = workGet(66)
+    if file == 0 || workGet(file) > position { file = workGet(1012) }
+    var next = nextFile(file)
+    while next < workGet(22) && workGet(next) <= position {
+        file = next
+        next = nextFile(file)
+    }
+    workSet(66, file)
+    return file
+}
+
+fn filePath(position: Int) -> Text uses workspace {
+    if workGet(22) <= workGet(1012) { return "core.duo" }
+    return pathOf(fileAt(position))
+}
+
+fn ending(text: Text, end: Text) -> Bool {
+    let at = text.len - end.len
+    return at >= 0 && startsAt(text.asBytes(), at, end)
+}
+
+// The reason of the system names the path, which stands in front of the message.
+fn cannotOpen(path: Text, reason: Text) -> Text {
+    let known = reason.len - path.len - 2
+    if ending(reason, ": " + path) { return "E112 cannot open source, " + reason.asBytes().take(known).asText() }
+    return "E112 cannot open source, " + reason
+}
+
+// Name the first line that is no text.
+fn validSource(path: Text, data: Bytes) uses workspace, console {
+    match tryText(data) {
+        Ok(valid) { return }
+        Err(reason) {}
+    }
+    var row = 1
+    var start = 0
+    while start < data.len {
+        var next = start
+        while next < data.len && data[next] != 10 { next += 1 }
+        match tryText(data.slice(start, next)) {
+            Ok(valid) {}
+            Err(reason) { reportAt(path, row, 0, 0, "E109 invalid UTF-8 in this line, save the file as UTF-8") }
+        }
+        row += 1
+        start = next + 1
+    }
+}
+
+fn addSource(path: Text, data: Bytes) uses workspace, console {
+    let start = workGet(1)
+    if workGet(1000) + start + data.len >= workGet(1001) { tooLarge("E402", "bytes of source text", 1000, 1) }
+    validSource(path, data)
+    let previous = workGet(3) - 1
+    nameSource(path, start, previous)
+    workSet(3, previous)
+    feed(data)
+    scan(start)
+}
+
+// The source from this position on belongs to a file.
+fn nameSource(path: Text, start: Int, firstToken: Int) uses workspace, console {
+    let p = workGet(22)
+    let name = path.asBytes()
+    if p + 7 + name.len >= workGet(1013) {
+        tooLarge("E402", "characters in the paths of its modules", 1012, 1)
+    }
+    clearCells(p, p + 7)
+    workSet(p, start)
+    workSet(p + 1, name.len)
+    workSet(p + 2, firstToken)
+    for i in 0..name.len {
+        workSet(p + 7 + i, name[i])
+    }
+    workSet(22, p + 7 + name.len)
+}
+
+fn directory(name: Text) -> Text {
+    let b = name.asBytes()
+    var i = b.len
+    while i > 0 && b[i - 1] != 47 {
+        i -= 1
+    }
+    return b.take(i).asText()
+}
+
+fn skipSpaces(b: Bytes, start: Int) -> Int {
+    var i = start
+    while i < b.len && (b[i] == 32 || b[i] == 9 || b[i] == 13) {
+        i += 1
+    }
+    return i
+}
+
+// The contents of a file. The language server puts the texts of its open
+// documents into cells: the place of the next one, the lengths of the path and
+// of the text, the path and the text.
+fn readSource(path: Text) -> Result<Bytes> uses workspace, files {
+    let name = path.asBytes()
+    var p = workGet(39)
+    while p != 0 {
+        var i = 0
+        while workGet(p + 1) == name.len && i < name.len && workGet(p + 3 + i) == name[i] { i += 1 }
+        if i == name.len && workGet(p + 1) == i {
+            var data = bytes(workGet(p + 2))
+            for j in 0..data.len { data[j] = workGet(p + 3 + i + j) }
+            return Ok(data)
+        }
+        p = workGet(p)
+    }
+    return readFile(path, 16777216)
+}
+
+fn loadProgram(path: Text) uses workspace, files, console {
+    match readSource(path) {
+        Ok(contents) { loadSources(path, contents) }
+        Err(reason) {
+            if startsAt(reason.asBytes(), 0, "longer than the limit") { reportAt(path, 1, 0, 0, "E402 this file is longer than 16 MiB") }
+            reportAt(path, 1, 0, 0, cannotOpen(path, reason))
+        }
+    }
+}
+
+fn loadSources(path: Text, contents: Bytes) uses workspace, files, console { loadBelow(path, contents, "") }
+
+// Load a program whose modules are in another folder than its entry file.
+fn loadBelow(path: Text, contents: Bytes, folder: Text) uses workspace, files, console {
+    workSet(22, workGet(1012))
+    scan(0)
+    addSource(path, contents)
+    if folder == "" { noteRoot(folderOf(workGet(1012)).asBytes()) } else { noteRoot(folder.asBytes()) }
+    var file = workGet(1012)
+    while file < workGet(22) {
+        readNames(file)
+        file = nextFile(file)
+    }
+    resolveNames()
+    workSet(2, 0)
+}

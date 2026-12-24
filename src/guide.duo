@@ -1,0 +1,419 @@
+// What the compiler can tell about a name: the reference of all operations, the
+// page for AI assistants, the language guide, and declarations with the comments
+// above them. The generated file manual.duo carries the texts.
+
+// The lines of the reference about a name. Each has four parts with tabs
+// between them: the name, the type of a value in front of the dot, the form and
+// the meaning.
+fn referenceLines(name: Text) -> List<Text> {
+    var found = emptyList<Text>()
+    let data = operations().asBytes()
+    let wanted = "\n" + name + "\t"
+    for at in 0..data.len {
+        if data[at] == 10 && startsAt(data, at, wanted) { found = found.push(lineAt(data, at + 1)) }
+    }
+    return found
+}
+
+// The line that starts at a position.
+fn lineAt(data: Bytes, start: Int) -> Text {
+    var last = start
+    while last < data.len && data[last] != 10 { last += 1 }
+    return data.slice(start, last).asText()
+}
+
+fn partOfLine(line: Text, number: Int) -> Text {
+    let data = line.asBytes()
+    var first = 0
+    var left = number
+    var at = 0
+    while at < data.len && (left > 0 || data[at] != 9) {
+        if data[at] == 9 {
+            left -= 1
+            first = at + 1
+        }
+        at += 1
+    }
+    return data.slice(first, at).asText()
+}
+
+// All forms of an operation for a message, or an empty text.
+fn formsOf(name: Text) -> Text {
+    var forms = ""
+    for line in referenceLines(name) {
+        if forms.len > 0 { forms = forms + " or " }
+        forms = forms + partOfLine(line, 2)
+    }
+    return forms
+}
+
+// Whether an operation has a form for a first value of type t, or for no value
+// when t is 0.
+fn operationTakes(id: Int, t: Int) -> Bool uses workspace {
+    var wanted = ""
+    if enumOf(t) != 0 { wanted = "enum" } else if t != 0 { wanted = beforeSign(describeType(t), 60) }
+    for line in referenceLines(spelling(id)) {
+        let first = firstType(line)
+        if first == wanted || t != 0 && first == "T" { return true }
+    }
+    return false
+}
+
+// The type of the first value in a line of the reference, List for List<Int>.
+fn firstType(line: Text) -> Text {
+    let form = partOfLine(line, 2)
+    var first = partOfLine(line, 1)
+    if first == "" { first = beforeSign(beforeSign(behindSign(behindSign(form, 40), 58), 44), 41) }
+    return beforeSign(first, 60)
+}
+
+// The types of the values in a line of the reference, the one in front of the dot
+// first. What has no type there, such as item => value, is an empty text.
+fn typesOfForm(line: Text) -> List<Text> {
+    var types = emptyList<Text>()
+    let form = partOfLine(line, 2).asBytes()
+    if form.indexOf(46) < form.indexOf(40) { types.push(partOfLine(line, 1)) }
+    var depth = 0
+    var start = 0
+    var type = ""
+    for at in 0..form.len {
+        let c = form[at]
+        if depth == 1 && (c == 44 || c == 41 && at > start) {
+            types.push(type)
+            type = ""
+        }
+        if depth == 1 && c == 58 { type = beforeSign(beforeSign(form.slice(at + 2, form.len).asText(), 44), 41) }
+        if c == 40 || c == 60 { depth += 1 }
+        if c == 40 { start = at + 1 }
+        if c == 41 { return types }
+        if c == 62 && form[at - 1] != 61 { depth -= 1 }
+    }
+    return types
+}
+
+// The forms of all operations of a type. For numbers these are also the
+// functions that take one first.
+fn showOperationsOf(name: Text) -> Bool uses console {
+    let data = operations().asBytes()
+    let number = name == "Int" || name == "Float"
+    var found = false
+    for at in 0..data.len {
+        if at == 0 || data[at - 1] == 10 {
+            let line = lineAt(data, at)
+            if line.len > 0 && (number || partOfLine(line, 1) != "") && firstType(line) == name {
+                print(partOfLine(line, 2))
+                found = true
+            }
+        }
+    }
+    if found { print("") }
+    return found
+}
+
+// What Duoryn calls a type or a subject that has another name elsewhere. The
+// answer is one of its types or a word of a heading in the language guide.
+fn subjectOf(name: Text) -> Text {
+    return adviceFor(name, [
+        "string String str char character characters: Text",
+        "array Array arrays vector Vec tuple: List",
+        "dict map hashmap HashMap object Object dictionary: Map",
+        "double number Number f64 decimal: Float",
+        "int integer i64 long: Int",
+        "null nil undefined none optional Optional Maybe nullable: Option",
+        "bytearray buffer Buffer Uint8Array binary: Bytes",
+        "struct class interface dataclass type generic generics method methods: record",
+        "switch case union variant variants pattern-matching: enum",
+        "loop for while if else break continue: flow",
+        "try catch except exception exceptions throw raise error panic: errors",
+        "async await promise future thread threads goroutine coroutine concurrency concurrent mutex channel: parallel",
+        "import require include package module modules namespace export public private: names",
+        "closure closures lambda lambdas callback arrow comprehension: lists",
+        "global globals static final: constants",
+        "database sql postgres db query: PostgreSQL",
+        "tls ssl https certificate certificates: encrypted",
+        "jwt oauth oidc: tokens",
+        "bcrypt argon2 scrypt login: passwords",
+        "cron schedule timer: schedules",
+        "queue queues background worker workers: jobs",
+        "date datetime timezone timezones calendar: dates",
+        "api rest endpoint route router handler server: service",
+        "unittest pytest jest mock: tests"
+    ])
+}
+
+// A text up to the first of a sign, or all of it.
+fn beforeSign(text: Text, sign: Int) -> Text {
+    let data = text.asBytes()
+    var n = 0
+    while n < data.len && data[n] != sign { n += 1 }
+    return data.take(n).asText()
+}
+
+// What stands behind the first of a sign and a blank.
+fn behindSign(text: Text, sign: Int) -> Text {
+    let data = text.asBytes()
+    var n = 0
+    while n < data.len && data[n] != sign { n += 1 }
+    if n < data.len { n += 1 }
+    if n < data.len && data[n] == 32 { n += 1 }
+    return data.slice(n, data.len).asText()
+}
+
+// The lines behind /// right above the declaration at a token.
+fn commentText(at: Int) -> Text uses workspace {
+    var p = begin(at)
+    if p >= 8 && spanText(p - 8, p) == "private " { p -= 8 }
+    var comment = ""
+    while p > 0 && source(p - 1) == 10 {
+        let hi = p - 1
+        p = hi
+        while p > 0 && source(p - 1) != 10 { p -= 1 }
+        if source(p) != 47 || source(p + 1) != 47 || source(p + 2) != 47 {
+            p = 0
+        } else {
+            comment = spanText(p + 3, hi) + "\n" + comment
+        }
+    }
+    return comment
+}
+
+// A declaration as it stands in its file, without the body of a function.
+fn declarationText(at: Int, last: Int) -> Text uses workspace {
+    var end = declarationEnd(at, last) - 1
+    if declares(token(at)) != 1 { return spanText(begin(at), end(end)) }
+    end = at
+    while token(end + 1) != 123 && end + 1 < last { end += 1 }
+    var text = bytes(end(end) - begin(at))
+    var n = 0
+    for i in begin(at)..end(end) {
+        // A header in several lines becomes one line.
+        let c = source(i)
+        if c != 10 && c != 13 && (c != 32 || n == 0 || text[n - 1] != 32) {
+            text[n] = c
+            n += 1
+        } else if c == 10 && n > 0 && text[n - 1] != 32 && text[n - 1] != 40 {
+            text[n] = 32
+            n += 1
+        }
+    }
+    return text.take(n).asText()
+}
+
+fn showDeclaration(at: Int, last: Int, note: Text) uses workspace, console {
+    print(declarationText(at, last) + note)
+    let comment = commentText(at).asBytes()
+    var from = 0
+    for i in 0..comment.len {
+        if comment[i] == 10 {
+            print("   " + comment.slice(from, i).asText())
+            from = i + 1
+        }
+    }
+    print("")
+}
+
+// Everything that a standard module offers, or only one name of it.
+fn describeModule(module: Text, name: Text) uses workspace, files, console {
+    loadSources("guide.duo", ("use " + module).asBytes())
+    var file = workGet(1012)
+    while file < workGet(22) && pathOf(file) != "std/" + module + ".duo" { file = nextFile(file) }
+    let last = lastToken(file)
+    var at = workGet(file + 2)
+    while at < last {
+        let id = token(at + 1)
+        if declares(token(at)) > 0 && id >= 1120000 {
+            let hidden = workGet(declaredIn(file, plainName(id)) + 4) == 1
+            if name == "" && !hidden { showDeclaration(at, last, "") }
+            if name != "" && spelling(id) == name { showDeclaration(at, last, "    (use " + module + ")") }
+        }
+        at = declarationEnd(at, last)
+    }
+}
+
+// Whether a line has a word, in any letter case and with or without a last s.
+fn hasWord(line: Bytes, word: Bytes) -> Bool {
+    for i in 0..line.len {
+        if i == 0 || !inName(line[i - 1]) {
+            var n = 0
+            while n < word.len && i + n < line.len && smallLetter(line[i + n]) == smallLetter(word[n]) { n += 1 }
+            if n == word.len && i + n < line.len && line[i + n] == 115 { n += 1 }
+            if n >= word.len && (i + n == line.len || !inName(line[i + n])) { return true }
+        }
+    }
+    return false
+}
+
+// The chapters of a page whose headings have a word. A chapter goes on to the
+// next heading of its rank.
+fn showChapters(text: Text, word: Text) -> Bool uses console {
+    let page = text.asBytes()
+    var stem = word.asBytes()
+    if stem.len > 3 && stem[stem.len - 1] == 115 { stem = stem.take(stem.len - 1) }
+    var from = 0
+    var rank = 0
+    var program = false
+    var found = false
+    for i in 0..page.len {
+        if page[i] == 10 {
+            var signs = 0
+            while from + signs < i && page[from + signs] == 35 { signs += 1 }
+            if startsAt(page, from, "```") { program = !program }
+            if !program && signs > 0 && (rank == 0 || signs <= rank) {
+                rank = 0
+                if signs > 1 && hasWord(page.slice(from, i), stem) { rank = signs }
+            }
+            if rank > 0 {
+                print(page.slice(from, i).asText())
+                found = true
+            }
+            from = i + 1
+        }
+    }
+    return found
+}
+
+fn isErrorCode(name: Text) -> Bool {
+    let data = name.asBytes()
+    return data.len == 4 && (data[0] == 69 || data[0] == 101) && digit(data[1]) && digit(data[2]) && digit(data[3])
+}
+
+// The lines of the page for AI assistants that mention a word as code. Whole
+// programs stay out.
+fn guideLines(word: Text) -> Bool uses console {
+    let page = guidePage().asBytes()
+    var from = 0
+    var found = false
+    var program = false
+    var code = false
+    var shown = false
+    for i in 0..page.len {
+        if page[i] == 10 {
+            from = i + 1
+            code = false
+            shown = false
+            if startsAt(page, i, "\n```") { program = !program }
+        }
+        if page[i] == 96 { code = !code }
+        if code && !program && !shown && startsAt(page, i, word) && !inName(page[i - 1]) && (i + word.len >= page.len || !inName(page[i + word.len])) {
+            print(lineAt(page, from) + "\n")
+            shown = true
+            found = true
+        }
+    }
+    return found
+}
+
+fn inName(c: Int) -> Bool { return letter(c) || digit(c) }
+
+fn smallLetter(c: Int) -> Int {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+// Whether a word stands somewhere in a text, in any letter case.
+fn mentions(text: Text, word: Text) -> Bool {
+    let data = text.asBytes()
+    let part = word.asBytes()
+    for i in 0..data.len {
+        var n = 0
+        while n < part.len && i + n < data.len && smallLetter(data[i + n]) == smallLetter(part[n]) { n += 1 }
+        if n == part.len { return true }
+    }
+    return false
+}
+
+// Print a name of the list that contains the word, one time.
+fn showSimilar(names: List<Text>, module: Text, word: Text) -> Int uses console {
+    var last = ""
+    var count = 0
+    for name in names {
+        if name != last && mentions(name, word) {
+            if module == "" { print("  " + name) } else { print("  " + name + "    (use " + module + ")") }
+            count += 1
+        }
+        last = name
+    }
+    return count
+}
+
+// The names at the start of all lines, behind one of the words in front.
+fn namesOfLines(text: Text, before: List<Text>) -> List<Text> {
+    let data = text.asBytes()
+    var names = emptyList<Text>()
+    for i in 0..data.len {
+        if i == 0 || data[i - 1] == 10 {
+            for word in before {
+                if startsAt(data, i, word) {
+                    var last = i + word.len
+                    while last < data.len && inName(data[last]) { last += 1 }
+                    if last > i + word.len { names = names.push(data.slice(i + word.len, last).asText()) }
+                }
+            }
+        }
+    }
+    return names
+}
+
+fn similarNames(word: Text) -> Int uses console {
+    var count = showSimilar(namesOfLines(operations(), [""]), "", word)
+    for module in standardNames() {
+        count += showSimilar(namesOfLines(standardModule(module), ["fn ", "record ", "enum ", "const "]), module, word)
+    }
+    return count
+}
+
+// Everything about exactly this name.
+fn describeName(name: Text) -> Bool uses workspace, files, console {
+    var found = false
+    for line in referenceLines(name) {
+        print(partOfLine(line, 2))
+        print("    " + partOfLine(line, 3) + "\n")
+        found = true
+    }
+    if standardModule(name) != "" {
+        describeModule(name, "")
+        return true
+    }
+    let module = moduleWith(name)
+    if module != "" { describeModule(module, name) }
+    return found || module != ""
+}
+
+fn guide(name: Text) uses workspace, files, console {
+    if name == "" {
+        print(guidePage())
+        return
+    }
+    if name == "language" {
+        print(languagePage())
+        return
+    }
+    if name == "reference" {
+        for module in standardNames() { print("use " + module) }
+        for line in namesOfLines(operations(), [""]) { print(line) }
+        return
+    }
+    if isErrorCode(name) {
+        if !showChapters(errorsPage(), name.upper()) { failure("there is no error " + name.upper() + ", duoryn guide errors shows all of them") }
+        return
+    }
+    if name == "errors" {
+        print(errorsPage())
+        return
+    }
+    var subject = subjectOf(name)
+    if subject == "" { subject = name }
+    var found = describeName(name) || showOperationsOf(subject)
+    if !found {
+        let word = otherWord(name)
+        if word != "" {
+            print(name + " is " + word + " in Duoryn.\n")
+            found = describeName(word) || true
+        }
+    }
+    if found && subject == name && name != "Text" && name != "List" && name != "Map" { return }
+    if showChapters(guidePage(), subject) || showChapters(languagePage(), subject) || found { return }
+    if guideLines(name) { return }
+    if name.len > 1 && similarNames(name) > 0 { return }
+    failure("no entry for " + name + ", duoryn guide prints one page and duoryn guide language the whole language")
+}

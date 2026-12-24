@@ -1,0 +1,1260 @@
+// Cell 16 is the bound of the expression just emitted. For Int it holds
+// a nonnegative constant when known. For managed values it is an upper
+// bound on retained payload. A negative value always means unknown.
+fn capped(bound: Int, cap: Int) -> Int {
+    if cap < 0 || bound >= 0 && bound < cap {
+        return bound
+    }
+    return cap
+}
+
+fn callBound(id: Int, first: Int, second: Int, third: Int) -> Int uses workspace {
+    let f = called(id)
+    if f != 0 {
+        return workGet(f + 9)
+    }
+    if named(id, "bytes") || named(id, "asText") || named(id, "asBytes") {
+        return first
+    }
+    if named(id, "take") {
+        return capped(first, second)
+    }
+    if named(id, "slice") {
+        if second >= 0 && third >= second {
+            return capped(first, third - second)
+        }
+        return first
+    }
+    return -1
+}
+
+// What a function for parallelMap may give: Int, Bool, Float, Text or Bytes.
+const ANSWER = -1
+
+// A function of the program that an operation such as serveHttp gets by its
+// name, with one parameter and a result of these types.
+fn workerAt(id: Int, from: Int, to: Int) -> Int uses workspace, console {
+    let at = cursor()
+    let word = if current() >= 1120000 { identifier() } else { 0 }
+    let f = if word == 0 { 0 } else { called(word) }
+    if f != 0 && workGet(f + 50) == 0 && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0 && workGet(f + 4) < 6) { return f }
+    workSet(2, at)
+    if f == 0 && word != 0 { unknownName("E205 unknown function", word) }
+    let gives = if to == 0 { " without a result" } else if to == ANSWER { " to Int, Bool, Float, Text or Bytes" } else { " to " + describeType(to) }
+    let got = if f == 0 { " by its name here" } else { ", got " + signatureText(f) }
+    stop("E206 " + spelling(id) + " needs a function from " + describeType(from) + gives + got)
+    return 0
+}
+
+// Whether f<Type>(...) follows: the name of a generic function.
+fn typesFollow(id: Int) -> Bool uses workspace {
+    return current() == 60 && called(id) != 0 && workGet(called(id) + 50) != 0
+}
+
+// The types in f<Type, Type>(...) name the first type parameters.
+fn typeArguments(f: Int, bindings: Int) uses workspace, console {
+    want(60)
+    var count = 0
+    var more = true
+    while more {
+        if count >= workGet(f + 50) { stop("E212 " + spelling(workGet(f)) + " has no further type parameter") }
+        workSet(bindings + count, parseType())
+        count += 1
+        more = eat(44)
+    }
+    want(62)
+}
+
+// Whether a dot or a bracket follows the call that starts with this name, so
+// that the type of the whole expression says nothing about the call.
+fn goesOn(at: Int) -> Bool uses workspace {
+    var i = at
+    while token(i) != 40 { i += 1 }
+    var depth = 1
+    while depth > 0 && token(i) != 0 {
+        i += 1
+        if token(i) == 40 { depth += 1 }
+        if token(i) == 41 { depth -= 1 }
+    }
+    return token(i + 1) == 46 || token(i + 1) == 91 || token(i + 1) == 63
+}
+
+fn callArgs(id: Int, receiver: Int, origin: Int) -> Int uses workspace, console {
+    let t = callWith(id, receiver, origin)
+    workSet(682, 0)
+    return t
+}
+
+fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, console {
+    var id = name
+    let calleeToken = cursor() - 1
+    let args = 3770000 + workGet(15) * 24
+    for i in 0..8 { workSet(args + 16 + i, 0) }
+    if current() == 60 { typeArguments(called(id), args + 16) }
+    var wanted = 0
+    if workGet(95) == calleeToken && !goesOn(calleeToken) { wanted = workGet(94) }
+    // items.map(f) names a function without parentheses of its own.
+    if workGet(52) == calleeToken { workSet(52, 0) } else { want(40) }
+    if internal() && receiver == 0 && (named(id, "__word") || named(id, "__byte") || named(id, "__store") || named(id, "__writeByte")) { return memoryAccess(id) }
+    if named(id, "serveHttp") && receiver == 0 {
+        let handler = workerAt(id, httpType(true), httpType(false))
+        emit("48 8d 05")
+        fixup(handler)
+        waits(false)
+        want(44)
+        typed(1, 1)
+        waits(false)
+        if eat(44) { typed(1, 1) } else { immediate(30) }
+        arrived(2)
+        pushValue()
+        if eat(44) {
+            let receive = workerAt(id, messageType(), 0)
+            emit("48 8d 05")
+            fixup(receive)
+        } else { immediate(0) }
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__serveHttp")
+        return 0
+    }
+    if named(id, "runEvery") && receiver == 0 {
+        typed(1, 1)
+        pushValue()
+        want(44)
+        let at = cursor()
+        let job = called(identifier())
+        if job == 0 || workGet(job + 50) != 0 || workGet(job + 3) != 0 || workGet(job + 4) != 0 {
+            workSet(2, at)
+            stop("E206 runEvery needs the name of a function without parameters and result, such as runEvery(60000, cleanUp)")
+        }
+        emit("48 8d 05")
+        fixup(job)
+        pushValue()
+        // Its name for the message about a failure.
+        let header = beginData()
+        for p in begin(at)..end(at) { out(source(p)) }
+        finishData(header)
+        pushValue()
+        want(41)
+        effect(128)
+        runtime("__runEvery")
+        workSet(16, -1)
+        return 0
+    }
+    if named(id, "parallelMap") {
+        var t = receiver
+        if receiver == 0 {
+            if current() == 91 && token(cursor() + 1) == 93 && called(token(cursor() + 3)) != 0 { expect(typeOf(1, workGet(called(token(cursor() + 3)) + 17))) }
+            t = expression(1)
+        }
+        if kind(t) != 1 {
+            workSet(2, calleeToken)
+            stop("E206 parallelMap needs a list, got " + describeType(t))
+        }
+        waits(true)
+        if receiver == 0 { want(44) }
+        let worker = workerAt(id, workGet(t + 1), ANSWER)
+        let answer = workGet(worker + 4)
+        workSet(worker + 49, 1)
+        emit("48 8d 05")
+        fixup(worker)
+        waits(false)
+        if eat(44) { typed(1, 1) } else { immediate(30000) }
+        arrived(2)
+        want(41)
+        pushValue()
+        immediate(if managed(answer) { 1 } else { 0 })
+        pushValue()
+        runtime("__parallel")
+        effect(64)
+        workSet(16, -1)
+        return typeOf(2, typeOf(1, answer))
+    }
+    if named(id, "assert") {
+        if receiver == 0 { assertion() } else {
+            checkType(receiver, 2)
+            let fine = branch(true)
+            unmet()
+            bind(fine)
+        }
+        want(41)
+        workSet(16, -1)
+        return 0
+    }
+    if isMap(receiver) && called(id) == 0 && (named(id, "getOr") || named(id, "has") || named(id, "get")) { return mapLookup(id, receiver) }
+    // Only a list takes an expression with =>. A function of the program has the
+    // first right to the name when it can take the list.
+    if kind(receiver) == 1 && eachKind(id) != 0 && (arrow(cursor() + 1) || !takes(called(id), receiver)) { return eachCall(id, receiver, eachKind(id)) }
+    if (kind(receiver) == 2 || kind(receiver) == 5) && called(id) == 0 && named(id, "getOr") { return valueOr(receiver) }
+    let origins = 3764100 + workGet(15) * 16
+    workSet(origins, origin)
+    var count = 0
+    var sig = receiver
+    if receiver > 0 {
+        workSet(args, receiver)
+        count = 1
+        if receiver > 9 {
+            sig = -1
+        }
+    }
+    var first = workGet(16)
+    var second = -1
+    var third = -1
+    if receiver > 0 { waits(managed(receiver)) }
+    if current() != 41 {
+        var more = true
+        while more {
+            let lo = cursor()
+            // Only the new item of withItem may take the old one out.
+            let list = workGet(607)
+            let index = workGet(608)
+            if receiver > 0 && count == 2 && named(id, "withItem") && token(calleeToken - 2) >= 1120000 && token(calleeToken - 3) != 46 && token(calleeToken + 3) == 44 {
+                workSet(607, lookup(token(calleeToken - 2)))
+                workSet(608, calleeToken + 2)
+            }
+            let argument = argumentType(id, args, count, wanted)
+            expect(argument)
+            var t = expression(1)
+            if suits(t, argument) { t = argument }
+            workSet(607, list)
+            workSet(608, index)
+            if t == 0 { givesNothing() }
+            if count >= 16 { stop("E205 a call has at most 16 arguments") }
+            if sig == 0 {
+                first = workGet(16)
+            } else if sig < 10 {
+                second = workGet(16)
+            } else if sig < 100 {
+                third = workGet(16)
+            }
+            workSet(origins + count, argumentIR(lo, t, cursor()))
+            workSet(args + count, t)
+            count += 1
+            if count == 1 { id = callEntry(id, t, calleeToken) }
+            if sig >= 0 && t < 10 {
+                sig = sig * 10 + t
+            } else {
+                sig = -1
+            }
+            waits(managed(t))
+            more = eat(44)
+        }
+    }
+    if current() != 41 { expected("E100 expected a comma or ) behind an argument") }
+    advance()
+    arrived(count)
+    if count == 0 && called(id) == 0 { id = farEntry(id, 0) }
+    workSet(81, calleeToken)
+    blame(calleeToken)
+    releaseTarget()
+    let peak = workGet(active() + 61)
+    if peak > 0 && named(id, "bytes") && first > peak {
+        stop("E306 this buffer of " + intText(first) + " bytes is larger than peak " + intText(peak) + "B")
+    }
+    workSet(16, callBound(id, first, second, third))
+    let f = called(id)
+    if f != 0 {
+        if workGet(f + 48) == 2 {
+            workSet(2, calleeToken)
+            stop("E205 " + spelling(id) + " is a constant, write it without parentheses")
+        }
+        let callee = specialize(f, args, count, wanted)
+        if callee == active() && alwaysAgain(callee, calleeToken) { stop("E216 " + spelling(id) + " calls itself each time and never ends, " + if formsOf(spelling(id)) != "" { "so give it another name than the operation of the language" } else { "a repetition is written while true { }" }) }
+        resolveArgs(callee, origins, count)
+        invoke(callee)
+        workSet(16, workGet(callee + 9))
+        if workGet(40) == 2 && workGet(16) < 0 && (workGet(callee + 4) == 3 || workGet(callee + 4) == 4) {
+            workSet(16, workGet(irTable(callee) + 18))
+        }
+        return workGet(callee + 4)
+    }
+    let usual = lastArgument(id, args, count)
+    if usual != 0 {
+        workSet(args + count, usual)
+        count += 1
+        if sig >= 0 { sig = sig * 10 + usual }
+    }
+    if count == 1 && named(id, "toJson") {
+        jsonSchema(workGet(args))
+        pushValue()
+        effect(64)
+        runtime("__toJson")
+        return 3
+    }
+    if count == 1 && (named(id, "Ok") || named(id, "Some")) {
+        let item = workGet(args)
+        effect(64)
+        makeChoice(1, managed(item))
+        if named(id, "Some") { return typeOf(5, item) }
+        return typeOf(2, item)
+    }
+    if count > 0 && isMap(workGet(args)) {
+        let t = mapCall(id, args, count)
+        if t < 0 { noMapCall(id, args, count) }
+        return t
+    }
+    if count > 0 && kind(workGet(args)) == 1 {
+        let t = listCall(id, args, count)
+        if t >= 0 { return t }
+    }
+    if count > 0 && workGet(args) == 3 && !internal() {
+        let t = textCall(id, sig)
+        if t >= 0 { return t }
+    }
+    if (sig == 1 || sig == 5 || sig == 11 || sig == 55 || sig == 51) && !internal() {
+        let t = numberCall(id, sig)
+        if t >= 0 {
+            workSet(16, -1)
+            return t
+        }
+    }
+    if workGet(40) == 1 && receiver == 0 && workGet(origins) > 0 {
+        let u = workGet(origins)
+        if sig == 4 && named(id, "len") {
+            workSet(u + 2, 1)
+        } else if sig == 41 && named(id, "take") && second >= 0 {
+            workSet(u + 2, 3)
+            workSet(u + 3, 0)
+            workSet(u + 4, second)
+        } else if sig == 411 && named(id, "slice") && second >= 0 && third >= second {
+            workSet(u + 2, 3)
+            workSet(u + 3, second)
+            workSet(u + 4, third)
+        }
+    }
+    if sig == 3 && named(id, "Err") {
+        var result = workGet(active() + 4)
+        if kind(wanted) == 2 { result = wanted }
+        if kind(result) != 2 { stop("E209 use Err<T>(message) outside a Result function") }
+        effect(64)
+        makeChoice(0, true)
+        return result
+    }
+    if count == 2 && named(id, "packedDot") {
+        checkType(workGet(args), typeOf(1, 5))
+        checkType(workGet(args + 1), typeOf(1, 5))
+        runtime("__dotLists")
+        return 5
+    }
+    if count == 3 && named(id, "dbBatch") {
+        checkType(workGet(args), 3)
+        checkType(workGet(args + 1), typeOf(1, 3))
+        checkType(workGet(args + 2), typeOf(1, 3))
+        effect(256)
+        runtime("__dbBatch")
+        return typeOf(2, 2)
+    }
+    if count == 5 && named(id, "dbChange") {
+        checkType(workGet(args), 3)
+        let several = kind(workGet(args + 1)) == 1
+        checkType(workGet(args + 1), if several { typeOf(1, 3) } else { 3 })
+        checkType(workGet(args + 2), if several { typeOf(1, typeOf(5, 3)) } else { typeOf(5, 3) })
+        checkType(workGet(args + 3), typeOf(1, 3))
+        checkType(workGet(args + 4), typeOf(1, typeOf(5, 3)))
+        effect(256)
+        runtime(if several { "__dbChangeAll" } else { "__dbChange" })
+        return typeOf(2, 2)
+    }
+    if count == 3 && named(id, "waitConnections") {
+        checkType(workGet(args), typeOf(1, 1))
+        checkType(workGet(args + 1), typeOf(1, 1))
+        checkType(workGet(args + 2), 1)
+        effect(4096)
+        runtime("__waitConnections")
+        return typeOf(1, 1)
+    }
+    if count == 6 && named(id, "runProgram") {
+        checkType(workGet(args), typeOf(1, 3))
+        checkType(workGet(args + 1), typeOf(1, 3))
+        checkType(workGet(args + 2), 3)
+        checkType(workGet(args + 3), 4)
+        checkType(workGet(args + 4), 1)
+        checkType(workGet(args + 5), 1)
+        effect(8192)
+        effect(64)
+        runtime("__runProgram")
+        return typeOf(2, typeOf(1, 4))
+    }
+    if count >= 2 && kind(workGet(args)) == 1 {
+        let list = workGet(args)
+        let item = workGet(list + 1)
+        if count == 2 && named(id, "tryGet") {
+            checkType(workGet(args + 1), 1)
+            effect(64)
+            runtime("__listGet")
+            return typeOf(2, item)
+        }
+        if count == 2 && named(id, "push") || count == 3 && named(id, "withItem") {
+            if count == 3 { checkType(workGet(args + 1), 1) }
+            checkType(workGet(args + count - 1), item)
+            effect(64)
+            if count == 2 {
+                runtime("__listPush")
+            } else if current() == 46 && named(token(cursor() + 1), "withItem") && token(cursor() + 2) == 40 {
+                // Check before evaluating the second operation. Keep the three
+                // arguments on the stack until both replacement values exist.
+                out(232)
+                fixup(workGet(symbol("__checkReplace") + 4))
+                advance()
+                advance()
+                want(40)
+                waiting(true)
+                waiting(false)
+                waiting(managed(item))
+                typed(1, 1)
+                want(44)
+                waits(false)
+                typed(1, item)
+                arrived(4)
+                want(41)
+                pushValue()
+                releaseTarget()
+                runtime("__replacePair")
+            } else {
+                runtime("__listReplace")
+            }
+            return list
+        }
+    }
+    if count == 2 && named(id, "filledList") {
+        checkType(workGet(args), 1)
+        effect(64)
+        if managed(workGet(args + 1)) { emit("6a 01") } else { emit("6a 00") }
+        runtime("__filledList")
+        return typeOf(1, workGet(args + 1))
+    }
+    if count == 1 && (kind(workGet(args)) == 5 && (named(id, "isSome") || named(id, "isNone")) || kind(workGet(args)) == 2 && (named(id, "isOk") || named(id, "isErr"))) {
+        emit("58")
+        onlyPart(32, false)
+        if named(id, "isNone") || named(id, "isErr") { emit("48 83 f0 01") }
+        return 2
+    }
+    if count == 1 && named(id, "len") && kind(workGet(args)) == 1 {
+        runtime("__len")
+        return 1
+    }
+    return operation(id, sig, args, count, receiver > 0)
+}
+
+fn primary() -> Int uses workspace, console {
+    workSet(16, -1)
+    if eat(91) {
+        if eat(93) { return emptyValue(1, cursor() - 2) }
+        return listLiteral()
+    }
+    if current() == 130 {
+        floatLiteral()
+        return 5
+    }
+    if current() == 128 {
+        let value = number()
+        workSet(16, value)
+        immediate(value)
+        return 1
+    }
+    if current() == 129 {
+        stringLiteral()
+        if internal() {
+            workSet(16, -1)
+            return 1
+        }
+        return 3
+    }
+    if keyword("true") {
+        immediate(1)
+        return 2
+    }
+    if keyword("false") {
+        immediate(0)
+        return 2
+    }
+    if eat(40) {
+        // What stands in parentheses has the type that its place wants, unless
+        // something else is made of it.
+        if workGet(95) == cursor() - 1 && !goesOn(cursor() - 1) { workSet(95, cursor()) }
+        let t = expression(1)
+        want(41)
+        return t
+    }
+    if sign() {
+        if current() == 128 && smallestInt() {
+            advance()
+            immediate(-9223372036854775807 - 1)
+            return 1
+        }
+        let operand = expression(7)
+        if operand == 5 {
+            emit("48 0f ba f8 3f")
+            return 5
+        }
+        checkType(operand, 1)
+        workSet(16, -1)
+        emit("48 f7 d8")
+        overflow()
+        return 1
+    }
+    if eat(33) {
+        typed(7, 2)
+        emit("48 83 f0 01")
+        return 2
+    }
+    if named(current(), "if") || named(current(), "match") { return chosenValue() }
+    if arrow(cursor() + 1) { stop("E205 " + arrowAdvice(cursor())) }
+    let id = nameFor(true)
+    if named(id, "emptyMap") && current() == 60 {
+        let t = mapType()
+        want(40)
+        want(41)
+        return newMap(t)
+    }
+    if named(id, "fromJson") && current() == 60 && called(id) == 0 { return readJson() }
+    if (named(id, "emptyList") || named(id, "Err") || named(id, "None")) && eat(60) {
+        let element = parseType()
+        if kind(element) == 3 && workGet(element + 3) == 0 { unknownName("E210 unknown type", workGet(element + 1)) }
+        want(62)
+        want(40)
+        if !named(id, "Err") {
+            want(41)
+            if named(id, "None") { return emptyOf(typeOf(5, element)) }
+            return emptyOf(typeOf(1, element))
+        }
+        effect(64)
+        typed(1, 3)
+        want(41)
+        pushValue()
+        makeChoice(0, true)
+        workSet(16, -1)
+        return typeOf(2, element)
+    }
+    if (named(id, "None") || named(id, "emptyList") || named(id, "emptyMap")) && lookup(id) == 0 && called(id) == 0 {
+        let at = cursor() - 1
+        if current() == 40 && token(cursor() + 1) == 41 { workSet(2, cursor() + 2) }
+        if named(id, "None") { return emptyValue(5, at) }
+        if named(id, "emptyMap") { return emptyValue(6, at) }
+        return emptyValue(1, at)
+    }
+    if current() == 40 || lookup(id) == 0 && typesFollow(id) {
+        let prepared = patternEntry(cursor() - 1)
+        if prepared != 0 {
+            workSet(2, cursor() + 3)
+            return constantValue(prepared)
+        }
+        return callArgs(id, 0, 0)
+    }
+    let p = lookup(id)
+    if p == 0 && constantNamed(id) != 0 { return constantValue(constantNamed(id)) }
+    if opensRecord(cursor() - 1) || p == 0 && current() == 123 && (token(cursor() + 1) == 125 || workGet(54) == cursor() + 1 && knownType(3, trueName(id)) != 0) {
+        let rec = typeOf(3, trueName(id))
+        if workGet(rec + 3) == 0 {
+            workSet(2, cursor() - 1)
+            unknownName("E210 unknown record", id)
+        }
+        advance()
+        return recordLiteral(rec)
+    }
+    if p == 0 && enumNamed(id) != 0 { return variantValue(enumNamed(id)) }
+    if p == 0 {
+        let at = cursor() - 1
+        workSet(2, at)
+        if token(at - 1) == 40 && token(at - 3) == 46 && !named(token(at - 2), "contains") && !named(token(at - 2), "join") && methodAdvice(nameAt(at - 2)) != "" {
+            workSet(2, at - 2)
+            stop("E205 unknown function: " + nameAt(at - 2))
+        }
+        // setInterval(5, tick) is about setInterval, not about tick.
+        let callee = calleeAround(at)
+        if callee != 0 && called(token(callee)) == 0 && !builtin(token(callee)) && (otherWord(nameAt(callee)) != "" || moduleWith(nameAt(callee)) != "") {
+            workSet(2, callee)
+            unknownName("E205 unknown function", token(callee))
+        }
+        if called(id) != 0 || standsAlone(id) { stop("E205 " + spelling(id) + " is a function, a call is written " + spelling(id) + "(...)") }
+        unknownName("E205 unknown variable", id)
+    }
+    let t = workGet(p + 1)
+    // A question of the language server needs only the types.
+    if workGet(54) != 0 { return t }
+    if managed(t) { return readVariable(p, t) }
+    workSet(16, workGet(3750000 + (p - 3700000) / 4))
+    load(p)
+    return t
+}
+
+// A variable with a list, a text or a record, and what stands behind it.
+fn readVariable(p: Int, t: Int) -> Int uses workspace, console {
+    let at = cursor() - 1
+    if workGet(40) == 1 { readIR(p, t) }
+    let use = if workGet(40) == 1 { workGet(binding(p) + 4) } else { readAt(p, at, false) }
+    if freePart(use) == 2 && steady(p) { return takesPlace(p, workGet(use + 6) / 64) }
+    workSet(16, workGet(3750000 + (p - 3700000) / 4))
+    load(p)
+    if lastRead(use) != 0 {
+        if kind(t) == 1 && managed(workGet(t + 1)) && (replacesItem(p) || replacingChild(p)) {
+            giveAway(p, lastRead(use))
+            waits(true)
+            want(91)
+            typed(1, 1)
+            arrived(1)
+            want(93)
+            pushValue()
+            runtime("__takeReplaced")
+            workSet(16, -1)
+            return workGet(t + 1)
+        }
+        if !readsOn(t) {
+            giveAway(p, lastRead(use))
+            return t
+        }
+    }
+    let part = directRead(p, t, use)
+    endsHere(p, use)
+    return part
+}
+
+// The last read of a variable, from the very slot that is being overwritten, can
+// take the old value out. Only the same literal or variable as the index is known
+// to mean the same slot.
+fn replacingChild(p: Int) -> Bool uses workspace {
+    let first = workGet(80)
+    let at = cursor() - 1
+    if workGet(78) != p || at != first + 6 { return false }
+    if token(first) != workGet(p) || token(first + 1) != 46 || !named(token(first + 2), "withItem") { return false }
+    if token(first + 3) != 40 || token(first + 5) != 44 || current() != 91 || token(at + 3) != 93 { return false }
+    let index = token(first + 4)
+    if index != token(at + 2) { return false }
+    if index == 128 {
+        if end(first + 4) - begin(first + 4) != end(at + 2) - begin(at + 2) { return false }
+        for j in 0..end(at + 2) - begin(at + 2) {
+            if source(begin(first + 4) + j) != source(begin(at + 2) + j) { return false }
+        }
+        return true
+    }
+    return index >= 1120000 && lookup(index) != 0
+}
+
+// The arguments own everything the call needs. Release the variable that
+// receives the result, so a sole owner is updated in place.
+fn releaseTarget() uses workspace, console {
+    let p = workGet(78)
+    if p == 0 || workGet(15) != workGet(79) || workGet(53) != 0 || workGet(p + 3) != 1 { return }
+    var next = cursor()
+    while token(next) == 63 { next += 1 }
+    if token(next) == 46 || token(next) == 91 || precedence(token(next)) != 0 { return }
+    dropLocal(p)
+    workSet(p + 3, 0)
+}
+
+fn enter() uses workspace, console {
+    workSet(15, workGet(15) + 1)
+    if workGet(15) > 128 { stop(tooDeep()) }
+}
+
+fn tooDeep() -> Text { return "E413 too many brackets and blocks stand inside each other here, move a part into a function of its own" }
+
+fn exitLevel() uses workspace {
+    workSet(15, workGet(15) - 1)
+}
+
+fn expression(minimum: Int) -> Int uses workspace, console {
+    enter()
+    let start = pc()
+    let edges = workGet(10)
+    let exprStart = cursor()
+    var t = primary()
+    while current() == 91 || current() == 46 || current() == 63 {
+        if t == 0 { givesNothing() }
+        if eat(63) {
+            t = passFailure(t)
+        } else if isMap(t) && eat(91) {
+            t = mapItem(t, 1)
+        } else if eat(91) {
+            if t != 4 && kind(t) != 1 {
+                noItems(t)
+            }
+            waits(true)
+            typed(1, 1)
+            arrived(1)
+            want(93)
+            pushValue()
+            if t == 4 {
+                runtime("__at")
+                t = 1
+            } else {
+                runtime("__field")
+                t = workGet(t + 1)
+            }
+            workSet(16, -1)
+        } else {
+            want(46)
+            if workGet(54) != 0 { probed(1, t, current()) }
+            let method = identifier()
+            if current() == 40 || typesFollow(method) && !(kind(t) == 3 && hasField(t, method)) {
+                t = callArgs(callEntry(method, t, cursor() - 1), t, argumentIR(exprStart, t, cursor() - 2))
+            } else {
+                workSet(16, -1)
+                t = project(t, method)
+            }
+        }
+    }
+    while precedence(current()) >= minimum {
+        if t == 0 { givesNothing() }
+        let op = current()
+        let rank = precedence(op)
+        let sign = cursor()
+        advance()
+        if rank > 2 && (kind(t) == 2 || kind(t) == 5) && op != 61 * 256 + 61 && op != 33 * 256 + 61 {
+            // Only == and != compare a whole Result, every other sign needs the value inside.
+            blame(exprStart)
+            checkType(t, workGet(t + 1))
+        }
+        if rank <= 2 {
+            blame(exprStart)
+            checkType(t, 2)
+            workSet(682, 0)
+            let skip = branch(rank == 1)
+            openBlock(MAYBE_BLOCK, 0, false)
+            typed(rank + 1, 2)
+            closeBlock()
+            bind(skip)
+        } else if op == 43 && (t == 3 || t == 4) {
+            t = joinChain(t, true)
+        } else if rank == 3 && (t == 3 || t == 4) {
+            sameText(op, t)
+            t = 2
+            workSet(16, -1)
+        } else if rank == 3 && managed(t) {
+            sameValue(op, t)
+            t = 2
+            workSet(16, -1)
+        } else {
+            let left = workGet(16)
+            waits(managed(t))
+            if kind(t) == 1 { expect(t) }
+            typed(rank + 1, t)
+            arrived(1)
+            let right = workGet(16)
+            // Two numbers that are known give one, unless it would not fit.
+            let folded = if t == 1 && edges == workGet(10) { foldInt(left, op, right) } else { -1 }
+            if folded >= 0 {
+                rewind(start)
+                immediate(folded)
+                workSet(16, folded)
+            } else {
+                blame(sign)
+                t = combineKnown(op, t, if t == 1 { right } else { -1 })
+                workSet(682, 0)
+                workSet(16, if t >= 3 && left >= 0 && right >= 0 && left <= 9223372036854775807 - right { left + right } else { -1 })
+            }
+        }
+    }
+    exitLevel()
+    return t
+}
+
+fn assignment(op: Int) -> Bool {
+    return op == 61 || op == 43 * 256 + 61 || op == 45 * 256 + 61 || op == 42 * 256 + 61 || op == 47 * 256 + 61 || op == 37 * 256 + 61
+}
+
+// variable = value and its relatives such as +=. The answer is whether the
+// variable has a whole new value.
+fn assign() -> Bool uses workspace, console {
+    let lhs = cursor()
+    let id = identifier()
+    let p = lookup(id)
+    if p == 0 {
+        workSet(2, lhs)
+        if constantNamed(id) != 0 { needsVar(id) }
+        stop("E205 unknown variable: " + spelling(id))
+    }
+    if workGet(p + 2) != 1 { needsVar(id) }
+    let t = workGet(p + 1)
+    if workGet(40) == 1 && managed(t) {
+        var element = 0
+        if current() == 91 { element = 1 }
+        useIR(p, cursor() - 1, 8, element, 0)
+    }
+    changesHere(p, lhs)
+    if eat(91) {
+        checkType(t, 4)
+        effect(64)
+        storeByte(p)
+        return false
+    } else {
+        var op = current()
+        advance()
+        // b = b + part + part is b += part + part, which appends in place.
+        if t == 4 && op == 61 && current() == id && token(cursor() + 1) == 43 && steady(p) {
+            op = 43 * 256 + 61
+            advance()
+            advance()
+        }
+        let step = op / 256
+        if step == 43 && (t == 3 || t == 4) && steady(p) {
+            load(p)
+            workSet(16, -1)
+            // The variable keeps its value until the new one is there.
+            let at = cursor()
+            let joined = joinChain(t, false)
+            if joined != t { workSet(2, at) }
+            checkType(joined, t)
+            if precedence(current()) != 0 { checkType(2, t) }
+            save(p)
+            return false
+        }
+        if step != 0 {
+            // The new part comes first, for it can change the variable itself. It
+            // waits in RCX for the value of the variable. The first pass has
+            // found no wanted type for a part of a text, see joinChain.
+            if t == 3 || t == 4 {
+                let at = cursor()
+                let part = expression(1)
+                if !suits(part, t) { workSet(2, at) }
+                checkType(part, t)
+            } else { typedValue(t) }
+            let right = if t == 1 { workGet(16) } else { -1 }
+            emit("48 89 c1")
+            load(p)
+            pushValue()
+            emit("48 89 c8")
+            checkType(combineKnown(step, t, right), t)
+            save(p)
+            return false
+        }
+        if workGet(40) == 2 && (t == 4 || compound(t)) {
+            workSet(78, p)
+            workSet(80, cursor())
+            workSet(79, workGet(15) + 1)
+        }
+        typedValue(t)
+        workSet(78, 0)
+        if managed(t) {
+            if workGet(p + 3) == 1 {
+                pushValue()
+                dropLocal(p)
+                out(88)
+            }
+            workSet(p + 3, 1)
+        }
+        save(p)
+        return true
+    }
+}
+
+// Whether nothing stands in front of this call of a function to itself that can
+// end the function or pass the call by.
+fn alwaysAgain(f: Int, at: Int) -> Bool uses workspace {
+    for i in workGet(f + 1) + 1..at {
+        let c = token(i)
+        if c == 63 || c == 38 * 257 || c == 124 * 257 || arrow(i) { return false }
+        for word in ["if", "match", "while", "for", "getOr", "assert", "exitProgram"] { if named(c, word) { return false } }
+    }
+    return true
+}
+
+// Whether the name at a token opens a record such as state { id: 1 }. A
+// variable may have the name of a record.
+fn opensRecord(at: Int) -> Bool uses workspace { return token(at + 1) == 123 && token(at + 3) == 58 }
+
+fn blockEnd(start: Int) -> Int uses workspace, console {
+    if token(start) != 123 {
+        workSet(684, 123)
+        expected("E100 expected {")
+    }
+    var depth = 1
+    var i = start + 1
+    while depth != 0 {
+        if token(i) == 0 { stop("E106 this { is never closed") }
+        if token(i) == 123 { depth += 1 }
+        if token(i) == 125 { depth -= 1 }
+        i += 1
+    }
+    return i
+}
+
+// Retire a binding on the incoming edge of an arm that never reads it.
+// State 2 indicates an edge-local completion. Restore it before emitting
+// the other arm. Locals carried from an enclosing loop stay outside floor.
+fn armEntry(floor: Int, lo: Int, hi: Int, after: Int) uses workspace, console {
+    for i in floor..locals() {
+        let p = local(i)
+        let id = workGet(p)
+        if id != 0 && managed(workGet(p + 1)) && workGet(p + 3) == 1 && workGet(id + 3) < after {
+            var j = lo
+            while j < hi && token(j) != id { j += 1 }
+            if j == hi {
+                dropLocal(p)
+                workSet(p + 3, 2)
+            }
+        }
+    }
+}
+
+fn armExit(floor: Int, after: Int, returned: Bool, last: Bool) uses workspace, console {
+    for i in floor..locals() {
+        let p = local(i)
+        let id = workGet(p)
+        if id != 0 && managed(workGet(p + 1)) && workGet(p + 3) != 0 && workGet(id + 3) < after {
+            if !returned && workGet(p + 3) == 1 { dropLocal(p) }
+            if last { workSet(p + 3, 0) } else { workSet(p + 3, 1) }
+        }
+    }
+}
+
+fn conditional(floor: Int) -> Bool uses workspace, console {
+    enter()
+    let others = decide(false)
+    let endYes = blockEnd(cursor())
+    var after = endYes
+    var first = floor
+    if named(token(endYes), "else") {
+        if named(token(endYes + 1), "if") {
+            first = locals()
+        } else {
+            after = blockEnd(endYes + 1)
+        }
+    }
+    armEntry(first, cursor(), endYes, after)
+    consider(first, cursor(), endYes, after)
+    let choice = openChoice()
+    openBlock(ARM_BLOCK, choice, false)
+    let yes = block(locals())
+    closeBlock()
+    armExit(first, after, yes, false)
+    var done = 0
+    if !yes { done = jump() }
+    for other in others { bind(other) }
+    armEntry(first, endYes, after, after)
+    consider(first, cursor(), after, after)
+    var no = false
+    let otherwise = keyword("else")
+    if otherwise {
+        openBlock(ARM_BLOCK, choice, false)
+        if keyword("if") {
+            // A chain of many cases is not deeper than its first one.
+            exitLevel()
+            no = conditional(locals())
+            workSet(15, workGet(15) + 1)
+            if no { blockLeaves(NOT_AT_ALL, 0) }
+        } else {
+            no = block(locals())
+        }
+        closeBlock()
+    }
+    closeChoice(choice, !otherwise)
+    armExit(first, after, no, true)
+    if done != 0 && pc() == done + 4 {
+        // Nothing to skip.
+        rewind(done - 1)
+        for other in others { bind(other) }
+    } else if done != 0 { bind(done) }
+    exitLevel()
+    return yes && no
+}
+
+// Two landing pads per loop with explicit control transfers. Both exits
+// release exactly the locals owned by this iteration. The continue pad
+// goes through the increment for a range or collection loop.
+fn loopBody(floor: Int) -> Int uses workspace, console {
+    openBlock(LOOP_BLOCK, 0, false)
+    let stopId = symbol("break")
+    let nextId = symbol("continue")
+    if (stopId == 0 || workGet(stopId + 3) < cursor()) && (nextId == 0 || workGet(nextId + 3) < cursor()) {
+        block(floor)
+        closeBlock()
+        return 0
+    }
+    // Cells 100 to 483 for 128 loops inside each other
+    let slot = 100 + 3 * (workGet(60) - 1)
+    workSet(slot, floor)
+    let start = jump()
+    workSet(slot + 1, label())
+    let finish = jump()
+    workSet(slot + 2, label())
+    let step = jump()
+    workSet(3773500 + workGet(60), workGet(605))
+    bind(start)
+    block(floor)
+    closeBlock()
+    bind(step)
+    return finish
+}
+
+fn loopRange() uses workspace, console {
+    let first = locals()
+    let id = identifier()
+    if !keyword("in") {
+        expected("E100 expected in behind the name " + spelling(id))
+    }
+    let lo = cursor()
+    let iterable = expression(1)
+    if current() != 46 * 257 {
+        var held = 0
+        if workGet(40) == 1 && iterable == 4 && cursor() == lo + 1 && workGet(54) == 0 {
+            let p = lookup(token(lo))
+            if p != 0 {
+                held = workGet(binding(p) + 4)
+                workSet(held + 2, 6)
+                workSet(held + 3, -1)
+            }
+        }
+        blame(lo)
+        eachItem(first, id, iterable)
+        // Up to here the loop holds the buffer, see directBuffer.
+        if held != 0 { workSet(held + 4, cursor()) }
+        return
+    }
+    checkType(iterable, 1)
+    want(46 * 257)
+    waits(false)
+    typed(1, 1)
+    arrived(1)
+    let limit = declare(0, 1, false)
+    save(limit)
+    out(88)
+    let index = declare(id, 1, false)
+    if cursor() == lo + 5 && token(lo) == 128 && begin(lo) + 1 == end(lo) && source(begin(lo)) == 48 && token(lo + 3) == 46 && named(token(lo + 4), "len") {
+        let p = lookup(token(lo + 2))
+        if p != 0 && workGet(p + 2) != 1 && (workGet(p + 1) == 4 || kind(workGet(p + 1)) == 1) {
+            workSet(3754000 + (index - 3700000) / 4, p)
+        }
+    }
+    save(index)
+    load(index)
+    compareLimit(limit)
+    emit("0f 8d")
+    let done = reserve()
+    let again = label()
+    let finish = loopBody(locals())
+    // i < limit implies i + 1 is representable.
+    incrementIndex(index)
+    load(index)
+    compareLimit(limit)
+    backLess(again)
+    bind(done)
+    if finish != 0 { bind(finish) }
+    workSet(13, first)
+}
+
+fn statement(floor: Int) -> Bool uses workspace, console {
+    let before = cursor()
+    workSet(STATEMENT, before)
+    if named(current(), "break") || named(current(), "continue") {
+        let how = if named(current(), "break") { BY_BREAK } else { BY_CONTINUE }
+        leaveLoop()
+        blockLeaves(how, before)
+        return true
+    } else if named(current(), "retains") && token(before + 1) >= 1120000 {
+        advance()
+        checkpoint()
+    } else if keyword("let") || keyword("var") {
+        let writable = named(token(before), "var")
+        if current() == 40 || current() == 91 || current() == 123 { stop("E104 " + spelling(token(before)) + " names one whole value, so give it a name and read its parts from there, such as pair.first or items[0]") }
+        let id = identifier()
+        var expected = 0
+        if eat(58) {
+            expected = parseType()
+        }
+        want(61)
+        let init = cursor()
+        if named(current(), "bytes") && token(init + 1) == 40 { consider(floor, init, init, init) }
+        expect(expected)
+        var t = expression(1)
+        if suits(t, expected) { t = expected }
+        if expected != 0 && t != expected {
+            workSet(2, init)
+            checkType(t, expected)
+        }
+        if named(id, "_") && t != 0 {
+            if managed(t) { dropValue() }
+            return false
+        }
+        let p = declare(id, t, writable)
+        unusedName(id, t, before + 1)
+        if workGet(40) == 1 && t == 4 && freshBytes(init, cursor()) { workSet(binding(p) + 6, 1) }
+        if !writable {
+            if t == 1 { workSet(3760000 + (p - 3700000) / 4, cursor()) }
+            workSet(3750000 + (p - 3700000) / 4, workGet(16))
+        }
+        save(p)
+    } else if keyword("return") {
+        if workGet(BEHIND_ARROW) == 1 { stop("E206 return leaves the whole function and not only what stands behind =>, where the last line gives the value without return") }
+        var result = 0
+        let around = startReturn()
+        if current() != 125 && current() != 59 && line(cursor()) == line(before) {
+            expect(workGet(active() + 4))
+            result = expression(1)
+        }
+        blockLeaves(BY_RETURN, before)
+        if !suits(result, workGet(active() + 4)) {
+            workSet(2, before)
+            if result == 0 { stop("E206 this return needs " + oneOf(workGet(active() + 4)) + " behind it") }
+            if workGet(active() + 4) == 0 { stop("E206 " + if named(workGet(active()), "main") { "main gives no result, exitProgram(code) ends the program with a number" } else { "a function without a type behind its parameters gives no result, write -> " + describeType(result) + " in front of its body" }) }
+            checkType(result, workGet(active() + 4))
+        }
+        let previous = workGet(active() + 62)
+        let bound = workGet(16)
+        if result == 3 || result == 4 || kind(result) == 1 || kind(result) == 3 {
+            if previous == -2 || bound == -1 || previous >= 0 && bound > previous {
+                workSet(active() + 62, bound)
+            }
+        }
+        let limit = workGet(active() + 9)
+        if workGet(40) != 1 && limit >= 0 && (workGet(16) < 0 || workGet(16) > limit) {
+            stop("E301 the result may keep more than " + intText(limit) + " bytes of a larger value, return a part with a known end such as data.take(" + intText(limit) + ")")
+        }
+        finishFunction(result)
+        endReturn(around)
+        return true
+    } else if keyword("match") {
+        return matched(floor, -1) == 0
+    } else if keyword("if") {
+        return conditional(floor)
+    } else if keyword("while") {
+        let parent = workGet(56)
+        workSet(56, locals())
+        openLoop()
+        let start = label()
+        let forever = named(current(), "true") && token(cursor() + 1) == 123
+        let outerBreak = workGet(85)
+        workSet(85, 0)
+        var exits = emptyList<Int>()
+        // The condition comes once more than the body.
+        openBlock(MAYBE_BLOCK, 0, false)
+        if forever { advance() } else { exits = decide(false) }
+        closeBlock()
+        let finish = loopBody(locals())
+        if forever && workGet(85) == 0 { workSet(84, 1) }
+        workSet(85, outerBreak)
+        back(start)
+        for site in exits { bind(site) }
+        if finish != 0 { bind(finish) }
+        workSet(56, parent)
+        workSet(60, workGet(60) - 1)
+    } else if keyword("for") {
+        let outer = workGet(56)
+        let outerBreak = workGet(85)
+        workSet(56, locals())
+        openLoop()
+        loopRange()
+        workSet(85, outerBreak)
+        workSet(56, outer)
+        workSet(60, workGet(60) - 1)
+    } else if workGet(54) != 0 && current() >= 1120000 && (placeUpdate(before) != 0 || assignment(token(cursor() + 1))) {
+        readUpdate()
+    } else if placeUpdate(before) != 0 && !plainByte(before) {
+        updatePlace(placeUpdate(before))
+    } else if current() >= 1120000 && (assignment(token(cursor() + 1)) || plainByte(before)) {
+        let p = lookup(current())
+        let whole = assign()
+        changed(p, if whole { NEW_VALUE } else { CHANGED }, 0, 0, 0, whole)
+    } else {
+        let effects = workGet(active() + 7)
+        let edges = workGet(10)
+        workSet(active() + 7, 0)
+        var t = expression(1)
+        let own = workGet(active() + 7)
+        workSet(active() + 7, merge(effects, own))
+        if token(cursor() - 1) != 63 { unusedValue(t, own, edges, before) }
+        if managed(t) { dropValue() }
+    }
+    return false
+}
+
+// The types on both sides of an update.
+fn readUpdate() uses workspace, console {
+    let t = expression(1)
+    if assignment(current()) {
+        advance()
+        typedValue(t)
+    }
+}
+
+fn block(first: Int) -> Bool uses workspace, console {
+    enter()
+    want(123)
+    let inPart = workGet(IN_PART)
+    workSet(IN_PART, 0)
+    var returned = false
+    while current() != 125 {
+        if returned {
+            stop("E204 unreachable statement")
+        }
+        let start = cursor()
+        workSet(84, 0)
+        if workGet(54) == 0 && !lenient() || !leftOut(start) { returned = statement(first) }
+        eat(59)
+        if !returned {
+            retire(first, false)
+            consider(first, start, 0, 0)
+        }
+    }
+    advance()
+    if !returned {
+        retire(first, true)
+    }
+    workSet(IN_PART, inPart)
+    workSet(13, first)
+    exitLevel()
+    // Nothing follows a last statement that never ends.
+    if workGet(84) == 1 { returned = true }
+    workSet(84, 0)
+    if returned { blockLeaves(NOT_AT_ALL, 0) }
+    return returned
+}
+
+// Every name keeps the last place in the function where it means a variable.
+fn lastPlaces(f: Int) uses workspace {
+    // A parameter that the body does not use has no last place.
+    for i in 0..workGet(f + 3) { workSet(workGet(f + 16 + 2 * i) + 3, 0) }
+    for i in workGet(f + 1)..workGet(f + 2) {
+        let id = token(i)
+        // A field or a function of the same name is not the variable.
+        if id >= 1120000 && token(i - 1) != 46 && token(i + 1) != 40 { workSet(id + 3, i) }
+    }
+}
+
+fn compileFunction(f: Int) uses workspace, console {
+    workSet(7, f)
+    startIR(f)
+    workSet(f + 62, -2)
+    workSet(2, workGet(f + 1))
+    lastPlaces(f)
+    workSet(13, 0)
+    workSet(14, 0)
+    openBlock(ARM_BLOCK, 0, false)
+    workSet(f + 5, label())
+    workSet(BEHIND_ARROW, 0)
+    workSet(605, 0)
+    if !internal() {
+        // Compare rsp against the soft stack limit with room to report.
+        emit("48 3b 24 25")
+        bits(268438224, 4)
+        emit("0f 82")
+        fixup(workGet(symbol("__stackOverflow") + 4))
+    }
+    emit("55 48 89 e5 48 81 ec")
+    let frame = reserve()
+    let n = workGet(f + 3)
+    for i in 0..n { let _ = declare(workGet(f + 16 + i * 2), workGet(f + 17 + i * 2), false) }
+    if workGet(f + 61) > 0 {
+        immediate(workGet(f + 61))
+        pushValue()
+        runtime("__enterPeak")
+        save(declare(0, 1, false))
+    }
+    if workGet(f + 48) > 1 { constantBody(f) } else if !block(0) {
+        if workGet(f + 4) != 0 && workGet(54) == 0 {
+            workSet(2, cursor() - 1)
+            stop("E204 " + spelling(workGet(f)) + " can come to its end without " + oneOf(workGet(f + 4)) + ", so every way through it needs a return")
+        }
+        finishFunction(0)
+    }
+    if workGet(484) != 0 { tellUnused(workGet(484), workGet(485)) }
+    // A question or a check may have left out half a block.
+    assert(cursor() == workGet(f + 2) && workGet(605) == 0 || lenient())
+    closeBlock()
+    // The second pass needs to know which variables change at all.
+    if workGet(40) == 1 { workSet(irTable(f) + 17, workGet(CHANGES)) }
+    rareCases()
+    patch(frame, 8 * (workGet(14) - n))
+    workSet(f + 13, pc())
+}

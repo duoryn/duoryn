@@ -1,0 +1,677 @@
+fn describeType(t: Int) -> Text uses workspace {
+    if t == 1 { return "Int" }
+    if t == 2 { return "Bool" }
+    if t == 3 { return "Text" }
+    if t == 4 { return "Bytes" }
+    if t == 5 { return "Float" }
+    if kind(t) == 1 { return "List<" + describeType(workGet(t + 1)) + ">" }
+    if kind(t) == 2 { return "Result<" + describeType(workGet(t + 1)) + ">" }
+    if kind(t) == 5 { return "Option<" + describeType(workGet(t + 1)) + ">" }
+    if kind(t) == 3 { return fullName(workGet(t + 1)) }
+    if kind(t) == 6 { return "Map<Text, " + describeType(workGet(t + 1)) + ">" }
+    if kind(t) == 7 { return "Map<Int, " + describeType(workGet(t + 1)) + ">" }
+    if kind(t) == 4 { return typeParameter(workGet(NAMING), workGet(t + 1)) }
+    if enumOf(t) != 0 { return fullName(workGet(enumOf(t) + 1)) }
+    return "Unit"
+}
+
+fn listEntry(before: Text, after: Text) -> Text {
+    if before.len == 0 { return after }
+    return before + "," + after
+}
+
+fn effectList(mask: Int) -> Text {
+    var result = ""
+    if has(mask, 512) { result = listEntry(result, "\"env\"") }
+    if has(mask, 1024) { result = listEntry(result, "\"random\"") }
+    if has(mask, 2048) { result = listEntry(result, "\"clock\"") }
+    if has(mask, 2) { result = listEntry(result, "\"args\"") }
+    if has(mask, 4096) { result = listEntry(result, "\"connect\"") }
+    if has(mask, 1) { result = listEntry(result, "\"console\"") }
+    if has(mask, 256) { result = listEntry(result, "\"database\"") }
+    if has(mask, 32) { result = listEntry(result, "\"executable\"") }
+    if has(mask, 4) { result = listEntry(result, "\"files\"") }
+    if has(mask, 8) { result = listEntry(result, "\"input\"") }
+    if has(mask, 128) { result = listEntry(result, "\"net\"") }
+    if has(mask, 8192) { result = listEntry(result, "\"process\"") }
+    if has(mask, 16) { result = listEntry(result, "\"workspace\"") }
+    return "[" + result + "]"
+}
+
+fn exported(f: Int) -> Bool uses workspace {
+    return workGet(f + 10) != 1 && !unneeded(f) && (workGet(f + 48) == 0 || workGet(f + 48) == 2) && (workGet(f + 50) == 0 || workGet(f + 59) != 0)
+}
+
+// Whether this is a generic function itself and none of its versions.
+fn generic(f: Int) -> Bool uses workspace { return workGet(f + 50) != 0 && workGet(f + 59) == 0 }
+
+// The name behind fn NAME< with this number.
+fn typeParameter(f: Int, i: Int) -> Text uses workspace { return spelling(token(workGet(f + 15) + 3 + 2 * i)) }
+
+fn signatureText(f: Int) -> Text uses workspace {
+    if workGet(f + 48) == 2 { return "const " + fullName(workGet(f)) + ": " + describeType(workGet(f + 4)) }
+    workSet(NAMING, f)
+    var text = "fn " + fullName(workGet(f))
+    if generic(f) {
+        var names = emptyList<Text>()
+        for i in 0..workGet(f + 50) { names.push(typeParameter(f, i)) }
+        text += "<" + names.join(", ") + ">"
+    }
+    text += "("
+    for i in 0..workGet(f + 3) {
+        if i != 0 { text += ", " }
+        text += spelling(workGet(f + 16 + 2 * i)) + ": " + describeType(workGet(f + 17 + 2 * i))
+    }
+    text += ")"
+    if workGet(f + 4) != 0 {
+        text += " -> " + describeType(workGet(f + 4))
+    }
+    if workGet(f + 9) >= 0 {
+        text += " retains " + intText(workGet(f + 9)) + "B"
+    }
+    if workGet(f + 61) > 0 { text += " peak " + intText(workGet(f + 61)) + "B" }
+    if workGet(f + 8) == 1 { text += " noalloc" }
+    return text
+}
+
+// The signature with the permissions that the function declares. Whoever calls
+// it needs them, whatever its body uses today.
+fn declaration(f: Int) -> Text uses workspace {
+    let declared = workGet(f + 6)
+    // A constant without the word needs nothing.
+    if declared == 1 || declared == 0 && workGet(f + 48) == 2 { return signatureText(f) }
+    if declared == 0 { return signatureText(f) + " uses none" }
+    return signatureText(f) + " uses " + permissionNames(declared, 0)
+}
+
+// The bytes that a result keeps at most. Only the versions of a generic
+// function have a body for a proof.
+fn retained(f: Int) -> Text uses workspace {
+    if workGet(f + 9) >= 0 { return intText(workGet(f + 9)) }
+    if workGet(f + 62) >= 0 && !generic(f) { return intText(workGet(f + 62)) }
+    return "null"
+}
+
+fn contract(f: Int, detail: Bool) -> Text uses workspace {
+    let mask = workGet(f + 7)
+    var alloc = "false"
+    if mask != 0 { alloc = "true" }
+    var result = "{\"name\":" + jsonQuote(fullName(workGet(f))) + ",\"signature\":" + jsonQuote(declaration(f))
+    result += ",\"retains_bytes\":" + retained(f) + ",\"may_allocate\":" + alloc + ",\"effects\":" + effectList(mask)
+    if workGet(f + 61) > 0 { result += ",\"peak_mapped_bytes\":" + intText(workGet(f + 61)) }
+    if detail {
+        if workGet(47) == 1 { result += ",\"memory\":[" + memoryEntries(f, true) + "]" }
+        var events = ""
+        var p = workGet(f + 63)
+        while p > 0 {
+            let item = "{\"binding\":" + jsonQuote(spelling(workGet(p + 1))) + ",\"type\":" + jsonQuote(describeType(workGet(p + 3))) + ",\"line\":" + intText(workGet(p + 2)) + "}"
+            events = listEntry(events, item)
+            p = workGet(p)
+        }
+        var calls = ""
+        for i in 0..workGet(10) {
+            let edge = callCells(i)
+            let to = workGet(edge + 1)
+            if workGet(edge) == f && to != 0 && exported(to) && workGet(to + 11) != -f {
+                calls = listEntry(calls, jsonQuote(fullName(workGet(to))))
+                workSet(to + 11, -f)
+            }
+        }
+        result += ",\"line\":" + intText(line(workGet(f + 15))) + ",\"completion_events\":[" + events + "],\"calls\":[" + calls + "]"
+    }
+    return result + "}"
+}
+
+fn summary(detail: Bool) -> Text uses workspace {
+    var all = ""
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if exported(f) {
+            all = listEntry(all, contract(f, detail))
+        }
+    }
+    return "{\"ok\":true,\"functions\":[" + all + "]}"
+}
+
+fn commentAbove(at: Int) uses workspace, console {
+    let comment = commentText(at)
+    if comment.len > 0 { print(comment) }
+}
+
+fn document(f: Int) uses workspace, console {
+    print("## " + declaration(f))
+    commentAbove(workGet(f + 15))
+}
+
+// The word record or enum of a declaration whose { is known.
+fn declarationOf(open: Int) -> Int uses workspace {
+    var at = open - 2
+    if token(at + 1) == 129 { at -= 2 }
+    return at
+}
+
+// name: Type, or name: Type as "name" when JSON calls the field something else,
+// with the default value behind it.
+fn fieldText(name: Int, t: Int, start: Int) -> Text uses workspace, console {
+    var text = spelling(name) + ": " + describeType(t)
+    var at = fieldToken(name, start)
+    let own = jsonName(at)
+    if own != spelling(name) { text = text + " as \"" + own + "\"" }
+    at += 2
+    while token(at) != 58 && token(at) != 61 && token(at) != 125 && token(at) != 41 { at += 1 }
+    if token(at) != 61 { return text }
+    return text + " = " + spanText(begin(at + 1), end(defaultEnd(at + 1) - 1))
+}
+
+fn recordFields(t: Int) -> List<Text> uses workspace, console {
+    var fields = emptyList<Text>()
+    let place = workGet(t + 3)
+    for i in 0..workGet(t + 2) {
+        var text = fieldText(workGet(place + 2 * i), workGet(place + 1 + 2 * i), workGet(place - 1))
+        // A literal without the field needs the permissions of its value.
+        if defaultOf(t, i) != 0 {
+            let needed = permissionNames(workGet(defaultOf(t, i) + 7), 0)
+            if needed != "" { text += " uses " + needed }
+        }
+        fields.push(text)
+    }
+    return fields
+}
+
+fn enumVariants(e: Int) -> List<Text> uses workspace, console {
+    var variants = emptyList<Text>()
+    for v in 0..workGet(e + 2) {
+        let p = variantValues(e, v)
+        var text = spelling(variantName(e, v))
+        for i in 0..workGet(p) {
+            if i == 0 { text = text + "(" } else { text = text + ", " }
+            text = text + fieldText(workGet(p + 1 + 2 * i), workGet(p + 2 + 2 * i), workGet(workGet(e + 3) + 3 * v + 2))
+        }
+        if workGet(p) > 0 { text = text + ")" }
+        if variantJsonName(e, v) != spelling(variantName(e, v)) { text = text + " as \"" + variantJsonName(e, v) + "\"" }
+        variants = variants.push(text)
+    }
+    return variants
+}
+
+// A type of the program itself, by its place in the table.
+fn declaredType(i: Int) -> Bool uses workspace {
+    let t = typeAt(i)
+    return (kind(t) == 3 || kind(t) == 8 || kind(t) == 9) && workGet(t + 3) != 0 && !privateEntry(workGet(t + 1))
+}
+
+fn report(docs: Bool) uses workspace, console {
+    if docs {
+        print("# Duoryn API")
+        for i in 0..workGet(19) {
+            let t = typeAt(i)
+            if declaredType(i) {
+                let open = workGet(workGet(t + 3) - 1)
+                if kind(t) == 3 { print("## Record " + fullName(workGet(t + 1))) } else { print("## Enum " + fullName(workGet(t + 1))) }
+                commentAbove(declarationOf(open))
+                if kind(t) == 3 { for line in recordFields(t) { print("- " + line) } } else { for line in enumVariants(t) { print("- " + line) } }
+            }
+        }
+    }
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if docs && privateEntry(workGet(f)) {
+            // Documentation is for other files.
+        } else if docs && workGet(f + 50) != 0 {
+            if generic(f) { document(f) }
+        } else if exported(f) {
+            if docs { document(f) } else { print(declaration(f)) }
+            let bound = retained(f)
+            if bound != "null" {
+                print("  result retains at most " + bound + " payload bytes")
+            }
+            print("  effects " + effectList(workGet(f + 7)))
+            if !docs {
+                if workGet(47) == 1 {
+                    let details = memoryEntries(f, false)
+                    if details.len > 0 { print(details) }
+                }
+                var event = workGet(f + 63)
+                while event != 0 {
+                    print("  line " + intText(workGet(event + 2)) + "  release " + spelling(workGet(event + 1)))
+                    event = workGet(event)
+                }
+            }
+        }
+    }
+}
+
+fn spaces(n: Int) uses workspace, console {
+    for i in 0..n { out(32) }
+}
+
+// Whether a token can be the last one of a value. A minus behind it subtracts.
+fn endsValue(t: Int) -> Bool uses workspace {
+    if t < 1120000 { return t >= 128 && t <= 130 || t == 41 || t == 93 || t == 125 || t == 63 }
+    for word in ["return", "in", "if", "while", "match"] { if named(t, word) { return false } }
+    return true
+}
+
+fn separate(i: Int) -> Bool uses workspace {
+    let a = token(i - 1)
+    let b = token(i)
+    if a == 123 && b == 125 { return false }
+    if a == 128 && (named(b, "B") || named(b, "KiB") || named(b, "MiB")) { return false }
+    if b == 63 || b == 41 || b == 93 || b == 44 || b == 59 || b == 58 || b == 46 || b == 46 * 257 {
+        return false
+    }
+    if a == 40 || a == 91 || a == 33 || a == 46 || a == 46 * 257 {
+        return false
+    }
+    if b == 40 && a >= 1120000 { return !endsValue(a) }
+    if b == 91 && (a >= 1120000 && endsValue(a) || a == 41 || a == 93 || a == 63) { return false }
+    if a == SIGN || a == 45 && (i < 2 || !endsValue(token(i - 2))) {
+        return false
+    }
+    if a == 60 || b == 60 || a == 62 || b == 62 {
+        return begin(i) > end(i - 1)
+    }
+    return true
+}
+
+// Whether a line that starts with this token goes on with the value of the line
+// before it.
+fn goesOn(i: Int) -> Bool uses workspace {
+    if i == 0 { return false }
+    let a = token(i - 1)
+    let b = token(i)
+    if b == 45 && !endsValue(a) && precedence(a) == 0 { return false }
+    return b == 46 || b == 63 || precedence(b) > 0 || assignment(b) || precedence(a) > 0 && !closesTypes(i - 1) || assignment(a) || a == 61 * 256 + 62
+}
+
+// Whether a > closes the types of a declaration such as items: List<Int>.
+fn closesTypes(i: Int) -> Bool uses workspace { return token(i) == 62 && end(i - 1) == begin(i) }
+
+fn opensBlock(word: Int) -> Bool uses workspace { return named(word, "if") || named(word, "match") || named(word, "for") || named(word, "while") }
+
+// A file that a command of the user names.
+fn contentsOf(path: Text) -> Bytes uses files, workspace, console {
+    match readFile(path, 67108864) {
+        Ok(data) {
+            validSource(path, data)
+            return data
+        }
+        Err(reason) { reportAt(path, 1, 0, 0, cannotOpen(path, reason)) }
+    }
+    return bytes(0)
+}
+
+fn formatFiles(name: Text, verify: Bool) uses files, workspace, console {
+    var good = true
+    for path in sourceFiles(name) {
+        resetCompiler()
+        if !formatSource(path, verify) { good = false }
+    }
+    if !good { exitProgram(1) }
+}
+
+// False when the file differs from the standard format and only a check was asked.
+fn formatSource(path: Text, verify: Bool) -> Bool uses files, workspace, console {
+    let input = contentsOf(path)
+    workSet(22, workGet(1012))
+    nameSource(path, 0, 0)
+    let rendered = renderSource(input, verify)
+    if rendered == input { return true }
+    if verify { return false }
+    done(writeFile(path, rendered))
+    return true
+}
+
+// How many brackets stay open behind this closing one.
+fn closes(at: Int, depth: Int) -> Int uses workspace, console {
+    workSet(2, at)
+    if depth == 0 { stop("E106 nothing is open that this " + spanText(begin(at), end(at)) + " could close") }
+    if depth < 250 { return closesBracket(token(at), depth) }
+    return depth - 1
+}
+
+// The formatter compares its result with the file before it writes. A difference
+// is a mistake of the formatter.
+fn notFormatted(at: Int) uses workspace, console {
+    workSet(2, at)
+    stop("E414 the formatter would change more than blanks here and has left the file as it was, please report this line")
+}
+
+// Name the first place that the standard format would change.
+fn differsFrom(input: Bytes, rendered: Bytes) uses workspace, console {
+    var at = 0
+    var start = 0
+    var row = 1
+    while at < input.len && at < rendered.len && input[at] == rendered[at] {
+        at += 1
+        if input[at - 1] == 10 {
+            start = at
+            row += 1
+        }
+    }
+    showAt(filePath(at), row, start, at, "E602 formatting differs from here on, duoryn fmt writes the standard format")
+}
+
+fn renderSource(input: Bytes, verify: Bool) -> Bytes uses workspace, console {
+    feed(input)
+    scan(0)
+    let count = workGet(3) - 1
+    var depth = 0
+    // For each open bracket the indentation of the line that opened it. Several
+    // brackets of one line, such as in save(db, [, indent once. The braces of a
+    // block belong to the line where its statement starts, which the other list
+    // has for every depth.
+    var levels = filledList(1, 0)
+    var starts = filledList(1, 0)
+    var loading = false
+    var i = 0
+    var p = 0
+    while p < input.len {
+        var hi = p
+        while hi < input.len && input[hi] != 10 { hi += 1 }
+        var last = hi
+        while last > p && (input[last - 1] == 32 || input[last - 1] == 13 || input[last - 1] == 9) { last -= 1 }
+        let first = i
+        var from = skipSpaces(input, p)
+        if from < last {
+            var indent = 0
+            if depth > 0 { indent = levels[depth] + 1 }
+            if i < count && begin(i) < last {
+                if token(i) == 125 || token(i) == 93 || token(i) == 41 { indent -= 1 } else if goesOn(i) { indent = starts[depth] + 1 }
+                if !goesOn(i) || opensBlock(token(i)) { starts[depth] = indent }
+            }
+            spaces(indent * 4)
+            while i < count && begin(i) < last {
+                // use ../shop/orders as orders
+                if i == first || token(i - 1) == 59 { loading = depth == 0 && named(token(i), "use") }
+                if loading && i > first && token(i - 1) != 59 && token(i) != 59 {
+                    if named(token(i - 1), "use") && (i == first + 1 || token(i - 2) == 59) || named(token(i), "as") && token(i - 1) >= 1120000 || named(token(i - 1), "as") && token(i - 2) >= 1120000 { out(32) }
+                } else if i != first && separate(i) { out(32) }
+                for j in begin(i)..end(i) { out(input[j]) }
+                if end(i) > hi {
+                    // A text of several lines stays as it is.
+                    hi = end(i)
+                    while hi < input.len && input[hi] != 10 { hi += 1 }
+                    last = hi
+                    while last > end(i) && blank(input[last - 1]) { last -= 1 }
+                }
+                if token(i) == 123 || token(i) == 91 || token(i) == 40 {
+                    var level = indent
+                    if token(i) == 123 && (i == 0 || !opensRecord(i - 1)) { level = starts[depth] }
+                    depth += 1
+                    if depth == levels.len {
+                        levels.push(0)
+                        starts.push(0)
+                    }
+                    levels[depth] = level
+                    starts[depth] = level
+                    if depth < 250 { workSet(699 + depth, i) }
+                }
+                if token(i) == 125 || token(i) == 93 || token(i) == 41 { depth = closes(i, depth) }
+                from = skipSpaces(input, end(i))
+                i += 1
+            }
+            if from < last {
+                if i > first { out(32) }
+                for j in from..last { out(input[j]) }
+            }
+        }
+        out(10)
+        p = hi + 1
+    }
+    if depth != 0 {
+        if depth < 250 { workSet(2, workGet(699 + depth)) }
+        stop("E106 this " + spanText(begin(cursor()), end(cursor())) + " is never closed")
+    }
+    let rendered = image()
+    if rendered == input { return rendered }
+    if verify {
+        differsFrom(input, rendered)
+        return rendered
+    }
+    let start = workGet(1)
+    feed(rendered)
+    scan(start)
+    if workGet(3) != (count + 1) * 2 { notFormatted(0) }
+    for j in 0..count {
+        let k = j + count + 1
+        if token(j) != token(k) || line(j) != line(k) || end(j) - begin(j) != end(k) - begin(k) { notFormatted(j) }
+        for offset in 0..end(j) - begin(j) {
+            if source(begin(j) + offset) != source(begin(k) + offset) { notFormatted(j) }
+        }
+    }
+    return rendered
+}
+
+fn scaffold(path: Text) uses console, files {
+    done(newProject(path))
+    print("Created " + path)
+}
+
+fn newProject(path: Text) -> Result<Bool> uses files {
+    if !createDir(path)? { return Err("this folder exists already, choose another name for the project: " + path) }
+    createDir(path + "/src")?
+    createFile(path + "/src/main.duo", "fn main() {\n    print(\"Hello, humanity!\")\n}\n\ntest \"addition\" {\n    assert(2 + 2 == 4)\n}\n")?
+    return createFile(path + "/duoryn.toml", "[dependencies]\n")
+}
+
+fn filename(path: Text) -> Text {
+    let bytesPath = path.asBytes()
+    let base = directory(path).len
+    var hi = bytesPath.len
+    if hi >= base + 4 && bytesPath.slice(hi - 4, hi).asText() == ".duo" {
+        hi -= 4
+    }
+    let stem = "build/" + bytesPath.slice(base, hi).asText()
+    return stem
+}
+
+// Snapshot typed declarations before resetting the compiler workspace.
+// Specializations have separate identities. Comparing the JSON documents
+// by repeatedly parsing them used to confuse overloads and scale cubically.
+record ApiEntry {
+    key: Text
+    name: Text
+    data: Text
+    // The same for people, in one line.
+    line: Text
+}
+
+fn snapshot() -> List<ApiEntry> uses workspace, console {
+    var entries = emptyList<ApiEntry>()
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if workGet(f + 10) != 1 && !unneeded(f) && (workGet(f + 48) == 0 || workGet(f + 48) == 2) && !privateEntry(workGet(f)) {
+            let name = fullName(workGet(f))
+            var key = name
+            if workGet(f + 59) != 0 {
+                for j in 0..workGet(f + 50) { key += "/" + describeType(workGet(f + 51 + j)) }
+            }
+            entries.push(ApiEntry { key: key, name: name, data: contract(f, false), line: contractLine(f) })
+        }
+    }
+    for i in 0..workGet(19) {
+        let t = typeAt(i)
+        if declaredType(i) {
+            let name = fullName(workGet(t + 1))
+            if kind(t) == 3 {
+                let fields = recordFields(t)
+                let data = "{\"name\":" + jsonQuote(name) + ",\"fields\":" + toJson(fields) + "}"
+                entries.push(ApiEntry { key: "record/" + name, name: name, data: data, line: "record " + name + " { " + fields.join(", ") + " }" })
+            } else {
+                let variants = enumVariants(t)
+                var data = "{\"name\":" + jsonQuote(name) + ",\"variants\":" + toJson(variants)
+                var line = "enum " + name
+                if kind(t) == 8 {
+                    data += ",\"tag\":" + jsonQuote(enumTag(t))
+                    if enumTag(t) != "type" { line += " as " + jsonQuote(enumTag(t)) }
+                }
+                entries.push(ApiEntry { key: "enum/" + name, name: name, data: data + "}", line: line + " { " + variants.join(" ") + " }" })
+            }
+        }
+    }
+    return entries
+}
+
+// What a caller has to know about a function, in one line.
+fn contractLine(f: Int) -> Text uses workspace {
+    var line = declaration(f)
+    let effects = permissionNames(workGet(f + 7), 0)
+    if effects != "" { line += ", its body needs " + effects } else if workGet(f + 7) != 0 { line += ", allocates" }
+    if retained(f) != "null" { line += ", the result keeps at most " + retained(f) + " bytes" }
+    return line
+}
+
+fn compareContracts(before: List<ApiEntry>, after: List<ApiEntry>, json: Bool) uses console {
+    var old = emptyMap<Text, ApiEntry>()
+    for item in before { old[item.key] = item }
+    var new = emptyMap<Text, ApiEntry>()
+    for item in after { new[item.key] = item }
+    var changes = ""
+    for key in old.keys() {
+        let item = old[key]
+        var now = "null"
+        if new.has(key) { now = new[key].data }
+        if item.data != now {
+            changes = listEntry(changes, "{\"name\":" + jsonQuote(item.name) + ",\"before\":" + item.data + ",\"after\":" + now + "}")
+            if !json {
+                if now == "null" { print("Removed " + item.line) } else {
+                    print("Changed " + item.line)
+                    print("     to " + new[key].line)
+                }
+            }
+        }
+    }
+    for key in new.keys() {
+        if !old.has(key) {
+            changes = listEntry(changes, "{\"name\":" + jsonQuote(new[key].name) + ",\"before\":null,\"after\":" + new[key].data + "}")
+            if !json { print("Added   " + new[key].line) }
+        }
+    }
+    if json { print("{\"changes\":[" + changes + "]}") }
+    if changes != "" { exitProgram(2) }
+}
+
+fn memoryReason(code: Int) -> Text {
+    if code == 1 { return "dynamic index or full traversal" }
+    if code == 2 { return "whole value or possible escape" }
+    if code == 3 { return "range exceeds the 64-position analysis limit" }
+    if code == 4 { return "future write or reassignment" }
+    if code == 5 { return "recursive or unresolved call" }
+    if code == 6 { return "original size already fits the limit" }
+    if code == 7 { return "preserve allocation-free execution" }
+    return "fixed future reads"
+}
+
+fn memoryEntries(f: Int, json: Bool) -> Text uses workspace {
+    var e = workGet(1022)
+    var result = ""
+    while e < workGet(42) {
+        let count = workGet(e + 4)
+        if workGet(e) == f {
+            let node = workGet(e + 1)
+            let t = workGet(node + 1)
+            let name = spelling(workGet(node + 2))
+            let row = intText(workGet(e + 2))
+            let code = workGet(e + 3)
+            var reason = memoryReason(code)
+            var action = "automatic"
+            if workGet(e + 6) == 1 { action = "contract" }
+            if workGet(e + 6) == 2 { action = "parameter" }
+            var fields = ""
+            var positions = ""
+            var size = "null"
+            var detail = "keep full value"
+            if code == 8 {
+                reason = "runtime index " + spelling(workGet(e + 5))
+                detail = "keep length and one byte when the index is valid"
+            } else if code == 0 && t == 4 {
+                for j in 0..count { positions = listEntry(positions, intText(workGet(e + 7 + j))) }
+                size = intText(count)
+                detail = "keep length and positions [" + positions + "]"
+            } else if code == 0 && kind(t) == 3 && workGet(t + 2) <= 62 {
+                var bit = 1
+                for j in 0..workGet(t + 2) {
+                    if has(workGet(e + 5), bit) { fields = listEntry(fields, jsonQuote(spelling(workGet(workGet(t + 3) + 2 * j)))) }
+                    bit *= 2
+                }
+                detail = "keep fields [" + fields + "] when exclusive"
+            }
+            if json {
+                var item = "{\"binding\":" + jsonQuote(name) + ",\"line\":" + row + ",\"action\":" + jsonQuote(action)
+                item += ",\"positions\":[" + positions + "],\"fields\":[" + fields + "],\"retained_bytes\":" + size
+                result = listEntry(result, item + ",\"reason\":" + jsonQuote(reason) + "}")
+            } else {
+                if result.len != 0 { result += "\n" }
+                result += "  line " + row + "  " + action + "  " + name + "  " + detail + " (" + reason + ")"
+            }
+        }
+        e += 7 + count
+    }
+    return result
+}
+
+// Whether another generic function that nobody calls uses a name. It is not
+// compiled, so its calls are not known.
+fn inGeneric(id: Int, itself: Int) -> Bool uses workspace {
+    for i in workGet(32)..workGet(6) {
+        let f = func(i)
+        if f != itself && workGet(f + 50) != 0 && workGet(f + 60) == 0 {
+            for at in workGet(f + 1)..workGet(f + 2) { if token(at) == id { return true } }
+        }
+    }
+    return false
+}
+
+// {name} in a text stays as it is. In many languages it stands for the value of
+// a variable. A function that replaces parts of texts means it as it stands.
+fn lintBraces(first: Int, body: Int, last: Int) uses workspace, console {
+    if body >= last { return }
+    for at in first..last { if named(token(at), "replace") { return } }
+    for at in body..last {
+        if token(at) == 129 {
+            let id = inBraces(at, first, last)
+            if id != 0 && !toldAt(begin(at)) {
+                workSet(2, at)
+                warn("E503 {" + spelling(id) + "} in a text stays as it is, " + joinParts(id))
+            }
+        }
+    }
+}
+
+// The variable between braces in the text of this token, or 0.
+fn inBraces(at: Int, first: Int, last: Int) -> Int uses workspace {
+    for j in first + 1..last {
+        let id = token(j)
+        if id >= 1120000 && (named(token(j - 1), "let") || named(token(j - 1), "var") || named(token(j - 1), "for") || token(j + 1) == 58) && braced(at, id) { return id }
+    }
+    return 0
+}
+
+// Use the lexical boundary rather than the rest of the file. Names beginning
+// with an underscore explicitly discard a value.
+fn lintBindings(complete: Bool) uses workspace, console {
+    workSet(7, 0)
+    // Every block may be a part that gives a value.
+    workSet(IN_PART, 1)
+    for i in workGet(32)..workGet(6) {
+        let f = func(i)
+        // Nobody who runs lint can change the modules of the compiler.
+        var last = workGet(f + 2)
+        if workGet(f + 10) == 2 { last = workGet(f + 1) }
+        for at in workGet(f + 1)..last {
+            if named(token(at), "let") || named(token(at), "var") {
+                let id = token(at + 1)
+                if id >= 1120000 && source(workGet(id)) != 95 && !mentioned(id, at + 2, last) && !toldAt(begin(at + 1)) {
+                    workSet(2, at + 1)
+                    warn("E501 " + neverUsed(id, at + 2, last))
+                }
+            }
+        }
+        lintBraces(workGet(f + 15), workGet(f + 1), last)
+        if complete && workGet(f + 10) == 0 && workGet(f + 48) == 0 && workGet(f + 11) == 0 && workGet(f + 60) == 0 && privateEntry(workGet(f)) && !inGeneric(workGet(f), f) {
+            workSet(2, workGet(f + 15) + 1)
+            warn("E501 unused private function " + spelling(workGet(f)))
+        }
+    }
+}

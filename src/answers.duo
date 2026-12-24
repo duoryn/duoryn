@@ -1,0 +1,1007 @@
+// What the compiler knows about one place of a program, for the language
+// server (editor.duo).
+//
+// The program is loaded, with all errors of the text stepped over. One child
+// process reads the headers, and another one compiles the function around the
+// place. As soon as the parser comes to the token in question, it calls probed,
+// which answers and ends the process. An error on the way there leaves out one
+// statement, and the function is compiled again. Whatever the compiler cannot
+// reach is answered from the tokens alone.
+
+// More shared cells, see check.duo. The question and whether it is answered.
+const QUESTION = 20
+const ANSWERED = 21
+// The last token that probed has seen.
+const SEEN = 22
+// The declaration whose uses are wanted, by its place in the source, 1 when
+// only its own function has them, and the only file that counts or 0.
+const TARGET = 23
+const INSIDE = 24
+const ONLY_FILE = 25
+// The first letter that stands before the cursor, or 0.
+const LETTER = 26
+// The number of commas between the parenthesis of a call and the cursor.
+const COMMAS = 27
+// 1 when the list of a completion is not complete.
+const CUT = 28
+// The line for a new use.
+const USE_LINE = 29
+// The statements that a question leaves out, and the last ones that were read.
+const LEFT_OUT = 30
+const VISITS = 31
+const LEFT_OUT_AT = 600
+const MOST_LEFT_OUT = 90
+const VISITED = 700
+const MOST_VISITS = 3000
+
+// The questions.
+const DEFINITION = 1
+const HOVER = 2
+const COMPLETION = 3
+const SIGNATURE = 4
+const USES = 5
+
+// What the parser meets: a name behind a dot, any other name, a new variable,
+// the start of an arm, a variant, a field in a literal, and the name in front
+// of a value of a variant. These are the numbers in the calls of probed.
+const MEMBER = 1
+const NAME = 2
+const VARIABLE = 3
+const ARM = 4
+const VARIANT = 5
+const FIELD = 6
+const PART = 7
+
+// The part that a token has in its declaration: in a body or another value, the
+// new name, a parameter or a field, a type, the name of a variant, a
+// permission, or anything else.
+const IN_BODY = 0
+const IN_NAME = 1
+const IN_LABEL = 2
+const IN_TYPE = 3
+const IN_VARIANT = 4
+const IN_PERMISSION = 5
+const IN_HEADER = 6
+
+// Ask the compiler about a token. The answer is in told.
+fn ask(question: Int, place: Int) -> Bool uses workspace, console, executable {
+    note(QUESTION, question)
+    note(ANSWERED, 0)
+    note(TOLD, 0)
+    note(SEEN, -1)
+    if forkWait() == 0 {
+        withHeaders(place)
+        exitProgram(0)
+    }
+    return noted(ANSWERED) == 1
+}
+
+// Read all headers in a child and go on there. A declaration with an error is
+// left out, unless the question is about itself.
+fn withHeaders(place: Int) uses workspace, console, executable {
+    var at = place
+    let where = begin(place)
+    for round in 0..30 {
+        note(HEADERS, 0)
+        note(FAILED, 0)
+        if forkWait() == 0 {
+            headers()
+            note(HEADERS, 1)
+            answerIn(at)
+            exitProgram(0)
+        }
+        let count = workGet(3)
+        if noted(HEADERS) == 1 || noted(FAILED) == 0 || !dropDeclaration() { return }
+        if at >= workGet(3) || begin(at) != where { at = max(0, at - (count - workGet(3))) }
+        if begin(at) != where { return }
+    }
+}
+
+// Compile the body around a token until the parser gets there. For the uses of
+// a declaration all bodies with its name count.
+fn answerIn(at: Int) uses workspace, console, executable {
+    let user = prepareRuntime()
+    let last = workGet(6)
+    if noted(QUESTION) != USES {
+        for i in user..last { if hasToken(func(i), at) { compileUntil(func(i), at) } }
+        return
+    }
+    note(ANSWERED, 1)
+    let id = plainName(trueName(token(at)))
+    var bodies = emptyList<Int>()
+    for i in user..last { if countsForUses(func(i), id, at) { bodies.push(func(i)) } }
+    let start = pc()
+    let calls = workGet(10)
+    var next = 0
+    while next < bodies.len {
+        note(LEFT_OUT, 0)
+        note(CURRENT, next)
+        let process = forkWait()
+        if process == 0 {
+            workSet(54, -id)
+            for i in next..bodies.len {
+                note(CURRENT, i)
+                note(VISITS, 0)
+                workSet(9, start)
+                workSet(10, calls)
+                startBody()
+                compileFunction(bodies[i])
+            }
+            exitProgram(0)
+        }
+        if process == 1 { return }
+        compileUntil(bodies[noted(CURRENT)], -id)
+        next = noted(CURRENT) + 1
+    }
+}
+
+fn hasToken(f: Int, at: Int) -> Bool uses workspace {
+    return at >= workGet(f + 1) && at < workGet(f + 2) && workGet(f + 48) != 3
+}
+
+// Whether a body can use the declaration at a token.
+fn countsForUses(f: Int, id: Int, at: Int) -> Bool uses workspace {
+    if workGet(f + 10) != 0 || workGet(f + 48) == 3 || workGet(f + 59) != 0 { return false }
+    if noted(INSIDE) == 1 && (at < workGet(f + 15) || at >= workGet(f + 2)) { return false }
+    if noted(ONLY_FILE) != 0 && fileAt(begin(workGet(f + 1))) != noted(ONLY_FILE) { return false }
+    for i in workGet(f + 1)..workGet(f + 2) { if token(i) >= 1120000 && plainName(trueName(token(i))) == id { return true } }
+    return false
+}
+
+fn compileUntil(f: Int, wanted: Int) uses workspace, console, executable {
+    note(LEFT_OUT, 0)
+    for round in 0..MOST_LEFT_OUT {
+        note(FAILED, 0)
+        note(VISITS, 0)
+        if forkWait() == 0 {
+            workSet(54, wanted)
+            startBody()
+            compileFunction(f)
+            exitProgram(0)
+        }
+        if noted(FAILED) == 0 || wanted > 0 && noted(ANSWERED) == 1 || !leaveOutAround(noted(FAILED) - 1) { return }
+    }
+}
+
+// The next try leaves out the innermost statement with the error. When a check
+// finds it in front of a block, the block stays, and another error leaves out
+// the rest.
+fn leaveOutAround(at: Int) -> Bool uses workspace {
+    let start = statementAround(at)
+    if start < 0 || noted(LEFT_OUT) == MOST_LEFT_OUT { return false }
+    note(LEFT_OUT_AT + noted(LEFT_OUT), start + 4294967296 * at)
+    note(LEFT_OUT, noted(LEFT_OUT) + 1)
+    return true
+}
+
+// The innermost statement around a token that the parser has come to, or the
+// nearest one in front of it, or -1. An error can come up behind a statement.
+fn statementAround(at: Int) -> Int uses workspace {
+    let count = noted(VISITS)
+    var nearest = -1
+    var i = count
+    while i > 0 && i > count - MOST_VISITS {
+        i -= 1
+        let start = noted(VISITED + i % MOST_VISITS)
+        let times = timesLeftOut(start)
+        if start <= at && (times == 0 || times == 1 && workGet(48) != 2 && hasBlocks(start)) {
+            let last = statementEnd(start)
+            if at < last || i == count - 1 && at == last { return start }
+            if nearest < 0 { nearest = start }
+        }
+    }
+    return nearest
+}
+
+// Whether the statement at a token reads a variable of a statement that was
+// left out. Nobody knows its type.
+fn doubtful(at: Int) -> Bool uses workspace {
+    let start = statementAround(at)
+    if start < 0 { return false }
+    var last = statementEnd(start)
+    if hasBlocks(start) && firstBlock(start, last) > at { last = firstBlock(start, last) }
+    for i in start..last {
+        let id = token(i)
+        if id >= 1120000 && token(i - 1) != 46 && lookup(id) != 0 && isUnknown(workGet(lookup(id) + 1)) { return true }
+    }
+    return false
+}
+
+fn isUnknown(t: Int) -> Bool uses workspace {
+    var inner = t
+    while kind(inner) == 1 || kind(inner) == 2 || kind(inner) > 4 && kind(inner) < 8 { inner = workGet(inner + 1) }
+    return kind(inner) == 3 && workGet(inner + 1) == nameless()
+}
+
+fn timesLeftOut(start: Int) -> Int uses workspace {
+    var times = 0
+    for i in 0..noted(LEFT_OUT) { if noted(LEFT_OUT_AT + i) % 4294967296 == start { times += 1 } }
+    return times
+}
+
+// The token with the error that has left out a statement.
+fn leftOutFor(start: Int) -> Int uses workspace {
+    for i in 0..noted(LEFT_OUT) { if noted(LEFT_OUT_AT + i) % 4294967296 == start { return noted(LEFT_OUT_AT + i) / 4294967296 } }
+    return 0
+}
+
+fn hasBlocks(start: Int) -> Bool uses workspace {
+    let word = token(start)
+    return named(word, "if") || named(word, "for") || named(word, "while") || named(word, "match")
+}
+
+// The brace that opens the first block of a statement, or 0.
+fn firstBlock(start: Int, last: Int) -> Int uses workspace {
+    var depth = 0
+    for i in start + 1..last {
+        let c = token(i)
+        if c == 40 || c == 91 { depth += 1 }
+        if c == 41 || c == 93 { depth -= 1 }
+        if c == 123 && depth <= 0 && !opensRecord(i - 1) { return i }
+    }
+    return 0
+}
+
+// The column of the first character in the line of a token.
+fn indentAt(at: Int) -> Int uses workspace {
+    var p = begin(at)
+    while p > 0 && source(p - 1) != 10 { p -= 1 }
+    let start = p
+    while source(p) == 32 || source(p) == 9 { p += 1 }
+    return p - start
+}
+
+// The token behind a statement, as far as its lines tell. Something may be
+// missing in it.
+fn statementEnd(start: Int) -> Int uses workspace {
+    let indent = indentAt(start)
+    var braces = 0
+    var others = 0
+    var i = start + 1
+    while token(i) != 0 {
+        let c = token(i)
+        if braces == 0 && (c == 125 || c == 59) { return i }
+        if line(i) > line(i - 1) + breaksIn(begin(i - 1), end(i - 1)) && indentAt(i) <= indent && braces == 0 {
+            let more = c == 41 || c == 93 || c == 46 || precedence(c) > 0 || named(c, "else") || others == 0 && !endsValue(token(i - 1))
+            if !more { return i }
+        }
+        if c == 123 { braces += 1 }
+        if c == 125 { braces -= 1 }
+        if c == 40 || c == 91 { others += 1 }
+        if c == 41 || c == 93 { others -= 1 }
+        i += 1
+    }
+    return i
+}
+
+// The parser calls this before each statement while a question is open. A
+// statement that is left out still leaves its variable, and the way into a
+// block with the token in question stays open.
+fn leftOut(start: Int) -> Bool uses workspace, console {
+    note(VISITED + noted(VISITS) % MOST_VISITS, start)
+    note(VISITS, noted(VISITS) + 1)
+    let times = timesLeftOut(start)
+    if times == 0 { return false }
+    let last = statementEnd(start)
+    if times == 1 && workGet(48) != 2 && hasBlocks(start) && firstBlock(start, last) > 0 {
+        onlyBlocks(start, last)
+        return true
+    }
+    let open = blockAround(start, last)
+    if open > 0 {
+        if named(token(start), "for") { unknownVariable(token(start + 1)) }
+        unknownParts(open)
+        workSet(2, open)
+        let _ = block(locals())
+        exitProgram(0)
+    }
+    var depth = 0
+    for i in start..last {
+        if token(i) == 123 { depth += 1 }
+        if token(i) == 125 { depth -= 1 }
+        if depth == 0 && (named(token(i), "let") || named(token(i), "var")) {
+            workSet(2, i + 2)
+            // The type in let total: Int = ... is right when the value is wrong.
+            var at = i + 2
+            while at < last && token(at) != 61 { at += 1 }
+            if i == start && at < leftOutFor(start) && eat(58) {
+                let t = parseType()
+                if lookup(token(i + 1)) == 0 { save(declare(token(i + 1), t, named(token(i), "var"))) }
+            } else { unknownVariable(token(i + 1)) }
+        }
+    }
+    workSet(2, last)
+    return true
+}
+
+// The names in the parentheses in front of a block, as in Ok(value) { }.
+fn unknownParts(open: Int) uses workspace, console {
+    if token(open - 1) != 41 { return }
+    var i = open - 2
+    while token(i) >= 1120000 || token(i) == 44 {
+        unknownVariable(token(i))
+        i -= 1
+    }
+}
+
+// The blocks of a statement whose head is wrong.
+fn onlyBlocks(start: Int, last: Int) uses workspace, console {
+    let first = locals()
+    let open = firstBlock(start, last)
+    workSet(2, open)
+    if named(token(start), "match") {
+        advance()
+        while cursor() < last && current() != 125 {
+            var brace = cursor()
+            while brace < last && token(brace) != 123 { brace += 1 }
+            if brace >= last { break }
+            unknownParts(brace)
+            workSet(2, brace)
+            let _ = block(locals())
+            workSet(13, first)
+        }
+        if current() == 125 { advance() }
+        return
+    }
+    if named(token(start), "if") {
+        let _ = block(first)
+        while keyword("else") {
+            let inner = cursor()
+            if !named(current(), "if") { let _ = block(first) } else if !leftOut(inner) { let _ = statement(first) }
+        }
+        return
+    }
+    let slot = 100 + 3 * workGet(60)
+    openLoop()
+    workSet(3773500 + workGet(60), workGet(605))
+    workSet(slot, first)
+    workSet(slot + 1, label())
+    workSet(slot + 2, label())
+    if named(token(start), "for") { unknownVariable(token(start + 1)) }
+    workSet(2, open)
+    let _ = block(locals())
+    workSet(60, workGet(60) - 1)
+    workSet(13, first)
+}
+
+// The block of a statement that holds the token in question: its brace or 0.
+fn blockAround(start: Int, last: Int) -> Int uses workspace {
+    let at = workGet(54)
+    if at < start || at >= last { return 0 }
+    var inner = 0
+    if named(token(start), "match") { inner = 1 } else if !named(token(start), "if") && !named(token(start), "for") && !named(token(start), "while") { return 0 }
+    for i in start..at {
+        if token(i) == 123 && closing(i, 123, 125) > at {
+            if inner == 0 { return i }
+            inner -= 1
+        }
+    }
+    return 0
+}
+
+// A type that nobody knows is a record without fields. No record of a program
+// can have its name.
+fn nameless() -> Int uses workspace { return symbol("fn") }
+
+fn unknownVariable(id: Int) uses workspace, console {
+    if id >= 1120000 && lookup(id) == 0 {
+        let t = typeOf(3, nameless())
+        workSet(t + 3, workGet(1010) + 1)
+        save(declare(id, t, true))
+    }
+}
+
+// The parser has come to a name. It is the one of the question, or one with the
+// name of the declaration whose uses are wanted, or it does not matter.
+fn probed(what: Int, t: Int, id: Int) uses workspace, console {
+    let wanted = workGet(54)
+    let at = if what == VARIABLE { declaredAt(id) } else { cursor() }
+    if at == noted(SEEN) || wanted > 0 && at != wanted { return }
+    if wanted < 0 && (id < 1120000 || plainName(trueName(id)) != -wanted) { return }
+    // The variable is not there yet.
+    if what == NAME && bindsHere(at, true) { return }
+    note(SEEN, at)
+    if wanted < 0 {
+        let place = meantBy(what, t, id, at)
+        if place >= 0 && begin(place) == noted(TARGET) && !tell(intText(begin(at))) { note(CUT, 1) }
+        return
+    }
+    match noted(QUESTION) {
+        DEFINITION {
+            let place = meantBy(what, t, id, at)
+            if place < 0 || !tell(intText(begin(place))) { exitProgram(0) }
+        }
+        HOVER { if !tell(jsonQuote(aboutToken(what, t, id, at))) { exitProgram(0) } }
+        COMPLETION { offerAt(what, t, at) }
+        else { tellForms(meantBy(what, t, id, at), what == MEMBER, if what == MEMBER { familyOf(t) } else { "" }, id) }
+    }
+    note(ANSWERED, 1)
+    exitProgram(0)
+}
+
+// Whether a name is the one of a call.
+fn callAt(at: Int) -> Bool uses workspace { return token(at + 1) == 40 || token(at + 1) == 60 && typesHere(at + 1) }
+
+// The function that value.name(...) calls, or 0 for an operation of the language.
+fn functionOf(t: Int, id: Int, at: Int) -> Int uses workspace {
+    if kind(t) == 1 && eachKind(id) != 0 && arrow(at + 3) { return 0 }
+    return callee(id, t)
+}
+
+// The token of the declaration that a name leads to, or -1 for an operation of
+// the language.
+fn meantBy(what: Int, t: Int, id: Int, at: Int) -> Int uses workspace {
+    match what {
+        VARIABLE { return at }
+        FIELD { return fieldOf(t, id) }
+        VARIANT { return variantOf(t, id) }
+        PART { return fieldToken(id, t) }
+        ARM {
+            let e = enumOf(t)
+            if e == 0 { return -1 }
+            if token(at + 1) == 46 { return typePlace(id) }
+            return variantOf(e, id)
+        }
+        MEMBER {
+            if !callAt(at) { return fieldOf(t, id) }
+            return functionPlace(functionOf(t, id, at))
+        }
+        else {
+            if callAt(at) { return functionPlace(called(id)) }
+            if lookup(id) != 0 { return variableBefore(id, at) }
+            if called(id) != 0 { return functionPlace(called(id)) }
+            return typePlace(id)
+        }
+    }
+}
+
+fn fieldOf(t: Int, id: Int) -> Int uses workspace {
+    if kind(t) != 3 || !hasField(t, id) { return -1 }
+    return fieldToken(id, workGet(workGet(t + 3) - 1))
+}
+
+fn variantOf(e: Int, id: Int) -> Int uses workspace {
+    for v in 0..workGet(e + 2) { if variantName(e, v) == plainName(id) { return workGet(workGet(e + 3) + 3 * v + 2) } }
+    return -1
+}
+
+fn functionPlace(f: Int) -> Int uses workspace {
+    if f == 0 { return -1 }
+    return workGet(f + 15) + 1
+}
+
+// The name in the declaration of a record or an enum.
+fn typePlace(id: Int) -> Int uses workspace {
+    let choice = enumNamed(id)
+    let t = if choice != 0 { enumOf(choice) } else { knownType(3, trueName(id)) }
+    if t == 0 || workGet(t + 3) == 0 || workGet(t + 1) == nameless() { return -1 }
+    return declarationOf(workGet(workGet(t + 3) - 1)) + 1
+}
+
+// The place where the variable of a name at a token starts. No name in a
+// function hides another one, so it is the nearest place before the token.
+fn variableBefore(id: Int, at: Int) -> Int uses workspace {
+    let first = declarationStart(fileAt(begin(at)), at)
+    var body = first
+    while token(body) != 123 && token(body) != 61 && body < at { body += 1 }
+    var i = at
+    while i > first {
+        if token(i) == id && bindsHere(i, i > body) { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// The first token of the declaration around a token.
+fn declarationStart(file: Int, at: Int) -> Int uses workspace {
+    let last = lastToken(file)
+    var first = workGet(file + 2)
+    var next = declarationEnd(first, last)
+    while next <= at && next < last {
+        first = next
+        next = declarationEnd(first, last)
+    }
+    return first
+}
+
+// Whether a token stands behind the end of its declaration, where the next one
+// can start.
+fn standsBehind(first: Int, at: Int) -> Bool uses workspace {
+    if at == first { return true }
+    if declares(token(first)) == 0 && !named(token(first), "test") { return true }
+    if declares(token(first)) == 2 { return indentAt(at) == 0 && line(at) > line(at - 1) }
+    var i = first
+    while i < at && token(i) != 123 { i += 1 }
+    return i < at && closing(i, 123, 125) <= at
+}
+
+// The part that a token has in the declaration that starts at a token.
+fn roleAt(first: Int, at: Int) -> Int uses workspace {
+    let what = declares(token(first))
+    if what > 0 && at == first + 1 { return IN_NAME }
+    if standsBehind(first, at) { return IN_HEADER }
+    if what == 1 || named(token(first), "test") { return headerRole(first, at) }
+    var depth = 0
+    var i = first
+    while i < at {
+        let c = token(i)
+        if c == 61 {
+            // The value of a constant or of a field.
+            if what == 2 { return IN_BODY }
+            let behind = defaultEnd(i + 1)
+            if at < behind { return IN_BODY }
+            i = behind - 1
+        }
+        if c == 123 || c == 40 { depth += 1 }
+        if c == 125 || c == 41 { depth -= 1 }
+        i += 1
+    }
+    if what == 2 { return if behindUses(first, at) { IN_PERMISSION } else { IN_TYPE } }
+    if what == 0 || depth == 0 || named(token(at), "as") { return IN_HEADER }
+    if what == 4 && depth == 1 { return IN_VARIANT }
+    if token(at + 1) == 58 { return IN_LABEL }
+    return IN_TYPE
+}
+
+fn headerRole(first: Int, at: Int) -> Int uses workspace {
+    var depth = 0
+    var result = false
+    for i in first..at + 1 {
+        let c = token(i)
+        if c == 123 && depth == 0 { return IN_BODY }
+        if i < at {
+            if c == 40 { depth += 1 }
+            if c == 41 { depth -= 1 }
+            if c == 45 * 256 + 62 { result = true }
+        }
+    }
+    if depth > 0 {
+        if token(at + 1) == 58 || token(at - 1) == 40 || token(at - 1) == 44 && !inTypes(at) { return IN_LABEL }
+        return IN_TYPE
+    }
+    if behindUses(first, at) { return IN_PERMISSION }
+    if result && (token(at - 1) == 45 * 256 + 62 || inTypes(at)) { return IN_TYPE }
+    return IN_HEADER
+}
+
+// Whether a token stands between < and >.
+fn inTypes(at: Int) -> Bool uses workspace {
+    var i = at - 1
+    var depth = 0
+    while token(i) >= 1120000 || token(i) == 44 || token(i) == 60 || token(i) == 62 {
+        if token(i) == 62 { depth += 1 }
+        if token(i) == 60 {
+            if depth == 0 { return true }
+            depth -= 1
+        }
+        i -= 1
+    }
+    return false
+}
+
+fn behindUses(first: Int, at: Int) -> Bool uses workspace {
+    var i = at - 1
+    if token(i) != 44 && !named(token(i), "uses") { return false }
+    while i > first && (token(i) == 44 || token(i) >= 1120000) {
+        if named(token(i), "uses") { return true }
+        i -= 1
+    }
+    return false
+}
+
+// The same as meantBy without the parser: from the tokens and the names of the
+// declarations.
+fn meantByTokens(at: Int) -> Int uses workspace {
+    let id = token(at)
+    let role = roleAt(declarationStart(fileAt(begin(at)), at), at)
+    if role == IN_NAME || role == IN_LABEL || role == IN_VARIANT { return at }
+    if role == IN_TYPE { return declaredPlace(id) }
+    if role != IN_BODY || fieldLabel(at, true) { return -1 }
+    if !callAt(at) {
+        if token(at - 1) == 46 { return -1 }
+        let place = variableBefore(id, at)
+        if place >= 0 { return place }
+    }
+    return declaredPlace(id)
+}
+
+// The token of a name in its declaration, or -1.
+fn declaredPlace(id: Int) -> Int uses workspace {
+    var p = sharedDeclaration(trueName(id))
+    if p == 0 && workGet(trueName(id) + 7) == 0 { p = workGet(trueName(id) + 6) }
+    if p == 0 { return -1 }
+    let last = lastToken(workGet(p + 2))
+    var at = workGet(workGet(p + 2) + 2)
+    while at < last {
+        if token(at + 1) == workGet(p + 1) && declares(token(at)) == workGet(p + 3) { return at + 1 }
+        at = declarationEnd(at, last)
+    }
+    return -1
+}
+
+// Text in the form of code for the window of an editor.
+fn asCode(text: Text) -> Text { return "```duoryn\n" + text + "\n```" }
+
+// What stands behind a name, with its type and its comment.
+fn aboutToken(what: Int, t: Int, id: Int, at: Int) -> Text uses workspace, console {
+    let place = meantBy(what, t, id, at)
+    if place >= 0 {
+        if what == VARIABLE { return asCode(variableText(place, t)) }
+        if what == NAME && !callAt(at) && lookup(id) != 0 { return asCode(variableText(place, workGet(lookup(id) + 1))) }
+        return aboutPlace(place)
+    }
+    if what == MEMBER && kind(t) == 3 && !callAt(at) { return "" }
+    return aboutOperation(spelling(id), if what == MEMBER { familyOf(t) } else { "" })
+}
+
+fn variableText(place: Int, t: Int) -> Text uses workspace {
+    let word = nameAt(place - 1)
+    let before = if word == "let" || word == "var" { word + " " } else { "" }
+    if kind(t) == 3 && workGet(t + 1) == nameless() { return before + nameAt(place) }
+    return before + nameAt(place) + ": " + describeType(t)
+}
+
+// The declaration with this name, or the parameter, field or variant.
+fn aboutPlace(place: Int) -> Text uses workspace {
+    let file = fileAt(begin(place))
+    let first = declarationStart(file, place)
+    match roleAt(first, place) {
+        IN_NAME {
+            var text = asCode(shortened(declarationText(first, lastToken(file))))
+            let comment = commentText(first).trim()
+            if comment != "" { text += "\n\n" + comment }
+            return text + elsewhere(file)
+        }
+        IN_VARIANT { return asCode(nameAt(first + 1) + "." + spanText(begin(place), end(variantEnd(place)))) + elsewhere(file) }
+        IN_LABEL {
+            let text = asCode(spanText(begin(place), end(labelEnd(place))))
+            if declares(token(first)) == 3 { return text + "\n\nA field of " + nameAt(first + 1) + elsewhere(file) }
+            return text
+        }
+        else { return "" }
+    }
+}
+
+fn elsewhere(file: Int) -> Text uses workspace { return if file == workGet(1012) { "" } else { "\n\nIn " + plainFile(file) } }
+
+fn variantEnd(place: Int) -> Int uses workspace {
+    if token(place + 1) != 40 { return place }
+    return closing(place + 1, 40, 41) - 1
+}
+
+// The token behind a type.
+fn typeEnd(start: Int) -> Int uses workspace {
+    if token(start) == 0 { return start }
+    if token(start + 1) == 60 { return closing(start + 1, 60, 62) }
+    return start + 1
+}
+
+// The last token of a field or a parameter, with the name for JSON and the
+// default value.
+fn labelEnd(place: Int) -> Int uses workspace {
+    if token(place + 1) != 58 { return place }
+    var next = typeEnd(place + 2)
+    if named(token(next), "as") && token(next + 1) == 129 { next += 2 }
+    if token(next) == 61 { next = defaultEnd(next + 1) }
+    return next - 1
+}
+
+fn shortened(text: Text) -> Text {
+    if text.len < 2000 { return text }
+    let data = text.asBytes()
+    var last = 1990
+    while last > 0 && data[last] != 10 && data[last] != 32 { last -= 1 }
+    return data.take(last).asText() + " ..."
+}
+
+// The name of a file in answers: a module of the compiler or a path.
+fn plainFile(file: Int) -> Text uses workspace {
+    if standardFile(file) { return "the module " + spelling(workGet(file + 4)) }
+    return moduleText(file) + ".duo"
+}
+
+// The word for a type in the reference of all operations.
+fn familyOf(t: Int) -> Text uses workspace {
+    if enumOf(t) != 0 { return "enum" }
+    if kind(t) == 3 || kind(t) == 4 { return "-" }
+    let text = describeType(t).asBytes()
+    var n = 0
+    while n < text.len && text[n] != 60 { n += 1 }
+    return text.take(n).asText()
+}
+
+// The lines of the reference about an operation. Behind a dot only those for
+// the type in front of it count.
+fn operationLines(name: Text, family: Text) -> List<Text> {
+    let lines = referenceLines(name)
+    let fitting = lines.filter(line => partOfLine(line, 1) == family)
+    if family != "" && fitting.len > 0 { return fitting }
+    return lines
+}
+
+fn aboutOperation(name: Text, family: Text) -> Text {
+    let lines = operationLines(name, family)
+    if lines.len == 0 { return "" }
+    var notes = emptyList<Text>()
+    for line in lines { if !notes.contains(partOfLine(line, 3)) { notes.push(partOfLine(line, 3)) } }
+    return asCode(lines.map(line => partOfLine(line, 2)).join("\n")) + "\n\n" + notes.join("\n\n")
+}
+
+// The parameters in a form such as fn total(order: Order, count: Int) -> Int.
+fn parametersOf(form: Text) -> List<Text> {
+    let data = form.asBytes()
+    var parts = emptyList<Text>()
+    var i = 0
+    while i < data.len && data[i] != 40 { i += 1 }
+    var from = i + 1
+    var depth = 0
+    while i < data.len {
+        let c = data[i]
+        let head = c == 62 && (data[i - 1] == 61 || data[i - 1] == 45)
+        if c == 40 || c == 60 { depth += 1 }
+        if c == 41 || c == 62 && !head { depth -= 1 }
+        if depth == 0 || depth == 1 && c == 44 {
+            let part = data.slice(from, max(from, i)).asText().trim()
+            if part != "" { parts.push(part) }
+            from = i + 1
+        }
+        if depth == 0 { return parts }
+        i += 1
+    }
+    return parts
+}
+
+record Label { label: Text }
+
+record Signature {
+    label: Text
+    documentation: Text
+    parameters: List<Label>
+}
+
+record Signatures {
+    signatures: List<Signature>
+    activeSignature: Int
+    activeParameter: Int
+}
+
+fn signatureOf(form: Text, comment: Text) -> Signature {
+    return Signature { label: form, documentation: comment, parameters: parametersOf(form).map(part => Label { label: part }) }
+}
+
+// What a call takes, for the declaration that it leads to, or for an operation
+// of the language. The value in front of the dot is the first argument.
+fn tellForms(place: Int, behindDot: Bool, family: Text, id: Int) uses workspace {
+    var forms = emptyList<Signature>()
+    var active = noted(COMMAS)
+    if place >= 0 {
+        let file = fileAt(begin(place))
+        let first = declarationStart(file, place)
+        if roleAt(first, place) == IN_VARIANT { forms = [signatureOf(nameAt(first + 1) + "." + spanText(begin(place), end(variantEnd(place))), "")] }
+        if declares(token(first)) == 1 { forms = [signatureOf(declarationText(first, lastToken(file)), commentText(first).trim())] }
+        if behindDot && declares(token(first)) == 1 { active += 1 }
+    } else {
+        let name = spelling(id)
+        for line in operationLines(name, family) {
+            let form = partOfLine(line, 2)
+            if behindDot && form.startsWith(name) && forms.len == 0 { active += 1 }
+            forms.push(signatureOf(form, partOfLine(line, 3)))
+        }
+    }
+    if forms.len == 0 { return }
+    var best = 0
+    while best + 1 < forms.len && forms[best].parameters.len <= active { best += 1 }
+    if !tell(toJson(Signatures { signatures: forms, activeSignature: best, activeParameter: active })) { note(CUT, 1) }
+}
+
+// One entry for the list of a completion. The names of the function come
+// first, then those of the file, of other files, of the language, its words,
+// and what other modules of the compiler have.
+fn offer(label: Text, form: Int, detail: Text, order: Int, more: Text) uses workspace {
+    if !fits(label) { return }
+    let entry = "{\"label\":" + jsonQuote(label) + ",\"kind\":" + intText(form) + ",\"detail\":" + jsonQuote(detail) + ",\"sortText\":" + jsonQuote(intText(order) + label)
+    if !tell(entry + more + "}") { note(CUT, 1) }
+}
+
+// The editor finds the entries for the letters before the cursor. An entry
+// needs the first of them at the start of one of its words.
+fn fits(label: Text) -> Bool uses workspace {
+    let letter = noted(LETTER)
+    if letter == 0 { return true }
+    let data = label.asBytes()
+    for i in 0..data.len {
+        let c = data[i]
+        if smallLetter(c) == letter && (i == 0 || c < 97 || !inName(data[i - 1]) || data[i - 1] == 95) { return true }
+    }
+    return false
+}
+
+// The kinds of entries in the protocol, by what a word declares.
+fn formOf(what: Int) -> Int {
+    match what {
+        1 { return 3 }
+        2 { return 21 }
+        3 { return 22 }
+        else { return 13 }
+    }
+}
+
+fn offerAt(what: Int, t: Int, at: Int) uses workspace, console {
+    match what {
+        MEMBER { offerMembers(t, at) }
+        ARM { offerArms(t) }
+        VARIANT { offerVariants(t) }
+        FIELD { offerFields(t) }
+        else {
+            if typeHere(at, true) { offerTypes(at) } else {
+                for i in 0..locals() {
+                    let id = workGet(local(i))
+                    if id != 0 { offer(spelling(id), 6, variableText(variableBefore(id, at), workGet(local(i) + 1)), 0, "") }
+                }
+                offerNames(at)
+            }
+        }
+    }
+}
+
+fn offerFields(t: Int) uses workspace {
+    for i in 0..workGet(t + 2) { offer(spelling(workGet(workGet(t + 3) + 2 * i)), 5, describeType(workGet(workGet(t + 3) + 1 + 2 * i)), 0, "") }
+}
+
+// Everything that can stand behind the dot of a value.
+fn offerMembers(t: Int, at: Int) uses workspace, console {
+    if kind(t) == 3 { offerFields(t) }
+    let here = fileAt(begin(at))
+    if workGet(67) != 0 { answerNames(here) }
+    for i in workGet(32)..workGet(6) {
+        let f = func(i)
+        if workGet(f + 48) == 0 && workGet(f + 59) == 0 && workGet(f) != 0 && takes(f, t) && reaches(here, workGet(f)) {
+            let first = workGet(f + 15)
+            offer(spelling(workGet(f)), 3, declarationText(first, lastToken(fileAt(begin(first)))), 1, "")
+        }
+    }
+    offerOperations(familyOf(t))
+}
+
+// Whether the plain name of a declaration means it in a file.
+fn reaches(here: Int, id: Int) -> Bool uses workspace, console {
+    if workGet(id + 7) == 0 { return true }
+    return meaning(here, workGet(id + 7)) == id
+}
+
+// The operations behind a dot, or with an empty family those that stand alone.
+fn offerOperations(family: Text) uses workspace {
+    var last = ""
+    for line in operations().lines() {
+        let name = partOfLine(line, 0)
+        if name != "" && name != last && fits(name) {
+            let form = partOfLine(line, 2)
+            let alone = form.startsWith(name + "(") || form.startsWith(name + "<")
+            if family == "" && alone || family != "" && partOfLine(line, 1) == family {
+                offer(name, if form.contains("(") { 2 } else { 5 }, form, 3, "")
+                last = name
+            }
+        }
+    }
+}
+
+fn offerVariants(e: Int) uses workspace {
+    for v in 0..workGet(e + 2) { offer(spelling(variantName(e, v)), 20, variantText(e, v), 0, "") }
+    if workGet(e) == 9 { offer("from", 2, spelling(workGet(e + 1)) + ".from(text: Text) -> Option<" + spelling(workGet(e + 1)) + ">", 1, "") }
+}
+
+// The start of an arm.
+fn offerArms(t: Int) uses workspace {
+    let e = enumOf(t)
+    if e != 0 {
+        for v in 0..workGet(e + 2) {
+            let place = variantValues(e, v)
+            var names = emptyList<Text>()
+            for i in 0..workGet(place) { names.push(spelling(workGet(place + 1 + 2 * i))) }
+            offer(spelling(variantName(e, v)) + if names.len > 0 { "(" + names.join(", ") + ")" } else { "" }, 20, variantText(e, v), 0, "")
+        }
+    } else if kind(t) == 2 {
+        offer("Ok(value)", 20, describeType(workGet(t + 1)), 0, "")
+        offer("Err(reason)", 20, "Text", 0, "")
+    } else if kind(t) == 5 {
+        offer("Some(value)", 20, describeType(workGet(t + 1)), 0, "")
+        offer("None", 20, "", 0, "")
+    }
+    if kind(t) != 2 && kind(t) != 5 { offer("else", 14, "all other values", 1, "") }
+}
+
+fn offerWords(words: Text) uses workspace { for word in words.split(" ") { offer(word, 14, "", 4, "") } }
+
+fn offerTypes(at: Int) uses workspace, console {
+    for name in ["Int", "Bool", "Text", "Bytes", "Float", "List", "Option", "Result", "Map"] { offer(name, 7, "", 3, "") }
+    let first = declarationStart(fileAt(begin(at)), at)
+    if declares(token(first)) == 1 && token(first + 2) == 60 {
+        for i in first + 3..closing(first + 2, 60, 62) - 1 { if token(i) >= 1120000 { offer(nameAt(i), 25, "", 0, "") } }
+    }
+    offerDeclarations(at, true)
+}
+
+// Everything that an expression or a statement can start with.
+fn offerNames(at: Int) uses workspace, console {
+    offerDeclarations(at, false)
+    offerOperations("")
+    offerWords("let var if else for in while match return break continue true false")
+    if noted(LETTER) == 0 { note(CUT, 1) } else { offerOtherModules(at) }
+}
+
+// The declarations of all files, or only the types. One whose plain name means
+// something else here stands with the name of its module.
+fn offerDeclarations(at: Int, types: Bool) uses workspace, console {
+    let here = fileAt(begin(at))
+    if workGet(67) != 0 { answerNames(here) }
+    var load = workGet(here + 3)
+    while load != 0 {
+        offer(spelling(workGet(load + 1)), 9, plainFile(workGet(load + 2)), 1, "")
+        load = workGet(load)
+    }
+    var file = workGet(1012)
+    while file < workGet(22) {
+        let last = lastToken(file)
+        var first = workGet(file + 2)
+        while first < last {
+            let what = declares(token(first))
+            let id = token(first + 1)
+            if what > 0 && id >= 1120000 && first + 1 != at && (what > 2 || !types) && fits(spelling(id)) {
+                let p = declaredIn(file, plainName(trueName(id)))
+                if p != 0 && (file == here || workGet(p + 4) == 0) {
+                    let order = if file == here { 1 } else { 2 }
+                    let detail = shortened(declarationText(first, last))
+                    if reaches(here, workGet(p + 1)) { offer(spelling(id), formOf(what), detail, order, "") }
+                    else if wordFor(here, file) != 0 { offer(spelling(wordFor(here, file)) + "." + spelling(id), formOf(what), detail, order, "") }
+                }
+            }
+            first = declarationEnd(first, last)
+        }
+        file = nextFile(file)
+    }
+}
+
+// The public declarations of a module, behind its name and a dot.
+fn offerModule(module: Int) uses workspace {
+    let last = lastToken(module)
+    var first = workGet(module + 2)
+    while first < last {
+        let what = declares(token(first))
+        let id = token(first + 1)
+        if what > 0 && id >= 1120000 {
+            let p = declaredIn(module, plainName(trueName(id)))
+            if p != 0 && workGet(p + 4) == 0 { offer(spelling(id), formOf(what), shortened(declarationText(first, last)), 1, "") }
+        }
+        first = declarationEnd(first, last)
+    }
+}
+
+// Names of modules that the file does not load yet. The entry brings the line
+// with use.
+fn offerOtherModules(at: Int) uses workspace {
+    let here = fileAt(begin(at))
+    let place = "{\"line\":" + intText(noted(USE_LINE)) + ",\"character\":0}"
+    for module in standardNames() {
+        let id = symbol(module)
+        if id == 0 || moduleHere(here, id) == 0 {
+            let edit = ",\"additionalTextEdits\":[{\"range\":{\"start\":" + place + ",\"end\":" + place + "},\"newText\":" + jsonQuote("use " + module + "\n") + "}]"
+            let text = standardModule(module)
+            let words = ["fn ", "const ", "record ", "enum "]
+            for i in 0..words.len {
+                for name in namesOfLines(text, [words[i]]) { offer(name, formOf(i + 1), "use " + module, 5, edit) }
+            }
+        }
+    }
+}
+
+// The start of a declaration, or its header.
+fn offerHeader(first: Int, at: Int) uses workspace, console {
+    match roleAt(first, at) {
+        IN_TYPE { offerTypes(at) }
+        IN_PERMISSION { offerWords("none console args files input env random clock net database connect process workspace executable") }
+        IN_HEADER {
+            if standsBehind(first, at) { offerWords("fn record enum const test use private") } else { offerWords("uses noalloc retains peak as") }
+        }
+        else {}
+    }
+}

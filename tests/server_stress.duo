@@ -1,0 +1,70 @@
+// The server that server_stress.py checks against its own model.
+use http
+use process
+use web
+
+fn plain(status: Int, body: Bytes) -> Response {
+    return Response { status: status, body: body }
+}
+
+// Every round of the test has its own file, named before the first dot.
+fn database() -> Text uses net, args {
+    return arg(2) + split(requestQuery(), ".")[0]
+}
+
+// Another program that copies its input. It leaves one more behind when it
+// ends early, with a number that the test looks for.
+fn copied(data: Bytes) -> Response uses args, process {
+    var c = command("sh", ["-c", "sleep $0 & cat; kill $!", arg(3)])
+    c.input = data
+    match runCommand(c) {
+        Ok(done) { return plain(200, done.output) }
+        Err(reason) { return plain(500, reason) }
+    }
+}
+
+// A job beside the workers.
+fn tick() uses net {
+    addCounter("ticks", 1)
+}
+
+fn handle(req: Request) -> Response uses net, args, database, process {
+    if req.path == "/ws" && openSocket(req, requestQuery()) { return plain(200, "hi " + requestQuery()) }
+    if req.path == "/crash" { assert(false) }
+    if req.path == "/program" { return copied(req.body) }
+    if req.path == "/ticks" { return plain(200, readCounters().join("\n")) }
+    if req.path == "/big" { return plain(200, bytes(parseInt(requestQuery()).getOr(0), 97)) }
+    if req.path == "/store" {
+        match dbPut(database(), requestQuery(), "value of " + requestQuery()) {
+            Ok(done) { return plain(200, "stored") }
+            Err(reason) { return plain(500, reason) }
+        }
+    }
+    if req.path == "/load" {
+        match dbGet(database(), requestQuery()) {
+            Ok(found) { match found { Some(value) { return plain(200, value) } None { return plain(404, "no such key") } } }
+            Err(reason) { return plain(500, reason) }
+        }
+    }
+    let first = req.method + " " + req.path + "?" + requestQuery() + " " + intText(req.body.len) + " "
+    return plain(200, first + req.body)
+}
+
+fn message(m: Message) uses net {
+    if m.text && m.data.len < 9 {
+        let word = m.data.asText()
+        if word == "crash" { assert(false) }
+        if word == "close" { closeSocket(m.socket, 4001) return }
+    }
+    if m.tag.startsWith("room") {
+        for s in sockets(m.tag) { sendSocket(s, m.data) }
+        return
+    }
+    if m.text { sendSocket(m.socket, m.data.asText()) } else { sendSocket(m.socket, m.data) }
+}
+
+fn main() uses net, args, console, database, process {
+    print(listen(parseInt(arg(0))?)?)
+    runEvery(100, tick)
+    serveHttp(handle, parseInt(arg(1))?, 5, message)
+}

@@ -1,0 +1,1415 @@
+// Text patterns, also called regular expressions. All ways through a pattern
+// are followed at the same time, so a search takes time in proportion to the
+// length of the text, also when it looks for all matches. No pattern and no text
+// can make it slower than that.
+
+/// A pattern that is ready for use, made with pattern(text) or tryPattern(text).
+record Pattern { steps: List<Int>, sets: List<Int>, ranges: List<Int>, first: List<Int>, names: List<Text>, table: PatternTable }
+
+// For patterns that need few states. A state stands for all steps that can wait
+// for the next character at the same time. A move starts at a state plus the
+// class of a character and gives the next state, or the place of an action with
+// a minus sign. A state is a multiple of the width, and the last class is the end
+// of the text.
+// An action has three numbers: the next state, or -1 if the search is over, the
+// place of what belongs to a match that ends in front of the character, or 0, and
+// the place of what happens to the groups, or 0. Every way has a row for the
+// places of its groups. Row 0 is empty, and row 1 is that of the match.
+private record PatternTable { width: Int, moves: List<Int>, acts: List<Int>, rows: Int, edges: Bool, classes: List<Int>, high: List<Int>, lead: Int }
+
+/// A place where a pattern matched, as positions of bytes. groups[0] is the
+/// matched text, groups[1] that of the first pair of parentheses. A group that
+/// took no part is an empty text.
+record PatternMatch { start: Int, end: Int, groups: List<Text> }
+
+// Every step has three numbers: a kind and two arguments. Jumps are relative.
+//   0 match          1 character a      2 any but a line break   3 any
+//   4 set at a       5 way a, then b    6 way a                  7 keep position a
+//   8 start of text  9 end of text     10 start of line         11 end of line
+//  12 edge of a word                   13 no edge of a word
+private record PatternReader {
+    text: Bytes,
+    at: Int,
+    depth: Int,
+    steps: List<Int>,
+    sets: List<Int>,
+    ranges: List<Int>,
+    names: List<Text>,
+    fold: Bool,
+    lines: Bool,
+    every: Bool,
+    empty: Bool,
+    fault: Text
+}
+
+/// Prepare a pattern that stands in the program. A mistake in it stops the
+/// program. The program prepares pattern("...") only once. A pattern from other
+/// parts belongs into a constant.
+fn pattern(text: Text) -> Pattern uses none {
+    match tryPattern(text) {
+        Ok(ready) { return ready }
+        Err(reason) {
+            assert(false, reason)
+            return Pattern { steps: [], sets: [], ranges: [], first: [], names: [], table: patternNoTable() }
+        }
+    }
+}
+
+/// Prepare a pattern from outside of the program, such as a search field.
+fn tryPattern(text: Text) -> Result<Pattern> uses none {
+    var r = PatternReader { text: text, at: 0, depth: 0, steps: [], sets: [], ranges: [], names: [""], fold: false, lines: false, every: false, empty: false, fault: "" }
+    // (?i), (?m) and (?s) at the start, also as (?ims)
+    if text.startsWith("(?") {
+        var i = 2
+        while i < r.text.len && (r.text[i] == 105 || r.text[i] == 109 || r.text[i] == 115) { i += 1 }
+        if i > 2 && i < r.text.len && r.text[i] == 41 {
+            for k in 2..i {
+                if r.text[k] == 105 { r.fold = true } else if r.text[k] == 109 { r.lines = true } else { r.every = true }
+            }
+            r.at = i + 1
+        }
+    }
+    r = patternChoice(r)
+    if r.fault == "" && r.at < r.text.len { r.fault = "a closing parenthesis without an opening one" }
+    // Every way through the pattern can have its own places for all groups.
+    if r.fault == "" && r.steps.len / 3 * r.names.len > 500000 { r.fault = "the pattern is too large for " + intText(r.names.len - 1) + " groups, write (?: for those without a use" }
+    if r.fault != "" { return Err("wrong pattern at position " + intText(r.at) + ": " + r.fault) }
+    r.steps = patternStep(r.steps, 0, 0, 0)
+    var ready = Pattern { steps: r.steps, sets: r.sets, ranges: r.ranges, first: patternFirst(r.steps, r.sets), names: r.names, table: patternNoTable() }
+    ready.table = patternTable(ready)
+    return Ok(ready)
+}
+
+private fn patternStep(steps: List<Int>, kind: Int, a: Int, b: Int) -> List<Int> uses none {
+    var changed = steps
+    changed.push(kind)
+    changed.push(a)
+    changed.push(b)
+    return changed
+}
+
+// Put a step in front of the one at this place.
+private fn patternInsert(steps: List<Int>, place: Int, kind: Int, a: Int, b: Int) -> List<Int> uses none {
+    var changed = patternStep(steps, 0, 0, 0)
+    var i = changed.len - 1
+    while i >= place + 3 {
+        changed[i] = changed[i - 3]
+        i -= 1
+    }
+    changed[place] = kind
+    changed[place + 1] = a
+    changed[place + 2] = b
+    return changed
+}
+
+private fn patternChoice(reader: PatternReader) -> PatternReader uses none {
+    var r = reader
+    var ends: List<Int> = []
+    var empty = false
+    var more = true
+    while more {
+        let start = r.steps.len
+        r = patternSequence(r)
+        empty = empty || r.empty
+        more = r.fault == "" && r.at < r.text.len && r.text[r.at] == 124
+        if more {
+            r.at += 1
+            r.steps = patternInsert(r.steps, start, 5, 1, (r.steps.len - start) / 3 + 2)
+            ends.push(r.steps.len)
+            r.steps = patternStep(r.steps, 6, 0, 0)
+        }
+    }
+    for place in ends { r.steps[place + 1] = (r.steps.len - place) / 3 }
+    r.empty = empty
+    return r
+}
+
+private fn patternSequence(reader: PatternReader) -> PatternReader uses none {
+    var r = reader
+    var empty = true
+    while r.fault == "" && r.at < r.text.len && r.text[r.at] != 124 && r.text[r.at] != 41 {
+        let start = r.steps.len
+        r = patternAtom(r)
+        if r.fault == "" { r = patternRepeat(r, start) }
+        empty = empty && r.empty
+        if r.steps.len > 30000 { r.fault = "the pattern is too large, it has more than 10000 steps" }
+    }
+    r.empty = empty
+    return r
+}
+
+// The number behind a brace or a comma, or -1.
+private fn patternCount(text: Bytes, start: Int) -> Int uses none {
+    var i = start
+    var n = 0
+    while i < text.len && text[i] >= 48 && text[i] <= 57 && i < start + 6 {
+        n = n * 10 + text[i] - 48
+        i += 1
+    }
+    if i == start { return -1 }
+    return n
+}
+
+// The two numbers of a repetition in braces and the place behind it, -1 for a
+// missing number, or nothing if the brace stands for itself.
+private fn patternBounds(text: Bytes, at: Int) -> List<Int> uses none {
+    let least = patternCount(text, at + 1)
+    var most = least
+    var i = at + 1
+    while i < text.len && text[i] >= 48 && text[i] <= 57 { i += 1 }
+    if i < text.len && text[i] == 44 {
+        i += 1
+        most = patternCount(text, i)
+        while i < text.len && text[i] >= 48 && text[i] <= 57 { i += 1 }
+    }
+    if i >= text.len || text[i] != 125 || least < 0 && most < 0 { return [] }
+    return [least, most, i + 1]
+}
+
+// Whether a sign for a repetition stands here.
+private fn patternRepeats(text: Bytes, at: Int) -> Bool uses none {
+    if at >= text.len { return false }
+    let c = text[at]
+    return c == 42 || c == 43 || c == 63 || c == 123 && patternBounds(text, at).len > 0
+}
+
+private fn patternRepeat(reader: PatternReader, start: Int) -> PatternReader uses none {
+    var r = reader
+    if r.at >= r.text.len { return r }
+    let c = r.text[r.at]
+    var least = 0
+    var most = -1
+    if c == 43 { least = 1 } else if c == 63 { most = 1 } else if c == 123 {
+        let bounds = patternBounds(r.text, r.at)
+        if bounds.len == 0 { return r }
+        least = bounds[0]
+        most = bounds[1]
+        if least < 0 { r.fault = "a repetition needs its first number, write {0," + intText(most) + "}" } else if least > 1000 || most > 1000 { r.fault = "a repetition has at most 1000 rounds" } else if most >= 0 && most < least { r.fault = "the second number of a repetition is smaller" }
+        if r.fault != "" { return r }
+        r.at = bounds[2] - 1
+    } else if c != 42 { return r }
+    r.at += 1
+    var eager = true
+    if r.at < r.text.len && r.text[r.at] == 63 {
+        eager = false
+        r.at += 1
+    }
+    if patternRepeats(r.text, r.at) {
+        r.fault = "nothing to repeat"
+        return r
+    }
+    let size = (r.steps.len - start) / 3
+    if size * (least.max(most) + 1) > 10000 {
+        r.fault = "this repetition makes the pattern too large, it would have more than 10000 steps"
+        return r
+    }
+    var part: List<Int> = []
+    for i in start..r.steps.len { part.push(r.steps[i]) }
+    if most == 0 { while r.steps.len > start { r.steps = r.steps.dropLast() } }
+    for i in 1..least { for n in part { r.steps.push(n) } }
+    if most < 0 && least > 0 {
+        // The last round again and again
+        r.steps = patternWay(r.steps, r.steps.len, 0 - size, 1, eager)
+    } else if most < 0 {
+        r.steps = patternInsert(r.steps, start, 5, 0, 0)
+        r.steps = patternWay(r.steps, start, 1, size + 2, eager)
+        // A part that can be empty runs at least once, so that its ways keep their order.
+        if r.empty { r.steps = patternWay(r.steps, r.steps.len, 0 - size, 1, eager) } else { r.steps = patternStep(r.steps, 6, 0 - size - 1, 0) }
+    } else if most > least {
+        let optional = most - least
+        for i in 0..optional {
+            let left = (optional - i) * (size + 1)
+            if i == 0 && least == 0 {
+                r.steps = patternInsert(r.steps, start, 5, 0, 0)
+                r.steps = patternWay(r.steps, start, 1, left, eager)
+            } else {
+                r.steps = patternWay(r.steps, r.steps.len, 1, left, eager)
+                for n in part { r.steps.push(n) }
+            }
+        }
+    }
+    r.empty = r.empty || least == 0
+    return r
+}
+
+// Two ways at this place, first into the repeated part or past it.
+private fn patternWay(steps: List<Int>, place: Int, inside: Int, past: Int, eager: Bool) -> List<Int> uses none {
+    var changed = steps
+    if place == changed.len { changed = patternStep(changed, 5, 0, 0) }
+    changed[place + 1] = inside
+    changed[place + 2] = past
+    if !eager {
+        changed[place + 1] = past
+        changed[place + 2] = inside
+    }
+    return changed
+}
+
+private fn patternHex(text: Bytes, start: Int, count: Int) -> Int uses none {
+    if start + count > text.len || count < 1 { return -1 }
+    var n = 0
+    for i in start..start + count {
+        let c = text[i]
+        if c >= 48 && c <= 57 { n = n * 16 + c - 48 } else if c >= 97 && c <= 102 { n = n * 16 + c - 87 } else if c >= 65 && c <= 70 { n = n * 16 + c - 55 } else { return -1 }
+    }
+    return n
+}
+
+// The character at this place of a text.
+private fn patternChar(b: Bytes, at: Int) -> Int noalloc uses none {
+    let c = b[at]
+    if c < 128 { return c }
+    if c < 224 { return (c - 192) * 64 + b[at + 1] - 128 }
+    if c < 240 { return (c - 224) * 4096 + (b[at + 1] - 128) * 64 + b[at + 2] - 128 }
+    return (c - 240) * 262144 + (b[at + 1] - 128) * 4096 + (b[at + 2] - 128) * 64 + b[at + 3] - 128
+}
+
+private fn patternWidth(c: Int) -> Int noalloc uses none {
+    if c < 128 { return 1 }
+    if c < 2048 { return 2 }
+    if c < 65536 { return 3 }
+    return 4
+}
+
+// The character of the escape behind a backslash. The reader moves behind it.
+// A class such as \d gives -1 minus its letter.
+private record PatternEscape { value: Int, next: Int, fault: Text }
+
+private fn patternEscape(text: Bytes, at: Int, inSet: Bool) -> PatternEscape uses none {
+    if at >= text.len { return PatternEscape { value: 0, next: at, fault: "a backslash at the end" } }
+    let c = text[at]
+    var value = -1
+    var next = at + 1
+    if c == 110 { value = 10 } else if c == 116 { value = 9 } else if c == 114 { value = 13 } else if c == 102 { value = 12 } else if c == 118 { value = 11 } else if c == 48 && (next >= text.len || text[next] < 48 || text[next] > 57) { value = 0 } else if inSet && c == 98 { value = 8 } else if c == 100 || c == 68 || c == 119 || c == 87 || c == 115 || c == 83 { value = -1 - c } else if c == 120 {
+        value = patternHex(text, next, 2)
+        next += 2
+    } else if c == 117 && next < text.len && text[next] == 123 {
+        let close = text.indexOf(125, next)
+        if close < text.len && close - next < 8 { value = patternHex(text, next + 1, close - next - 1) }
+        next = close + 1
+    } else if c == 117 {
+        value = patternHex(text, next, 4)
+        next += 4
+    } else if c >= 128 || !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+        value = patternChar(text, at)
+        next = at + patternWidth(value)
+    }
+    if c >= 49 && c <= 57 { return PatternEscape { value: 0, next: at, fault: "a group cannot be named by its number inside a pattern" } }
+    if value == -1 || value > 1114111 || value >= 55296 && value <= 57343 { return PatternEscape { value: 0, next: at, fault: "an unknown escape" } }
+    return PatternEscape { value: value, next: next, fault: "" }
+}
+
+// The ranges of a class such as \d as pairs of first and last character.
+private fn patternClass(letter: Int) -> List<Int> uses none {
+    if letter == 100 { return [48, 57] }
+    if letter == 68 { return [0, 47, 58, 1114111] }
+    if letter == 119 { return [48, 57, 65, 90, 95, 95, 97, 122] }
+    if letter == 87 { return [0, 47, 58, 64, 91, 94, 96, 96, 123, 1114111] }
+    if letter == 115 { return [9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288, 65279, 65279] }
+    return [0, 8, 14, 31, 33, 159, 161, 5759, 5761, 8191, 8203, 8231, 8234, 8238, 8240, 8286, 8288, 12287, 12289, 65278, 65280, 1114111]
+}
+
+// Add a set made of ranges and a step that uses it. ASCII is a table of bits.
+private fn patternSet(reader: PatternReader, parts: List<Int>, negated: Bool) -> PatternReader uses none {
+    var r = reader
+    var low = 0
+    var high = 0
+    let from = r.ranges.len
+    for i in 0..parts.len / 2 {
+        let a = parts[2 * i]
+        let b = parts[2 * i + 1]
+        for c in a..min(b, 127) + 1 {
+            var other = c
+            if r.fold && c >= 65 && c <= 90 { other = c + 32 }
+            if r.fold && c >= 97 && c <= 122 { other = c - 32 }
+            if c < 64 { low = bitOr(low, shiftLeft(1, c)) } else {
+                high = bitOr(high, shiftLeft(1, c - 64))
+                high = bitOr(high, shiftLeft(1, other - 64))
+            }
+        }
+        if b >= 128 {
+            r.ranges.push(max(a, 128))
+            r.ranges.push(b)
+        }
+    }
+    var other = 0
+    if negated {
+        low = bitXor(low, -1)
+        high = bitXor(high, -1)
+        other = 1
+    }
+    r.steps = patternStep(r.steps, 4, r.sets.len, 0)
+    r.sets.push(low)
+    r.sets.push(high)
+    r.sets.push(other)
+    r.sets.push(from)
+    r.sets.push(r.ranges.len)
+    return r
+}
+
+private fn patternBrackets(reader: PatternReader) -> PatternReader uses none {
+    var r = reader
+    var parts: List<Int> = []
+    var negated = false
+    if r.at < r.text.len && r.text[r.at] == 94 {
+        negated = true
+        r.at += 1
+    }
+    if r.at < r.text.len && r.text[r.at] == 93 {
+        r.fault = "an empty set, write \\] for the bracket"
+        return r
+    }
+    while r.at < r.text.len && r.text[r.at] != 93 {
+        var ends = [0, 0]
+        var count = 1
+        var i = 0
+        while i < count {
+            if r.at >= r.text.len || i == 1 && r.text[r.at] == 93 {
+                r.fault = "a set without an end"
+                return r
+            }
+            var c = r.text[r.at]
+            if c == 92 {
+                let escape = patternEscape(r.text, r.at + 1, true)
+                if escape.fault != "" {
+                    r.fault = escape.fault
+                    return r
+                }
+                c = escape.value
+                r.at = escape.next
+            } else {
+                c = patternChar(r.text, r.at)
+                r.at += patternWidth(c)
+            }
+            ends[i] = c
+            if i == 0 { ends[1] = c }
+            // A dash between two characters makes a range.
+            if i == 0 && r.at + 1 < r.text.len && r.text[r.at] == 45 && r.text[r.at + 1] != 93 {
+                r.at += 1
+                count = 2
+            }
+            i += 1
+        }
+        if ends[0] < 0 || ends[1] < 0 {
+            if count == 2 {
+                r.fault = "a class cannot be the end of a range"
+                return r
+            }
+            for n in patternClass(-1 - ends[0]) { parts.push(n) }
+        } else if ends[1] < ends[0] {
+            r.fault = "a range from a larger to a smaller character"
+            return r
+        } else {
+            parts.push(ends[0])
+            parts.push(ends[1])
+        }
+    }
+    if r.at >= r.text.len {
+        r.fault = "a set without an end"
+        return r
+    }
+    r.at += 1
+    return patternSet(r, parts, negated)
+}
+
+private fn patternAtom(reader: PatternReader) -> PatternReader uses none {
+    var r = reader
+    let c = r.text[r.at]
+    r.at += 1
+    r.empty = false
+    if c == 91 { return patternBrackets(r) }
+    if c == 40 { return patternGroup(r) }
+    if patternRepeats(r.text, r.at - 1) {
+        r.at -= 1
+        r.fault = "nothing to repeat"
+        return r
+    }
+    if c == 46 {
+        if r.every { r.steps = patternStep(r.steps, 3, 0, 0) } else { r.steps = patternStep(r.steps, 2, 0, 0) }
+        return r
+    }
+    if c == 94 || c == 36 {
+        var kind = 8
+        if c == 36 { kind = 9 }
+        if r.lines { kind += 2 }
+        r.steps = patternStep(r.steps, kind, 0, 0)
+        r.empty = true
+        return r
+    }
+    if c == 92 && r.at < r.text.len && (r.text[r.at] == 98 || r.text[r.at] == 66) {
+        if r.text[r.at] == 98 { r.steps = patternStep(r.steps, 12, 0, 0) } else { r.steps = patternStep(r.steps, 13, 0, 0) }
+        r.at += 1
+        r.empty = true
+        return r
+    }
+    var value = c
+    if c == 92 {
+        let escape = patternEscape(r.text, r.at, false)
+        if escape.fault != "" {
+            r.fault = escape.fault
+            return r
+        }
+        r.at = escape.next
+        value = escape.value
+        if value < 0 { return patternSet(r, patternClass(-1 - value), false) }
+    } else {
+        value = patternChar(r.text, r.at - 1)
+        r.at += patternWidth(value) - 1
+    }
+    if r.fold && (value >= 65 && value <= 90 || value >= 97 && value <= 122) { return patternSet(r, [value, value], false) }
+    r.steps = patternStep(r.steps, 1, value, 0)
+    return r
+}
+
+private fn patternAhead(text: Bytes, at: Int, sign: Text) -> Bool noalloc uses none {
+    let b = sign.asBytes()
+    if at + b.len > text.len { return false }
+    for i in 0..b.len { if text[at + i] != b[i] { return false } }
+    return true
+}
+
+private fn patternGroup(reader: PatternReader) -> PatternReader uses none {
+    var r = reader
+    var name = ""
+    var kept = true
+    if patternAhead(r.text, r.at, "?") {
+        if patternAhead(r.text, r.at, "?:") {
+            kept = false
+            r.at += 2
+        } else if patternAhead(r.text, r.at, "?=") || patternAhead(r.text, r.at, "?!") || patternAhead(r.text, r.at, "?<=") || patternAhead(r.text, r.at, "?<!") {
+            r.fault = "a look ahead or behind is not supported"
+        } else if patternAhead(r.text, r.at, "?<") || patternAhead(r.text, r.at, "?P<") {
+            let start = r.text.indexOf(60, r.at) + 1
+            let end = r.text.indexOf(62, start)
+            if end == r.text.len || end == start { r.fault = "a group name without an end" } else {
+                name = r.text.slice(start, end).asText()
+                for known in r.names { if known == name { r.fault = "a group name that is used twice" } }
+                if r.fault == "" { r.at = end + 1 } else { r.at = start }
+            }
+        } else { r.fault = "an unknown kind of group, flags stand at the start of the pattern" }
+    }
+    if r.depth >= 200 { r.fault = "too many nested groups" }
+    if r.fault != "" { return r }
+    let index = r.names.len
+    if kept {
+        r.names.push(name)
+        r.steps = patternStep(r.steps, 7, 2 * index, 0)
+    }
+    r.depth += 1
+    r = patternChoice(r)
+    r.depth -= 1
+    if r.fault != "" { return r }
+    if r.at >= r.text.len {
+        r.fault = "a group without an end"
+        return r
+    }
+    r.at += 1
+    if kept { r.steps = patternStep(r.steps, 7, 2 * index + 1, 0) }
+    return r
+}
+
+// The bytes with which a match can begin, as 256 bits. An empty list means that
+// it can begin anywhere, and a single number that it needs the start of the text.
+private fn patternFirst(steps: List<Int>, sets: List<Int>) -> List<Int> uses none {
+    var first = [0, 0, 0, 0]
+    var seen = filledList(steps.len / 3, false)
+    var open = [0]
+    var starts = 0
+    var others = 0
+    while open.len > 0 {
+        let at = open[open.len - 1]
+        open = open.dropLast()
+        if seen[at] { continue }
+        seen[at] = true
+        let kind = steps[3 * at]
+        let a = steps[3 * at + 1]
+        if kind == 5 {
+            open.push(at + a)
+            open.push(at + steps[3 * at + 2])
+        } else if kind == 6 { open.push(at + a) } else if kind == 7 { open.push(at + 1) } else if kind == 8 { starts += 1 } else if kind == 1 {
+            others += 1
+            if a < 64 { first[0] = bitOr(first[0], shiftLeft(1, a)) } else if a < 128 { first[1] = bitOr(first[1], shiftLeft(1, a - 64)) } else {
+                first[2] = -1
+                first[3] = -1
+            }
+        } else if kind == 4 {
+            others += 1
+            first[0] = bitOr(first[0], sets[a])
+            first[1] = bitOr(first[1], sets[a + 1])
+            if sets[a + 2] == 1 || sets[a + 4] > sets[a + 3] {
+                first[2] = -1
+                first[3] = -1
+            }
+        } else { return [] }
+    }
+    if starts > 0 {
+        if others == 0 { return [0] }
+        return []
+    }
+    return first
+}
+
+private fn patternNoTable() -> PatternTable uses none { return PatternTable { width: 0, moves: [], acts: [], rows: 0, edges: false, classes: [], high: [], lead: -1 } }
+
+// 1 a character that ends a line, 2 a character of a word, 3 another one
+private fn patternKind(c: Int) -> Int noalloc uses none {
+    if c == 10 || c == 13 || c == 8232 || c == 8233 { return 1 }
+    if patternWord(c) { return 2 }
+    return 3
+}
+
+// The first characters of all ranges that these steps can tell apart.
+private fn patternCuts(p: Pattern, steps: List<Int>, looks: Bool) -> List<Int> uses none {
+    var cuts = [0, 128]
+    if looks { cuts += [10, 11, 13, 14, 48, 58, 65, 91, 95, 96, 97, 123, 8232, 8234] }
+    for s in steps {
+        let a = p.steps[3 * s + 1]
+        if p.steps[3 * s] == 1 { cuts += [a, a + 1] }
+        if p.steps[3 * s] == 2 { cuts += [10, 11, 13, 14, 8232, 8234] }
+        if p.steps[3 * s] == 4 {
+            for c in 0..128 {
+                let now = bitAnd(shiftRight(p.sets[a + c / 64], c % 64), 1)
+                var last = 0
+                if c > 0 { last = bitAnd(shiftRight(p.sets[a + (c - 1) / 64], (c - 1) % 64), 1) }
+                if now != last { cuts.push(c) }
+            }
+            var i = p.sets[a + 3]
+            while i < p.sets[a + 4] {
+                cuts += [p.ranges[i], p.ranges[i + 1] + 1]
+                i += 2
+            }
+        }
+    }
+    var out: List<Int> = []
+    for c in cuts.sorted() { if out.len == 0 || out[out.len - 1] != c { out.push(c) } }
+    return out
+}
+
+// Characters that all steps of a pattern treat alike share a class. examples has
+// one character of each class, classes the class of every ASCII character, and
+// high the others as pairs of the first character of a range and its class.
+private record PatternClasses { examples: List<Int>, classes: List<Int>, high: List<Int> }
+
+private fn patternClasses(p: Pattern, takes: List<Int>, looks: Bool) -> PatternClasses uses none {
+    var out = PatternClasses { examples: [], classes: filledList(128, 0), high: [] }
+    let cuts = patternCuts(p, takes, looks)
+    if cuts.len * takes.len > 50000 { return out }
+    var known = emptyMap<Text, Int>()
+    for i in 0..cuts.len {
+        let c = cuts[i]
+        var key = ""
+        if looks { key = intText(patternKind(c)) }
+        for s in takes { if patternAccepts(p, 3 * s, c) { key += "+" } else { key += "-" } }
+        let class = known.getOr(key, out.examples.len)
+        if class == out.examples.len {
+            known.put(key, class)
+            out.examples.push(c)
+        }
+        if c >= 128 { out.high += [c, class] } else {
+            var stop = 128
+            if i + 1 < cuts.len { stop = min(128, cuts[i + 1]) }
+            for j in c..stop { out.classes[j] = class }
+        }
+    }
+    return out
+}
+
+// The table of a pattern that needs few states. A state is a list: what stands in
+// front of it, as in patternKind or 0 for the start of the text, then two numbers
+// for each of its ways, the step and the row. The way that counts most is the
+// first one. A new way, which starts at this place, is a single -1 at the end.
+private fn patternTable(p: Pattern) -> PatternTable uses none {
+    let none = patternNoTable()
+    let size = p.steps.len / 3
+    let slots = 2 * p.names.len
+    if size > 5000 || slots > 62 { return none }
+    // The first step of every condition for the next character, and the number of
+    // the condition of each step.
+    var takes: List<Int> = []
+    var rules = filledList(size, 0)
+    var alike = emptyMap<Int, Int>()
+    var looks = false
+    var starts = false
+    var ends = false
+    for s in 0..size {
+        let kind = p.steps[3 * s]
+        if kind > 0 && kind < 5 {
+            let rule = 8 * p.steps[3 * s + 1] + kind
+            rules[s] = alike.getOr(rule, takes.len)
+            if rules[s] == takes.len {
+                alike.put(rule, takes.len)
+                takes.push(s)
+            }
+        }
+        if kind == 8 { starts = true }
+        if kind == 9 { ends = true }
+        if kind > 9 { looks = true }
+    }
+    let made = patternClasses(p, takes, looks)
+    // The last class is the end of the text.
+    let end = made.examples.len
+    if end == 0 { return none }
+    let width = end + 1
+    // The classes that each condition takes, one list behind the other.
+    var taken: List<Int> = []
+    var first = [0]
+    for s in takes {
+        for class in 0..end { if patternAccepts(p, 3 * s, made.examples[class]) { taken.push(class) } }
+        first.push(taken.len)
+    }
+    // The kind of the next character matters for the ways only if the pattern looks
+    // at it.
+    var kinds = filledList(width, 3)
+    if looks { for class in 0..end { kinds[class] = patternKind(made.examples[class]) } }
+    if looks || ends { kinds[end] = 0 }
+    let tied = p.first.len == 1
+    let edges = looks || starts
+    // A search begins in one of the first states, according to the character in
+    // front. They also tell what a new way does in any other state: the steps for
+    // each class from here to there, the groups, whether another class has the same,
+    // and the groups of an empty match.
+    var states = [[0, -1]]
+    if edges && !tied { states = [[0, -1], [1, -1], [2, -1], [3, -1]] }
+    let begins = states.len
+    var newSteps: List<Int> = []
+    var newMarks: List<Int> = []
+    var newFrom = filledList(begins * width, 0)
+    var newTo = filledList(begins * width, 0)
+    var newTwin = filledList(begins * width, 0)
+    var newEnd = filledList(begins * 4, 0)
+    var numbers = emptyMap<Int, Int>()
+    for i in 0..begins { numbers.put(patternKey(states[i]), i) }
+    var moves: List<Int> = []
+    var acts = [0, -1, 0, 0]
+    var rows = 2
+    var stack = filledList(9 * size + 12, 0)
+    var seen = filledList(size, 0)
+    var stamp = 0
+    var work = 0
+    // The ways behind the state: their steps, their rows and the bits of the groups
+    // that start or end on them.
+    var ready = filledList(size + 1, 0)
+    var from = filledList(size + 1, 0)
+    var marks = filledList(size + 1, 0)
+    // For each class a chain of the ways that take it.
+    var head = filledList(width, -1)
+    var tail = filledList(width, -1)
+    var links: List<Int> = []
+    var follow: List<Int> = []
+    // The ways of one class, and the row that each gets.
+    var gotStep = filledList(2 * size, 0)
+    var gotFrom = filledList(2 * size, 0)
+    var gotMarks = filledList(2 * size, 0)
+    var gotPast = filledList(2 * size, 0)
+    var n = 0
+    while n < states.len {
+        let state = states[n]
+        let before = state[0]
+        let searches = n >= begins && state[state.len - 1] < 0
+        var base = 0
+        if edges { base = before }
+        for class in 0..width { moves.push(0) }
+        for next in 0..4 {
+            if next > 0 && next < 3 && !looks || next == 0 && kinds[end] == 3 { continue }
+            stamp += 1
+            var top = 0
+            if n < begins {
+                stack[0] = 0
+                stack[1] = 0
+                stack[2] = 1
+                top = 3
+            }
+            var way = (state.len - 1) / 2
+            while way > 0 {
+                way -= 1
+                stack[top] = state[2 * way + 1]
+                stack[top + 1] = state[2 * way + 2]
+                stack[top + 2] = 0
+                top += 3
+            }
+            var count = 0
+            var found = false
+            while top > 0 {
+                top -= 3
+                let step = stack[top]
+                if seen[step] == stamp { continue }
+                seen[step] = stamp
+                work += 1
+                let kind = p.steps[3 * step]
+                let a = p.steps[3 * step + 1]
+                if kind < 5 {
+                    ready[count] = step
+                    from[count] = stack[top + 1]
+                    marks[count] = stack[top + 2]
+                    if kind == 0 {
+                        found = true
+                        top = 0
+                    } else { count += 1 }
+                } else {
+                    var holds = kind < 8 || kind == 8 && before == 0 || kind == 9 && next == 0
+                    if kind == 10 { holds = before < 2 }
+                    if kind == 11 { holds = next < 2 }
+                    if kind > 11 { holds = (before == 2) != (next == 2) == (kind == 12) }
+                    if kind == 7 { stack[top + 2] = bitOr(stack[top + 2], shiftLeft(1, a)) }
+                    if kind == 5 {
+                        stack[top + 3] = step + a
+                        stack[top + 4] = stack[top + 1]
+                        stack[top + 5] = stack[top + 2]
+                        stack[top] = step + p.steps[3 * step + 2]
+                        top += 6
+                    } else if holds {
+                        if kind == 6 { stack[top] = step + a } else { stack[top] = step + 1 }
+                        top += 3
+                    }
+                }
+            }
+            if n < begins && found { newEnd[4 * n + next] = marks[count] }
+            // A new way counts less than all others and starts only if none of them has
+            // found a match.
+            let joined = searches && !found
+            if joined && newEnd[4 * base + next] > 0 {
+                found = true
+                from[count] = 0
+                marks[count] = newEnd[4 * base + next]
+            }
+            for class in 0..width { head[class] = -1 }
+            links = []
+            follow = []
+            for k in 0..count {
+                for i in first[rules[ready[k]]]..first[rules[ready[k]] + 1] {
+                    let class = taken[i]
+                    if kinds[class] == next {
+                        if head[class] < 0 { head[class] = links.len } else { follow[tail[class]] = links.len }
+                        tail[class] = links.len
+                        links.push(k)
+                        follow.push(-1)
+                    }
+                }
+            }
+            work += links.len + width
+            var others: List<Int> = []
+            for class in 0..width {
+                if kinds[class] != next { continue }
+                if joined && head[class] < 0 {
+                    moves[n * width + class] = moves[base * width + class]
+                    continue
+                }
+                // Most classes go the same way as another one.
+                var other = 0
+                while other < others.len && class < end {
+                    var a = head[class]
+                    var b = head[others[other]]
+                    while a >= 0 && b >= 0 && links[a] == links[b] {
+                        a = follow[a]
+                        b = follow[b]
+                        work += 1
+                    }
+                    if a < 0 && b < 0 && !(joined && newTwin[base * width + class] != newTwin[base * width + others[other]]) { break }
+                    other += 1
+                }
+                work += other
+                if n < begins { newTwin[n * width + class] = class }
+                if class < end && other < others.len {
+                    moves[n * width + class] = moves[n * width + others[other]]
+                    if n < begins {
+                        newTwin[n * width + class] = others[other]
+                        newFrom[n * width + class] = newFrom[n * width + others[other]]
+                        newTo[n * width + class] = newTo[n * width + others[other]]
+                    }
+                    continue
+                }
+                if class < end { others.push(class) }
+                var ways = 0
+                var link = head[class]
+                while link >= 0 {
+                    gotStep[ways] = ready[links[link]]
+                    gotFrom[ways] = from[links[link]]
+                    gotMarks[ways] = marks[links[link]]
+                    ways += 1
+                    link = follow[link]
+                }
+                if n < begins {
+                    newFrom[n * width + class] = newSteps.len
+                    for k in 0..ways {
+                        newSteps.push(gotStep[k])
+                        newMarks.push(gotMarks[k])
+                    }
+                    newTo[n * width + class] = newSteps.len
+                }
+                if joined {
+                    for k in newFrom[base * width + class]..newTo[base * width + class] {
+                        if seen[newSteps[k]] != stamp {
+                            gotStep[ways] = newSteps[k]
+                            gotFrom[ways] = 0
+                            gotMarks[ways] = newMarks[k]
+                            ways += 1
+                        }
+                    }
+                }
+                // Ways with the same past share a row. The new rows stand in the order of
+                // the old ones, those of new ways last, so they can change in place.
+                var pasts: List<Int> = []
+                for k in 0..ways {
+                    var q = pasts.len
+                    while q > 0 && (gotFrom[pasts[q - 1]] != gotFrom[k] || gotMarks[pasts[q - 1]] != gotMarks[k]) { q -= 1 }
+                    work += pasts.len - q + 2
+                    if q == 0 {
+                        pasts.push(k)
+                        q = pasts.len
+                    }
+                    gotPast[k] = q - 1
+                }
+                var order: List<Int> = []
+                for q in 0..pasts.len {
+                    let row = gotFrom[pasts[q]]
+                    if row == 0 { order.push(1000000000 + q) } else { order.push(row * 10000 + q) }
+                }
+                order = order.sorted()
+                var places = filledList(pasts.len, 0)
+                for i in 0..order.len { places[order[i] % 10000] = i + 2 }
+                rows = max(rows, order.len + 2)
+                var after = [0]
+                if looks { after[0] = next } else if starts { after[0] = 3 }
+                for k in 0..ways { after += [gotStep[k] + 1, places[gotPast[k]]] }
+                if class < end && !found && !tied && (searches || n < begins) { after.push(-1) }
+                var go = -1
+                if after.len > 1 && class < end {
+                    var key = patternKey(after)
+                    while numbers.has(key) && states[numbers[key]] != after { key += 1 }
+                    go = numbers.getOr(key, states.len) * width
+                    if go == states.len * width {
+                        numbers.put(key, states.len)
+                        states.push(after)
+                    }
+                }
+                var changes = false
+                for i in 0..order.len {
+                    let k = pasts[order[i] % 10000]
+                    if gotFrom[k] != i + 2 || gotMarks[k] > 0 { changes = true }
+                }
+                if found || changes {
+                    acts += [go, 0, 0]
+                    go = 3 - acts.len
+                }
+                if found {
+                    acts[1 - go] = acts.len
+                    acts += [from[count] * slots, 0]
+                    acts = patternMarks(acts, bitOr(marks[count], 2), slots, acts.len - 1)
+                }
+                if changes {
+                    acts[2 - go] = acts.len
+                    // First the rows that move to the front, then those that move back.
+                    let copies = acts.len
+                    acts.push(0)
+                    for i in 0..order.len {
+                        let row = gotFrom[pasts[order[i] % 10000]]
+                        if row > i + 2 {
+                            acts += [row * slots, (i + 2) * slots]
+                            acts[copies] += 1
+                        }
+                    }
+                    var i = order.len
+                    while i > 0 {
+                        i -= 1
+                        let row = gotFrom[pasts[order[i] % 10000]]
+                        if row < i + 2 && (row > 0 || slots > 2) {
+                            acts += [row * slots, (i + 2) * slots]
+                            acts[copies] += 1
+                        }
+                    }
+                    acts.push(0)
+                    let sets = acts.len - 1
+                    for q in 0..order.len { acts = patternMarks(acts, gotMarks[pasts[order[q] % 10000]], (q + 2) * slots, sets) }
+                }
+                moves[n * width + class] = go
+            }
+        }
+        n += 1
+        if states.len * width > 65536 || work > 100000 { return none }
+    }
+    return PatternTable { width: width, moves: moves, acts: acts, rows: rows, edges: edges, classes: made.classes, high: made.high, lead: patternLead(p, edges) }
+}
+
+// Add the places of the groups with these bits in the row that starts here, and
+// count them.
+private fn patternMarks(acts: List<Int>, marks: Int, row: Int, count: Int) -> List<Int> uses none {
+    var out = acts
+    var left = marks
+    var place = row
+    while left > 0 {
+        if left % 2 == 1 {
+            out.push(place)
+            out[count] += 1
+        }
+        left /= 2
+        place += 1
+    }
+    return out
+}
+
+private fn patternKey(state: List<Int>) -> Int noalloc uses none {
+    var key = 0
+    for step in state { key = (key * 1000003 + step + 2) % 1099511627791 }
+    return key
+}
+
+// The only character that can start a match, or -1.
+private fn patternLead(p: Pattern, edges: Bool) -> Int uses none {
+    if edges || p.first.len != 4 || p.first[2] != 0 { return -1 }
+    var lead = -1
+    for c in 0..128 {
+        if bitAnd(shiftRight(p.first[c / 64], c % 64), 1) == 1 {
+            if lead >= 0 { return -1 }
+            lead = c
+        }
+    }
+    return lead
+}
+
+// The class of a character beyond ASCII.
+private fn patternHigh(high: List<Int>, c: Int) -> Int noalloc uses none {
+    var k = high.len - 2
+    while k > 0 && high[k] > c { k -= 2 }
+    return high[k + 1]
+}
+
+// Whether there is a match, for a pattern with a table.
+private fn patternTest(p: Pattern, b: Bytes) -> Bool noalloc uses none {
+    let moves = p.table.moves
+    let acts = p.table.acts
+    let classes = p.table.classes
+    let lead = p.table.lead
+    var state = 0
+    var i = 0
+    if lead >= 0 { i = b.indexOf(lead, 0) }
+    while i < b.len {
+        let c = b[i]
+        if c < 128 {
+            state = moves[state + classes[c]]
+            i += 1
+        } else {
+            let whole = patternChar(b, i)
+            state = moves[state + patternHigh(p.table.high, whole)]
+            i += patternWidth(whole)
+        }
+        if state <= 0 {
+            if state < 0 {
+                if acts[1 - state] > 0 { return true }
+                state = acts[0 - state]
+                if state < 0 { return false }
+            }
+            if state == 0 && lead >= 0 { i = b.indexOf(lead, i) }
+        }
+    }
+    return acts[1 - moves[state + p.table.width - 1]] > 0
+}
+
+// The places of the first match from this byte on or of all matches, for a
+// pattern with a table: the start and the end of every match and of its groups,
+// -1 for a group without a part in it.
+private fn patternFollow(p: Pattern, b: Bytes, from: Int, slots: Int, all: Bool) -> List<Int> uses none {
+    let moves = p.table.moves
+    let acts = p.table.acts
+    let classes = p.table.classes
+    let last = p.table.width - 1
+    let lead = p.table.lead
+    let size = 2 * p.names.len
+    let tied = p.first.len == 1
+    var out: List<Int> = []
+    if tied && from > 0 { return out }
+    var rows = filledList(size * p.table.rows, -1)
+    var state = patternStart(p, b, from)
+    var i = from
+    if lead >= 0 { i = b.indexOf(lead, i) }
+    // The last match, its end, and whether its row is complete.
+    var found = 0
+    var end = 0
+    var kept = false
+    var extra = 0
+    while true {
+        var place = state + last
+        var next = i + 1
+        if i < b.len {
+            let c = b[i]
+            if c < 128 { place = state + classes[c] } else {
+                let whole = patternChar(b, i)
+                place = state + patternHigh(p.table.high, whole)
+                next = i + patternWidth(whole)
+            }
+        }
+        state = moves[place]
+        if state > 0 {
+            i = next
+            continue
+        }
+        if state < 0 {
+            let action = 0 - state
+            state = acts[action]
+            if acts[action + 1] > 0 {
+                found = acts[action + 1]
+                end = i
+            }
+            var k = acts[action + 2]
+            if found > 0 && (k > 0 || state < 0) {
+                // Its way goes on and changes the row. So the match gets its own.
+                let row = acts[found]
+                for j in 0..size { rows[size + j] = rows[row + j] }
+                for j in found + 2..found + 2 + acts[found + 1] { rows[acts[j]] = end }
+                found = 0
+                kept = true
+            }
+            if k > 0 {
+                var count = acts[k]
+                while count > 0 {
+                    let row = acts[k + 1]
+                    let to = acts[k + 2]
+                    for j in 0..size { rows[to + j] = rows[row + j] }
+                    k += 2
+                    count -= 1
+                }
+                for j in k + 2..k + 2 + acts[k + 1] { rows[acts[j]] = i }
+            }
+            if state < 0 {
+                if !kept { return out }
+                for j in 0..slots { out.push(rows[size + j]) }
+                if !all || tied { return out }
+                kept = false
+                extra += i - rows[size + 1]
+                next = patternNext(b, rows[size], rows[size + 1])
+                if next > b.len { return out }
+                // Ways that run far behind every match would make this search slow.
+                // The other one remembers where they have ended.
+                if extra > b.len { return out + patternRun(p, b, next, slots, true) }
+                state = patternStart(p, b, next)
+            }
+        }
+        i = next
+        if state == 0 && lead >= 0 { i = b.indexOf(lead, i) }
+    }
+}
+
+// The state in which a search starts at this place.
+private fn patternStart(p: Pattern, b: Bytes, at: Int) -> Int noalloc uses none {
+    if at == 0 || !p.table.edges { return 0 }
+    if patternHolds(b, at, 10) { return p.table.width }
+    if patternWord(b[at - 1]) { return 2 * p.table.width }
+    return 3 * p.table.width
+}
+
+private fn patternHolds(b: Bytes, at: Int, kind: Int) -> Bool noalloc uses none {
+    if kind == 8 { return at == 0 }
+    if kind == 9 { return at == b.len }
+    if kind == 10 { return at == 0 || b[at - 1] == 10 || b[at - 1] == 13 || at > 2 && b[at - 3] == 226 && b[at - 2] == 128 && (b[at - 1] == 168 || b[at - 1] == 169) }
+    if kind == 11 { return at == b.len || b[at] == 10 || b[at] == 13 || at + 2 < b.len && b[at] == 226 && b[at + 1] == 128 && (b[at + 2] == 168 || b[at + 2] == 169) }
+    let before = at > 0 && patternWord(b[at - 1])
+    let after = at < b.len && patternWord(b[at])
+    return before != after == (kind == 12)
+}
+
+private fn patternWord(c: Int) -> Bool noalloc uses none { return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 }
+
+private fn patternAccepts(p: Pattern, at: Int, c: Int) -> Bool noalloc uses none {
+    let kind = p.steps[at]
+    let a = p.steps[at + 1]
+    if kind == 1 { return c == a }
+    if kind == 4 {
+        if c < 64 { return bitAnd(shiftRight(p.sets[a], c), 1) == 1 }
+        if c < 128 { return bitAnd(shiftRight(p.sets[a + 1], c - 64), 1) == 1 }
+        var i = p.sets[a + 3]
+        while i < p.sets[a + 4] {
+            if c >= p.ranges[i] && c <= p.ranges[i + 1] { return p.sets[a + 2] == 0 }
+            i += 2
+        }
+        return p.sets[a + 2] == 1
+    }
+    return kind == 3 || c != 10 && c != 13 && c != 8232 && c != 8233
+}
+
+// Whether this is the first place of a character behind a multiple of the number.
+private fn patternMile(b: Bytes, at: Int, number: Int) -> Bool noalloc uses none {
+    if at % number == 0 { return true }
+    var last = at - 1
+    while last > 0 && b[last] >= 128 && b[last] < 192 { last -= 1 }
+    return last / number != at / number
+}
+
+// The same for a pattern that needs too many states. It follows all ways step by
+// step. With no slots the result is [1] as soon as there is any match.
+private fn patternRun(p: Pattern, b: Bytes, from: Int, slots: Int, all: Bool) -> List<Int> uses none {
+    let size = p.steps.len / 3
+    let tied = p.first.len == 1
+    let skips = p.first.len == 4
+    var out: List<Int> = []
+    if tied && from > 0 { return out }
+    var seen = filledList(size, -1)
+    var visits = filledList(size, 0)
+    var stack = filledList(6 * size + 6, 0)
+    // The ways at this place and at the next one, each with its row of groups.
+    var ways = filledList(2 * size + 2, 0)
+    var rows = filledList(ways.len * slots, 0)
+    var now = 0
+    var then = size + 1
+    var group = filledList(slots, 0)
+    var best = filledList(slots, 0)
+    var found = false
+    var count = 0
+    var at = from
+    var stamp = 0
+    // A search can run far behind its match before its other ways end. These are
+    // the steps that led to nothing, as bits for the places from base on. So the
+    // next searches do not try them again. A large pattern and a long text have
+    // them only for some places.
+    let words = (size + 63) / 64
+    var gap = 1
+    if words * b.len > 4000000 { gap = words }
+    var dead: List<Int> = []
+    var base = 0
+    while true {
+        if count == 0 {
+            if found {
+                out += best
+                if !all || tied { return out }
+                at = patternNext(b, best[0], best[1])
+                if at > b.len { return out }
+                if (at / gap - base) * words >= dead.len { dead = [] }
+                found = false
+            }
+            if tied && at > 0 { return out }
+            if skips {
+                while at < b.len && bitAnd(shiftRight(p.first[shiftRight(b[at], 6)], bitAnd(b[at], 63)), 1) == 0 { at += 1 }
+                if at == b.len { return out }
+            }
+        }
+        // Follow every way up to a step that takes a character. A new start at this
+        // place comes last, as earlier starts win.
+        stamp += 1
+        var note = -1
+        if dead.len > 0 && (at / gap - base) * words < dead.len && patternMile(b, at, gap) { note = (at / gap - base) * words }
+        var last = count
+        if !found && !(tied && at > 0) { last += 1 }
+        var ready = 0
+        var visited = 0
+        var i = 0
+        while i < last {
+            stack[0] = 0
+            if i < count {
+                stack[0] = ways[now + i]
+                for k in 0..slots { group[k] = rows[(now + i) * slots + k] }
+            } else {
+                for k in 0..slots { group[k] = -1 }
+                if slots > 0 { group[0] = at }
+            }
+            var top = 2
+            while top > 0 {
+                top -= 2
+                let step = stack[top]
+                if step < 0 {
+                    group[-1 - step] = stack[top + 1]
+                    continue
+                }
+                if seen[step] == stamp || note >= 0 && bitAnd(shiftRight(dead[note + step / 64], step % 64), 1) == 1 { continue }
+                seen[step] = stamp
+                visits[visited] = step
+                visited += 1
+                let kind = p.steps[3 * step]
+                if kind == 5 {
+                    stack[top] = step + p.steps[3 * step + 2]
+                    stack[top + 2] = step + p.steps[3 * step + 1]
+                    top += 4
+                } else if kind == 6 {
+                    stack[top] = step + p.steps[3 * step + 1]
+                    top += 2
+                } else if kind == 7 {
+                    let slot = p.steps[3 * step + 1]
+                    if slot < slots {
+                        stack[top] = -1 - slot
+                        stack[top + 1] = group[slot]
+                        group[slot] = at
+                        top += 2
+                    }
+                    stack[top] = step + 1
+                    top += 2
+                } else if kind == 0 {
+                    if slots == 0 { return [1] }
+                    for k in 0..slots { best[k] = group[k] }
+                    best[1] = at
+                    found = true
+                    top = 0
+                    last = 0
+                } else if kind >= 8 {
+                    if patternHolds(b, at, kind) {
+                        stack[top] = step + 1
+                        top += 2
+                    }
+                } else {
+                    ways[then + ready] = step
+                    for k in 0..slots { rows[(then + ready) * slots + k] = group[k] }
+                    ready += 1
+                }
+            }
+            i += 1
+        }
+        if all && found && best[1] < at && patternMile(b, at, gap) {
+            if dead.len == 0 { base = at / gap }
+            note = (at / gap - base) * words
+            while dead.len < note + words { dead.push(0) }
+            for k in 0..visited { dead[note + visits[k] / 64] = bitOr(dead[note + visits[k] / 64], shiftLeft(1, visits[k] % 64)) }
+        }
+        count = 0
+        if at >= b.len {
+            if found { continue }
+            return out
+        }
+        let c = patternChar(b, at)
+        for k in then..then + ready {
+            if patternAccepts(p, 3 * ways[k], c) {
+                let to = then + count
+                if to < k { for j in 0..slots { rows[to * slots + j] = rows[k * slots + j] } }
+                ways[to] = ways[k] + 1
+                count += 1
+            }
+        }
+        now = then
+        then = size + 1 - then
+        at += patternWidth(c)
+    }
+}
+
+private fn patternPlaces(p: Pattern, b: Bytes, from: Int, slots: Int, all: Bool) -> List<Int> uses none {
+    if p.table.width > 0 { return patternFollow(p, b, from, slots, all) }
+    return patternRun(p, b, from, slots, all)
+}
+
+/// Whether the pattern matches somewhere in the text. With ^ in front and $ at
+/// the end it has to match the whole text.
+fn matches(p: Pattern, text: Text) -> Bool uses none {
+    if p.table.width > 0 { return patternTest(p, text) }
+    return patternRun(p, text, 0, 0, false).len > 0
+}
+
+/// The first match at or behind this byte of the text.
+fn matchFrom(p: Pattern, text: Text, start: Int) -> Option<PatternMatch> uses none {
+    let b = text.asBytes()
+    assert(start >= 0 && start <= b.len && (start == b.len || b[start] < 128 || b[start] > 191), "matchFrom needs a place where a character starts")
+    let places = patternPlaces(p, b, start, 2 * p.names.len, false)
+    if places.len == 0 { return None }
+    return Some(patternResult(text, places, 0, places.len))
+}
+
+private fn patternResult(text: Text, places: List<Int>, from: Int, slots: Int) -> PatternMatch uses none {
+    var groups: List<Text> = []
+    for i in 0..slots / 2 {
+        let start = places[from + 2 * i]
+        if places[from + 2 * i + 1] < 0 { groups.push("") } else { groups.push(text.slice(start, places[from + 2 * i + 1])) }
+    }
+    return PatternMatch { start: places[from], end: places[from + 1], groups: groups }
+}
+
+/// The first match in the text.
+fn firstMatch(p: Pattern, text: Text) -> Option<PatternMatch> uses none { return matchFrom(p, text, 0) }
+
+/// The text of a group with a name, as in (?<year>\d+).
+fn namedGroup(p: Pattern, found: PatternMatch, name: Text) -> Text uses none {
+    for i in 1..p.names.len { if p.names[i] == name { return found.groups[i] } }
+    return ""
+}
+
+// Where the search goes on. An empty match lets it move on by one character.
+private fn patternNext(b: Bytes, start: Int, end: Int) -> Int noalloc uses none {
+    if end > start { return end }
+    if end >= b.len { return b.len + 1 }
+    return end + patternWidth(patternChar(b, end))
+}
+
+/// All matches from left to right. They never overlap.
+fn allMatches(p: Pattern, text: Text) -> List<PatternMatch> uses none {
+    let slots = 2 * p.names.len
+    let places = patternPlaces(p, text, 0, slots, true)
+    var all: List<PatternMatch> = []
+    for i in 0..places.len / slots { all.push(patternResult(text, places, i * slots, slots)) }
+    return all
+}
+
+/// The text with every match replaced. $1 or $<name> in the new text stands for a
+/// group, $& for the match and $$ for a dollar sign.
+fn replaceMatches(p: Pattern, text: Text, new: Text) -> Text uses none {
+    let w = new.asBytes()
+    var slots = 2
+    if w.indexOf(36, 0) < w.len { slots = 2 * p.names.len }
+    let places = patternPlaces(p, text, 0, slots, true)
+    if places.len == 0 { return text }
+    var out = ""
+    var kept = 0
+    for i in 0..places.len / slots {
+        let start = places[i * slots]
+        out = out + text.slice(kept, start)
+        if slots == 2 && w.indexOf(36, 0) == w.len { out = out + new } else { out = out + patternFill(p, patternResult(text, places, i * slots, slots), w) }
+        kept = places[i * slots + 1]
+    }
+    return out + text.slice(kept, text.len)
+}
+
+private fn patternFill(p: Pattern, found: PatternMatch, w: Bytes) -> Text uses none {
+    var out = ""
+    var i = 0
+    while i < w.len {
+        let sign = w.indexOf(36, i)
+        out = out + w.slice(i, sign).asText()
+        i = sign + 1
+        if sign == w.len { return out }
+        var next = 0
+        if i < w.len { next = w[i] }
+        if next == 36 {
+            out = out + "$"
+            i += 1
+        } else if next == 38 {
+            out = out + found.groups[0]
+            i += 1
+        } else if next >= 49 && next <= 57 && next - 48 < found.groups.len {
+            var index = next - 48
+            i += 1
+            if i < w.len && w[i] >= 48 && w[i] <= 57 && index * 10 + w[i] - 48 < found.groups.len {
+                index = index * 10 + w[i] - 48
+                i += 1
+            }
+            out = out + found.groups[index]
+        } else if next == 60 && w.indexOf(62, i) < w.len {
+            let end = w.indexOf(62, i)
+            out = out + namedGroup(p, found, w.slice(i + 1, end).asText())
+            i = end + 1
+        } else { out = out + "$" }
+    }
+    return out
+}
+
+/// The parts of the text between the matches.
+fn splitMatches(p: Pattern, text: Text) -> List<Text> uses none {
+    // An empty match at the start of a part or at the end separates nothing.
+    let places = patternPlaces(p, text, 0, 2, true)
+    var parts: List<Text> = []
+    var kept = 0
+    for i in 0..places.len / 2 {
+        if places[2 * i] < text.len && places[2 * i + 1] > kept {
+            parts.push(text.slice(kept, places[2 * i]))
+            kept = places[2 * i + 1]
+        }
+    }
+    parts.push(text.slice(kept, text.len))
+    return parts
+}
+
+/// Text from outside as part of a pattern, with a backslash before every sign
+/// that has a meaning there.
+fn patternQuote(text: Text) -> Text uses none {
+    var b = bytes(2 * text.len)
+    var n = 0
+    for c in text.asBytes() {
+        if c < 128 && !patternWord(c) && c > 32 {
+            b[n] = 92
+            n += 1
+        }
+        b[n] = c
+        n += 1
+    }
+    return b.take(n).asText()
+}

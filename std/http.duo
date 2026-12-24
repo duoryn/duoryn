@@ -1,0 +1,28 @@
+/// What a client asks for. The path has no query, see requestQuery() and, in
+/// the module web, queryValue(name).
+record Request {
+    method: Text = "GET"
+    path: Text
+    body: Bytes = ""
+}
+
+/// An answer. Its body is a text or any other bytes.
+record Response {
+    status: Int = 200
+    contentType: Text = "text/plain; charset=utf-8"
+    body: Bytes = ""
+}
+
+/// One complete WebSocket message. The tag is the one given to openSocket.
+/// Text data is valid UTF-8.
+record Message {
+    socket: Int
+    tag: Text = ""
+    text: Bool = true
+    data: Bytes
+}
+
+/// An answer with JSON, which toJson(value) writes.
+fn jsonResponse(status: Int, body: Text) -> Response {
+    return Response { status: status, contentType: "application/json", body: body }
+}

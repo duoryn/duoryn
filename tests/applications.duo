@@ -1,0 +1,253 @@
+// Cross-feature regressions for the application development milestone.
+record Snapshot {
+    items: List<Int>
+    count: Int
+}
+
+fn extendItems(items: List<Int>, n: Int) -> List<Int> {
+    return items.push(n)
+}
+
+test "list updates preserve prior snapshots and evaluate left to right" {
+    var xs = [1]
+    let old = xs
+    xs = xs.push(7).push(xs.len)
+    assert(xs[2] == 1)
+    assert(old.len == 1)
+    var state = Snapshot { items: xs, count: 3 }
+    let initial = state
+    for i in 0..1000 {
+        state = Snapshot { items: state.items.push(i), count: state.count + 1 }
+    }
+    assert(initial.items.len == 3)
+    assert(state.items.len == 1003)
+    assert(state.count == state.items.len)
+    assert(state.items[1002] == 999)
+    xs = push(xs, 9)
+    let next = xs.extendItems(13)
+    xs = next
+    xs = xs.withItem(0, xs[2] + 5)
+    assert(xs[0] == 6)
+    assert(xs[4] == 13)
+    assert(old[0] == 1)
+}
+
+test "list moves cannot skip a later read or a short circuit" {
+    var xs = [1, 2]
+    for i in 0..500 {
+        let old = xs
+        let next = xs.push(i)
+        xs = next.withItem(0, xs.len)
+        assert(xs[0] == old.len)
+        assert(xs.len == i + 3)
+        assert(i < 500 || xs.push(i).len == 0)
+    }
+    assert(xs.len == 502)
+}
+
+test "exact decimal rounding and float conversions" {
+    assert(0.9007199254740993 == 0.90071992547409930)
+    assert(900719925474099.5 != 900719925474099.6)
+    assert(1.00000000000000011102230246251565404236316680908203125 == 1.0)
+    assert(1e3 == toFloat(1000))
+    assert(floatText(-0.0) == "-0")
+    assert(floatText(5e-324) == "5e-324")
+    assert(floatText(1.7976931348623157e308) == "1.7976931348623157e308")
+    for bad in ["", "+", ".", "1e", "1e-", "abc", "1.2.3"] {
+        match parseFloat(bad) {
+            Ok(unexpected) { assert(false) }
+            Err(reason) { assert(reason.len > 0) }
+        }
+    }
+    match tryToInt(-3.8) {
+        Ok(value) { assert(value == -3) }
+        Err(reason) { assert(false) }
+    }
+    match tryToInt(-9.223372036854776e18) {
+        Ok(value) { assert(value == -9223372036854775808) }
+        Err(reason) { assert(false) }
+    }
+    match tryToInt(9.223372036854776e18) {
+        Ok(value) { assert(false) }
+        Err(reason) { assert(reason.len > 0) }
+    }
+}
+
+fn firstByte(value: Bytes) -> Result<Int> uses none {
+    let prefix = value.trySlice(0, 1)?
+    let b = prefix.tryByte(0)?
+    return Ok(b)
+}
+
+test "propagation and option values" {
+    match firstByte(bytes(0)) {
+        Ok(value) { assert(false) }
+        Err(reason) { assert(reason.len > 0) }
+    }
+    match firstByte(bytes(1, 42)) {
+        Ok(value) { assert(value == 42) }
+        Err(reason) { assert(false) }
+    }
+    var total = 0
+    let values: List<Option<Text>> = [None<Text>(), Some("hello")]
+    for item in values {
+        match item {
+            Some(text) { total += text.len }
+            None { total += 1 }
+        }
+    }
+    assert(total == 6)
+    assert(memoryLive() == 0)
+}
+
+test "nested loop exits release each managed iteration" {
+    var sum = 0
+    for i in 0..30 {
+        let buf = bytes(3000, 1)
+        if i == 1 { continue }
+        if i == 9 { break }
+        for text in ["a", "b", "c"] {
+            if text == "b" { continue }
+            if text == "c" { break }
+            sum += buf[i]
+        }
+    }
+    assert(sum == 8)
+    assert(memoryLive() == 0)
+    while true {
+        sum += 1
+        if sum == 9 { continue }
+        break
+    }
+    sum %= 3
+    assert(sum == 1)
+}
+
+test "duplicate JSON pointer matches are ambiguous" {
+    match jsonRaw("{\"name\":1,\"n\\u0061me\":2}", "/name") {
+        Ok(value) { assert(false) }
+        Err(reason) { assert(reason == "a name occurs twice on the way to /name") }
+    }
+}
+
+test "arithmetic failures are recoverable" {
+    let low = -9223372036854775808
+    let high = 9223372036854775807
+    for error in [tryAdd(high, 1), trySub(low, 1), tryMul(low, -1), tryDiv(low, -1), tryRem(2, 0)] {
+        match error { Ok(n) { assert(false) } Err(e) { assert(e.len>0) } }
+    }
+    match tryMul(high, 1) { Ok(n) { assert(n == high) } Err(e) { assert(false) } }
+    match tryDiv(-11, 3) { Ok(n) { assert(n == -3) } Err(e) { assert(false) } }
+    match tryRem(-11, 3) { Ok(n) { assert(n == -2) } Err(e) { assert(false) } }
+    let data = bytes(15, 2)
+    match data.tryPut(13, 22) {
+        Ok(written) { assert(written[13] == 22 && data[13] == 2) }
+        Err(e) { assert(false) }
+    }
+    match tryBytes(-1) { Ok(buf) { assert(false) } Err(reason) { assert(reason.len>0) } }
+}
+
+test "clock and operating system inputs" uses clock, random, env {
+    let start = monotonicNanos()
+    sleepMillis(1)
+    assert(monotonicNanos() >= start + 1000000 && unixMillis() > 0)
+    match randomBytes(65) { Ok(raw) { assert(raw.len == 65) } Err(e) { assert(false) } }
+    match randomBytes(16777217) { Ok(raw) { assert(false) } Err(e) { assert(e.len>0) } }
+    match environment("") { Ok(value) { assert(false) } Err(e) { assert(e.len>0) } }
+}
+
+record Names { values: List<Text> }
+record Envelope { names: Names }
+
+fn fixedNames() -> Envelope retains 35B {
+    return Envelope { names: Names { values: ["a", "bc"] } }
+}
+
+test "erased wrappers maintain ownership and type identity" {
+    let envelope = fixedNames()
+    var names = envelope.names
+    let old = names
+    for i in 0..200 { names = Names { values: names.values.push(intText(i)) } }
+    assert(old.values[0] == "a")
+    assert(envelope.names.values[1] == "bc")
+    assert(names.values[201] == "199")
+    assert(fixedNames().names.values.len == 2)
+}
+
+fn calculateFloat(x: Float, k: Int) -> Float {
+    var y = x
+    for i in 0..k { y = y * 2.0 + x * 0.5 - 1.0 }
+    return y
+}
+
+test "float registers survive nested calls" {
+    var y = 1.0
+    for i in 0..10 {
+        let z = calculateFloat(y, 3)
+        assert(z == 11.5 * y - 7.0)
+        y += 0.25
+    }
+    let unordered = 0.0 / 0.0
+    assert(!(unordered >= 0.0) && !(unordered < 100.0))
+    assert(unordered != unordered && !(unordered == unordered))
+    assert(0.25 + 1e-2 == 0.26)
+}
+
+fn cappedBytes(n: Int) -> Int peak 128KiB {
+    return bytes(n, 3).len
+}
+
+test "peak scope returns to caller" {
+    assert(cappedBytes(4096) == 4096)
+    assert(bytes(1048576, 7)[10] == 7)
+}
+
+fn nestedFloat(x: Float, steps: Int) -> Float {
+    if steps == 0 { return x }
+    var a = x
+    var b = 1.0
+    var c = 2.0
+    var d = 3.0
+    var e = 4.0
+    for i in 0..2 {
+        let child = nestedFloat(x, steps - 1)
+        a = a + b * c - d / e
+        b = c
+        c = d
+        d = e
+        e = child
+    }
+    return a + b + c + d + e
+}
+
+test "five saved Float registers and nested calls" {
+    assert(nestedFloat(2.0, 1) == 18.25)
+    assert(nestedFloat(2.0, 2) == 52.53082191780822)
+    assert(nestedFloat(2.0, 4) == 258.6880024899242)
+}
+
+fn keepEven(items: List<Int>, n: Int) -> List<Int> {
+    if n % 2 == 0 { return items.push(n) }
+    return items
+}
+
+fn addItem(state: Snapshot, n: Int) -> Snapshot {
+    return Snapshot { items: state.items.push(n), count: state.count + 1 }
+}
+
+test "early returns, record helpers and nested reads update in place" {
+    let before = memoryCopied()
+    var xs = [0]
+    for i in 0..5000 { xs = xs.push(xs[xs.len - 1] + 1) }
+    for i in 0..5000 { xs = xs.keepEven(i) }
+    var state = Snapshot { items: [0], count: 1 }
+    for i in 0..5000 { state = state.addItem(i) }
+    let old = state
+    state = state.addItem(7)
+    assert(old.items.len == 5001)
+    assert(state.items.len == 5002)
+    assert(state.count == 5002)
+    assert(xs.len == 7501)
+    assert(xs[5000] == 5000)
+    assert(memoryCopied() - before < 1000000)
+}

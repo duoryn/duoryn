@@ -1,0 +1,138 @@
+record Event {
+    payload: Bytes
+    id: Bytes
+    number: Int
+}
+
+fn readAt(data: Bytes, position: Int) -> Int noalloc {
+    return data[position]
+}
+
+fn edges(data: Bytes) -> Int noalloc {
+    return data[0] + data[data.len - 1]
+}
+
+fn extract(data: Bytes) -> Bytes retains 3B {
+    return inferred(data)
+}
+
+fn inferred(data: Bytes) -> Bytes {
+    return data.take(3)
+}
+
+fn conditional(flag: Bool) {
+    let data = bytes(16384, 4)
+    if flag {
+        assert(memoryLive() == 2)
+        assert(data[0] == 4)
+    } else {
+        assert(memoryLive() == 16384)
+        assert(readAt(data, 5555) == 4)
+    }
+    assert(data[data.len - 1] == 4)
+}
+
+fn hold(data: Bytes) {
+    retains data <= 2B
+    assert(memoryLive() <= 2)
+    if data.len > 0 { assert(edges(data) == 16) }
+}
+
+fn testRanges() {
+    let src = bytes(32768, 44)
+    retains src <= 4B
+    assert(memoryLive() == 4)
+    assert(src.slice(10, 13) == bytes(3, 44))
+    assert(slice(src, 11, 14)[2] == 44)
+    assert(src[11] == 44)
+    assert(memoryLive() == 0)
+    let onlyLength = bytes(4097)
+    retains onlyLength <= 0B
+    assert(memoryLive() == 0)
+    assert(len(onlyLength) == 4097)
+    let short = bytes(1, 6)
+    retains short <= 2B
+    if short.len > 10 { print(short[10]) }
+    assert(short[0] == 6)
+}
+
+fn testFields() {
+    let event = Event { payload: bytes(65536, 6), id: bytes(7, 5), number: 11 }
+    assert(event.payload[13] == 6)
+    assert(memoryLive() == 7)
+    assert(event.id[1] == 5)
+    assert(memoryLive() == 0)
+    assert(event.number == 11)
+    let event2 = Event { payload: bytes(65536, 1), id: bytes(4, 3), number: 7 }
+    let saved = event2
+    assert(event2.number == 7)
+    assert(saved.payload[0] == 1)
+    assert(event2.id.len == 4)
+    assert(memoryLive() == 0)
+}
+
+fn testSnapshots() {
+    var data = bytes(16387, 11)
+    let old = data
+    data[0] = 17
+    data[8192] = 23
+    data[16386] = 29
+    assert(readAt(data, 7) == 11)
+    assert(data[0] == 17 && data[8192] == 23 && data[data.len - 1] == 29)
+    assert(old[0] == 11 && old[8192] == 11 && old[16386] == 11)
+    assert(memoryLive() == 0)
+    var text = ""
+    for i in 0..6000 { text += "π" }
+    let before = text
+    text += "!"
+    assert(text.len == 12001 && before.len == 12000)
+    assert(text.asBytes()[12000] == 33)
+    assert(memoryLive() == 0)
+}
+
+fn testLoops() {
+    let v = bytes(8193, 5)
+    var total = 0
+    for i in 0..v.len {
+        if i % 3 == 0 {
+            total += v[i]
+        } else {
+            total += v[1]
+        }
+    }
+    assert(memoryLive() == 2)
+    assert(total == 40965 && edges(v) == 10)
+    for i in 0..128 {
+        let item = bytes(4097, i)
+        retains item <= 1B
+        assert(item[4096] == i)
+    }
+    assert(memoryLive() == 0)
+}
+
+fn byteIndex(v: Bytes) -> Int noalloc { return v.len - 1 }
+fn itemIndex(v: List<Int>) -> Int noalloc { return v.len - 2 }
+
+fn nestedIndex() {
+    let packet = bytes(10000, 13)
+    assert(packet[byteIndex(packet)] == 13)
+    let items = [11, 12, 13]
+    assert(items[itemIndex(items)] == 12)
+    assert(memoryLive() == 0)
+}
+
+fn main() {
+    nestedIndex()
+    testRanges()
+    testFields()
+    testSnapshots()
+    testLoops()
+    conditional(true)
+    conditional(false)
+    hold(bytes(0))
+    hold(bytes(1, 8))
+    hold(bytes(10000, 8))
+    assert(extract(bytes(5000, 3)).len == 3)
+    assert(memoryLive() == 0)
+    print("Future access checks passed")
+}

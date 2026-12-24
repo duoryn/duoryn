@@ -1,0 +1,299 @@
+# Operations
+
+This page lists every operation that is part of the language, with its types and permissions. The compiler carries the same list: `duoryn guide split` prints the lines about one name, and an editor shows them through `duoryn lsp`. The tests compile a call for each line. The standard modules describe themselves: `duoryn guide time` prints the functions of `time`. The [language guide](language.md) explains how everything works together.
+
+`T` and `V` stand for any type. An operation behind a value can also be written as a function, and the other way round: `take(data, 8)` is `data.take(8)`. What follows `uses` is the permission that a calling function needs. Wherever `Bytes` are wanted, a `Text` can stand as well, without a copy.
+
+What can fail for a reason outside of the program always gives a `Result`: a file, a connection, a number in a text. The compiler refuses a call that ignores it, and `?` behind the call passes the failure on. A mistake in the program itself, such as an index outside of a list, stops it with a message that names the file, the line and the values. Where a program expects such a case, it uses the operation whose name starts with `try`, which gives a `Result` too.
+
+## Numbers
+
+`x` is a `Float` here. A literal of this type has a point or an exponent, such as `2.0` and `5e-324`.
+
+| Operation | Meaning |
+| --- | --- |
+| `intText(n: Int) -> Text` | The decimal digits |
+| `floatText(x: Float) -> Text` | The shortest decimal number that reads back as the same Float |
+| `x.fixed(decimals: Int) -> Text` | With 0 to 100 decimals. The exact binary value is rounded, a half away from zero, so `(1.005).fixed(2)` is `1.00`. |
+| `parseInt(text: Text) -> Result<Int>` | Reads a decimal Int such as `-12`. The error tells a number that is too large from a text that is none. |
+| `parseFloat(text: Text) -> Result<Float>` | Reads a decimal number such as `2.5e3`. One that rounds to infinity is an error. |
+| `toFloat(n: Int) -> Float` | The nearest Float. Nothing converts by itself. |
+| `x.toInt() -> Int` | Without the decimals. NaN and numbers outside of the range of Int stop the program. |
+| `x.tryToInt() -> Result<Int>` | The same with an error for these numbers |
+| `min(a: Int, b: Int) -> Int`, `max(a: Int, b: Int) -> Int` | The smaller and the larger Int |
+| `min(a: Float, b: Float) -> Float`, `max(a: Float, b: Float) -> Float` | The smaller and the larger Float. A NaN stays a NaN. |
+| `abs(n: Int) -> Int` | Without the sign. The smallest Int has no positive counterpart and stops the program. |
+| `abs(x: Float) -> Float` | Without the sign |
+| `sqrt(x: Float) -> Float` | The square root |
+| `floor(x: Float) -> Float`, `ceil(x: Float) -> Float` | The whole number below and above |
+| `round(x: Float) -> Float` | The nearest whole number, a half away from zero: `(-2.5).round()` is -3 |
+| `tryAdd(a: Int, b: Int) -> Result<Int>`, `trySub(a: Int, b: Int) -> Result<Int>`, `tryMul(a: Int, b: Int) -> Result<Int>` | `+`, `-` and `*` with an error in place of an overflow, which otherwise stops the program |
+| `tryDiv(a: Int, b: Int) -> Result<Int>`, `tryRem(a: Int, b: Int) -> Result<Int>` | `/` and `%` with an error for a division by zero |
+| `bitAnd(a: Int, b: Int) -> Int`, `bitOr(a: Int, b: Int) -> Int`, `bitXor(a: Int, b: Int) -> Int` | On the 64 bits of both numbers |
+| `shiftLeft(a: Int, n: Int) -> Int`, `shiftRight(a: Int, n: Int) -> Int` | The 64 bits moved by `n` places and filled with zeros. A shift by less than 0 or more than 63 places gives 0. |
+| `floatBits(x: Float) -> Int`, `floatFromBits(n: Int) -> Float` | The 64 bits of a Float as an Int, and back |
+
+## Text
+
+`text` is a `Text` here. A Text is valid UTF-8 and never changes. Positions and lengths count bytes.
+
+| Operation | Meaning |
+| --- | --- |
+| `text.len -> Int` | The length in bytes |
+| `text.split(separator: Text) -> List<Text>` | The parts between the separators. Empty parts stay. An empty separator stops the program. |
+| `text.chars() -> List<Text>` | Every character as a text of its own. An accent that is written as a second character stands alone. |
+| `text.lines() -> List<Text>` | The lines without their ends, with or without a carriage return. An end of line at the very end adds no empty line. |
+| `text.contains(part: Text) -> Bool`, `text.startsWith(part: Text) -> Bool`, `text.endsWith(part: Text) -> Bool` | Whether the text has this part, begins or ends with it |
+| `text.indexOf(part: Text) -> Int`, `text.indexOf(part: Text, from: Int) -> Int` | The position of the first match, at or behind `from`, or `text.len` without one. A `from` beyond the end stops the program. |
+| `text.slice(from: Int) -> Text`, `text.slice(from: Int, to: Int) -> Text` | The bytes from the first position up to the second or to the end. Cutting a character in two stops the program. |
+| `text.trySlice(from: Int, to: Int) -> Result<Text>` | The same with an error for positions outside or within a character |
+| `text.replace(old: Text, new: Text) -> Text` | With every match replaced, from the start to the end. An empty `old` stops the program. |
+| `text.trim() -> Text` | Without blanks, tabs, line ends and form feeds at both ends. Other white space of Unicode stays. |
+| `text.lower() -> Text`, `text.upper() -> Text` | With the letters A to Z changed and everything else kept |
+| `text.repeat(n: Int) -> Text` | The text `n` times |
+| `text.padStart(n: Int) -> Text`, `text.padStart(n: Int, fill: Text) -> Text`, `text.padEnd(n: Int) -> Text`, `text.padEnd(n: Int, fill: Text) -> Text` | Filled up to `n` characters at the start or at the end, with blanks or another text that repeats itself: `"7".padStart(6, "ab")` is `ababa7` |
+| `quoted(text: Text) -> Text` | The text in quotes for a message such as `"expected a color, found " + quoted(word)`. Line breaks and other control characters appear as escapes, and a long text is cut. |
+| `text.asBytes() -> Bytes` | The bytes, without a copy. It is needed only for what `Text` does not have, such as `text.asBytes()[0]`. |
+
+## Bytes
+
+`data` is a `Bytes` value here. `data[i]` is a byte from 0 to 255, and `data[i] = value` changes a `var`.
+
+| Operation | Meaning |
+| --- | --- |
+| `bytes(n: Int) -> Bytes`, `bytes(n: Int, value: Int) -> Bytes` | `n` zeros, or `n` times the same byte. Up to 1 GiB. |
+| `tryBytes(n: Int) -> Result<Bytes>`, `tryBytes(n: Int, value: Int) -> Result<Bytes>` | The same with an error for another size or value |
+| `data.len -> Int` | The number of bytes |
+| `data.take(n: Int) -> Bytes` | The first `n` bytes, or all of them when there are fewer |
+| `data.slice(from: Int) -> Bytes`, `data.slice(from: Int, to: Int) -> Bytes` | The bytes from the first position up to the second or to the end |
+| `data.trySlice(from: Int, to: Int) -> Result<Bytes>`, `data.tryByte(i: Int) -> Result<Int>` | A part and a single byte, with an error for positions outside |
+| `data.tryPut(i: Int, value: Int) -> Result<Bytes>` | The changed copy, with an error for a position outside or a value above 255 |
+| `data.indexOf(byte: Int) -> Int`, `data.indexOf(byte: Int, from: Int) -> Int`, `data.indexOf(part: Bytes) -> Int`, `data.indexOf(part: Bytes, from: Int) -> Int` | The position of the first match, at or behind `from`, or `data.len` without one. A `from` beyond the end stops the program. |
+| `data.asText() -> Text` | The same bytes as a Text, without a copy. Other bytes than valid UTF-8 stop the program. |
+| `tryText(data: Bytes) -> Result<Text>` | The same with an error for them |
+
+## Lists
+
+`items` is a `List<T>`, `numbers` a `List<Int>` or a `List<Float>` and `texts` a `List<Text>`. `a + b` has the items of both lists. The name in front of `=>` stands for one item, and the expression behind it can use every variable of the function. The name of a function with one parameter can stand there instead: `items.map(title)`.
+
+| Operation | Meaning |
+| --- | --- |
+| `emptyList<T>() -> List<T>` | `[]` means the same where the type is known |
+| `filledList(n: Int, value: T) -> List<T>` | `n` times the same value |
+| `items.len -> Int` | The number of items |
+| `items.tryGet(i: Int) -> Result<T>` | `items[i]` with an error for a position outside |
+| `items.map(item => value) -> List<V>` | The value of the expression for every item |
+| `items.filter(item => condition) -> List<T>` | The items for which the condition is true |
+| `items.find(item => condition) -> Option<T>` | The first of them, or `None` |
+| `items.any(item => condition) -> Bool`, `items.all(item => condition) -> Bool` | Whether the condition is true for one item, or for every item |
+| `items.count(item => condition) -> Int` | For how many items it is true |
+| `items.sum(item => number) -> Int` | The sum of the Int or Float values |
+| `numbers.sum() -> Int` | The sum of the items, an Int or a Float |
+| `items.sortedBy(item => key) -> List<T>` | In the order of an Int, Float, Text, Bool or enum without values. Items with equal keys keep their order. `-key` turns numbers around. |
+| `numbers.sorted() -> List<Int>`, `texts.sorted() -> List<Text>` | In ascending order. Text compares by Unicode scalar values. A NaN stands at the end. |
+| `items.reversed() -> List<T>` | From the last to the first |
+| `items.slice(from: Int) -> List<T>`, `items.slice(from: Int, to: Int) -> List<T>` | The items from the first position up to the second or to the end |
+| `items.trySlice(from: Int) -> Result<List<T>>`, `items.trySlice(from: Int, to: Int) -> Result<List<T>>` | The same with an error for positions outside |
+| `items.contains(value: T) -> Bool` | Whether an item equals the value |
+| `items.indexOf(value: T) -> Int` | The position of the first one, or `items.len` without one |
+| `texts.join(separator: Text) -> Text` | One Text with the separator between the items |
+| `items.push(value: T) -> List<T>`, `items.insert(i: Int, value: T) -> List<T>`, `items.remove(i: Int) -> List<T>`, `items.dropLast() -> List<T>` | The changed copy. As a statement on a `var` such as `items.push(5)` they change the list in place. |
+| `items.withItem(i: Int, value: T) -> List<T>` | The copy with another item. `items[i] = value` changes a `var` in place. |
+
+## Maps
+
+`m` is a `Map<K, V>` with `Text` or `Int` for `K`. Keys and values come in the order in which the keys were first put.
+
+`m[key]` is the value of a key that must be there. Without it the program stops with `the map has no key "tea"`. These statements change a `var` in place: `m[key] = value`, `m[key] += 1`, `m[key].push(x)`, `m[key].price = 5`. Only `=` can add a key. `m.getOr(key, 0) += 1` and `m.getOr(key, []).push(x)` do the same for a key that may be missing, and the map takes the other value first then.
+
+| Operation | Meaning |
+| --- | --- |
+| `emptyMap<K, V>() -> Map<K, V>` | `emptyMap()` means the same where the type is known |
+| `m.len -> Int` | The number of keys |
+| `m.get(key: K) -> Option<V>` | The value of the key, or `None` |
+| `m.getOr(key: K, other: V) -> V` | The value of the key, or the other one. That is worked out only when the key is missing. |
+| `m.has(key: K) -> Bool` | Whether the map has the key |
+| `m.keys() -> List<K>`, `m.values() -> List<V>` | All keys, and all values |
+| `m.put(key: K, value: V) -> Map<K, V>`, `m.remove(key: K) -> Map<K, V>` | The changed copy. As a statement on a `var` such as `m.put("a", 5)` they change the map in place. |
+
+## Options, results and enums
+
+`option` is an `Option<T>`, `result` a `Result<T>` and `color` a value of any enum here. `match` takes them apart.
+
+| Operation | Meaning |
+| --- | --- |
+| `Some(value: T) -> Option<T>`, `None<T>() -> Option<T>` | A value and no value. `None` alone means the same where the type is known. |
+| `Ok(value: T) -> Result<T>`, `Err<T>(reason: Text) -> Result<T>` | A value and an error. `Err(reason)` is enough where the type is known, such as behind `return`. |
+| `option.isSome() -> Bool`, `option.isNone() -> Bool` | Whether there is a value |
+| `result.isOk() -> Bool`, `result.isErr() -> Bool` | Whether it went well |
+| `option.getOr(other: T) -> T`, `result.getOr(other: T) -> T` | The value, or the other one. That is worked out only when it is needed. |
+| `color.name -> Text` | The name of the variant. `Color.from(text)` finds a variant without values by its name and returns an `Option`. |
+
+## JSON
+
+| Operation | Meaning |
+| --- | --- |
+| `toJson(value: T) -> Text` | Compact JSON of an Int, Bool, Float, Text, enum or record, or of lists, maps and Options of them |
+| `fromJson<T>(text: Text) -> Result<T>` | Reads and checks a value of the type. The error names the place, such as `expected Int at /items/3/price, found a text`. |
+| `jsonGet(text: Text, pointer: Text) -> Result<Text>` | One value from JSON of unknown form by a JSON Pointer such as `"/users/0/name"`. A string comes decoded, everything else as JSON. A name that stands twice on the way is an error. The error names the pointer, such as `no value at /users/0/name`. |
+| `jsonRaw(text: Text, pointer: Text) -> Result<Text>` | The same, with the quotes of a string |
+| `jsonQuote(text: Text) -> Text` | The text as a JSON string with quotes |
+
+## Output, input and time
+
+| Operation | Meaning |
+| --- | --- |
+| `print(value: Text) uses console` | Writes a Text, Int, Float or Bool and an end of line. Use `print(toJson(value))` for everything else. |
+| `eprint(value: Text) uses console` | The same on standard error |
+| `writeBytes(data: Bytes) uses console` | Writes the bytes and nothing else |
+| `exitProgram(status: Int) uses console` | Ends the process with this status |
+| `arg(i: Int) -> Text uses args`, `tryArg(i: Int) -> Result<Text> uses args` | An argument of the program, counted from 0 |
+| `argCount() -> Int uses args` | The number of arguments |
+| `environment(name: Text) -> Result<Text> uses env` | A variable of the environment. A missing one is an error. |
+| `readLine() -> Result<Option<Text>> uses input` | The next line without its end, up to 16 MiB. `None` at the end of the input. |
+| `readExact(n: Int) -> Result<Bytes> uses input`, `readUpTo(n: Int) -> Result<Bytes> uses input` | The next `n` bytes, up to 16 MiB. `readUpTo` accepts fewer at the end of the input. |
+| `inputWaiting() -> Bool uses input` | Whether the next read returns at once, because something has arrived or the input is over |
+| `unixMillis() -> Int uses clock` | Milliseconds since 1970 in UTC. The module `time` turns them into dates. |
+| `monotonicNanos() -> Int uses clock` | A clock for measurements that never goes back |
+| `sleepMillis(n: Int) uses clock` | Waits up to a day |
+| `timeLimit(millis: Int) uses clock` | Ends this process when the time is over, up to a day. A new call sets a new end, and 0 takes it back. In a server it counts for one request. |
+| `randomBytes(n: Int) -> Result<Bytes> uses random` | Up to 16 MiB of random bytes from the system, also for keys. The module `math` has `randomInt(low, high)`. |
+
+## Checks
+
+| Operation | Meaning |
+| --- | --- |
+| `assert(condition: Bool)` | Stops the program when the condition is false. Tests are made of these. A comparison such as `assert(total == 20)` shows both values then. |
+| `assert(condition: Bool, reason: Text)` | The same with a reason in the message, which is worked out only then |
+| `testFolder() -> Text uses files` | A new empty folder for the running test. It disappears with everything in it when the test has ended. |
+
+## Files
+
+| Operation | Meaning |
+| --- | --- |
+| `readFile(path: Text) -> Result<Bytes> uses files`, `readFile(path: Text, limit: Int) -> Result<Bytes> uses files` | The contents of a file up to 1 GiB, with an error when they are longer than `limit` bytes. Use a limit for pipes and devices. |
+| `readText(path: Text) -> Result<Text> uses files`, `readText(path: Text, limit: Int) -> Result<Text> uses files` | The same as a Text. Other bytes than valid UTF-8 are an error. |
+| `readRange(path: Text, offset: Int, count: Int) -> Result<Bytes> uses files` | A part of a file, shorter at its end |
+| `fileBytes(path: Text) -> Result<Bytes> uses files`, `fileBytes(path: Text, offset: Int, count: Int) -> Result<Bytes> uses files` | The same bytes, which stay in the file until something reads them. As the `body` of a `Response` they go to the client without taking memory, however large the file and however slow the client is. |
+| `readRangeInto(path: Text, offset: Int, buffer: Bytes) -> Result<Bytes> uses files` | As many bytes as the buffer has. It uses the memory of the buffer again when nothing else needs it. |
+| `writeFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Replaces the whole file or creates it, readable for its owner only. Readers and a crash of the machine leave either the old or the new contents, never a part. An existing file keeps its permissions and, where the system allows it, its owner. |
+| `createFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Creates a file, readable for its owner only, and refuses an existing one |
+| `appendFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Adds to the end of a file and creates it when it is missing. The parts of several processes do not mix. |
+| `renameFile(from: Text, to: Text) -> Result<Bool> uses files` | Gives a file or a folder another name on the same file system. An existing file `to` is replaced. |
+| `deleteFile(path: Text) -> Result<Bool> uses files`, `deleteDir(path: Text) -> Result<Bool> uses files` | Deletes a file, or an empty folder |
+| `createDir(path: Text) -> Result<Bool> uses files` | Creates a folder together with the missing ones above it. `Ok(false)` means that it was there already. |
+| `listDir(path: Text) -> Result<List<Text>> uses files` | The names in a folder in no special order, without `.` and `..`. A name that is not valid UTF-8 is an error that shows it. |
+| `fileInfo(path: Text) -> Result<List<Int>> uses files` | The size, the time of the last change in milliseconds since 1970, and 0 for a file, 1 for a folder or 2 for anything else |
+| `lockFile(path: Text, write: Bool) -> Result<Bool> uses files` | Waits until no other process or worker holds a lock on the file. Locks for reading share, a lock for writing is alone. It creates the file if needed. Use it around several steps that belong together, such as reading a file and writing it again. A process holds one lock at a time. |
+| `unlockFile() uses files` | Gives the lock back. The end of the process does it as well, and in a server the end of the request. |
+| `workingDirectory() -> Text uses files`, `appDirectory() -> Text uses files` | The current folder, and the one of the executable. Both end with a slash. |
+
+## The store
+
+One file keeps texts by their keys. Every operation is atomic and on the disk when it returns, also with several processes. [How a store works](architecture.md#stores) tells what the file looks like and what happens after a crash.
+
+| Operation | Meaning |
+| --- | --- |
+| `dbPut(path: Text, key: Text, text: Text) -> Result<Bool> uses database` | Stores a text under a key |
+| `dbGet(path: Text, key: Text) -> Result<Option<Text>> uses database` | The text of a key, or `None` when the store or the key is not there |
+| `dbDelete(path: Text, key: Text) -> Result<Bool> uses database` | Deletes a key. `Ok(false)` means that there was none. |
+| `dbReplace(path: Text, key: Text, old: Text, new: Text) -> Result<Bool> uses database` | Stores the new text only if the key still has the old one. `Ok(false)` otherwise: read again and decide. |
+| `dbBatch(path: Text, keys: List<Text>, texts: List<Text>) -> Result<Bool> uses database` | Stores several texts together, all or none. Both lists have the same length and at least one item. |
+| `dbChange(path: Text, key: Text, expected: Option<Text>, keys: List<Text>, texts: List<Option<Text>>) -> Result<Bool> uses database`, `dbChange(path: Text, known: List<Text>, expected: List<Option<Text>>, keys: List<Text>, texts: List<Option<Text>>) -> Result<Bool> uses database` | Stores and deletes several texts together, as long as `key` still has the `expected` text or, for `None`, is missing. A `None` among the texts deletes its key. `Ok(false)` otherwise: read again and decide. With two lists instead, several keys have to hold what is expected, such as both accounts of a transfer. |
+| `dbKeys(path: Text, prefix: Text, after: Text, limit: Int) -> Result<List<Text>> uses database` | Up to `limit` keys that start with `prefix` and stand behind `after`, in the order of their bytes. Give the last key of a page as `after` for the next one, and `""` for the first. It looks at every key, which takes about 5 ms for 100,000. A missing store has no keys. |
+| `dbBackup(path: Text) -> Result<Bytes> uses database` | A checked copy of the store as one file, without old versions. The store stays in use meanwhile. |
+| `dbRecover(path: Text) -> Result<List<Bytes>> uses database` | What can be saved of a damaged store: a new store as a file, and a text about what is missing. `duoryn db recover` does the same. |
+
+## HTTP server
+
+Start with `use http`. `handler` is the name of a function `(Request) -> Response`.
+
+| Operation | Meaning |
+| --- | --- |
+| `listen(port: Int) -> Result<Int> uses net` | Listens on this port of 127.0.0.1 and gives it back. 0 takes a free one. |
+| `listenOn(host: Text, port: Int) -> Result<Int> uses net` | The same on another IPv4 address, such as `"0.0.0.0"` for all |
+| `serveHttp(handler, workers: Int) uses net`, `serveHttp(handler, workers: Int, seconds: Int) uses net`, `serveHttp(handler, workers: Int, seconds: Int, messages) uses net` | Answers requests with 1 to 512 processes until SIGTERM. A request may take 30 seconds or the given time. `messages` is the name of a function `(Message)` for WebSocket. |
+| `runEvery(millis: Int, job) uses net` | Before `serveHttp`: runs the function `job` in a process of its own, at once and then every so many milliseconds. Runs never overlap. |
+| `wakeOn(name: Text) uses clock` | In a function of `runEvery`: the next run starts as soon as somebody calls `wake` with this name. Call it before you look for work, for up to seven names in a run. |
+| `wake(name: Text) -> Bool uses clock` | Starts the next run of one function that waits for this name |
+| `stopping() -> Bool uses clock` | Whether the server has been asked to stop. A long run of `runEvery` then comes to its end. |
+| `requestHeader(name: Text) -> Text uses net` | A header of the current request in any letter case, or an empty Text |
+| `requestHeaders(name: Text) -> List<Bytes> uses net` | All headers of this name |
+| `requestQuery() -> Text uses net` | The query without its question mark. The module `web` has `queryValue(name)`. |
+| `requestTarget() -> Text uses net` | The path and the query exactly as sent |
+| `requestAddress() -> Text uses net` | The IPv4 address of the other end of the connection |
+| `responseHeader(name: Text, value: Text) uses net`, `responseHeader(name: Text, value: Bytes) uses net` | Adds a header to the response. A name or a value that HTTP does not allow stops the request with the reason. Given as Bytes, the value may also have bytes from 128 on. |
+| `tryResponseHeader(name: Text, value: Text) -> Result<Bool> uses net`, `tryResponseHeader(name: Text, value: Bytes) -> Result<Bool> uses net` | The same with an error, for a value that comes from outside |
+| `bodyLimit(bytes: Int) uses net`, `bodyLimit(bytes: Int, answered: Bool) uses net` | Before `serveHttp`: the largest body of a request, 1 MiB without this call and up to 256 MiB. The pool answers a larger one with 413. With `true` the handler gets the request without its body. |
+| `bufferLimit(bytes: Int) uses net` | Before `serveHttp`: how many bytes the server keeps for slow clients in all, 64 MiB without this call. They are parts of requests that still come in, and the rest of answers and messages. Above the limit the client with the most bytes loses its connection, and the server says so in its log. Bodies from `fileBytes` do not count. |
+| `bodyTooLarge() -> Bool uses net` | Whether the current request is such a one |
+| `startStream(status: Int, type: Text) -> Bool uses net` | Starts a response in parts. False when the client is gone. |
+| `sendPart(data: Bytes) -> Bool uses net` | Sends the next part. False when the client is gone. |
+| `clientGone() -> Bool uses net` | Whether the client has closed the connection |
+| `sockets(tag: Text) -> List<Int> uses net` | The open WebSocket connections with this tag in all workers. `openSocket(request, tag)` of the module `web` accepts them. A connection that has ended is no longer in the list, so it also tells who is still there. |
+| `sendSocket(id: Int, data: Text) -> Bool uses net`, `sendSocket(id: Int, data: Bytes) -> Bool uses net` | Sends a text or a binary message of up to 16 MiB. False when the client is gone. What a slow client does not take at once waits in the server, so it never holds up the others. Only a function that handles a message waits, for the client of this message, once it has sent it more than 1 MiB. |
+| `socketBacklog(id: Int) -> Int uses net` | How many bytes wait in the server for a slow client. A program that sends often can leave out messages for it. |
+| `closeSocket(id: Int, code: Int) -> Bool uses net` | Closes one with a code such as 1000 |
+| `startSocket(key: Text, tag: Text) -> Bool uses net` | The last step of `openSocket`, which checks the request first |
+| `addCounter(name: Text, n: Int) -> Bool uses net` | Adds to a total that all workers share. Up to 16,384 names of up to 240 bytes stay until the end, so no part of a name should come from a request. `false` for a name that found no place. |
+| `readCounters() -> List<Text> uses net` | Lines of the form `name total` |
+| `poolState() -> List<Int> uses net` | Twelve numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, and clients that lost their connection because they took nothing for ten seconds or because too much waited for slow clients |
+
+## Outgoing connections
+
+Applications use `fetch` from the module `client`, `pgSelect` and `pgQuery` from `postgres`. These operations are for other protocols, see `dial` in `client`.
+
+| Operation | Meaning |
+| --- | --- |
+| `openConnection(address: Bytes, datagram: Bool, name: Text, timeoutMillis: Int) -> Result<Int> uses connect` | Connects to a socket address. The name groups connections that are used again. With a time limit of 0 it does not wait until the connection stands. |
+| `keptConnection(name: Text, limit: Int, timeoutMillis: Int) -> Result<Int> uses connect` | An open connection of this name that nobody uses. With `limit` open ones it waits for the next, and 0 tells to open a new one. |
+| `keepConnection(id: Int) -> Bool uses connect`, `closeConnection(id: Int) -> Bool uses connect` | Hands a connection back for the next use, or closes it |
+| `sendData(id: Int, data: Bytes, timeoutMillis: Int) -> Result<Bool> uses connect` | Sends all of it |
+| `sendSome(id: Int, data: Bytes, from: Int) -> Result<Int> uses connect` | Sends what fits without waiting, from this position on, and returns the next position |
+| `waitConnections(receiving: List<Int>, sending: List<Int>, timeoutMillis: Int) -> List<Int> uses connect` | Waits until one of several connections can go on and returns all that can, or none when the time is over |
+| `receiveData(id: Int, max: Int, timeoutMillis: Int) -> Result<Bytes> uses connect` | The next bytes, none at the end. With a time limit of 0 only what is there already. |
+| `markConnection(id: Int, place: Int, number: Int) -> Bool uses connect`, `connectionMark(id: Int, place: Int) -> Int uses connect` | 256 numbers beside a connection for whoever borrows it next |
+
+## Other programs and parallel work
+
+| Operation | Meaning |
+| --- | --- |
+| `runProgram(words: List<Text>, variables: List<Text>, folder: Text, input: Bytes, timeoutMillis: Int, limit: Int) -> Result<List<Bytes>> uses process` | Runs a program without a shell. The module `process` has the simpler `outputOf` and `runCommand`. |
+| `items.parallelMap(work) -> Result<List<V>>`, `items.parallelMap(work, timeoutMillis: Int) -> Result<List<V>>` | The results of the function `work` for all items, [worked out on all processors](language.md#parallel-work). The function has one parameter, uses no permission and gives an Int, Bool, Float, Text or Bytes. The default limit is 30,000 ms. |
+
+## Digests and keys
+
+The module `crypto` has easier names for these, such as `sha256`, `passwordHash` and `encryptBytes`.
+
+| Operation | Meaning |
+| --- | --- |
+| `digest(bits: Int, data: Bytes) -> Bytes` | SHA-2 with 256, 384 or 512 bits |
+| `keyedDigest(bits: Int, key: Bytes, data: Bytes) -> Bytes` | HMAC with the same digests |
+| `stretchedKey(password: Bytes, salt: Bytes, rounds: Int) -> Bytes` | PBKDF2 with HMAC-SHA-256 |
+
+## Vectors
+
+| Operation | Meaning |
+| --- | --- |
+| `packedDot(a: List<Float>, b: List<Float>) -> Float` | The sum of the products. Lists of different length stop the program. |
+| `dot32(a: Bytes, b: Bytes) -> Float` | The same for numbers of 32 bits in Bytes |
+| `dot32At(matrix: Bytes, offset: Int, vector: Bytes) -> Float`, `dot32Rows(matrix: Bytes, vector: Bytes) -> List<Float>` | One row of a matrix with a vector, and all of its rows |
+
+## Memory
+
+| Operation | Meaning |
+| --- | --- |
+| `memoryLive() -> Int`, `memoryPeak() -> Int` | The bytes of all values now, and the most so far |
+| `memoryCopied() -> Int`, `memoryShared() -> Int` | How many bytes were copied so far, and how many slices share |
+
+## Tools for compilers
+
+| Operation | Meaning |
+| --- | --- |
+| `workGet(i: Int) -> Int uses workspace`, `workSet(i: Int, value: Int) uses workspace` | One of 8,388,608 numbers of the process, which start with 0. A program whose `main` also has the permission `executable` has 268,435,456 unless the system refuses such a range. Its number 8,388,607 starts with how many there are. They need memory only where the program uses them. |
+| `shareWork(from: Int, count: Int) uses workspace` | Makes a range of them common to this process and all that it starts later, such as the workers of a pool. They start with 0, and both arguments are multiples of 512. Changes that belong together need `lockFile`, and a worker can end between two of them. |
+| `writeExecutable(path: Text, image: Bytes) -> Result<Bool> uses executable` | Writes a new executable file |
+| `launchBuild(image: Bytes, skip: Int) uses executable` | Replaces this process with an executable and skips so many arguments |
+| `testImage(image: Bytes) -> Int uses executable` | Runs one in a child process and returns its status |
+| `forkWait() -> Int uses executable` | 0 in a copy of this process. The original waits and gets 1 after success and -1 after a failure. |
+| `activateSlot(root: Text, slot: Text) -> Result<Bool> uses files` | Switches the link of an installation to another version |

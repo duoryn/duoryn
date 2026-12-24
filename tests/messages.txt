@@ -1,0 +1,585 @@
+fn main() {
+    let x = foo(1, 2
+    let y = 3
+}
+fn foo(a: Int, b: Int) -> Int { return a + b }
+=> 2:16 E106 this ( is never closed
+
+record P { x: Int, y: Int }
+fn main() {
+    let p = P {
+        x: 1
+        y: 2
+    }
+    print(p.x)
+}
+=> 4:13 E100 expected a comma or } behind the value of a field, found y in line 5
+
+fn main() { print([1 2].len) }
+=> 1:22 E100 expected a comma or ] behind an item of a list, found the number 2
+
+fn main() { print(max(1 2)) }
+=> 1:25 E100 expected a comma or ) behind an argument, found the number 2
+
+fn main() { let x = }
+=> 1:21 E104 expected a value, found }
+
+fn main() { let x = ) }
+=> 1:21 E106 nothing is open that this ) could close
+
+fn main() { let match = 4 }
+=> 1:17 E104 match is a word of the language, choose another name
+
+fn main() { let x = return }
+=> 1:21 E104 return is a word of the language and gives no value
+
+fn main() { let s = "a\qb" }
+=> 1:23 E101 a text has no escape \q, use \n, \t, \", \\ or \u0041
+
+fn main() { let s = "a	b" }
+=> 1:23 E101 a tab in a text is written \t
+
+fn main() { let s = "\ud83d" }
+=> 1:22 E101 \ud83d is the first half of a character, write its second half behind it or the character itself
+
+fn main() { let s = "\udc00" }
+=> 1:22 E101 \udc00 is the second half of a character without the first one, write the character itself
+
+fn main() { let s = "abc
+}
+=> 1:21 E101 this text has no end in its line, close it with a double quote, write \n for a line break or three quotes around several lines
+
+fn main() { let s = “abc” }
+=> 1:21 E107 a text needs straight double quotes ", not “
+
+fn main() { let x = 5 – 3 }
+=> 1:23 E107 a minus is the plain sign -, not –
+
+fn main() { let größe = 3 }
+=> 1:19 E107 öß can stand only in a text or a comment, names use the letters a to z, digits and _
+
+fn main() { let x = 1e }
+=> 1:21 E107 an exponent needs digits, such as 1e5
+
+fn main() { let x = 99999999999999999999 }
+=> 1:21 E108 99999999999999999999 is outside of Int, which ends at 9223372036854775807
+
+fn main() { for i, x in [1] { } }
+=> 1:18 E100 expected in behind the name i, found a comma, a loop has one name, write for i in 0..items.len { } and read items[i]
+
+fn main() { for i of [1] { } }
+=> 1:19 E100 expected in behind the name i, found of, a loop is written for item in items { } or for i in 0..n { }
+
+fn main() { if true print(1) }
+=> 1:21 E100 expected {, found print, a body stands in braces { }
+
+fn main() { if true and false { } }
+=> 1:21 E100 expected {, found and, conditions use &&, || and !
+
+fn main() { match Some(3) { Some(x) => { } None { } } }
+=> 1:37 E100 expected {, found =>, an arm is written Ok(value) { } without an arrow
+
+fn main() { match parseInt("3") { Some(x) { } None { } } }
+=> 1:35 E214 a match of a Result has the arms Ok(value) { } and Err(reason) { }, found Some
+
+fn main() { match parseInt("3") { Ok(x) { print(x) } } }
+=> 1:54 E214 a match of a Result has the arms Ok(value) { } and Err(reason) { }, found }
+
+fn f(n: Int): Int { return n }
+fn main() { print(f(1)) }
+=> 1:13 E105 expected { or one of uses, noalloc, retains and peak, found :, the type of the result follows ->
+
+fn f(n) -> Int { return n }
+fn main() { print(f(1)) }
+=> 1:7 E100 expected :, found ), a parameter needs a type, such as x: Int
+
+fn f(n: Int) -> Int { if n > 1 { return 1 } }
+fn main() { print(f(1)) }
+=> 1:45 E204 f can come to its end without an Int, so every way through it needs a return
+
+fn f(n: Int) { }
+fn main() { let x = f(1) print(x) }
+=> 2:21 E206 f gives no value
+
+fn f(n: Int) { }
+fn main() { print(f(1)) }
+=> 2:19 E206 f gives no value
+
+fn f(n: Int) { }
+fn main() { print(f(1) + 2) }
+=> 2:19 E206 f gives no value
+
+fn f(n: Int) { }
+fn main() { let xs = [f(1)] print(xs.len) }
+=> 2:23 E206 f gives no value
+
+fn f(n: Int) -> Int { return f(n - 1) }
+fn main() { print(f(1)) }
+=> 1:30 E216 f calls itself each time and never ends, a repetition is written while true { }
+
+fn upper(t: Text) -> Text { return t.upper() }
+fn main() { print(upper("a")) }
+=> 1:38 E216 upper calls itself each time and never ends, so give it another name than the operation of the language
+
+fn main() { let total = 0 total += 1 print(total) }
+=> 1:33 E208 total cannot change, declare it with var in line 1
+
+fn f(n: Int) { n += 1 }
+fn main() { f(1) }
+=> 1:18 E208 n cannot change here, copy it first: var other = n
+
+fn main() { for i in 0..3 { i += 1 } }
+=> 1:31 E208 i cannot change here, copy it first: var other = i
+
+const A = 1
+fn main() { A = 2 }
+=> 2:13 E208 A is a constant and cannot change, copy it into a var first
+
+fn main() uses file { }
+=> 1:16 E303 there is no permission file, did you mean files? The words are console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process
+
+fn main() uses { }
+=> 1:16 E303 expected a permission, found {
+
+fn f(xs: List<Int>) -> Int { return xs.len
+fn main() { print(f([1])) }
+=> 2:1 E102 a } is missing before this line, the function f from line 1 goes on until here
+
+fn main() { print((1 + 2) }
+=> 1:18 E106 this ( is never closed
+
+fn main() { print([1, 2) }
+=> 1:24 E106 this ) does not close the [ from line 1
+
+fn main() { }
+}
+=> 2:1 E103 expected fn, record, enum, const, test or use, found }
+
+let limit = 5
+fn main() { }
+=> 1:1 E103 expected fn, record, enum, const, test or use, found let, a constant is written const limit = 5 or const sizes: List<Int> = [1, 2]
+
+record P { x: Int x: Int }
+fn main() { }
+=> 1:19 E210 the field x stands twice
+
+record P { x: Int = }
+fn main() { }
+=> 1:21 E103 expected the default value of the field x, found }
+
+enum E { A(n: Int, n: Int) }
+fn main() { }
+=> 1:20 E214 A has two values with the name n
+
+fn main() { let a = true + false }
+=> 1:26 E206 Bool has only the operators ==, !=, &&, || and !
+
+fn main() { let a = 1.5 % 2.0 }
+=> 1:25 E206 Float has the operators +, -, * and / and the comparisons
+
+fn main() { let a = "a" - "b" }
+=> 1:25 E206 Text has only the operator + and the comparisons
+
+fn main() { let a = "a" + 5 print(a) }
+=> 1:27 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+
+use http
+fn answer(r: Request) -> Response { return Response { status: 200 body: "x" } }
+fn main() uses net { serveHttp(answer, 1) }
+=> 2:67 E100 expected a comma or } behind the value of a field, found body
+
+fn answer(r: Request) -> Response { return Response { status: 200, body: "x" } }
+fn main() uses net { serveHttp(answer, 1) }
+=> 1:14 E210 unknown type: Request, add use http
+
+fn f<T, T>(a: T) -> T { return a }
+fn main() { print(f(1)) }
+=> 1:9 E212 the type parameter T stands twice
+
+fn main(args: List<Text>) { }
+=> 1:4 E113 main has neither parameters nor a result, use arg(i) and exitProgram(code)
+
+fn main() -> Int { return 0 }
+=> 1:4 E113 main has neither parameters nor a result, use arg(i) and exitProgram(code)
+
+use
+fn main() { }
+=> 1:1 E110 a module is loaded with use name, use folder/name or use ../folder/name, each with as other for another name
+
+fn main() { x = 5 }
+=> 1:13 E205 unknown variable: x
+
+fn main() { var x = 5; x++ }
+=> 1:26 E104 expected a value, found +, write i += 1
+
+fn main() { let xs = [1, 2, 3] print(xs) }
+=> 1:32 E206 print requires Int, Bool, Float or Text, got List<Int>, join several values with + and intText(n), toJson(value) shows any other value
+
+fn main() { let xs = [1, 2, 3] print(xs[0.5]) }
+=> 1:41 E206 type mismatch: expected Int, got Float, x.toInt() makes an Int without the decimals, toFloat(n) a Float
+
+fn main() { let x = 3 print("x is " + x) }
+=> 1:39 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+
+fn main() { let x = 5 if x { print(1) } }
+=> 1:26 E206 type mismatch: expected Bool, got Int, a condition compares, such as n != 0
+
+fn main() { let x = 5 if x = 5 { print(1) } }
+=> 1:28 E206 a comparison is written ==, a single = changes a variable
+
+fn main() { let f = 1.5 let n = 2 print(f * n) }
+=> 1:45 E206 type mismatch: expected Float, got Int, toFloat(n) makes a Float
+
+fn add(a: Int, b: Int) -> Int { a + b }
+fn main() { print(add(1, 2)) }
+=> 1:33 E213 nothing uses the Int from this line, assign it, or write let _ = in front when only the work matters
+
+fn main() { let t = "abc" print(t[0]) }
+=> 1:35 E206 a Text has no items, use text.asBytes()[i]
+
+fn main() { let x = null }
+=> 1:21 E205 unknown variable: null, Duoryn has None<T>()
+
+fn main() { print("a" == 'a') }
+=> 1:26 E104 expected a value, found ', a text needs double quotes
+
+fn main() { let m = {"a": 1} }
+=> 1:21 E104 expected a value, found {, a record is written Name { field: value } and a map starts with emptyMap<Text, Int>()
+
+fn main() { let x = [1, 2, 3].map(|x| x + 1) }
+=> 1:35 E206 map needs an expression such as map(item => item) or the name of a function
+
+fn main() { let x = [1, 2, 3].map(fn(x) { x + 1 }) }
+=> 1:35 E206 map needs an expression such as map(item => item) or the name of a function
+
+fn main() { let t = (1, 2) }
+=> 1:23 E100 expected ), found a comma, there are no tuples, use a record
+
+test add { assert(1 == 1) }
+fn main() { }
+=> 1:6 E100 expected a text, found add, the name of a test is a text, such as test "adds numbers" { }
+
+fn main() { print(1) } // ok
+# comment
+=> 2:1 E103 expected fn, record, enum, const, test or use, found #, a comment starts with //
+
+fn main() { let r = readText("a") print(r) }
+=> 1:35 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() uses files { let r = readText("a") print(r) }
+=> 1:46 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() uses files { print(readText("a")) }
+=> 1:24 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+async fn main() { }
+=> 1:1 E103 expected fn, record, enum, const, test or use, found async, functions take no modifiers
+
+pub fn main() { }
+=> 1:1 E103 expected fn, record, enum, const, test or use, found pub, every declaration is open to other files, private in front of it keeps it to its own
+
+import http
+fn main() { }
+=> 1:1 E103 expected fn, record, enum, const, test or use, found import, a module is loaded with use name
+
+use nowhere
+fn main() { }
+=> 1:5 E110 cannot resolve module nowhere, there is no nowhere.duo
+
+fn first(text: Text) -> Text { return parseInt(text)? }
+fn main() { print(first("1")) }
+=> 1:53 E209 ? passes a failure on, so this function needs a Result such as -> Result<Text>, or take the value apart with match
+
+fn half(n: Int) -> Int { return parseInt("4")? / n }
+fn main() { print(half(2)) }
+=> 1:46 E209 ? passes a failure on, so this function needs a Result such as -> Result<Int>, or take the value apart with match
+
+fn print(n: Int) { }
+fn main() { }
+=> 1:4 E211 print is a name of the language, choose another one
+
+fn twice() { }
+fn twice() { }
+fn main() { }
+=> 2:4 E211 duplicate function twice
+
+record Pair { a: Int }
+record Pair { b: Int }
+fn main() { }
+=> 2:8 E211 the type Pair stands twice, also in line 1
+
+const A: Int = A + 1
+fn main() { print(A) }
+=> 1:16 E211 the constant A needs its own value
+
+fn none<T>() -> List<T> { return [] }
+fn main() { print(none().len) }
+=> 2:19 E212 nothing tells the type T of none, write none<Type>(...)
+
+fn same<T>(a: T, b: T) -> Bool { return true }
+fn main() { print(same(1, "a")) }
+=> 2:19 E212 one type parameter stands for Int and for Text
+
+fn main() {
+    var items = [1]
+    items.withItem(0, 2)
+}
+=> 3:5 E213 withItem returns a changed copy and nothing uses it, assign the result or update a var in place
+
+enum Color { Red Green Blue }
+fn main() {
+    let color = Color.Red
+    match color { Red { print("r") } Green { print("g") } }
+}
+=> 4:5 E214 match of Color has no arm for Blue, add it or else { }
+
+enum Color { Red Green }
+fn main() { let c = Color.Yellow }
+=> 2:27 E210 unknown variant Yellow of Color, it has Red, Green
+
+record P { x: Int, y: Int }
+fn main() { let p = P { x: 1 } print(p.x) }
+=> 2:30 E210 missing field y of P
+
+record P { x: Int }
+fn main() { let p = P { x: 1 } print(p.z) }
+=> 2:40 E210 unknown field z of P, it has x
+
+record Link { next: Link }
+fn main() { }
+=> 1:15 E215 no value of Link can exist, because its field next always needs another Link first, so use Option<Link> or List<Link>
+
+fn part(data: Bytes) -> Bytes retains 2B { return data }
+fn main() { print(part(bytes(5)).len) }
+=> 1:56 E301 the result may keep more than 2 bytes of a larger value, return a part with a known end such as data.take(2)
+
+fn load() -> Text { return readText("a").getOr("") }
+fn main() uses files { print(load()) }
+=> 1:4 E303 missing permission files in function load, readText in line 1 needs files. Write uses files
+
+fn main() {
+    let time = monotonicNanos()
+    print(time)
+}
+=> 1:4 E303 missing permission clock in function main, monotonicNanos in line 2 needs clock. Write uses console, clock
+
+fn main() peak 1KiB {
+    let data = bytes(5000)
+    print(data.len)
+}
+=> 2:16 E306 this buffer of 5000 bytes is larger than peak 1024B
+
+fn main() {
+    let total = 5
+    print(1)
+}
+=> 2:9 E501 nothing uses total, delete this line, or call it _total when only the work matters
+
+fn main() {
+    var names = emptyList<Text>()
+    names.push("a")
+}
+=> 2:9 E501 nothing reads names, other lines only change it, delete it there and here, or call it _names when only the work matters
+
+fn main() uses files {
+    writeFile("a", bytes(1))
+}
+=> 2:5 E502 nothing looks at this Result, so a failure would go unnoticed, use match, or ? to pass it on, or let _ = to ignore it
+
+fn main() {
+    let sizes = [1, 2]
+    for size in sizes { print(siez) }
+}
+=> 3:31 E205 unknown variable: siez, did you mean size?
+
+fn main() { console.log("a") }
+=> 1:13 E205 unknown variable: console, write print(text)
+
+fn main() { println("a") }
+=> 1:13 E205 unknown function: println, Duoryn has print
+
+fn main() { print("a".substring(1, 2)) }
+=> 1:23 E205 unknown function: substring, Duoryn has slice
+
+fn main() { print([1, 2].length) }
+=> 1:26 E210 unknown field length of List<Int>, use len
+
+fn f() -> Int { return }
+fn main() { print(f()) }
+=> 1:17 E206 this return needs an Int behind it
+
+fn f(n: Int) { return n }
+fn main() { f(1) }
+=> 1:16 E206 a function without a type behind its parameters gives no result, write -> Int in front of its body
+
+fn main() {
+    if true { let a = 1 print(a) }
+    print(a)
+}
+=> 3:11 E205 unknown variable: a
+
+fn add(a: Int, b: Int) -> Int { return a + b }
+fn main() { print(add(1)) }
+=> 2:19 E206 wrong arguments to add: got (Int), it is declared as fn add(a: Int, b: Int) -> Int
+
+fn main() { print("a,b".split()) }
+=> 1:25 E205 wrong arguments to split: got (Text), write text.split(separator: Text) -> List<Text>
+
+fn main() {
+    let name = "Ada"
+    print("Hello " + name + 5)
+}
+=> 3:29 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+
+fn main() { print(5 / 2.0) }
+=> 1:23 E206 type mismatch: expected Int, got Float, x.toInt() makes an Int without the decimals, toFloat(n) a Float
+
+fn main() { let r = [] }
+=> 1:21 E206 an empty list needs its type here, such as emptyList<Int>()
+
+fn main() { let m = emptyMap() }
+=> 1:21 E206 an empty map needs its types here, such as emptyMap<Text, Int>()
+
+fn main() { break }
+=> 1:13 E205 break stands only in a loop
+
+fn main() { return 5 }
+=> 1:13 E206 main gives no result, exitProgram(code) ends the program with a number
+
+fn f() -> Int { return "a" }
+fn main() { print(f()) }
+=> 1:17 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+fn f() -> Result<Int> { return 5 }
+fn main() { print(f().getOr(0)) }
+=> 1:25 E206 type mismatch: expected Result<Int>, got Int, wrap the value in Ok(...)
+
+fn main() { let x: Text = 5 print(x) }
+=> 1:27 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+
+fn main() { let x = if true { 1 } print(x) }
+=> 1:21 E206 an if that gives a value needs an else
+
+fn main() { let x = if true { 1 } else { "a" } print(x) }
+=> 1:42 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+fn main() {
+    let items = [1, 2]
+    let big = items.filter(item => item)
+    print(big.len)
+}
+=> 3:36 E206 type mismatch: expected Bool, got Int, a condition compares, such as n != 0
+
+fn main() { let x = 5; let x = 6 print(x) }
+=> 1:28 E205 x is the name of another variable of this function, choose a new one
+
+fn outer() { fn inner() { } }
+fn main() { }
+=> 1:14 E104 fn is a word of the language and gives no value, a function stands outside of all others, and a small expression is written items.map(item => item.name)
+
+fn main() { var i = 0 while i < 3 { i = i + 1 } else { } }
+=> 1:49 E104 else is a word of the language and gives no value, it stands only right behind the last brace of an if
+
+fn main() { switch 5 { } }
+=> 1:13 E205 unknown variable: switch, match does this, such as match state { Open { 1 } else { 2 } }
+
+fn main() { try { } catch { } }
+=> 1:13 E210 unknown record: try, return a Result and take it apart with match
+
+fn main() { throw "a" }
+=> 1:13 E205 unknown variable: throw, return a Result and take it apart with match
+
+fn main() { let ok = !5 }
+=> 1:23 E206 type mismatch: expected Bool, got Int, a condition compares, such as n != 0
+
+fn main() { let n = -"a" }
+=> 1:26 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+fn main() { let f = "a" < 5 }
+=> 1:27 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+
+fn main() { elseif true { } }
+=> 1:13 E205 unknown variable: elseif, write else if
+
+record Pair<A, B> { first: A, second: B }
+fn main() { }
+=> 1:12 E212 Pair has no type parameters, only functions have them, so write one record or enum for each type, such as PairOfText
+
+enum Tree<T> { Leaf(value: T), Empty }
+fn main() { }
+=> 1:10 E212 Tree has no type parameters, only functions have them, so write one record or enum for each type, such as TreeOfText
+
+record Page { size: Int }
+fn show(p: Page<Int>) -> Int { return p.size }
+fn main() { print(show(Page { size: 1 })) }
+=> 2:16 E212 Page has no type parameters, only functions have them, so write one record or enum for each type, such as PageOfText
+
+record Box { value: T }
+fn main() { }
+=> 1:21 E210 unknown type: T, only a function has type parameters, and they stand behind its name, such as fn first<T>(items: List<T>) -> Option<T>
+
+fn swap(a: Int, b: Text) -> (Text, Int) { return (b, a) }
+fn main() { }
+=> 1:29 E104 expected a type, found (, several values together are a record with a name for each
+
+fn twice(f: fn(Int) -> Int, x: Int) -> Int { return f(f(x)) }
+fn main() { }
+=> 1:13 E104 a function is no value that others can hold, so it has no type, a function stands outside of all others, and a small expression is written items.map(item => item.name)
+
+fn main() { let (a, b) = 5 }
+=> 1:17 E104 let names one whole value, so give it a name and read its parts from there, such as pair.first or items[0]
+
+fn show(p: [Int]) { }
+fn main() { }
+=> 1:12 E104 expected a type such as Int or List<Text>, found [
+
+fn main() uses files, console { for line in readFile("a.txt")?.lines() { print(line) } }
+=> 1:64 E205 wrong arguments to lines: got (Bytes), write text.lines() -> List<Text>, tryText(data) makes a Text, readText(path) reads a file as one
+
+fn main() uses files, console { print(parseInt(readFile("a.txt")?).getOr(0)) }
+=> 1:39 E205 wrong arguments to parseInt: got (Bytes), write parseInt(text: Text) -> Result<Int>, tryText(data) makes a Text, readText(path) reads a file as one
+
+fn main() uses files, console { print(readFile("a.txt")?) }
+=> 1:33 E206 print cannot show Bytes, tryText(data) makes a Text, readText(path) reads a file as one
+
+fn main() uses files, console { print(readFile("a.txt")?.contains("x")) }
+=> 1:58 E205 wrong arguments to contains: got (Bytes, Text), write text.contains(part: Text) -> Bool or items.contains(value: T) -> Bool, tryText(data) makes a Text, readText(path) reads a file as one
+
+fn main() { print(min(1, 2.0)) }
+=> 1:19 E205 wrong arguments to min: got (Int, Float), write min(a: Int, b: Int) -> Int or min(a: Float, b: Float) -> Float, x.toInt() makes an Int without the decimals, toFloat(n) a Float
+
+fn main() { print(intText("5")) }
+=> 1:19 E205 wrong arguments to intText: got (Text), write intText(n: Int) -> Text, the value is a Text already
+
+fn area(w: Int, h: Int, name: Text) -> Text { return name + intText(w * h) }
+fn main() { print(area(1, 2, 3)) }
+=> 2:19 E206 wrong arguments to area: got (Int, Int, Int), it is declared as fn area(w: Int, h: Int, name: Text) -> Text, intText(n) makes a Text
+
+fn area(w: Int, h: Int, name: Text) -> Text { return name + intText(w * h) }
+fn main() { print(area(1, "2", 3)) }
+=> 2:19 E206 wrong arguments to area: got (Int, Text, Int), it is declared as fn area(w: Int, h: Int, name: Text) -> Text, parseInt(text) reads a number
+
+fn main() uses args { print(parseInt(arg(0)) + 1) }
+=> 1:29 E206 type mismatch: expected Int, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() uses args { if parseInt(arg(0)) < 5 { print("small") } }
+=> 1:26 E206 type mismatch: expected Int, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() uses args { print("port " + parseInt(arg(0))) }
+=> 1:39 E206 type mismatch: expected Text, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it, intText(n) makes a Text
+
+fn main() uses files, console { print(readFile("a").len) }
+=> 1:53 E210 unknown field len of Result<Bytes>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() uses files, console { for name in listDir("a") { print(name) } }
+=> 1:45 E206 for needs a List, Bytes or a range, got Result<List<Text>>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() uses files, console { print(listDir("a")[0]) }
+=> 1:52 E206 only List, Map and Bytes have items, got Result<List<Text>>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+
+fn main() { let ages = emptyMap<Text, Int>() print(ages.get("Ada") + 1) }
+=> 1:52 E206 type mismatch: expected Int, got Option<Int>, take the Option apart with match or getOr(value)
+
+record User { name: Text }
+fn main() { let users = emptyMap<Text, User>() print(users.get("Ada").name) }
+=> 2:71 E210 unknown field name of Option<User>, take the Option apart with match or getOr(value)

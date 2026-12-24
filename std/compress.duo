@@ -1,0 +1,763 @@
+
+// Both formats start from the same list of repeated strings. Every part is
+// complete on its own and ends on a byte boundary, so a stream can send each
+// part at once. Bit fields hold the value above a six-bit width.
+
+/// State of one compressed stream. `data` holds the bytes to send next.
+record Compression {
+    encoding: Text
+    checksum: Int
+    size: Int
+    data: Bytes
+}
+
+/// Start a "gzip" or "br" stream. Any other name leaves the data unchanged.
+fn compressStart(encoding: Text) -> Compression {
+    var head = bytes(0)
+    if encoding == "gzip" {
+        head = bytes(10)
+        head[0] = 31
+        head[1] = 139
+        head[2] = 8
+        head[9] = 255
+    }
+    // A 64 KiB window, then an empty block up to the byte boundary.
+    if encoding == "br" { head = bytes(1, 12) }
+    return Compression { encoding: encoding, checksum: 4294967295, size: 0, data: head }
+}
+
+/// Compress the next part of a stream.
+fn compressPart(c: Compression, data: Bytes) -> Compression {
+    if c.encoding != "gzip" && c.encoding != "br" {
+        return Compression { encoding: c.encoding, checksum: 0, size: 0, data: data }
+    }
+    var out = bytes(0)
+    var from = 0
+    while from < data.len {
+        var to = from + 262144
+        if to > data.len { to = data.len }
+        let piece = data.slice(from, to)
+        if c.encoding == "br" { out = out + zipBrotliBlock(piece) } else { out = out + zipDeflateBlock(piece) }
+        from = to
+    }
+    var checksum = 0
+    if c.encoding == "gzip" { checksum = zipCrc32Step(c.checksum, data) }
+    return Compression { encoding: c.encoding, checksum: checksum, size: bitAnd(c.size + data.len, 4294967295), data: out }
+}
+
+/// Finish a stream.
+fn compressEnd(c: Compression) -> Compression {
+    var tail = bytes(0)
+    if c.encoding == "br" { tail = bytes(1, 3) }
+    if c.encoding == "gzip" {
+        tail = bytes(10)
+        tail[0] = 3
+        let checksum = bitXor(c.checksum, 4294967295)
+        for i in 0..4 {
+            tail[2 + i] = bitAnd(shiftRight(checksum, 8 * i), 255)
+            tail[6 + i] = bitAnd(shiftRight(c.size, 8 * i), 255)
+        }
+    }
+    return Compression { encoding: c.encoding, checksum: 0, size: 0, data: tail }
+}
+
+/// Compress a complete value as "gzip" or "br".
+fn compress(encoding: Text, data: Bytes) -> Bytes {
+    let start = compressStart(encoding)
+    let part = compressPart(start, data)
+    return start.data + part.data + compressEnd(part).data
+}
+
+/// CRC-32 as used by gzip and PNG.
+fn crc32(data: Bytes) -> Int {
+    return bitXor(zipCrc32Step(4294967295, data), 4294967295)
+}
+
+private fn zipCrc32Step(from: Int, data: Bytes) -> Int {
+    let table = [0, 498536548, 997073096, 651767980, 1994146192, 1802195444, 1303535960, 1342533948, 3988292384, 4027552580, 3604390888, 3412177804, 2607071920, 2262029012, 2685067896, 3183342108]
+    var c = from
+    for i in 0..data.len {
+        c = bitXor(c, data[i])
+        c = bitXor(shiftRight(c, 4), table[bitAnd(c, 15)])
+        c = bitXor(shiftRight(c, 4), table[bitAnd(c, 15)])
+    }
+    return c
+}
+
+// Repeated strings of at least four bytes within the last 32 KiB. Each item
+// holds the preceding literal count, the repeat length and the distance. The
+// last item can have length 0.
+private fn zipRepeats(data: Bytes) -> List<Int> {
+    var found = emptyList<Int>()
+    let n = data.len
+    var width = 8
+    while width < 15 && shiftLeft(1, width) < n { width += 1 }
+    let cells = shiftLeft(1, width) - 1
+    let turn = 32 - width
+    var ring = n
+    if ring > 32768 { ring = 32768 }
+    var newest = filledList(cells + 1, -1)
+    var older = filledList(ring, -1)
+    var at = 0
+    var start = 0
+    while at + 4 <= n {
+        let word = data[at] + 256 * data[at + 1] + 65536 * data[at + 2] + 16777216 * data[at + 3]
+        let cell = bitAnd(shiftRight(word * 506832829, turn), cells)
+        var other = newest[cell]
+        var best = 3
+        var distance = 0
+        var tries = 12
+        while other >= 0 && at - other <= 32768 && tries > 0 {
+            if at + best < n && data[other + best] == data[at + best] {
+                var same = 0
+                while at + same < n && data[other + same] == data[at + same] { same += 1 }
+                if same > best {
+                    best = same
+                    distance = at - other
+                    if same >= 96 { tries = 1 }
+                }
+            }
+            let next = older[bitAnd(other, 32767)]
+            if next >= other { other = -1 } else { other = next }
+            tries -= 1
+        }
+        older = older.withItem(bitAnd(at, 32767), newest[cell])
+        newest = newest.withItem(cell, at)
+        if distance > 0 {
+            found = found.push(shiftLeft(at - start, 36) + shiftLeft(best, 17) + distance)
+            // Remember the strings inside short repeats too.
+            var inner = at + 1
+            var last = at + best
+            if last > n - 3 { last = n - 3 }
+            if last > inner + 64 { inner = last - 64 }
+            while inner < last {
+                let w = data[inner] + 256 * data[inner + 1] + 65536 * data[inner + 2] + 16777216 * data[inner + 3]
+                let c = bitAnd(shiftRight(w * 506832829, turn), cells)
+                older = older.withItem(bitAnd(inner, 32767), newest[c])
+                newest = newest.withItem(c, inner)
+                inner += 1
+            }
+            at += best
+            start = at
+        } else {
+            // Move faster through data without repeats.
+            at += 1 + (at - start) / 128
+        }
+    }
+    if start < n { found = found.push(shiftLeft(n - start, 36)) }
+    return found
+}
+
+private fn zipLog2(n: Int) -> Int {
+    var rest = n
+    var bits = 0
+    if rest >= 65536 {
+        rest = shiftRight(rest, 16)
+        bits += 16
+    }
+    if rest >= 256 {
+        rest = shiftRight(rest, 8)
+        bits += 8
+    }
+    if rest >= 16 {
+        rest = shiftRight(rest, 4)
+        bits += 4
+    }
+    if rest >= 4 {
+        rest = shiftRight(rest, 2)
+        bits += 2
+    }
+    if rest >= 2 { bits += 1 }
+    return bits
+}
+
+// Huffman code lengths of at most limit bits. A single symbol gets length 1.
+private fn zipCodeLengths(counts: List<Int>, limit: Int) -> List<Int> {
+    var lengths = filledList(counts.len, 0)
+    var scale = 0
+    while true {
+        var keys = emptyList<Int>()
+        for i in 0..counts.len {
+            if counts[i] > 0 { keys = keys.push((shiftRight(counts[i], scale) + 1) * 1024 + i) }
+        }
+        let leaves = keys.len
+        if leaves == 0 { return lengths }
+        if leaves == 1 { return lengths.withItem(keys[0] % 1024, 1) }
+        keys = sorted(keys)
+        // Merge the two lightest nodes. New nodes appear in ascending order.
+        var weights = emptyList<Int>()
+        var parents = filledList(2 * leaves - 1, 0)
+        for i in 0..leaves { weights = weights.push(keys[i] / 1024) }
+        var leaf = 0
+        var node = leaves
+        for next in leaves..2 * leaves - 1 {
+            var sum = 0
+            for pick in 0..2 {
+                if leaf < leaves && (node >= next || weights[leaf] <= weights[node]) {
+                    sum += weights[leaf]
+                    parents = parents.withItem(leaf, next)
+                    leaf += 1
+                } else {
+                    sum += weights[node]
+                    parents = parents.withItem(node, next)
+                    node += 1
+                }
+            }
+            weights = weights.push(sum)
+        }
+        var depths = filledList(2 * leaves - 1, 0)
+        var deepest = 0
+        for back in 1..2 * leaves - 1 {
+            let i = 2 * leaves - 2 - back
+            let depth = depths[parents[i]] + 1
+            depths = depths.withItem(i, depth)
+            if depth > deepest { deepest = depth }
+        }
+        if deepest <= limit {
+            for i in 0..leaves { lengths = lengths.withItem(keys[i] % 1024, depths[i]) }
+            return lengths
+        }
+        // Flatter counts give a shallower tree.
+        scale += 1
+    }
+    return lengths
+}
+
+// Bit fields of the canonical code. Both formats store the first bit lowest.
+private fn zipCodeFields(lengths: List<Int>) -> List<Int> {
+    // Slot n first counts the codes of n - 1 bits, then holds the next code
+    // of n bits.
+    var next = filledList(17, 0)
+    for i in 0..lengths.len {
+        if lengths[i] > 0 { next = next.withItem(lengths[i] + 1, next[lengths[i] + 1] + 1) }
+    }
+    var code = 0
+    for size in 1..16 {
+        code = 2 * (code + next[size])
+        next = next.withItem(size, code)
+    }
+    var fields = emptyList<Int>()
+    for i in 0..lengths.len {
+        let size = lengths[i]
+        if size == 0 { fields = fields.push(0) } else {
+            var value = next[size]
+            next = next.withItem(size, value + 1)
+            var turned = 0
+            for bit in 0..size {
+                turned = 2 * turned + value % 2
+                value /= 2
+            }
+            fields = fields.push(64 * turned + size)
+        }
+    }
+    return fields
+}
+
+private fn zipPackFields(fields: List<Int>) -> Bytes {
+    var total = 0
+    for i in 0..fields.len { total += bitAnd(fields[i], 63) }
+    var out = bytes((total + 7) / 8)
+    var held = 0
+    var bits = 0
+    var at = 0
+    for i in 0..fields.len {
+        held = bitOr(held, shiftLeft(shiftRight(fields[i], 6), bits))
+        bits += bitAnd(fields[i], 63)
+        while bits >= 8 {
+            out[at] = bitAnd(held, 255)
+            held = shiftRight(held, 8)
+            bits -= 8
+            at += 1
+        }
+    }
+    if bits > 0 { out[at] = held }
+    return out
+}
+
+private fn zipFieldBits(fields: List<Int>) -> Int {
+    var total = 0
+    for i in 0..fields.len { total += bitAnd(fields[i], 63) }
+    return total
+}
+
+private fn zipRaised(counts: List<Int>, symbol: Int) -> List<Int> {
+    return counts.withItem(symbol, counts[symbol] + 1)
+}
+
+// Deflate symbol and extra bits of a length: symbol, value and width.
+private fn zipLengthSymbol(length: Int) -> Int {
+    if length == 258 { return 285 }
+    let n = length - 3
+    if n < 8 { return 257 + n }
+    let extra = zipLog2(n) - 2
+    return 261 + 4 * extra + bitAnd(shiftRight(n, extra), 3)
+}
+
+private fn zipLengthExtra(length: Int) -> Int {
+    let n = length - 3
+    if length == 258 || n < 8 { return 0 }
+    let extra = zipLog2(n) - 2
+    return 64 * bitAnd(n, shiftLeft(1, extra) - 1) + extra
+}
+
+private fn zipDistanceSymbol(distance: Int) -> Int {
+    let n = distance - 1
+    if n < 4 { return n }
+    let extra = zipLog2(n) - 1
+    return 2 + 2 * extra + bitAnd(shiftRight(n, extra), 1)
+}
+
+private fn zipDistanceExtra(distance: Int) -> Int {
+    let n = distance - 1
+    if n < 4 { return 0 }
+    let extra = zipLog2(n) - 1
+    return 64 * bitAnd(n, shiftLeft(1, extra) - 1) + extra
+}
+
+// One code followed by its extra bits.
+private fn zipWithExtra(code: Int, extra: Int) -> Int {
+    let size = bitAnd(code, 63)
+    return code + bitAnd(extra, 63) + shiftLeft(shiftRight(extra, 6), size + 6)
+}
+
+// Take at most 258 bytes and never leave a rest shorter than three.
+private fn zipLengthPiece(length: Int) -> Int {
+    if length <= 258 { return length }
+    if length < 261 { return length - 3 }
+    return 258
+}
+
+private fn zipDeflateBlock(data: Bytes) -> Bytes {
+    let found = zipRepeats(data)
+    var letters = filledList(286, 0)
+    var distances = filledList(30, 0)
+    var at = 0
+    for i in 0..found.len {
+        let stop = at + shiftRight(found[i], 36)
+        while at < stop {
+            letters = zipRaised(letters, data[at])
+            at += 1
+        }
+        var length = bitAnd(shiftRight(found[i], 17), 524287)
+        let distance = bitAnd(found[i], 131071)
+        at += length
+        while length > 0 {
+            let piece = zipLengthPiece(length)
+            letters = zipRaised(letters, zipLengthSymbol(piece))
+            distances = zipRaised(distances, zipDistanceSymbol(distance))
+            length -= piece
+        }
+    }
+    letters = zipRaised(letters, 256)
+    // Some decoders refuse a code with fewer than two symbols.
+    if letters[0] == 0 { letters = zipRaised(letters, 0) }
+    if letters[1] == 0 { letters = zipRaised(letters, 1) }
+    if distances[0] == 0 { distances = zipRaised(distances, 0) }
+    if distances[1] == 0 { distances = zipRaised(distances, 1) }
+    let letterLengths = zipCodeLengths(letters, 15)
+    let distanceLengths = zipCodeLengths(distances, 15)
+    let ownCode = zipDeflateHeader(letterLengths, distanceLengths)
+    var fixedLetters = emptyList<Int>()
+    for i in 0..288 {
+        var size = 8
+        if i > 143 && i < 256 { size = 9 }
+        if i > 255 && i < 280 { size = 7 }
+        fixedLetters = fixedLetters.push(size)
+    }
+    var own = zipFieldBits(ownCode)
+    var fixed = 3
+    for i in 0..letters.len {
+        own += letters[i] * letterLengths[i]
+        fixed += letters[i] * fixedLetters[i]
+    }
+    for i in 0..distances.len {
+        own += distances[i] * distanceLengths[i]
+        fixed += distances[i] * 5
+    }
+    var fields = ownCode
+    var letterCode = emptyList<Int>()
+    var distanceCode = emptyList<Int>()
+    if own < fixed {
+        letterCode = zipCodeFields(letterLengths)
+        distanceCode = zipCodeFields(distanceLengths)
+    } else {
+        // Type 1 with the final flag clear.
+        fields = [2 * 64 + 3]
+        letterCode = zipCodeFields(fixedLetters)
+        distanceCode = zipCodeFields(filledList(30, 5))
+    }
+    at = 0
+    for i in 0..found.len {
+        let stop = at + shiftRight(found[i], 36)
+        while at < stop {
+            fields = fields.push(letterCode[data[at]])
+            at += 1
+        }
+        var length = bitAnd(shiftRight(found[i], 17), 524287)
+        let distance = bitAnd(found[i], 131071)
+        at += length
+        while length > 0 {
+            let piece = zipLengthPiece(length)
+            fields = fields.push(zipWithExtra(letterCode[zipLengthSymbol(piece)], zipLengthExtra(piece)))
+            fields = fields.push(zipWithExtra(distanceCode[zipDistanceSymbol(distance)], zipDistanceExtra(distance)))
+            length -= piece
+        }
+    }
+    fields = fields.push(letterCode[256])
+    // An empty stored block ends the part on a byte boundary.
+    fields = fields.push(3)
+    let bits = zipFieldBits(fields)
+    if bits % 8 > 0 { fields = fields.push(8 - bits % 8) }
+    fields = fields.push(64 * 4294901760 + 32)
+    if (bits + 7) / 8 + 4 > data.len + 5 * ((data.len + 65534) / 65535) { return zipStoredBlocks(data) }
+    return zipPackFields(fields)
+}
+
+private fn zipStoredBlocks(data: Bytes) -> Bytes {
+    let blocks = (data.len + 65534) / 65535
+    var out = bytes(data.len + 5 * blocks)
+    var at = 0
+    var from = 0
+    while from < data.len {
+        var size = data.len - from
+        if size > 65535 { size = 65535 }
+        out[at + 1] = size % 256
+        out[at + 2] = size / 256
+        out[at + 3] = 255 - size % 256
+        out[at + 4] = 255 - size / 256
+        at += 5
+        for i in from..from + size {
+            out[at] = data[i]
+            at += 1
+        }
+        from += size
+    }
+    return out
+}
+
+// Block type 2 and both code tables with run lengths.
+private fn zipDeflateHeader(letters: List<Int>, distances: List<Int>) -> List<Int> {
+    var last = letters.len
+    while letters[last - 1] == 0 { last -= 1 }
+    var final = distances.len
+    while distances[final - 1] == 0 { final -= 1 }
+    var all = emptyList<Int>()
+    for i in 0..last { all = all.push(letters[i]) }
+    for i in 0..final { all = all.push(distances[i]) }
+    // Each run holds a symbol above its extra bits.
+    var runs = emptyList<Int>()
+    var counts = filledList(19, 0)
+    var i = 0
+    while i < all.len {
+        let value = all[i]
+        var run = 1
+        while i + run < all.len && all[i + run] == value { run += 1 }
+        i += run
+        if value > 0 {
+            runs = runs.push(value * 65536)
+            counts = zipRaised(counts, value)
+            run -= 1
+        }
+        while run > 0 {
+            var symbol = value
+            var size = 1
+            var extra = 0
+            if value == 0 && run > 10 {
+                symbol = 18
+                size = run
+                if size > 138 { size = 138 }
+                extra = 64 * (size - 11) + 7
+            } else if value == 0 && run > 2 {
+                symbol = 17
+                size = run
+                extra = 64 * (size - 3) + 3
+            } else if run > 2 {
+                symbol = 16
+                size = run
+                if size > 6 { size = 6 }
+                extra = 64 * (size - 3) + 2
+            }
+            runs = runs.push(symbol * 65536 + extra)
+            counts = zipRaised(counts, symbol)
+            run -= size
+        }
+    }
+    if counts[0] == 0 { counts = zipRaised(counts, 0) }
+    if counts[1] == 0 { counts = zipRaised(counts, 1) }
+    let sizes = zipCodeLengths(counts, 7)
+    let codes = zipCodeFields(sizes)
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    var used = 19
+    while used > 4 && sizes[order[used - 1]] == 0 { used -= 1 }
+    var fields = [4 * 64 + 3, (last - 257) * 64 + 5, (final - 1) * 64 + 5, (used - 4) * 64 + 4]
+    for k in 0..used { fields = fields.push(sizes[order[k]] * 64 + 3) }
+    for k in 0..runs.len { fields = fields.push(zipWithExtra(codes[runs[k] / 65536], runs[k] % 65536)) }
+    return fields
+}
+
+private fn zipInsertSymbol(n: Int) -> Int {
+    if n < 6 { return n }
+    if n < 130 {
+        let extra = zipLog2(n - 2) - 1
+        return 2 * extra + shiftRight(n - 2, extra) + 2
+    }
+    if n < 2114 { return zipLog2(n - 66) + 10 }
+    if n < 6210 { return 21 }
+    if n < 22594 { return 22 }
+    return 23
+}
+
+private fn zipInsertExtra(n: Int) -> Int {
+    if n < 6 { return 0 }
+    if n < 130 {
+        let extra = zipLog2(n - 2) - 1
+        return 64 * bitAnd(n - 2, shiftLeft(1, extra) - 1) + extra
+    }
+    if n < 2114 {
+        let extra = zipLog2(n - 66)
+        return 64 * (n - 66 - shiftLeft(1, extra)) + extra
+    }
+    if n < 6210 { return 64 * (n - 2114) + 12 }
+    if n < 22594 { return 64 * (n - 6210) + 14 }
+    return 64 * (n - 22594) + 24
+}
+
+private fn zipCopySymbol(n: Int) -> Int {
+    if n < 10 { return n - 2 }
+    if n < 134 {
+        let extra = zipLog2(n - 6) - 1
+        return 2 * extra + shiftRight(n - 6, extra) + 4
+    }
+    if n < 2118 { return zipLog2(n - 70) + 12 }
+    return 23
+}
+
+private fn zipCopyExtra(n: Int) -> Int {
+    if n < 10 { return 0 }
+    if n < 134 {
+        let extra = zipLog2(n - 6) - 1
+        return 64 * bitAnd(n - 6, shiftLeft(1, extra) - 1) + extra
+    }
+    if n < 2118 {
+        let extra = zipLog2(n - 70)
+        return 64 * (n - 70 - shiftLeft(1, extra)) + extra
+    }
+    return 64 * (n - 2118) + 24
+}
+
+// Combined symbol of an insert and a copy length. The lowest symbols also
+// repeat the last distance.
+private fn zipCommandSymbol(insert: Int, copy: Int, repeated: Bool) -> Int {
+    let low = 8 * (insert % 8) + copy % 8
+    if repeated && insert < 8 && copy < 16 { return 64 * (copy / 8) + low }
+    let cells = [2, 3, 6, 4, 5, 8, 7, 9, 10]
+    return 64 * cells[insert / 8 * 3 + copy / 8] + low
+}
+
+private fn zipBrotliDistance(distance: Int) -> Int {
+    let n = distance + 3
+    let extra = zipLog2(n) - 1
+    return 14 + 2 * extra + bitAnd(shiftRight(n, extra), 1)
+}
+
+private fn zipBrotliDistanceExtra(distance: Int) -> Int {
+    let n = distance + 3
+    let extra = zipLog2(n) - 1
+    return 64 * bitAnd(n, shiftLeft(1, extra) - 1) + extra
+}
+
+private fn zipBrotliBlock(data: Bytes) -> Bytes {
+    let found = zipRepeats(data)
+    var letters = filledList(256, 0)
+    var commands = filledList(704, 0)
+    var distances = filledList(64, 0)
+    var at = 0
+    var last = 0
+    for i in 0..found.len {
+        let insert = shiftRight(found[i], 36)
+        let length = bitAnd(shiftRight(found[i], 17), 524287)
+        let distance = bitAnd(found[i], 131071)
+        for j in at..at + insert { letters = zipRaised(letters, data[j]) }
+        at += insert + length
+        if length == 0 { commands = zipRaised(commands, zipCommandSymbol(zipInsertSymbol(insert), 0, false)) } else {
+            let command = zipCommandSymbol(zipInsertSymbol(insert), zipCopySymbol(length), distance == last)
+            commands = zipRaised(commands, command)
+            if command >= 128 {
+                if distance == last { distances = zipRaised(distances, 0) } else { distances = zipRaised(distances, zipBrotliDistance(distance)) }
+            }
+            last = distance
+        }
+    }
+    // Not last, the length less one in 16 or 20 bits, compressed, one type of
+    // each block, no postfix or direct distances and one code of each kind.
+    var size = 4
+    if data.len > 65536 { size = 5 }
+    let head = 64 * (2 * (size - 4) + 8 * (data.len - 1)) + 3 + 4 * size
+    var fields = [head, 14]
+    let letterLengths = zipCodeLengths(letters, 15)
+    let commandLengths = zipCodeLengths(commands, 15)
+    let distanceLengths = zipCodeLengths(distances, 15)
+    fields = zipBrotliCode(fields, letterLengths, 8)
+    fields = zipBrotliCode(fields, commandLengths, 10)
+    fields = zipBrotliCode(fields, distanceLengths, 6)
+    let letterCode = zipBrotliFields(letterLengths)
+    let commandCode = zipBrotliFields(commandLengths)
+    let distanceCode = zipBrotliFields(distanceLengths)
+    at = 0
+    last = 0
+    for i in 0..found.len {
+        let insert = shiftRight(found[i], 36)
+        let length = bitAnd(shiftRight(found[i], 17), 524287)
+        let distance = bitAnd(found[i], 131071)
+        var command = 0
+        if length == 0 { command = zipCommandSymbol(zipInsertSymbol(insert), 0, false) } else { command = zipCommandSymbol(zipInsertSymbol(insert), zipCopySymbol(length), distance == last) }
+        fields = fields.push(zipWithExtra(commandCode[command], zipInsertExtra(insert)))
+        if length > 0 { fields = fields.push(zipCopyExtra(length)) }
+        for j in at..at + insert { fields = fields.push(letterCode[data[j]]) }
+        at += insert + length
+        if length > 0 {
+            if command >= 128 {
+                if distance == last { fields = fields.push(distanceCode[0]) } else {
+                    fields = fields.push(zipWithExtra(distanceCode[zipBrotliDistance(distance)], zipBrotliDistanceExtra(distance)))
+                }
+            }
+            last = distance
+        }
+    }
+    // An empty metadata block ends the part on a byte boundary.
+    fields = fields.push(64 * 6 + 6)
+    if zipFieldBits(fields) / 8 > data.len + 4 {
+        return zipPackFields([head, 64 + 1]) + data
+    }
+    return zipPackFields(fields)
+}
+
+// A code with a single symbol takes no bits in the data.
+private fn zipBrotliFields(lengths: List<Int>) -> List<Int> {
+    var used = 0
+    for i in 0..lengths.len { if lengths[i] > 0 { used += 1 } }
+    if used < 2 { return filledList(lengths.len, 0) }
+    return zipCodeFields(lengths)
+}
+
+// Append the description of one code.
+private fn zipBrotliCode(start: List<Int>, lengths: List<Int>, width: Int) -> List<Int> {
+    var fields = start
+    var symbols = emptyList<Int>()
+    // Up to four symbols are listed by length and then by value.
+    for size in 1..16 {
+        for i in 0..lengths.len { if lengths[i] == size && symbols.len < 5 { symbols = symbols.push(i) } }
+    }
+    if symbols.len == 0 { symbols = [0] }
+    if symbols.len < 5 {
+        fields = fields.push(64 + 2).push(64 * (symbols.len - 1) + 2)
+        for i in 0..symbols.len { fields = fields.push(64 * symbols[i] + width) }
+        if symbols.len == 4 {
+            if lengths[symbols[0]] == 1 { fields = fields.push(64 + 1) } else { fields = fields.push(1) }
+        }
+        return fields
+    }
+    var end = lengths.len
+    while lengths[end - 1] == 0 { end -= 1 }
+    var runs = emptyList<Int>()
+    var counts = filledList(18, 0)
+    var previous = 8
+    var i = 0
+    while i < end {
+        let value = lengths[i]
+        var run = 1
+        while i + run < end && lengths[i + run] == value { run += 1 }
+        i += run
+        if value > 0 && value != previous {
+            runs = runs.push(value * 65536)
+            previous = value
+            run -= 1
+        }
+        if run < 3 {
+            for k in 0..run { runs = runs.push(value * 65536) }
+        } else {
+            // Consecutive run symbols extend one number, highest digit first.
+            var symbol = 16
+            var base = 4
+            if value == 0 {
+                symbol = 17
+                base = 8
+            }
+            var digits = emptyList<Int>()
+            var rest = run - 3
+            digits = digits.push(rest % base)
+            rest /= base
+            while rest > 0 {
+                rest -= 1
+                digits = digits.push(rest % base)
+                rest /= base
+            }
+            for k in 0..digits.len { runs = runs.push(symbol * 65536 + 64 * digits[digits.len - 1 - k] + symbol - 14) }
+        }
+    }
+    for k in 0..runs.len { counts = zipRaised(counts, runs[k] / 65536) }
+    let sizes = zipCodeLengths(counts, 5)
+    let codes = zipBrotliFields(sizes)
+    let order = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let sizeCode = [2, 7 * 64 + 4, 3 * 64 + 3, 2 * 64 + 2, 64 + 2, 15 * 64 + 4]
+    var used = 0
+    for k in 0..18 { if sizes[k] > 0 { used += 1 } }
+    var stop = 18
+    if used > 1 { while sizes[order[stop - 1]] == 0 { stop -= 1 } }
+    var skip = 0
+    if sizes[1] == 0 && sizes[2] == 0 {
+        skip = 2
+        if sizes[3] == 0 { skip = 3 }
+    }
+    fields = fields.push(64 * skip + 2)
+    for k in skip..stop { fields = fields.push(sizeCode[sizes[order[k]]]) }
+    for k in 0..runs.len { fields = fields.push(zipWithExtra(codes[runs[k] / 65536], runs[k] % 65536)) }
+    return fields
+}
+
+/// Choose "br", "gzip" or "" from an Accept-Encoding header. The highest
+/// weight wins and Brotli wins ties.
+fn encodingFor(accept: Text) -> Text {
+    var br = -1
+    var gzip = -1
+    var other = -1
+    var plain = 0
+    for part in split(accept.lower(), ",") {
+        let fields = split(part, ";")
+        let name = trim(fields[0])
+        var weight = 1000
+        var i = 1
+        while i < fields.len {
+            let field = trim(fields[i])
+            if field.len >= 2 && field.asBytes().take(2) == "q=" {
+                weight = zipQuality(field.asBytes().slice(2, field.len))
+                break
+            }
+            i += 1
+        }
+        if name == "br" { br = weight }
+        if name == "gzip" { gzip = weight }
+        if name == "*" { other = weight }
+        if name == "identity" { plain = weight }
+    }
+    if br < 0 { br = other }
+    if gzip < 0 { gzip = other }
+    if br > 0 && br >= gzip && br >= plain { return "br" }
+    if gzip > 0 && gzip >= plain { return "gzip" }
+    return ""
+}
+
+// A weight in thousandths. Malformed weights count as zero.
+private fn zipQuality(value: Bytes) -> Int {
+    if value.len == 0 || value.len > 5 || value[0] != 48 && value[0] != 49 { return 0 }
+    if value.len > 1 && value[1] != 46 { return 0 }
+    var total = 1000 * (value[0] - 48)
+    var unit = 100
+    for i in 2..value.len {
+        if value[i] < 48 || value[i] > 57 { return 0 }
+        total += unit * (value[i] - 48)
+        unit /= 10
+    }
+    if total > 1000 { return 0 }
+    return total
+}

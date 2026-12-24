@@ -1,0 +1,187 @@
+name: Build GitHub release
+on:
+  push:
+    branches: [main]
+    paths:
+      - duoryn
+      - portable/**
+      - LICENSE
+      - scripts/package.py
+      - scripts/release.py
+      - scripts/test_release.py
+      - .github/workflows/release.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing compiler tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N)
+        required: true
+        type: string
+      draft:
+        description: Create an experimental draft release after all platform checks pass
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: duoryn-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    outputs:
+      source: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Verify tagged source or rehearse an untagged revision
+        id: source
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="v$(./duoryn --version | cut -d' ' -f2)"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          source=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$source" HEAD
+          echo "commit=$source" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Build native, portable and playground packages
+        run: |
+          umask 0022
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 -B scripts/release.py "${{ steps.source.outputs.tag }}" packages --preview
+          else
+            python3 -B scripts/release.py "$TAG" packages
+          fi
+          cd packages
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: duoryn-packages
+          path: packages/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: ubuntu-24.04, platform: linux-x86_64 }
+          - { host: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { host: macos-15, platform: macos-arm64 }
+          - { host: macos-15-intel, platform: macos-x86_64 }
+          - { host: windows-2025, platform: windows-x86_64 }
+          - { host: windows-11-arm, platform: windows-arm64 }
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: duoryn-packages
+          path: packages
+      - if: runner.os != 'Windows'
+        run: python3 -B scripts/test_release.py "$TAG" "${{ matrix.platform }}" packages
+      - if: runner.os == 'Windows'
+        run: python -B scripts/test_release.py "$env:TAG" "${{ matrix.platform }}" packages
+
+  attest:
+    needs: [build, verify]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.draft
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: duoryn-packages
+          path: packages
+      - name: Require the reviewed compiler and packaging to share a revision
+        env:
+          SOURCE: ${{ needs.build.outputs.source }}
+        run: |
+          test "$SOURCE" = "$GITHUB_SHA"
+          (cd packages && sha256sum -c SHA256SUMS)
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: packages/*
+          create-storage-record: false
+      - name: Verify provenance for each archive and the checksum manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for asset in packages/*; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+              --deny-self-hosted-runners
+          done
+
+  draft:
+    needs: [build, verify, attest]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.draft
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: duoryn-packages
+          path: packages
+      - name: Create a new draft without replacing published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: ${{ needs.build.outputs.source }}
+        run: |
+          (cd packages && sha256sum -c SHA256SUMS)
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$SOURCE"
+          version=${TAG#v}
+          cat > notes.md <<EOF
+          Experimental Duoryn $version. Choose the archive for your OS and CPU, then extract the entire folder. [What is new](https://github.com/$GH_REPO/blob/$SOURCE/CHANGELOG.md) · [What has been tested, and the limits](https://github.com/$GH_REPO/blob/$SOURCE/docs/production-readiness.md)
+
+          | Platform | Archive | Support |
+          | --- | --- | --- |
+          | Linux x86-64, 4 KiB pages | \`duoryn-$version-linux-x86_64.tar.gz\` | Native compiler, runtime, sources and examples |
+          | Linux ARM64 | \`duoryn-$version-linux-arm64.tar.gz\` | Portable |
+          | macOS Apple silicon | \`duoryn-$version-macos-arm64.tar.gz\` | Portable |
+          | macOS Intel | \`duoryn-$version-macos-x86_64.tar.gz\` | Portable |
+          | Windows x64 | \`duoryn-$version-windows-x86_64.zip\` | Portable |
+          | Windows ARM64 | \`duoryn-$version-windows-arm64.zip\` | Portable |
+
+          In the extracted folder run \`./duoryn run examples/hello.duo\` on macOS or Linux, or \`.\duoryn.cmd run examples\hello.duo\` in Windows PowerShell.
+
+          Portable archives include Node.js and run console programs through WebAssembly. They support check, run, explain and build to a runnable .mjs module. For servers, databases, files, workers and native executable output use the Linux x86-64 compiler. If you already have Node.js 24, use \`node duoryn-$version-portable.mjs run hello.duo\` with your own source. \`duoryn-$version.vsix\` is the extension for VS Code.
+
+          Check the download against SHA256SUMS. Verify provenance with \`gh attestation verify FILE --repo $GH_REPO --source-digest $SOURCE\`. Use trusted programs only. The playground archive supplies browser assets. GitHub's automatic source archives contain the original compiler revision.
+
+          [Compiler source](https://github.com/$GH_REPO/tree/$SOURCE) · [Portable source and instructions](https://github.com/$GH_REPO/tree/$GITHUB_SHA/portable) · [Build and platform tests](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
+          EOF
+          gh release create "$TAG" --draft --prerelease --verify-tag --title "Duoryn $version · experimental" --notes-file notes.md packages/*

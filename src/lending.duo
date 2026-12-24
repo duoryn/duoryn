@@ -1,0 +1,368 @@
+// Who releases an argument. A call gives every object among its arguments to the
+// function, which is one more owner of it up to the last line that needs the value. A
+// caller that needs the value once more counts this owner in front of the call, and the
+// function counts it away again.
+//
+// A function that only looks at an argument leaves this last RELEASE to its callers: they
+// lend the value, and the RELEASE stands behind the call. There it mostly meets the
+// RETAIN in front of the call. When another owner holds the value all the time between
+// them, both go, and nobody counts anything.
+//
+// An argument stays with the function when it passes it on, changes it, takes it apart or
+// keeps it somewhere, and also when more work follows on the last look at it, so that no
+// memory goes back later than before. A function that others call before its own turn has
+// come, such as one that calls itself, takes all arguments over.
+
+// So many arguments can be lent, the ones that travel in registers and one more.
+const MOST_LENT = 7
+
+// A search goes through so many blocks and then gives up.
+const MOST_WAYS = 200
+
+// Where an owner counts that a RETAIN has added: these blocks, the first one from there
+// on, up to the nodes that take it away
+record Range { blocks: List<Int>, ends: List<Int> }
+
+fn lendObjects() uses workspace, console {
+    takeBack()
+    forgetChanges()
+    noteChangesOfObjects()
+    leaveOutPairs()
+    forgetChanges()
+    leaveToCallers()
+}
+
+// Behind each call its caller releases what it has lent, the parts of a value before the
+// value itself.
+fn takeBack() uses workspace, console {
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        workSet(HOME, b)
+        var n = workGet(b + 2)
+        while n != 0 {
+            let next = workGet(n + 7)
+            if workGet(n) == CALL {
+                let f = calledBy(n)
+                if !hasTrait(f, KNOWN_CHANGES + AGREED) { workSet(irTable(f) + 4, workGet(irTable(f) + 4) + AGREED) }
+                let behind = if next != 0 && workGet(next) == SECOND { workGet(next + 7) } else { next }
+                for parts in [true, false] {
+                    for j in 0..min(MOST_LENT, workGet(n + 2)) {
+                        let value = standsFor(workGet(workGet(n + 1) + j))
+                        if hasTrait(f, shiftLeft(LENT, j)) && (workGet(value) == LOAD) == parts && !isImmortal(value) {
+                            let release = if behind == 0 { make(RELEASE, value, 0) } else { newNode(RELEASE, value, 0) }
+                            if behind != 0 { placeBefore(release, behind) }
+                            workSet(release + 6, cellsLike(workGet(n + 6), workGet(DROP)))
+                        }
+                    }
+                }
+            }
+            n = next
+        }
+    }
+}
+
+// The value that loses an owner with a node, or 0
+fn releasedBy(n: Int) -> Int uses workspace {
+    if workGet(n) == RELEASE { return standsFor(workGet(n + 1)) }
+    return if workGet(n) == CALL && calledBy(n) == workGet(DROP) { standsFor(workGet(workGet(n + 1))) } else { 0 }
+}
+
+// Whether a node only looks at the object in its operand j: it does not keep it, and the
+// number of its owners makes no difference.
+fn looksAt(n: Int, j: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    if op == CALL { return j < MOST_LENT && hasTrait(calledBy(n), shiftLeft(LENT + LOOKS_AT, j)) }
+    if op == LOAD || op == LOAD_BYTE { return j == 0 && (workGet(n + 2) != 0 || workGet(n + 5) != 8) }
+    if op == ADD {
+        let other = standsFor(workGet(n + 2 - j))
+        return !isConstant(other) || workGet(other + 5) != 8
+    }
+    return op == RETAIN || op == SET || op == CHECK || op == BRANCH || op == CHOOSE && j < 2
+}
+
+// Whether a node can change what the object in its operand j holds, or gives it to others
+// who can. A function outside of the runtime changes nothing that it does not own.
+fn changes(n: Int, j: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    if op == LOAD || op == LOAD_BYTE { return j > 0 }
+    if op == ADD { return workGet(n + 19) != 0 }
+    return !looksAt(n, j) || op == CALL && isOfRuntime(calledBy(n)) && !hasTrait(calledBy(n), QUIET + STEADY)
+}
+
+// Whether a node treats a value in one of these ways.
+fn asksOwners(n: Int, value: Int) -> Bool uses workspace {
+    for j in 0..operandsOf(n) { if isOperand(n, j, value) && !looksAt(n, j) { return true } }
+    return false
+}
+
+fn changesObject(n: Int, value: Int) -> Bool uses workspace {
+    for j in 0..operandsOf(n) { if isOperand(n, j, value) && changes(n, j) { return true } }
+    return false
+}
+
+fn isOperand(n: Int, j: Int, value: Int) -> Bool uses workspace {
+    let operand = workGet(operandCell(n, j))
+    return operand != 0 && standsFor(operand) == value
+}
+
+// Note who changes each object: 0 for nobody, 1 for nodes that name the object, 2 when it
+// happens through an address inside of it.
+fn noteChangesOfObjects() uses workspace {
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(workGet(ORDERED) - 1 - i) + 3)
+        while n != 0 {
+            for j in 0..operandsOf(n) {
+                let operand = workGet(operandCell(n, j))
+                let object = if operand == 0 { 0 } else { standsFor(operand) }
+                if object != 0 && (workGet(object) >= PHI || workGet(object) == PARAMETER) && changes(n, j) && releasedBy(n) != object {
+                    workSet(object + 19, max(workGet(object + 19), if workGet(n) == ADD { 2 } else { 1 }))
+                }
+            }
+            n = workGet(n + 8)
+        }
+    }
+}
+
+fn forgetChanges() uses workspace {
+    for i in 0..workGet(workGet(SUBJECT) + 3) { workSet(workGet(workGet(PARAMETERS) + i) + 19, 0) }
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(i) + 2)
+        while n != 0 {
+            workSet(n + 19, 0)
+            n = workGet(n + 7)
+        }
+    }
+}
+
+// One owner more, and one less on every way from there: nothing happens when the value has
+// another owner all the time.
+fn leaveOutPairs() uses workspace, console {
+    for i in 0..workGet(ORDERED) { workSet(orderedBlock(i) + 12, 0) }
+    workSet(SEARCHES, 0)
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(i) + 2)
+        while n != 0 {
+            let next = workGet(n + 7)
+            if workGet(n) == RETAIN {
+                let value = standsFor(workGet(n + 1))
+                let range = rangeOf(n, value)
+                if range.ends.len > 0 && isHeld(value, n, range) {
+                    for end in range.ends { takeOut(end) }
+                    takeOut(n)
+                }
+            }
+            n = next
+        }
+    }
+}
+
+// Follow all ways from a RETAIN to the first node on each that takes this owner away. There
+// are no ends when something else happens to the owners before, or when another way leads
+// there as well.
+fn rangeOf(retain: Int, value: Int) -> Range uses workspace, console {
+    let nothing = Range { blocks: [], ends: [] }
+    let search = nextSearch()
+    let home = workGet(retain + 9)
+    var range = Range { blocks: [home], ends: [] }
+    var i = 0
+    while i < range.blocks.len {
+        let b = range.blocks[i]
+        if i == MOST_WAYS { return nothing }
+        var more = if i == 0 { 0 } else { workGet(b + 18) }
+        var n = if i == 0 { workGet(retain + 7) } else { workGet(b + 2) }
+        while n != 0 && more >= 0 {
+            if releasedBy(n) == value {
+                more -= 1
+                if more < 0 { range.ends.push(n) }
+            } else if workGet(n) == RETAIN && standsFor(workGet(n + 1)) == value { more += 1 } else if n == value || workGet(n) == RETURN || asksOwners(n, value) { return nothing }
+            n = workGet(n + 7)
+        }
+        workSet(b + 14, more)
+        if more >= 0 {
+            for next in [workGet(b + 4), workGet(b + 5)] {
+                if next == home { return nothing }
+                if next != 0 {
+                    if workGet(next + 12) != search {
+                        workSet(next + 12, search)
+                        workSet(next + 18, more)
+                        range.blocks.push(next)
+                    } else if workGet(next + 18) != more { return nothing }
+                }
+            }
+        }
+        i += 1
+    }
+    workSet(home + 12, search)
+    for k in 1..range.blocks.len {
+        let b = range.blocks[k]
+        for j in 0..workGet(b + 7) {
+            let from = workGet(workGet(b + 6) + j)
+            if workGet(from + 12) != search || workGet(from + 14) < 0 { return nothing }
+        }
+    }
+    return range
+}
+
+fn nextSearch() -> Int uses workspace {
+    workSet(SEARCHES, workGet(SEARCHES) + 1)
+    return workGet(SEARCHES)
+}
+
+// Whether a value has another owner in a range. Who needs the value behind an end relies on
+// it, and there has to be somebody behind each end, since the ways to them are different. A
+// part has an owner for as long as the object around it lives and nobody changes that. The
+// runtime keeps objects in places of its own, where others can change them.
+fn isHeld(value: Int, retain: Int, range: Range) -> Bool uses workspace, console {
+    var object = value
+    var ends = range.ends
+    for _ in 0..4 {
+        if isImmortal(object) { return true }
+        ends = ends.filter(end => !isNeededBehind(object, end))
+        if ends.len == 0 { return true }
+        if workGet(object) != LOAD || isOfRuntime(workGet(SUBJECT)) { return false }
+        // A constant keeps its value until the program ends.
+        if workGet(object + 1) == 0 { return workGet(object + 2) == 0 && workGet(26) > 0 && workGet(object + 5) >= workGet(26) }
+        let holder = objectAt(workGet(object + 1))
+        if givesPlace(holder) || workGet(holder + 19) == 2 || workGet(holder + 19) == 1 && !staysSame(holder, object, retain, range) { return false }
+        object = holder
+    }
+    return false
+}
+
+// Whether nobody changes an object from a node in front of a RETAIN to the end of its range.
+fn staysSame(object: Int, from: Int, retain: Int, range: Range) -> Bool uses workspace {
+    var n = from
+    while n != retain {
+        n = workGet(n + 7)
+        if n == 0 || changesObject(n, object) { return false }
+    }
+    for i in 0..range.blocks.len {
+        if i > 0 { n = workGet(range.blocks[i] + 2) }
+        while n != 0 && !range.ends.contains(n) {
+            if changesObject(n, object) { return false }
+            n = workGet(n + 7)
+        }
+    }
+    return true
+}
+
+// Whether somebody needs a value behind a node, on some way from there and before the
+// variable gets another one.
+fn isNeededBehind(value: Int, end: Int) -> Bool uses workspace, console {
+    let search = nextSearch()
+    var ways = [workGet(end + 9)]
+    var n = workGet(end + 7)
+    var i = 0
+    while i < min(ways.len, MOST_WAYS) {
+        let b = ways[i]
+        if i > 0 { n = workGet(b + 2) }
+        while n != 0 && n != value {
+            if needs(n, value) { return true }
+            n = workGet(n + 7)
+        }
+        if n == 0 {
+            for next in [workGet(b + 4), workGet(b + 5)] {
+                if next != 0 && workGet(next + 12) != search {
+                    workSet(next + 12, search)
+                    ways.push(next)
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Whether a node reads an object, counts its owners or passes it on, so that the object must
+// be there. In the runtime a word can also be the address of memory that is free.
+fn needs(n: Int, value: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    for j in 0..operandsOf(n) {
+        if isOperand(n, j, value) {
+            if releasedBy(n) == value || op >= LOAD && op <= STORE_BYTE && j == 0 || op == RETAIN || op == OWN || op == HAND_OVER { return true }
+            if !isOfRuntime(workGet(SUBJECT)) && (op == CALL || op == MAKE || op == STORE && j == 2 || op == RETURN) { return true }
+        }
+    }
+    return false
+}
+
+// Decide about the parameters, with one bit for each of them.
+fn leaveToCallers() uses workspace, console {
+    let f = workGet(SUBJECT)
+    var kept = 0
+    var released = 0
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(i) + 2)
+        while n != 0 {
+            for j in 0..operandsOf(n) {
+                let bit = parameterBit(workGet(operandCell(n, j)))
+                if bit != 0 {
+                    if parameterBit(releasedBy(n)) == bit { released = bitOr(released, bit) } else if workGet(n) == RETAIN || !looksAt(n, j) { kept = bitOr(kept, bit) }
+                }
+            }
+            n = workGet(n + 7)
+        }
+    }
+    let all = shiftLeft(1, min(MOST_LENT, workGet(f + 3))) - 1
+    var lent = bitAnd(released, bitXor(kept, all))
+    if hasTrait(f, AGREED) || workGet(irTable(f) + 3) == 1 || workGet(f + 48) != 0 { lent = 0 }
+    if lent != 0 { lent = lentOnAllWays(lent) }
+    if lent != 0 {
+        for i in 0..workGet(ORDERED) {
+            var n = workGet(orderedBlock(i) + 2)
+            while n != 0 {
+                let next = workGet(n + 7)
+                if bitAnd(parameterBit(releasedBy(n)), lent) != 0 { takeOut(n) }
+                n = next
+            }
+        }
+    }
+    workSet(irTable(f) + 4, workGet(irTable(f) + 4) + LENT * lent + LOOKS_AT * bitAnd(bitXor(bitOr(kept, released), all), all))
+}
+
+fn parameterBit(operand: Int) -> Int uses workspace {
+    if operand == 0 { return 0 }
+    let value = standsFor(operand)
+    return if workGet(value) == PARAMETER && workGet(value + 5) < MOST_LENT { shiftLeft(1, workGet(value + 5)) } else { 0 }
+}
+
+// Those of some parameters that every way through the function releases once, shortly
+// before it returns
+fn lentOnAllWays(some: Int) -> Int uses workspace {
+    var lent = some
+    for i in 0..workGet(ORDERED) { workSet(orderedBlock(i) + 14, -1) }
+    for i in 0..workGet(ORDERED) {
+        if lent == 0 { return 0 }
+        let b = orderedBlock(i)
+        var gone = -1
+        for j in 0..workGet(b + 7) {
+            let before = workGet(workGet(workGet(b + 6) + j) + 14)
+            if before >= 0 { if gone < 0 { gone = before } else { lent = bitAnd(lent, bitXor(bitXor(gone, before), -1)) } }
+        }
+        gone = max(gone, 0)
+        workSet(b + 18, gone)
+        var n = workGet(b + 2)
+        while n != 0 {
+            let op = workGet(n)
+            let bit = parameterBit(releasedBy(n))
+            if bit != 0 {
+                lent = bitAnd(lent, bitXor(bitAnd(gone, bit), -1))
+                gone = bitOr(gone, bit)
+            } else if op == RETURN { lent = bitAnd(lent, gone) } else if takesTime(n) { lent = bitAnd(lent, bitXor(gone, -1)) }
+            n = workGet(n + 7)
+        }
+        workSet(b + 14, gone)
+    }
+    // The end of a loop leads back to its start.
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        for j in 0..workGet(b + 7) { lent = bitAnd(lent, bitXor(bitXor(workGet(b + 18), workGet(workGet(workGet(b + 6) + j) + 14)), -1)) }
+    }
+    return lent
+}
+
+// Whether a node may take memory, copy an object that others hold too, or work for long.
+fn takesTime(n: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    return (op >= CALL && op <= SYSTEM || op == OWN || op == OWN_AT || op == HAND_OVER || op == MAKE) && releasedBy(n) == 0
+}

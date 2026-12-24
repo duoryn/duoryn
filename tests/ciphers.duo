@@ -1,0 +1,114 @@
+use crypto
+
+// Known answers for the operations beneath the modules crypto and tls, taken
+// from the RFCs named below. tests/handshake.duo has those for TLS itself.
+fn answered(r: Result<Bytes>) -> Bytes {
+    match r {
+        Ok(data) { return data }
+        Err(reason) { return reason.asBytes() }
+    }
+}
+
+fn fromHex(digits: Text) -> Bytes {
+    let half = digits.len / 2
+    var out = bytes(half)
+    for i in 0..half { out[i] = "0123456789abcdef".indexOf(digits.slice(2 * i, 2 * i + 1), 0) * 16 + "0123456789abcdef".indexOf(digits.slice(2 * i + 1, 2 * i + 2), 0) }
+    return out
+}
+
+fn digests() {
+    let text = "what do ya want for nothing?".asBytes()
+    assert(hexText(sha256("abc".asBytes())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(hexText(digest(384, "abc".asBytes()).take(24)) == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded163")
+    assert(hexText(digest(512, bytes(0)).take(24)) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc")
+    // RFC 4231, the second case.
+    assert(hexText(hmacSha256("Jefe".asBytes(), text)) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert(hexText(keyedDigest(384, "Jefe".asBytes(), text).take(24)) == "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47")
+    assert(hexText(keyedDigest(512, "Jefe".asBytes(), text).take(24)) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd6")
+    // RFC 7914, section 11, the first 32 bytes.
+    assert(hexText(pbkdf2Sha256("passwd".asBytes(), "salt".asBytes(), 1)) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc")
+}
+
+fn ciphers() uses random {
+    // RFC 8439, section 2.8.2.
+    var key = bytes(32)
+    for i in 0..32 { key[i] = 128 + i }
+    let nonce = fromHex("070000004041424344454647")
+    let extra = fromHex("50515253c0c1c2c3c4c5c6c7")
+    let text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".asBytes()
+    let hidden = sealBytes(3, key, nonce, extra, text)
+    assert(hexText(hidden.take(16)) == "d31a8d34648e60db7b86afbc53ef7ec2")
+    assert(hexText(hidden.slice(text.len, hidden.len)) == "1ae10b594f09e26a7e902ecbd0600691")
+    assert(answered(openBytes(3, key, nonce, extra, hidden)) == text)
+    for at in [0, 50, text.len, hidden.len - 1] {
+        var damaged = hidden
+        damaged[at] = bitXor(damaged[at], 1)
+        assert(answered(openBytes(3, key, nonce, extra, damaged)) == "the key is wrong or the data has changed".asBytes())
+    }
+    assert(answered(openBytes(3, key, nonce, bytes(0), hidden)) == "the key is wrong or the data has changed".asBytes())
+    // Both functions for applications, which put a random nonce in front.
+    let first = answered(encryptBytes(key, text))
+    assert(first.len == text.len + 28 && first != answered(encryptBytes(key, text)))
+    assert(answered(decryptBytes(key, first)) == text)
+    assert(answered(decryptBytes(sha256(key), first)) == "the key is wrong or the data has changed".asBytes())
+    assert(answered(decryptBytes(key, first.take(27))) == "expected at least 28 bytes from encryptBytes(), found 27".asBytes())
+    assert(answered(encryptBytes(key.take(16), text)) == "an encryption key has 32 bytes, found 16".asBytes())
+    // Cases 4 and 16 of the GCM specification, on a processor with AES.
+    if cipherSuites().len < 6 { return }
+    let short = fromHex("feffe9928665731c6d6a8f9467308308")
+    let start = fromHex("cafebabefacedbaddecaf888")
+    let plain = fromHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let more = fromHex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    assert(hexText(sealBytes(1, short, start, more, plain)) == "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47")
+    assert(hexText(sealBytes(2, short + short, start, more, plain)) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")
+}
+
+fn curves() {
+    // RFC 7748, section 6.1.
+    let alice = fromHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob = fromHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let toBob = answered(curveKey(25519, alice))
+    let toAlice = answered(curveKey(25519, bob))
+    assert(hexText(toBob) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    assert(hexText(toAlice) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    let shared = answered(curveShared(25519, alice, toAlice))
+    assert(hexText(shared) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    assert(answered(curveShared(25519, bob, toBob)) == shared)
+    // RFC 5903, section 8.1.
+    let initiator = fromHex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+    let responder = fromHex("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
+    let point = answered(curveKey(256, initiator))
+    let other = answered(curveKey(256, responder))
+    assert(hexText(point) == "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3")
+    let agreed = answered(curveShared(256, initiator, other))
+    assert(hexText(agreed) == "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de")
+    assert(answered(curveShared(256, responder, point)) == agreed)
+    var wrong = point
+    wrong[64] = bitXor(wrong[64], 1)
+    match curveShared(256, responder, wrong) {
+        Ok(data) { assert(false) }
+        Err(reason) {}
+    }
+    // RFC 6979, sections A.2.5 and A.2.6.
+    checkSeal(256, "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    checkSeal(384, "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720", "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+}
+
+fn checkSeal(bits: Int, key: Text, seal: Text) {
+    let hash = digest(bits, "sample".asBytes())
+    let right = fromHex(seal)
+    assert(curveVerify(bits, fromHex(key), hash, right))
+    assert(!curveVerify(bits, fromHex(key), digest(bits, "simple".asBytes()), right))
+    for i in 0..right.len {
+        var damaged = right
+        damaged[i] = bitXor(damaged[i], 128)
+        assert(!curveVerify(bits, fromHex(key), hash, damaged))
+    }
+    assert(!curveVerify(bits, fromHex(key), hash, bytes(right.len)))
+}
+
+fn main() uses random {
+    digests()
+    ciphers()
+    curves()
+}

@@ -1,0 +1,308 @@
+// Every error of a program at once, for check --all and the language server.
+//
+// The compiler stops at its first error. So child processes do the work, each
+// with its own copy of all tables. When one of them has met an error, the next
+// one goes on behind the declaration or the function with it. Errors of the
+// text itself, such as a missing brace, need no new process: the reader steps
+// over them (problem in scanner.duo).
+//
+// The children answer through cells that they share with the parent.
+
+// The shared cells by their numbers. First the function that is being compiled
+// and whether all headers are read.
+const CURRENT = 0
+const HEADERS = 1
+// The length of all lines that were told.
+const TOLD = 2
+// 1 when a module is missing. An unknown name says nothing then.
+const GAPS = 3
+// The last error: its token plus 1 and the first token of its declaration.
+const FAILED = 4
+const BROKEN = 5
+const ERRORS = 6
+// 1 when a check gave way to a new message, and 1 when it must not.
+const GAVE_WAY = 7
+const PATIENT = 8
+// The names of the declarations that were left out.
+const DROPS = 9
+const DROPPED = 500
+const MOST_DROPS = 100
+// The places of the errors in the source.
+const PLACES = 100
+const MOST_PLACES = 400
+// The cells from 600 on belong to answers.duo, those from 3700 on to toldPlaces.
+const LINES = 4096
+const SHARED = 131072
+
+record Finding {
+    path: Text
+    row: Int
+    first: Int
+    last: Int
+    warning: Bool
+    code: Text
+    message: Text
+}
+
+fn noted(place: Int) -> Int uses workspace { return workGet(sharedCells() + place) }
+
+fn note(place: Int, value: Int) uses workspace { workSet(sharedCells() + place, value) }
+
+fn shareCells() uses workspace { shareWork(sharedCells(), SHARED) }
+
+fn forgetNotes() uses workspace { for i in 0..LINES { note(i, 0) } }
+
+// One line for the parent process, or false when there is no room for it.
+fn tell(line: Text) -> Bool uses workspace {
+    let data = line.asBytes()
+    let used = noted(TOLD)
+    if LINES + used + data.len + 1 > SHARED { return false }
+    let at = sharedCells() + LINES + used
+    for i in 0..data.len { workSet(at + i, data[i]) }
+    workSet(at + data.len, 10)
+    note(TOLD, used + data.len + 1)
+    return true
+}
+
+// All lines that were told.
+fn told() -> List<Text> uses workspace {
+    let at = sharedCells() + LINES
+    var data = bytes(noted(TOLD))
+    for i in 0..data.len { data[i] = workGet(at + i) }
+    return data.asText().lines()
+}
+
+// How many units of UTF-16 a part of the source has.
+fn sourceUnits(from: Int, to: Int) -> Int uses workspace {
+    var n = 0
+    for i in from..to { n += unitsOf(source(i)) }
+    return n
+}
+
+// The units of the character that starts with this byte. The other bytes of a
+// character count nothing.
+fn unitsOf(c: Int) -> Int {
+    if c >= 240 { return 2 }
+    if c < 128 || c >= 192 { return 1 }
+    return 0
+}
+
+// The compiler has met an error, or something that lint tells. The answer says
+// whether to print it.
+fn noticed(path: Text, row: Int, start: Int, where: Int, code: Text, detail: Text) -> Bool uses workspace {
+    note(FAILED, cursor() + 1)
+    note(BROKEN, workGet(0))
+    let how = workGet(48)
+    if how == 2 || how == 4 { return false }
+    // Nothing follows a missing return.
+    if code == "E204" { note(FAILED, 0) }
+    // What a statement that was left out has done is unknown.
+    if noted(LEFT_OUT) > 0 && workGet(59) == 0 && (aboutForm(code) || code == "E204" || doubtful(cursor())) { return false }
+    if detail.startsWith("unknown ") && (noted(GAPS) == 1 || wasDropped(current())) { return false }
+    if workGet(59) == 0 {
+        if knownPlace(where) || aboutForm(code) && knownLine(start, where) { return false }
+        // The function around a missing brace does not end at this place.
+        if noted(ERRORS) < MOST_PLACES { note(PLACES + noted(ERRORS), if code == "E102" { -where } else { where }) }
+        note(ERRORS, noted(ERRORS) + 1)
+    }
+    // A line that does nothing or hides a failure. The function around it is complete.
+    if workGet(59) == 2 {
+        if toldAt(where) { return false }
+        keepPlace(where)
+    }
+    if code == "E110" { note(GAPS, 1) }
+    if how == 3 { return true }
+    let first = sourceUnits(start, where)
+    var last = first
+    if begin(cursor()) == where { last += sourceUnits(where, end(cursor())) }
+    if !tell(toJson(Finding { path: path, row: row, first: first, last: last, warning: workGet(59) == 1, code: code, message: detail })) { note(CUT, 1) }
+    return false
+}
+
+// Whether an error is about signs and words, and not about what they mean.
+fn aboutForm(code: Text) -> Bool { return code >= "E100" && code < "E108" }
+
+// Whether an error at this place is known, or one before it in the header of
+// the same declaration.
+fn knownPlace(where: Int) -> Bool uses workspace {
+    var from = where
+    if workGet(0) > 0 { from = begin(workGet(0)) }
+    for i in 0..min(noted(ERRORS), MOST_PLACES) {
+        let place = noted(PLACES + i)
+        if place == where || place == -where || place >= from && place < where { return true }
+    }
+    return false
+}
+
+// Whether an error on the same line is known. Where a quote or a bracket is
+// wrong, the other signs of the line are mostly right.
+fn knownLine(start: Int, where: Int) -> Bool uses workspace {
+    var last = where
+    while last < workGet(1) && source(last) != 10 { last += 1 }
+    for i in 0..min(noted(ERRORS), MOST_PLACES) { if noted(PLACES + i) >= start && noted(PLACES + i) <= last { return true } }
+    return false
+}
+
+fn wasDropped(id: Int) -> Bool uses workspace {
+    if id < 1120000 { return false }
+    for i in 0..noted(DROPS) { if noted(DROPPED + i) == plainName(trueName(id)) { return true } }
+    return false
+}
+
+// A check for the editor ends as soon as the next message is there.
+fn giveWay() uses workspace, input, console {
+    if workGet(48) == 1 && noted(PATIENT) == 0 && inputWaiting() {
+        note(GAVE_WAY, 1)
+        exitProgram(0)
+    }
+}
+
+// Take the declaration with the last error out of the program.
+fn dropDeclaration() -> Bool uses workspace {
+    let broken = noted(BROKEN)
+    let at = min(if broken > 0 { broken } else { noted(FAILED) - 1 }, workGet(3) - 2)
+    let file = fileAt(begin(at))
+    let last = lastToken(file)
+    var first = workGet(file + 2)
+    if at < first || at >= last { return false }
+    var next = declarationEnd(first, last)
+    while next <= at {
+        first = next
+        next = declarationEnd(first, last)
+    }
+    // What belongs to no declaration stands behind one.
+    if broken > 0 { first = at }
+    if declares(token(first)) > 0 && token(first + 1) >= 1120000 && noted(DROPS) < MOST_DROPS {
+        note(DROPPED + noted(DROPS), plainName(trueName(token(first + 1))))
+        note(DROPS, noted(DROPS) + 1)
+    }
+    removeTokens(first, next)
+    return true
+}
+
+fn removeTokens(first: Int, next: Int) uses workspace {
+    let base = workGet(1004)
+    let count = next - first
+    for i in 4 * next..4 * workGet(3) { workSet(base + i - 4 * count, workGet(base + i)) }
+    workSet(3, workGet(3) - count)
+    var file = workGet(1012)
+    while file < workGet(22) {
+        if workGet(file + 2) > first { workSet(file + 2, workGet(file + 2) - count) }
+        file = nextFile(file)
+    }
+}
+
+// Show the errors of a program that is loaded. A child reads all headers and
+// goes on with the bodies. An error in a header leaves its declaration out of
+// the next try.
+fn checkLoaded() uses workspace, console, executable, input {
+    for round in 0..100 {
+        giveWay()
+        note(HEADERS, 0)
+        note(FAILED, 0)
+        if forkWait() == 0 {
+            headers()
+            note(HEADERS, 1)
+            checkRest()
+            exitProgram(0)
+        }
+        if noted(HEADERS) == 1 || noted(FAILED) == 0 || noted(GAVE_WAY) == 1 || !dropDeclaration() { return }
+    }
+}
+
+fn checkRest() uses workspace, console, executable, input {
+    let user = prepareRuntime()
+    let last = workGet(6)
+    for i in 0..min(noted(ERRORS), MOST_PLACES) { leaveOutAt(noted(PLACES + i), user, last) }
+    let known = noted(ERRORS)
+    checkBodies(user)
+    if noted(GAVE_WAY) == 1 { return }
+    for i in known..min(noted(ERRORS), MOST_PLACES) { leaveOutAt(noted(PLACES + i), user, last) }
+    let editing = workGet(48) == 1
+    if noted(ERRORS) > 0 {
+        if editing { lintBindings(false) }
+        return
+    }
+    if editing { workSet(69, 1) }
+    compileUser(user)
+    analyze()
+    if editing { lintBindings(true) }
+}
+
+// Nobody checks the function around an error of the text once more.
+fn leaveOutAt(where: Int, first: Int, last: Int) uses workspace {
+    for i in first..last {
+        let f = func(i)
+        if workGet(f + 48) != 3 && where >= begin(workGet(f + 15)) && where < end(workGet(f + 2) - 1) { leaveOut(f) }
+    }
+}
+
+// Lint and the check of the bodies pass over the modules of the compiler, and
+// over a function that has an error already.
+fn leaveOut(f: Int) uses workspace { workSet(f + 10, 2) }
+
+// Compile the bodies one after the other. After an error, a new child compiles
+// the same body once more without the statement that has it, and then the next
+// ones.
+fn checkBodies(first: Int) uses workspace, console, executable, input {
+    let last = workGet(6)
+    let start = pc()
+    let calls = workGet(10)
+    var next = first
+    note(LEFT_OUT, 0)
+    while next < last {
+        note(CURRENT, next)
+        note(FAILED, 0)
+        let process = forkWait()
+        if process == 0 {
+            for i in next..last {
+                giveWay()
+                if i > next { note(LEFT_OUT, 0) }
+                note(CURRENT, i)
+                note(VISITS, 0)
+                workSet(9, start)
+                workSet(10, calls)
+                checkBody(func(i))
+            }
+            exitProgram(0)
+        }
+        if process == 1 || noted(GAVE_WAY) == 1 { return }
+        next = noted(CURRENT)
+        if noted(FAILED) == 0 || !leaveOutAround(noted(FAILED) - 1) {
+            leaveOut(func(next))
+            note(LEFT_OUT, 0)
+            next += 1
+        }
+    }
+}
+
+// The first pass over a function finds all its types. The body of a generic
+// function has types only in a call.
+fn checkBody(f: Int) uses workspace, console {
+    if workGet(f + 50) != 0 || workGet(f + 10) == 2 { return }
+    startBody()
+    compileFunction(f)
+}
+
+fn startBody() uses workspace {
+    workSet(41, workGet(1020))
+    workSet(42, workGet(1022))
+    workSet(29, 0)
+    workSet(40, 1)
+    placeCells()
+}
+
+// Print every error of a program and end with status 1, or return when there
+// is none.
+fn checkAll(path: Text, core: Bytes) uses workspace, files, console, executable, input {
+    shareCells()
+    if forkWait() == 0 {
+        workSet(48, 3)
+        feed(core)
+        workSet(4, workGet(1))
+        loadProgram(path)
+        checkLoaded()
+        exitProgram(0)
+    }
+    if noted(ERRORS) + workGet(toldPlaces()) > 0 { exitProgram(1) }
+}

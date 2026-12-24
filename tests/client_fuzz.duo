@@ -1,0 +1,81 @@
+// The program under test for client_fuzz.py. Each line of input is a list of
+// requests, each line of output the list of their results.
+use client
+use crypto
+
+record Ask {
+    method: Text
+    url: Text
+    roots: Text
+    size: Int
+    millis: Int
+    most: Int
+}
+
+record Got {
+    status: Int
+    headers: Int
+    digest: Text
+    problem: Text
+}
+
+record Batch {
+    millis: Int
+    results: List<Got>
+}
+
+// A body whose bytes depend on their position.
+fn content(size: Int) -> Bytes {
+    var block = bytes(65536)
+    for i in 0..65536 { block[i] = (31 * i + i / 256) % 256 }
+    while block.len < size { block = block + block }
+    return block.take(size)
+}
+
+fn run(asks: List<Ask>) -> Batch uses connect, files, clock, random {
+    var requests = emptyList<FetchRequest>()
+    for ask in asks {
+        var body = bytes(0)
+        if ask.size > 0 { body = content(ask.size) }
+        var r = fetchRequest(ask.method, ask.url, body)
+        r.roots = ask.roots
+        r.timeoutMillis = ask.millis
+        r.maxBytes = ask.most
+        requests.push(r)
+    }
+    let start = monotonicNanos()
+    let answers = fetchAll(requests)
+    let millis = (monotonicNanos() - start) / 1000000
+    var results = emptyList<Got>()
+    for answer in answers {
+        match answer {
+            Ok(a) { results.push(Got { status: a.status, headers: a.headers.len, digest: hexText(sha256(a.body)), problem: "" }) }
+            Err(reason) { results.push(Got { status: 0, headers: 0, digest: "", problem: reason }) }
+        }
+    }
+    return Batch { millis: millis, results: results }
+}
+
+fn main() uses console, input, connect, files, clock, random {
+    var more = true
+    while more {
+        more = false
+        match readLine() {
+            Ok(line) {
+                match line {
+                    Some(text) {
+                        match fromJson<List<Ask>>(text) {
+                            Ok(asks) {
+                                print(toJson(run(asks)))
+                                more = true
+                            }
+                            Err(reason) { eprint(reason) }
+                        }
+                    }
+                    None {}
+                }
+            }
+            Err(reason) { eprint(reason) }
+        }
+    }
+}

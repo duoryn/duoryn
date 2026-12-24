@@ -1,0 +1,522 @@
+fn source(i: Int) -> Int uses workspace {
+    if i < 0 || i >= workGet(1) {
+        return 0
+    }
+    return workGet(workGet(1000) + i)
+}
+
+fn feed(data: Bytes) uses workspace, console {
+    let start = workGet(1)
+    let n = data.len
+    let place = workGet(1000) + start
+    if place + n >= workGet(1001) { tooLarge("E402", "bytes of source text", 1000, 1) }
+    for i in 0..n {
+        workSet(place + i, data[i])
+    }
+    workSet(place + n, 10)
+    workSet(1, start + n + 1)
+}
+
+fn cursor() -> Int uses workspace {
+    return workGet(2)
+}
+
+fn token(i: Int) -> Int uses workspace {
+    if i < 0 || i >= workGet(3) {
+        return 0
+    }
+    return workGet(workGet(1004) + i * 4)
+}
+
+fn begin(i: Int) -> Int uses workspace {
+    return workGet(workGet(1004) + i * 4 + 1)
+}
+
+fn end(i: Int) -> Int uses workspace {
+    return workGet(workGet(1004) + i * 4 + 2)
+}
+
+fn line(i: Int) -> Int uses workspace {
+    return workGet(workGet(1004) + i * 4 + 3) % 4294967296
+}
+
+// Whether the compiler goes on behind an error where it can: 1 in a check of
+// the language server, 2 while it answers a question about a text that somebody
+// is typing, 3 for check --all. With 4 it stops without a word.
+fn lenient() -> Bool uses workspace { return workGet(48) > 0 && workGet(48) < 4 }
+
+// Every message starts with its code.
+fn errorCode(message: Text) -> Text { return message.asBytes().take(4).asText() }
+
+fn stop(message: Text) uses workspace, console {
+    showHere(message + advice(message))
+    exitProgram(1)
+}
+
+// An error that a lenient run steps over.
+fn problem(message: Text) uses workspace, console {
+    showHere(message + advice(message))
+    if !lenient() { exitProgram(1) }
+}
+
+// The program needs more of something than a table of the compiler can hold.
+fn tooLarge(code: Text, what: Text, table: Int, size: Int) uses workspace, console {
+    stop(code + " this program has too many " + what + ", the compiler takes " + intText((workGet(table + 1) - workGet(table)) / size))
+}
+
+// The next error stands in or right behind a token.
+fn spot(at: Int, place: Int) uses workspace {
+    workSet(SPOT, place + 1)
+    workSet(SPOT + 1, at)
+}
+
+// Something else has to stand here. When the line has ended before it, the error
+// belongs to the end of that line.
+fn expected(what: Text) uses workspace, console {
+    let at = cursor()
+    var found = foundHere()
+    if at > 0 && token(at - 1) != 0 && current() != SIGN && (current() == 0 || line(at) > line(at - 1) + breaksIn(begin(at - 1), end(at - 1))) {
+        if current() != 0 { found += " in line " + intText(line(at)) }
+        spot(at - 1, end(at - 1))
+    }
+    stop(what + ", found " + found)
+}
+
+// What stands at the cursor, for a message.
+fn foundHere() -> Text uses workspace {
+    let c = current()
+    if c == 0 { return "the end of the file" }
+    if c == 129 || c == 44 { return signText(c) }
+    let word = spanText(begin(cursor()), end(cursor()))
+    if c == 128 || c == 130 { return "the number " + word }
+    return word
+}
+
+// Something that lint finds. The run goes on, and one version of a generic
+// function speaks for all of them.
+fn warn(message: Text) uses workspace, console {
+    let f = active()
+    if workGet(40) == 2 || f != 0 && workGet(f + 59) != 0 && workGet(f + 60) != 0 { return }
+    workSet(58, workGet(58) + 1)
+    workSet(59, 1)
+    showHere(message)
+    workSet(59, 0)
+}
+
+// An error that comes up while the cursor stands here belongs to this token,
+// such as the name of a call that has just read its arguments.
+fn blame(at: Int) uses workspace {
+    workSet(682, at)
+    workSet(683, cursor())
+}
+
+fn showHere(message: Text) uses workspace, console {
+    // An error in the words of the command belongs to no file.
+    if workGet(3) == 0 && workGet(22) <= workGet(1012) {
+        showAt("", 0, 1, 0, message)
+        return
+    }
+    var at = cursor()
+    if workGet(682) != 0 && workGet(683) == at { at = workGet(682) }
+    var row = line(at)
+    var where = begin(at)
+    if workGet(SPOT) != 0 {
+        at = workGet(SPOT + 1)
+        where = workGet(SPOT) - 1
+        row = line(at) + breaksIn(begin(at), where)
+        workSet(SPOT, 0)
+    } else if workGet(0) > 0 {
+        // A declaration without its end does not go on in the next file.
+        let last = lastToken(fileAt(begin(workGet(0)))) - 1
+        if at > last && last > workGet(0) {
+            row = line(last)
+            where = end(last)
+        }
+    }
+    if row < 1 { row = 1 }
+    var start = where
+    while start > 0 && source(start - 1) != 10 {
+        start -= 1
+    }
+    showAt(filePath(where), row, start, where, message)
+}
+
+fn reportAt(path: Text, row: Int, start: Int, where: Int, message: Text) uses workspace, console {
+    showAt(path, row, start, where, message)
+    exitProgram(1)
+}
+
+fn showAt(path: Text, row: Int, start: Int, where: Int, message: Text) uses workspace, console {
+    let col = intText(where - start + 1)
+    let code = errorCode(message)
+    let detail = message.asBytes().slice(5).asText()
+    if workGet(48) != 0 && !noticed(path, row, start, where, code, detail) { return }
+    if workGet(21) == 1 {
+        print("{\"ok\":false,\"error\":{\"code\":" + jsonQuote(code) + ",\"file\":" + jsonQuote(path) + ",\"line\":" + intText(row) + ",\"column\":" + col + ",\"message\":" + jsonQuote(detail) + "}}")
+    } else {
+        if path == "" { eprint(code + "  " + detail) } else {
+            eprint(path + ":" + intText(row) + ":" + col + "  " + code + "  " + detail)
+        }
+    }
+}
+
+fn digit(c: Int) -> Bool {
+    return c >= 48 && c <= 57
+}
+
+fn letter(c: Int) -> Bool {
+    return c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+fn hashStep(h: Int, c: Int) -> Int {
+    return (h * 131 + c) % 65521
+}
+
+// Name identity always compares the original bytes, including on collisions.
+fn intern(lo: Int, hi: Int) -> Int uses workspace, console {
+    var h = 0
+    for i in lo..hi {
+        h = hashStep(h, source(i))
+    }
+    let bucket = 1050000 + h
+    var item = workGet(bucket)
+    while item != 0 {
+        if workGet(item + 1) == hi - lo {
+            var i = 0
+            while i < hi - lo && source(workGet(item) + i) == source(lo + i) {
+                i += 1
+            }
+            if i == hi - lo {
+                return item
+            }
+        }
+        item = workGet(item + 2)
+    }
+    item = workGet(1002) + 10 * workGet(5)
+    if item + 10 > workGet(1003) { tooLarge("E405", "names", 1002, 10) }
+    workSet(5, workGet(5) + 1)
+    workSet(item, lo)
+    workSet(item + 1, hi - lo)
+    workSet(item + 2, workGet(bucket))
+    workSet(bucket, item)
+    return item
+}
+
+fn named(id: Int, name: Text) -> Bool uses workspace {
+    if id < 1120000 || workGet(id + 1) != name.len {
+        return false
+    }
+    let text = name.asBytes()
+    let start = workGet(id)
+    for i in 0..text.len {
+        if text[i] != source(start + i) {
+            return false
+        }
+    }
+    return true
+}
+
+fn symbol(name: Text) -> Int uses workspace {
+    var h = 0
+    let text = name.asBytes()
+    for i in 0..text.len {
+        h = hashStep(h, text[i])
+    }
+    var id = workGet(1050000 + h)
+    while id != 0 && !named(id, name) {
+        id = workGet(id + 2)
+    }
+    return id
+}
+
+fn privateName(id: Int) -> Bool uses workspace {
+    return workGet(id + 1) >= 2 && source(workGet(id)) == 95 && source(workGet(id) + 1) == 95
+}
+
+fn pair(a: Int, b: Int) -> Bool {
+    if b == 61 {
+        return a == 60 || a == 62 || a == 61 || a == 33 || a == 43 || a == 45 || a == 42 || a == 47 || a == 37
+    }
+    return (a == 45 || a == 61) && b == 62 || a == b && (a == 46 || a == 38 || a == 124)
+}
+
+fn addToken(code: Int, lo: Int, hi: Int, row: Int) uses workspace, console {
+    let i = workGet(3)
+    let base = workGet(1004) + 4 * i
+    if base + 4 > workGet(1005) {
+        workSet(2, i - 1)
+        tooLarge("E403", "words and signs", 1004, 4)
+    }
+    workSet(base, code)
+    workSet(base + 1, lo)
+    workSet(base + 2, hi)
+    workSet(base + 3, row)
+    workSet(3, i + 1)
+}
+
+// An error in the characters. A lenient run reads on behind it.
+fn badToken(message: Text, lo: Int, hi: Int, row: Int) uses workspace, console {
+    addToken(127, lo, hi, row)
+    workSet(2, workGet(3) - 1)
+    problem(message)
+    workSet(3, workGet(3) - 1)
+}
+
+fn blank(c: Int) -> Bool { return c == 32 || c == 9 || c == 13 }
+
+fn breaksIn(lo: Int, hi: Int) -> Int uses workspace {
+    var n = 0
+    for i in lo..hi { if source(i) == 10 { n += 1 } }
+    return n
+}
+
+// The position behind a text between three quotes. In several lines it starts
+// in the line behind the first quotes, and what stands in front of the last
+// ones is no part of any line.
+fn textBlock(lo: Int, row: Int) -> Int uses workspace, console {
+    var end = lo + 3
+    while end < workGet(1) && !(source(end) == 34 && source(end + 1) == 34 && source(end + 2) == 34) {
+        if source(end) == 92 { end += 1 }
+        end += 1
+    }
+    if end >= workGet(1) {
+        badToken("E101 the three quotes at the end of this text are missing", lo, lo + 3, row)
+        return workGet(1)
+    }
+    var at = lo + 3
+    while blank(source(at)) { at += 1 }
+    if source(at) != 10 {
+        if breaksIn(at, end) > 0 { badToken("E101 a text of several lines starts in the line behind the three quotes", lo, lo + 3, row) }
+        return end + 3
+    }
+    var margin = end
+    while blank(source(margin - 1)) { margin -= 1 }
+    if source(margin - 1) != 10 {
+        badToken("E101 the last three quotes of a text of several lines need a line of their own", end, end + 3, row + breaksIn(lo, end))
+        return end + 3
+    }
+    at += 1
+    var here = row + 1
+    while at < margin {
+        var first = at
+        while blank(source(first)) { first += 1 }
+        var same = 0
+        while same < end - margin && source(at + same) == source(margin + same) { same += 1 }
+        if source(first) != 10 && same < end - margin {
+            badToken("E101 this line starts in front of the last three quotes of its text", first, first + 1, here)
+            return end + 3
+        }
+        at = first
+        while source(at) != 10 { at += 1 }
+        at += 1
+        here += 1
+    }
+    return end + 3
+}
+
+// Whether the text at a token stands between three quotes.
+fn tripled(at: Int) -> Bool uses workspace {
+    return token(at) == 129 && end(at) - begin(at) >= 6 && source(begin(at) + 1) == 34
+}
+
+// The characters of a text in one line, with their escapes.
+fn quotedText(at: Int) -> Text uses workspace {
+    if tripled(at) { return spanText(begin(at) + 3, end(at) - 3) }
+    return spanText(begin(at) + 1, end(at) - 1)
+}
+
+// A minus at the start of a line that touches what follows it is the sign of a
+// new value. One that subtracts from the line before has a blank behind it.
+const SIGN = 131
+
+fn startsValue(at: Int) -> Bool uses workspace {
+    let next = source(at + 1)
+    if blank(next) || next == 10 || next == 47 { return false }
+    var p = at - 1
+    while p >= 0 && blank(source(p)) { p -= 1 }
+    return p >= 0 && source(p) == 10 && workGet(3) > 0 && endsValue(token(workGet(3) - 1))
+}
+
+fn scan(start: Int) uses workspace, console {
+    var p = start
+    // A leading UTF-8 BOM is part of the file and its dependency snapshot.
+    if p + 3 <= workGet(1) && source(p) == 239 && source(p + 1) == 187 && source(p + 2) == 191 { p += 3 }
+    var row = 1
+    while p < workGet(1) {
+        if p == workGet(4) {
+            row = 1
+        }
+        let lo = p
+        let c = source(p)
+        p += 1
+        if c == 10 {
+            row += 1
+        } else if c == 47 && source(p) == 47 {
+            while p < workGet(1) && source(p) != 10 {
+                p += 1
+            }
+        } else if c != 32 && c != 9 && c != 13 {
+            var code = c
+            if letter(c) {
+                while letter(source(p)) || digit(source(p)) {
+                    p += 1
+                }
+                code = intern(lo, p)
+            } else if digit(c) {
+                while digit(source(p)) || source(p) == 95 {
+                    p += 1
+                }
+                code = 128
+                if source(p) == 46 && digit(source(p + 1)) {
+                    p += 1
+                    while digit(source(p)) {
+                        p += 1
+                    }
+                    code = 130
+                }
+                if source(p) == 101 || source(p) == 69 {
+                    p += 1
+                    if source(p) == 43 || source(p) == 45 { p += 1 }
+                    if !digit(source(p)) { badToken("E107 an exponent needs digits, such as " + spanText(lo, p) + "5", lo, p, row) }
+                    while digit(source(p)) { p += 1 }
+                    code = 130
+                }
+            } else if c == 34 && source(p) == 34 && source(p + 1) == 34 {
+                p = textBlock(lo, row)
+                code = 129
+            } else if c == 34 {
+                while p < workGet(1) && source(p) != 34 && source(p) != 10 {
+                    if source(p) == 92 {
+                        p += 1
+                    }
+                    p += 1
+                }
+                if p < workGet(1) && source(p) == 34 { p += 1 } else {
+                    if source(p - 1) == 10 { p -= 1 }
+                    badToken("E101 this text has no end in its line, close it with a double quote, write \\n for a line break or three quotes around several lines", lo, p, row)
+                }
+                code = 129
+                if p < lo + 2 { code = 127 }
+            } else if c < 33 || c > 126 {
+                while source(p) > 127 { p += 1 }
+                badToken(strangeCharacter(lo, p), lo, p, row)
+                code = 127
+            } else if pair(c, source(p)) {
+                code = c * 256 + source(p)
+                p += 1
+            } else if c == 45 && startsValue(lo) { code = SIGN }
+            if code != 127 { addToken(code, lo, p, row) }
+            if code == 129 { row += breaksIn(lo, p) }
+        }
+    }
+    addToken(0, p, p, row)
+}
+
+fn current() -> Int uses workspace {
+    return token(cursor())
+}
+
+fn advance() uses workspace {
+    workSet(2, cursor() + 1)
+}
+
+fn eat(code: Int) -> Bool uses workspace {
+    if current() != code {
+        return false
+    }
+    advance()
+    return true
+}
+
+// Whether => stands here.
+fn arrow(at: Int) -> Bool uses workspace { return token(at) == 61 * 256 + 62 }
+
+fn keyword(word: Text) -> Bool uses workspace {
+    if named(current(), word) {
+        advance()
+        return true
+    }
+    return false
+}
+
+fn want(c: Int) uses workspace, console {
+    if eat(c) { return }
+    workSet(684, c)
+    expected("E100 expected " + signText(c))
+}
+
+// How a message names a sign that is missing.
+fn signText(c: Int) -> Text {
+    if c == 128 { return "a whole number" }
+    if c == 129 { return "a text" }
+    if c == 44 { return "a comma" }
+    if c > 256 { return signText(c / 256) + signText(c % 256) }
+    return bytes(1, c).asText()
+}
+
+// A character outside of a text and a comment that no program has there.
+fn strangeCharacter(lo: Int, hi: Int) -> Text uses workspace {
+    if hi == lo + 1 { return "E107 the control character " + intText(source(lo)) + " stands here, remove it" }
+    let c = spanText(lo, hi)
+    if c.startsWith("\u201c") || c.startsWith("\u201d") || c.startsWith("\u201e") || c.startsWith("\u2018") || c.startsWith("\u2019") || c.startsWith("\u00ab") { return "E107 a text needs straight double quotes \", not " + c.chars()[0] }
+    if c.startsWith("\u2013") || c.startsWith("\u2014") || c.startsWith("\u2212") { return "E107 a minus is the plain sign -, not " + c.chars()[0] }
+    if c.startsWith("\u00a0") || c.startsWith("\u200b") || c.startsWith("\ufeff") { return "E107 a blank that cannot be seen as a special one stands here, write a plain blank" }
+    return "E107 " + c + " can stand only in a text or a comment, names use the letters a to z, digits and _"
+}
+
+fn sign() -> Bool uses workspace { return eat(45) || eat(SIGN) }
+
+// Whether this number is the one that fits an Int only behind a sign.
+fn smallestInt() -> Bool uses workspace {
+    var digits = 0
+    let wanted = "9223372036854775808".asBytes()
+    for i in begin(cursor())..end(cursor()) {
+        if source(i) != 95 {
+            if digits == wanted.len || source(i) != wanted[digits] { return false }
+            digits += 1
+        }
+    }
+    return digits == wanted.len
+}
+
+// Whether a token is a word that can name nothing.
+fn reservedWord(word: Int) -> Bool uses workspace {
+    return named(word, "break") || named(word, "continue") || named(word, "if") || named(word, "else") || named(word, "match") || named(word, "while") || named(word, "for") || named(word, "let") || named(word, "var") || named(word, "return") || named(word, "true") || named(word, "false") || named(word, "fn") || named(word, "in")
+}
+
+fn identifier() -> Int uses workspace, console { return nameFor(false) }
+
+// The name at the cursor, which stands for a value or gets a meaning here.
+fn nameFor(value: Bool) -> Int uses workspace, console {
+    let word = current()
+    if workGet(54) != 0 { probed(2, 0, word) }
+    if word >= 1120000 && reservedWord(word) {
+        stop("E104 " + spelling(word) + " is a word of the language" + if value { " and gives no value" } else { ", choose another name" })
+    }
+    if word < 1120000 { expected(if value { "E104 expected a value" } else { "E104 expected a name" }) }
+    if begin(cursor()) >= workGet(4) && privateName(word) { stop("E104 names that start with __ belong to the language, choose another one") }
+    advance()
+    return word
+}
+
+fn number() -> Int uses workspace, console {
+    var at = cursor()
+    want(128)
+    let named = literalName(at)
+    if named != 0 {
+        if workGet(named + 17) > 0 { return workGet(named + 17) - 1 }
+        at = workGet(named + 1)
+    }
+    var n = 0
+    for i in begin(at)..end(at) {
+        let c = source(i)
+        if c != 95 {
+            if n > 922337203685477580 || n == 922337203685477580 && c > 55 {
+                workSet(2, cursor() - 1)
+                stop("E108 " + spanText(begin(at), end(at)) + " is outside of Int, which ends at 9223372036854775807")
+            }
+            n = n * 10 + (c - 48)
+        }
+    }
+    return n
+}

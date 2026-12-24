@@ -1,0 +1,15 @@
+// One value in a store.
+// Run: duoryn run examples/storage.duo -- demo.db put hello
+// Then: duoryn run examples/storage.duo -- demo.db get
+fn main() uses database, args, console {
+    let path = arg(0)
+    if arg(1) == "put" {
+        dbPut(path, "greeting", arg(2))?
+        print("saved")
+        return
+    }
+    match dbGet(path, "greeting")? {
+        Some(message) { print(message) }
+        None { print("there is no greeting yet") }
+    }
+}

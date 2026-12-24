@@ -1,0 +1,26 @@
+// After a full read, keep just the two bytes the program still needs.
+fn checksum(data: Bytes) -> Int noalloc uses none {
+    var total = 0
+    for b in data { total += b }
+    return total
+}
+
+fn process(packet: Bytes) {
+    assert(checksum(packet) == 4362076160)
+    assert(memoryLive() == 2)
+    retains packet <= 2B
+
+    let next = bytes(64 * 1024 * 1024, 66)
+    assert(memoryLive() == 67108866)
+    print(packet.len)
+    print(packet[0])
+    print(packet[packet.len - 1])
+    assert(checksum(next) == 4429185024)
+}
+
+fn main() {
+    let packet = bytes(64 * 1024 * 1024, 65)
+    process(packet)
+    assert(memoryLive() == 0)
+    print("Both buffers released.")
+}

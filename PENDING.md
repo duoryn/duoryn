@@ -1,0 +1,33 @@
+# Open points after 0.5.0
+
+Duoryn 0.5.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+
+## Before a version for production
+
+| Point | State | Done when |
+| --- | --- | --- |
+| A full day under load | Two servers with the compiler of 0.5.0 run for 24 hours since 24 December, 07:16 UTC. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows how it went. | Both servers have run for 24 hours without a problem. |
+| A review from outside | Only the project itself has tested the TLS client, the cryptography and the HTTP server. | Somebody independent has reviewed `std/tls.duo`, `std/crypto.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
+| Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
+| Power failures and broken disks | Failed and interrupted system calls, killed processes and full disks are tested. | Stores on ext4 and XFS keep every confirmed write when the power is cut at random, and report a disk that fails. |
+| Fixed addresses | Programs are always loaded at the same address, which would help an attacker who finds a fault in the runtime. | The compiler writes programs that the system can load anywhere. |
+| Versions and support | A new version may still change the language. | A page says what may change between versions and how long an old one gets fixes. |
+
+## For everyday work
+
+| Point | Now | Done when |
+| --- | --- | --- |
+| Linux on ARM64 | The portable edition runs console programs. | The compiler and all its tests run natively on ARM64. |
+| TLS for incoming connections | A proxy such as nginx does it. | `serveHttp` answers `https` requests, after the review from outside. |
+| A debugger with variables | Failures print the file, the line and the callers. `build --symbols` names functions in `perf` and `gdb`. | `gdb` shows lines and local variables. |
+| Packages of others | Imports are files, folders and local packages with a lock. | A package has a version and a checksum, and the lock covers it. |
+| Lists of records | Each record in a list is an object of its own. Changing a list of records in place and a heap of records take about twice as long as in Rust. | A list holds records with plain fields one behind the other, and both take at most 1.2 times as long. |
+| Many small texts, gzip | Splitting a text into words and compressing take up to twice as long as the best of C++, Rust and Zig in the [comparison](docs/comparison.md). | They take at most 1.2 times as long. |
+| Parallel work | `parallelMap` takes every list and gives numbers or texts, records only as JSON. | It gives records. |
+| Several positions of one error | A message names one place. | An error about two declarations shows both. |
+
+## Work beside the language
+
+- The [website](https://www.duoryn.com) shows the features, the comparison and the documentation of the newest release.
+
+Faults and proposals are welcome as [issues](https://github.com/duoryn/duoryn/issues). Please report security problems [privately](SECURITY.md).

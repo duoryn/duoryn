@@ -1,0 +1,523 @@
+/// UTC calendar values. Month and day start at 1.
+record Moment {
+    year: Int
+    month: Int = 1
+    day: Int = 1
+    hour: Int = 0
+    minute: Int = 0
+    second: Int = 0
+    milli: Int = 0
+}
+
+private const TIME_END = 253402300800000
+
+private fn timeCheck(millis: Int) {
+    assert(millis >= -62135596800000 && millis < TIME_END, "expected milliseconds since 1970 in the years 1 to 9999, found " + intText(millis))
+}
+
+/// Calendar values for milliseconds since 1970 in UTC, such as unixMillis().
+/// Take years 1 through 9999.
+fn moment(millis: Int) -> Moment {
+    timeCheck(millis)
+    // Count from 1 March of year 0, so that leap days fall at the end of a year.
+    let shifted = millis + 62162035200000
+    let z = shifted / 86400000
+    let rest = shifted % 86400000
+    let day400 = z % 146097
+    let year400 = (day400 - day400 / 1460 + day400 / 36524 - day400 / 146096) / 365
+    let yearDay = day400 - 365 * year400 - year400 / 4 + year400 / 100
+    let index = (5 * yearDay + 2) / 153
+    var month = index + 3
+    var year = year400 + z / 146097 * 400
+    if month > 12 {
+        month -= 12
+        year += 1
+    }
+    return Moment { year: year, month: month, day: yearDay - (153 * index + 2) / 5 + 1, hour: rest / 3600000, minute: rest % 3600000 / 60000, second: rest % 60000 / 1000, milli: rest % 1000 }
+}
+
+/// Days in a month, 0 for a month that does not exist.
+fn daysInMonth(year: Int, month: Int) -> Int {
+    if month < 1 || month > 12 { return 0 }
+    if month == 2 {
+        return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    }
+    return if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Milliseconds since 1970 for UTC calendar values. A date or time that does
+/// not exist, such as 30 February, is an error.
+fn momentMillis(m: Moment) -> Result<Int> {
+    if m.year < 1 || m.year > 9999 || m.day < 1 || m.day > daysInMonth(m.year, m.month) { return Err("the date " + timeNumber(m.year, 4) + "-" + timeNumber(m.month, 2) + "-" + timeNumber(m.day, 2) + " does not exist") }
+    if m.hour < 0 || m.hour > 23 || m.minute < 0 || m.minute > 59 || m.second < 0 || m.second > 59 || m.milli < 0 || m.milli > 999 { return Err("the time " + timeNumber(m.hour, 2) + ":" + timeNumber(m.minute, 2) + ":" + timeNumber(m.second, 2) + "." + timeNumber(m.milli, 3) + " does not exist") }
+    return Ok(timeDays(m.year, m.month, m.day) * 86400000 + m.hour * 3600000 + m.minute * 60000 + m.second * 1000 + m.milli)
+}
+
+// A number of a calendar with zeros in front. One below 0 stays as it is.
+private fn timeNumber(n: Int, digits: Int) -> Text { return if n < 0 { intText(n) } else { intText(n).padStart(digits, "0") } }
+
+// Days since 1970 of a date that exists.
+private fn timeDays(year: Int, month: Int, day: Int) -> Int {
+    var y = year
+    var m = month - 3
+    if m < 0 {
+        m += 12
+        y -= 1
+    }
+    return 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 719469
+}
+
+/// Text such as 2026-12-22T16:34:05.120Z for milliseconds since 1970.
+fn isoTime(millis: Int) -> Text {
+    return timeText(moment(millis)).asText()
+}
+
+/// The UTC date as text, such as 2026-12-22.
+fn isoDate(millis: Int) -> Text { return timeText(moment(millis)).take(10).asText() }
+
+private fn timeText(m: Moment) -> Bytes {
+    var out = "0000-00-00T00:00:00.000Z".asBytes()
+    // The place of the last digit of each value.
+    out = timePut(out, 3, m.year)
+    out = timePut(out, 6, m.month)
+    out = timePut(out, 9, m.day)
+    out = timePut(out, 12, m.hour)
+    out = timePut(out, 15, m.minute)
+    out = timePut(out, 18, m.second)
+    return timePut(out, 22, m.milli)
+}
+
+private fn timePut(data: Bytes, last: Int, value: Int) -> Bytes {
+    var out = data
+    var at = last
+    var rest = value
+    while rest > 0 {
+        out[at] = 48 + rest % 10
+        rest /= 10
+        at -= 1
+    }
+    return out
+}
+
+/// The day of the week in UTC, 0 for Sunday through 6 for Saturday.
+fn weekday(millis: Int) -> Int {
+    timeCheck(millis)
+    return ((millis + 62135596800000) / 86400000 + 1) % 7
+}
+
+/// The same time of day some calendar months later or earlier. When the month
+/// is too short, take its last day: one month after 31 January is 28 February.
+fn addMonths(millis: Int, months: Int) -> Int {
+    let m = moment(millis)
+    let all = 12 * m.year + m.month - 1 + months
+    assert(all >= 12 && all < 120000, intText(months) + " months from " + isoDate(millis) + " are outside the years 1 to 9999")
+    let day = min(m.day, daysInMonth(all / 12, all % 12 + 1))
+    return millis + 86400000 * (timeDays(all / 12, all % 12 + 1, day) - timeDays(m.year, m.month, m.day))
+}
+
+/// Read a date such as 2026-12-22, which means midnight UTC, or a date with a
+/// time and Z or an offset, such as 2026-12-22T17:34:05.12+01:00. A space may
+/// stand for the T. A time without Z or an offset is an error, because nobody
+/// can tell where it holds.
+fn parseTime(value: Text) -> Result<Int> {
+    let data = value.asBytes()
+    let year = timeDigits(data, 0, 4)
+    let month = timeDigits(data, 5, 2)
+    let day = timeDigits(data, 8, 2)
+    if year < 0 || month < 0 || day < 0 || data[4] != 45 || data[7] != 45 { return Err("expected a time such as 2026-12-22T16:34:05Z, found " + quoted(value)) }
+    var m = Moment { year: year, month: month, day: day }
+    if data.len == 10 { return momentMillis(m) }
+    m.hour = timeDigits(data, 11, 2)
+    m.minute = timeDigits(data, 14, 2)
+    if m.hour < 0 || m.minute < 0 || data[13] != 58 || data[10] != 84 && data[10] != 116 && data[10] != 32 { return Err("expected a time such as 2026-12-22T16:34:05Z, found " + quoted(value)) }
+    var at = 16
+    if at < data.len && data[at] == 58 {
+        m.second = timeDigits(data, 17, 2)
+        if m.second < 0 { return Err("expected two digits for the seconds in " + quoted(value)) }
+        at = 19
+        if at < data.len && (data[at] == 46 || data[at] == 44) {
+            at += 1
+            let from = at
+            var weight = 100
+            while at < data.len && data[at] >= 48 && data[at] <= 57 {
+                m.milli += weight * (data[at] - 48)
+                weight /= 10
+                at += 1
+            }
+            if at == from { return Err("expected digits behind the seconds in " + quoted(value)) }
+        }
+    }
+    let local = momentMillis(m)?
+    if at == data.len { return Err(timeZoneless(value)) }
+    if (data[at] == 90 || data[at] == 122) && at + 1 == data.len { return Ok(local) }
+    if data[at] != 43 && data[at] != 45 { return Err(timeZoneless(value)) }
+    let hours = timeDigits(data, at + 1, 2)
+    var minutes = 0
+    var end = at + 3
+    if end < data.len {
+        if data[end] == 58 { end += 1 }
+        minutes = timeDigits(data, end, 2)
+        end += 2
+    }
+    var seconds = 0
+    if end + 3 == data.len && data[end] == 58 {
+        seconds = timeDigits(data, end + 1, 2)
+        end += 3
+    }
+    if hours < 0 || hours > 23 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59 || end != data.len { return Err(timeZoneless(value)) }
+    var offset = hours * 3600000 + minutes * 60000 + seconds * 1000
+    if data[at] == 45 { offset = -offset }
+    let result = local - offset
+    if result < -62135596800000 || result >= TIME_END { return Err("time is outside the years 1 to 9999") }
+    return Ok(result)
+}
+
+private fn timeZoneless(value: Text) -> Text { return "expected Z or an offset such as +01:00 at the end of " + quoted(value) }
+
+// A number of exactly n digits, or -1.
+private fn timeDigits(data: Bytes, from: Int, n: Int) -> Int {
+    if from + n > data.len { return -1 }
+    var out = 0
+    for i in from..from + n {
+        if data[i] < 48 || data[i] > 57 { return -1 }
+        out = out * 10 + data[i] - 48
+    }
+    return out
+}
+
+/// A time zone with all its changes, from timeZone(). Load it once, in a
+/// constant. The other functions of this module that take one work without files.
+record Zone {
+    name: Text
+    // Seconds since 1970 at which another offset begins. Offsets count seconds
+    // to the east. The first one holds before all changes.
+    changes: List<Int> = []
+    offsets: List<Int> = [0]
+    // After the last change `usual` holds, and every year `other` between two days.
+    usual: Int = 0
+    other: Int = 0
+    begin: YearDay = YearDay {}
+    end: YearDay = YearDay {}
+}
+
+// The day 0 to 6 of the week 1 to 5 in a month, where 5 is the last. In month
+// 0 the day of the year, from 1 without 29 February when week is 1, else from 0
+// with it. Then a second, which may lie in the days around it.
+private record YearDay {
+    month: Int = 0
+    week: Int = 0
+    day: Int = 0
+    second: Int = 0
+}
+
+private const ZONES = "/usr/share/zoneinfo/"
+
+// A second after all others.
+private const NEVER = 4000000000000000
+
+/// Read a zone such as "Europe/Berlin" from the data of the system in
+/// /usr/share/zoneinfo, the package tzdata. "UTC" needs no files.
+fn timeZone(name: Text) -> Result<Zone> uses files {
+    if name == "UTC" { return Ok(Zone { name: name }) }
+    let letters = name.asBytes()
+    var good = letters.len > 0 && letters.len < 100 && !name.startsWith("/")
+    for c in letters { if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 47 || c == 95 || c == 45 || c == 43) { good = false } }
+    if !good { return Err("invalid name of a time zone: " + name) }
+    match readFile(ZONES + name, 1048576) {
+        Ok(data) { return readZone(name, data) }
+        Err(_reason) {
+            match readFile(ZONES + "Etc/UTC", 1048576) {
+                Ok(_data) { return Err("unknown time zone: " + name) }
+                Err(_missing) { return Err("no time zones in " + ZONES + ", install the package tzdata") }
+            }
+        }
+    }
+}
+
+/// Read a zone from the bytes of a file of that kind, version 2 or later.
+fn readZone(name: Text, data: Bytes) -> Result<Zone> {
+    let first = zoneBlock(data, 0, 4)
+    if first < 0 { return Err("not a time zone file: " + name) }
+    if data[4] < 50 { return Err("a time zone file without a rule for the future: " + name) }
+    // The first block only knows the years up to 2038.
+    let after = zoneBlock(data, first, 8)
+    if after < 0 { return Err("not a time zone file: " + name) }
+    if zoneNumber(data, first + 28, 4) != 0 { return Err("a time zone file with leap seconds: " + name) }
+    let times = zoneNumber(data, first + 32, 4)
+    let kinds = zoneNumber(data, first + 36, 4)
+    let from = first + 44
+    let kindFrom = from + 9 * times
+    var known = emptyList<Int>()
+    for i in 0..kinds {
+        let offset = zoneNumber(data, kindFrom + 6 * i, 4)
+        if offset < -93599 || offset > 93599 { return Err("not a time zone file: " + name) }
+        known.push(offset)
+    }
+    if kinds == 0 { return Err("not a time zone file: " + name) }
+    var zone = Zone { name: name, offsets: [known[0]] }
+    for i in 0..times {
+        let second = zoneNumber(data, from + 8 * i, 8)
+        let kind = data[from + 8 * times + i]
+        if kind >= kinds || i > 0 && second <= zone.changes[i - 1] { return Err("not a time zone file: " + name) }
+        zone.changes.push(second)
+        zone.offsets.push(known[kind])
+    }
+    if after >= data.len || data[after] != 10 { return Err("not a time zone file: " + name) }
+    let end = data.indexOf(10, after + 1)
+    if end == data.len { return Err("not a time zone file: " + name) }
+    zone.usual = zone.offsets[times]
+    zone.other = zone.usual
+    if end == after + 1 { return Ok(zone) }
+    match tryText(data.slice(after + 1, end)) {
+        Ok(rule) { return zoneRule(zone, rule) }
+        Err(_reason) { return Err("not a time zone file: " + name) }
+    }
+}
+
+/// How far the clocks of a zone are ahead of UTC at a moment, in milliseconds.
+/// West of Greenwich the result is negative. isoDate() and weekday() of
+/// `millis + zoneOffset(zone, millis)` give the local day.
+fn zoneOffset(zone: Zone, millis: Int) -> Int { return spanAt(zone, wholeSeconds(millis)).offset * 1000 }
+
+/// The next moment at which the offset of a zone changes, or None if it stays
+/// as it is.
+fn zoneChange(zone: Zone, millis: Int) -> Option<Int> {
+    let first = spanAt(zone, wholeSeconds(millis))
+    var at = first.next
+    while at < TIME_END / 1000 {
+        let span = spanAt(zone, at)
+        if span.offset != first.offset { return Some(at * 1000) }
+        at = span.next
+    }
+    return None
+}
+
+/// The calendar values that clocks in a zone show at a moment.
+fn localMoment(zone: Zone, millis: Int) -> Moment { return moment(millis + zoneOffset(zone, millis)) }
+
+/// The moment at which clocks in a zone show these calendar values. When they
+/// are set back, a time occurs twice, and this is the first of the two. A time
+/// that is left out when they are set forward counts as on a clock that nobody
+/// has set: 02:30 is then the moment that others call 03:30.
+fn localMillis(zone: Zone, local: Moment) -> Result<Int> {
+    let millis = momentMillis(local)?
+    let result = fromLocal(zone, millis)
+    if result < -62135596800000 || result >= TIME_END { return Err("time is outside the years 1 to 9999") }
+    return Ok(result)
+}
+
+/// The local time with its offset, such as 2026-07-01T14:00:00.000+02:00.
+fn localTime(zone: Zone, millis: Int) -> Text {
+    let offset = zoneOffset(zone, millis)
+    let ahead = abs(offset) / 1000
+    var out = timeText(moment(millis + offset)).take(23) + "+00:00"
+    if offset < 0 { out[23] = 45 }
+    out = timePut(out, 25, ahead / 3600)
+    out = timePut(out, 28, ahead / 60 % 60)
+    // Before clocks followed zones, towns had their own time.
+    if ahead % 60 > 0 { out = timePut(out + ":00", 31, ahead % 60) }
+    return out.asText()
+}
+
+/// The same local time some days later or earlier. That can be 23 or 25 hours
+/// a day. localMillis() tells what happens to a time that occurs twice or never.
+fn addLocalDays(zone: Zone, millis: Int, days: Int) -> Int {
+    if days == 0 { return millis }
+    return fromLocal(zone, millis + zoneOffset(zone, millis) + days * 86400000)
+}
+
+/// The same local time some months later or earlier, on the last day of a month
+/// that is too short.
+fn addLocalMonths(zone: Zone, millis: Int, months: Int) -> Int {
+    if months == 0 { return millis }
+    return fromLocal(zone, addMonths(millis + zoneOffset(zone, millis), months))
+}
+
+// The end of a block of the file, or -1. It starts with its counts, and its
+// times have 4 or 8 bytes.
+private fn zoneBlock(data: Bytes, at: Int, width: Int) -> Int {
+    if data.len < at + 44 || data[at] != 84 || data[at + 1] != 90 || data[at + 2] != 105 || data[at + 3] != 102 { return -1 }
+    var counts = emptyList<Int>()
+    for i in 0..6 {
+        let count = zoneNumber(data, at + 20 + 4 * i, 4)
+        if count < 0 || count > data.len { return -1 }
+        counts.push(count)
+    }
+    let end = at + 44 + counts[3] * (width + 1) + counts[4] * 6 + counts[5] + counts[2] * (width + 4) + counts[1] + counts[0]
+    return if end > data.len { -1 } else { end }
+}
+
+// A signed number, its highest byte first.
+private fn zoneNumber(data: Bytes, at: Int, width: Int) -> Int {
+    var out = data[at]
+    if out > 127 { out -= 256 }
+    for i in at + 1..at + width { out = out * 256 + data[i] }
+    return out
+}
+
+// The rule for the time after the last change, such as CET-1CEST,M3.5.0,M10.5.0/3.
+private fn zoneRule(before: Zone, rule: Text) -> Result<Zone> {
+    let wrong = "time zone " + before.name + " has an invalid rule: " + rule
+    let parts = rule.split(",")
+    let data = parts[0].asBytes()
+    var zone = before
+    let one = zoneWord(data, 0)
+    let two = zoneTime(data, one)
+    if one < 0 || two == one { return Err(wrong) }
+    // The rule counts to the west.
+    zone.usual = -zoneSeconds(data.slice(one, two))
+    zone.other = zone.usual
+    if two == data.len {
+        if parts.len != 1 || zone.usual < -93599 || zone.usual > 93599 { return Err(wrong) }
+        return Ok(zone)
+    }
+    let three = zoneWord(data, two)
+    if three < 0 || parts.len != 3 || zoneTime(data, three) != data.len { return Err(wrong) }
+    zone.other = if three == data.len { zone.usual + 3600 } else { -zoneSeconds(data.slice(three, data.len)) }
+    zone.begin = zoneDay(parts[1])
+    zone.end = zoneDay(parts[2])
+    if zone.begin.month < 0 || zone.end.month < 0 || abs(zone.usual) > 93599 || abs(zone.other) > 93599 { return Err(wrong) }
+    return Ok(zone)
+}
+
+// The end of a name in letters or in <>, or -1.
+private fn zoneWord(data: Bytes, from: Int) -> Int {
+    if from < data.len && data[from] == 60 {
+        let end = data.indexOf(62, from)
+        return if end == data.len { -1 } else { end + 1 }
+    }
+    var at = from
+    while at < data.len && (data[at] >= 97 && data[at] <= 122 || data[at] >= 65 && data[at] <= 90) { at += 1 }
+    return if at < from + 3 { -1 } else { at }
+}
+
+// The end of a time such as -3:30, and `from` when there is none.
+private fn zoneTime(data: Bytes, from: Int) -> Int {
+    if from < 0 { return from }
+    var at = from
+    if at < data.len && (data[at] == 43 || data[at] == 45) { at += 1 }
+    let first = at
+    while at < data.len && (data[at] >= 48 && data[at] <= 57 || data[at] == 58) { at += 1 }
+    return if at == first { from } else { at }
+}
+
+// The seconds of a time such as 2, -3:30 or 24:00:00, or a large number for
+// one that nobody can read.
+private fn zoneSeconds(data: Bytes) -> Int {
+    let signed = data.len > 0 && (data[0] == 43 || data[0] == 45)
+    let parts = data.slice(if signed { 1 } else { 0 }, data.len).asText().split(":")
+    var out = 0
+    for i in 0..3 {
+        let part = if i < parts.len { zoneCount(parts[i], if i == 0 { 167 } else { 59 }) } else { 0 }
+        if part < 0 || parts.len > 3 { return 1000000 }
+        out = out * 60 + part
+    }
+    return if signed && data[0] == 45 { -out } else { out }
+}
+
+// A number of one to three digits, or -1.
+private fn zoneCount(value: Text, most: Int) -> Int {
+    let data = value.asBytes()
+    if data.len < 1 || data.len > 3 { return -1 }
+    let count = timeDigits(data, 0, data.len)
+    return if count > most { -1 } else { count }
+}
+
+// A day such as M10.5.0/3, J60 or 59/1:30. One that nobody can read has the
+// month -1.
+private fn zoneDay(value: Text) -> YearDay {
+    let parts = value.split("/")
+    let second = if parts.len > 1 { zoneSeconds(parts[1]) } else { 7200 }
+    let none = YearDay { month: -1 }
+    if parts.len > 2 || abs(second) > 604799 { return none }
+    if parts[0].startsWith("M") {
+        let numbers = parts[0].split(".")
+        if numbers.len != 3 { return none }
+        let found = YearDay { month: zoneCount(numbers[0].slice(1, numbers[0].len), 12), week: zoneCount(numbers[1], 5), day: zoneCount(numbers[2], 6), second: second }
+        return if found.month < 1 || found.week < 1 || found.day < 0 { none } else { found }
+    }
+    let from1 = parts[0].startsWith("J")
+    let day = zoneCount(if from1 { parts[0].slice(1, parts[0].len) } else { parts[0] }, 365)
+    if day < 0 || from1 && day == 0 { return none }
+    return YearDay { week: if from1 { 1 } else { 0 }, day: day, second: second }
+}
+
+private fn wholeSeconds(millis: Int) -> Int {
+    let rest = millis % 1000
+    return (if rest < 0 { millis - 1000 - rest } else { millis - rest }) / 1000
+}
+
+// The number of changes up to a second.
+private fn changesUntil(zone: Zone, second: Int) -> Int {
+    var low = 0
+    var high = zone.changes.len
+    if high == 0 || second >= zone.changes[high - 1] { return high }
+    while low < high {
+        let middle = (low + high) / 2
+        if zone.changes[middle] <= second { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+// The offset at a second, and the next change after it or NEVER.
+private record Span {
+    offset: Int
+    next: Int
+}
+
+private fn spanAt(zone: Zone, second: Int) -> Span {
+    let n = changesUntil(zone, second)
+    if n < zone.changes.len { return Span { offset: zone.offsets[n], next: zone.changes[n] } }
+    var span = Span { offset: zone.usual, next: NEVER }
+    if zone.usual == zone.other { return span }
+    // The last change so far decides. It may be one of the year before, and
+    // when one period follows the other at once, its beginning counts.
+    var last = -NEVER
+    let year = yearOf(second)
+    for y in max(1, year - 1)..year + 2 {
+        let begin = yearDaySecond(zone.begin, y) - zone.usual
+        let end = yearDaySecond(zone.end, y) - zone.other
+        if begin > second { span.next = min(span.next, begin) } else if begin >= last {
+            last = begin
+            span.offset = zone.other
+        }
+        if end > second { span.next = min(span.next, end) } else if end > last {
+            last = end
+            span.offset = zone.usual
+        }
+    }
+    return span
+}
+
+private fn yearOf(second: Int) -> Int { return moment(max(-62135596800000, min(second * 1000, TIME_END - 1))).year }
+
+// The second since 1970 of a day in a year, on a clock without an offset.
+private fn yearDaySecond(at: YearDay, year: Int) -> Int {
+    var day = timeDays(year, max(1, at.month), 1)
+    if at.month > 0 {
+        // 1 January 1970 was a Thursday.
+        let first = ((day + 4) % 7 + 7) % 7
+        var later = (at.day - first + 7) % 7 + 7 * (at.week - 1)
+        if later >= daysInMonth(year, at.month) { later -= 7 }
+        day += later
+    } else if at.week == 1 {
+        day += at.day - (if at.day > 59 && daysInMonth(year, 2) == 29 { 0 } else { 1 })
+    } else { day += at.day }
+    return day * 86400 + at.second
+}
+
+// Go from change to change until the local time is reached. Start before the
+// moment that the largest offset can lead to.
+private fn fromLocal(zone: Zone, millis: Int) -> Int {
+    let local = wholeSeconds(millis)
+    var from = local - 93600
+    var span = spanAt(zone, from)
+    var before = span.offset
+    while span.next < NEVER && local - span.offset >= span.next {
+        before = span.offset
+        from = span.next
+        span = spanAt(zone, from)
+    }
+    // What the clocks leave out lies before the change by the new offset.
+    return millis - (if local - span.offset < from { before } else { span.offset }) * 1000
+}

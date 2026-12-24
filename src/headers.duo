@@ -1,0 +1,462 @@
+// Primitive signatures encode one digit per parameter. Unit, Int, Bool,
+// Text, Bytes and Float use codes 0..5. Compound types use interned slots.
+fn parseType() -> Int uses workspace, console {
+    if keyword("Int") {
+        return 1
+    }
+    if keyword("Bool") {
+        return 2
+    }
+    if keyword("Text") {
+        return 3
+    }
+    if keyword("Bytes") {
+        return 4
+    }
+    if keyword("Float") {
+        return 5
+    }
+    if named(current(), "List") || named(current(), "Result") || named(current(), "Option") {
+        var k = 1
+        if named(current(), "Option") { k = 5 }
+        if named(current(), "Result") {
+            k = 2
+        }
+        advance()
+        want(60)
+        enter()
+        let inner = parseType()
+        exitLevel()
+        if k == 2 && current() == 44 { stop("E210 a Result names only the type of its value and its error is a Text, write Result<" + describeType(inner) + ">, or return an enum to tell several failures apart") }
+        want(62)
+        return typeOf(k, inner)
+    }
+    if named(current(), "Map") && token(cursor() + 1) == 60 {
+        advance()
+        return mapType()
+    }
+    if named(current(), "fn") { stop("E104 a function is no value that others can hold, so it has no type") }
+    if current() == 40 { stop("E104 expected a type, found (, several values together are a record with a name for each") }
+    if current() < 1120000 { expected("E104 expected a type such as Int or List<Text>") }
+    let id = trueName(identifier())
+    let f = active()
+    if f != 0 {
+        var sourceFn = f
+        if workGet(f + 59) != 0 {
+            sourceFn = workGet(f + 59)
+        }
+        for i in 0..workGet(f + 50) {
+            if workGet(sourceFn + 51 + i) == id {
+                if sourceFn != f {
+                    return workGet(f + 51 + i)
+                }
+                return typeOf(4, i)
+            }
+        }
+    }
+    if current() == 60 { noTypesFor(spelling(id)) }
+    let choice = enumNamed(id)
+    if choice != 0 { return choice }
+    let recordType = typeOf(3, id)
+    // Save the first unresolved type token until a definition fills in
+    // its field count. This keeps forward declarations independent of order.
+    if workGet(recordType + 3) == 0 && workGet(recordType + 2) == 0 { workSet(recordType + 2, cursor()) }
+    if workGet(40) != 0 && workGet(recordType + 3) == 0 {
+        workSet(2, cursor() - 1)
+        unknownName("E210 unknown type", id)
+    }
+    return recordType
+}
+
+// Type parameters behind the name of a record or an enum, at the <.
+fn noTypesFor(name: Text) uses workspace, console {
+    stop("E212 " + name + " has no type parameters, only functions have them, so write one record or enum for each type, such as " + name + "OfText")
+}
+
+// A Text can stand where Bytes are wanted. It is the same value, about which one
+// thing more is known. So a list, a map, an Option or a Result with texts can
+// stand for one with Bytes.
+fn suits(got: Int, wanted: Int) -> Bool uses workspace {
+    if got == wanted || got == 3 && wanted == 4 { return true }
+    let k = kind(got)
+    return k == kind(wanted) && (k == 1 || k == 2 || k > 4 && k < 8) && suits(workGet(got + 1), workGet(wanted + 1))
+}
+
+fn checkType(got: Int, expected: Int) uses workspace, console {
+    if !suits(got, expected) { stop("E206 type mismatch: expected " + describeType(expected) + ", got " + describeType(got) + conversion(expected, got)) }
+}
+
+// An expression that must have this type. An error stands at its start.
+fn typed(minimum: Int, t: Int) uses workspace, console {
+    let at = cursor()
+    let got = expression(minimum)
+    if t == 2 && current() == 61 { stop("E206 a comparison is written ==, a single = changes a variable") }
+    if !suits(got, t) {
+        if got == 0 { givesNothing() }
+        workSet(2, at)
+        checkType(got, t)
+    }
+}
+
+fn has(mask: Int, bit: Int) -> Bool {
+    return mask / bit % 2 == 1
+}
+
+fn merge(a: Int, b: Int) -> Int {
+    var out = a
+    var bit = 1
+    while bit <= b {
+        if has(b, bit) && !has(out, bit) {
+            out += bit
+        }
+        bit *= 2
+    }
+    return out
+}
+
+fn permission() -> Int uses workspace, console {
+    if keyword("console") {
+        return 1
+    }
+    if keyword("args") {
+        return 2
+    }
+    if keyword("files") {
+        return 4
+    }
+    if keyword("input") {
+        return 8
+    }
+    if keyword("workspace") {
+        return 16
+    }
+    if keyword("env") { return 512 }
+    if keyword("random") { return 1024 }
+    if keyword("clock") { return 2048 }
+    if keyword("net") {
+        return 128
+    }
+    if keyword("database") {
+        return 256
+    }
+    if keyword("connect") { return 4096 }
+    if keyword("process") { return 8192 }
+    if keyword("executable") {
+        return 32
+    }
+    if current() < 1120000 { expected("E303 expected a permission") }
+    var help = meant(foundHere(), permissionWords())
+    if help == "" { help = "." }
+    stop("E303 there is no permission " + foundHere() + help + " The words are " + permissionWords().filter(word => word != "").join(", "))
+    return 0
+}
+
+fn func(index: Int) -> Int uses workspace {
+    return workGet(1006) + 64 * index
+}
+
+fn active() -> Int uses workspace {
+    return workGet(7)
+}
+
+fn internal() -> Bool uses workspace {
+    return workGet(active() + 10) == 1
+}
+
+// Whether this place belongs to a module of the compiler.
+fn inStandard(position: Int) -> Bool uses workspace {
+    return position >= workGet(4) && standardFile(fileAt(position))
+}
+
+// The function that a call of this name means. A program may give its functions
+// the name of a newer built-in. Its own code then means them, and the standard
+// modules never do.
+fn called(id: Int) -> Int uses workspace {
+    let f = workGet(id + 4)
+    if f != 0 && workGet(active() + 10) == 2 && workGet(f + 10) != 2 { return 0 }
+    return f
+}
+
+// A function of a standard module that nothing in the program needs. It is not
+// compiled at all.
+fn unneeded(f: Int) -> Bool uses workspace { return workGet(f + 10) == 2 && workGet(f + 11) == 0 }
+
+fn effect(mask: Int) uses workspace {
+    let p = active() + 7
+    workSet(p, merge(workGet(p), mask))
+}
+
+// The names that no function of a program can have. Every other operation gives
+// way to a function with its name, so a later operation breaks no program.
+fn fixedName(id: Int) -> Bool uses workspace {
+    if named(id, "print") || named(id, "assert") || named(id, "len") || named(id, "bytes") || named(id, "withItem") { return true }
+    if named(id, "Ok") || named(id, "Err") || named(id, "Some") || named(id, "None") || named(id, "emptyList") || named(id, "emptyMap") { return true }
+    return named(id, "serveHttp") || named(id, "runEvery") || named(id, "parallelMap")
+}
+
+// Whether an operation has this name, and whether it can be called without a
+// value in front of it.
+fn builtin(id: Int) -> Bool uses workspace { return operationNames().contains(spelling(id)) }
+fn standsAlone(id: Int) -> Bool uses workspace { return referenceLines(spelling(id)).any(line => partOfLine(line, 1) == "") }
+
+// Header pass makes forward calls and recursion independent of declaration order.
+// Fields are name, body, end, arity, result, code start, permissions,
+// effects, noalloc, retention limit, private, signature, live, code end,
+// relocated start, source token. Parameter names and types start at 16.
+fn headers() uses workspace, console {
+    findEnums()
+    while current() != 0 {
+        workSet(0, cursor())
+        if keyword("use") {
+            identifier()
+            eat(59)
+        } else if keyword("record") {
+            workSet(7, 0)
+            recordBody()
+        } else if keyword("enum") {
+            workSet(7, 0)
+            enumBody()
+        } else if named(current(), "const") {
+            constantHeader()
+        } else {
+            functionHeader()
+        }
+    }
+    workSet(0, 0)
+    workSet(7, 0)
+    for i in 0..workGet(19) {
+        let t = typeAt(i)
+        if kind(t) == 3 && workGet(workGet(t + 1) + 4) != 0 {
+            if workGet(t + 3) == 0 && workGet(t + 2) > 0 {
+                workSet(2, workGet(t + 2) - 1)
+                stop("E210 " + spelling(workGet(t + 1)) + " is a function and no type")
+            }
+            workSet(2, workGet(workGet(workGet(t + 1) + 4) + 15) + 1)
+            stop("E211 " + spelling(workGet(t + 1)) + " is the name of a record and of a function")
+        }
+        if kind(t) > 7 && workGet(workGet(t + 1) + 4) != 0 {
+            workSet(2, workGet(workGet(workGet(t + 1) + 4) + 15) + 1)
+            stop("E211 " + spelling(workGet(t + 1)) + " is the name of an enum and of a function")
+        }
+        if kind(t) == 3 && workGet(t + 3) == 0 {
+            if workGet(t + 2) > 0 { workSet(2, workGet(t + 2) - 1) }
+            unknownName("E210 unknown type", workGet(t + 1))
+        }
+    }
+    findEndless()
+}
+
+// A record that always holds another one like itself can have no value. A type
+// is known to have one as soon as those that it needs have one.
+fn findEndless() uses workspace, console {
+    let n = workGet(19)
+    var fine = filledList(n, false)
+    var more = true
+    var down = false
+    while more {
+        more = false
+        for j in 0..n {
+            let i = if down { n - 1 - j } else { j }
+            if !fine[i] && hasValue(typeAt(i), fine) {
+                fine[i] = true
+                more = true
+            }
+        }
+        // Declarations in the opposite order need no extra round for each.
+        down = !down
+    }
+    for i in 0..n {
+        let t = typeAt(i)
+        if !fine[i] {
+            let name = fullName(workGet(t + 1))
+            let open = workGet(workGet(t + 3) - 1)
+            workSet(2, open - 1)
+            if kind(t) == 8 { stop("E215 no value of " + name + " can exist, because each variant needs another value of this kind first, so add a variant that does not") }
+            for f in 0..workGet(t + 2) {
+                let part = workGet(workGet(t + 3) + 1 + 2 * f)
+                if !typeFine(part, fine) {
+                    let field = workGet(workGet(t + 3) + 2 * f)
+                    let type = describeType(part)
+                    workSet(2, fieldToken(field, open))
+                    stop("E215 no value of " + name + " can exist, because its field " + spelling(field) + " always needs another " + type + " first, so use Option<" + type + "> or List<" + type + ">")
+                }
+            }
+        }
+    }
+}
+
+fn typeFine(t: Int, fine: List<Bool>) -> Bool uses workspace { return kind(t) == 0 || fine[(t - typeAt(0)) / 5] }
+
+fn hasValue(t: Int, fine: List<Bool>) -> Bool uses workspace {
+    if kind(t) == 3 {
+        for f in 0..workGet(t + 2) { if !typeFine(workGet(workGet(t + 3) + 1 + 2 * f), fine) { return false } }
+        return true
+    }
+    if kind(t) != 8 { return true }
+    for v in 0..workGet(t + 2) {
+        var all = true
+        for i in 0..workGet(variantValues(t, v)) { if !typeFine(valueType(t, v, i), fine) { all = false } }
+        if all { return true }
+    }
+    return false
+}
+
+fn permissions() -> Int uses workspace, console {
+    if keyword("none") { return 0 }
+    var mask = permission()
+    while eat(44) { mask = merge(mask, permission()) }
+    return mask
+}
+
+fn byteLimit() -> Int uses workspace, console {
+    let n = number()
+    var factor = 1
+    if keyword("KiB") { factor = 1024 }
+    else if keyword("MiB") { factor = 1048576 }
+    else if !keyword("B") { expected("E105 expected B, KiB or MiB behind the number") }
+    if n > 9223372036854775807 / factor { stop("E108 retention limit exceeds signed 64-bit range") }
+    return n * factor
+}
+
+fn functionHeader() uses workspace, console {
+    let f = newEntry()
+    if keyword("test") {
+        want(129)
+        workSet(f + 48, 1)
+        workSet(f + 6, 1)
+        if keyword("uses") { workSet(f + 6, permissions()) }
+        if current() != 123 { expected("E105 expected { or uses behind the name of a test") }
+        workSet(f + 9, -1)
+        workSet(18, workGet(18) + 1)
+    } else {
+        if !keyword("fn") {
+            stop("E103 expected fn, record, enum, const, test or use, found " + foundHere())
+        }
+        let name = identifier()
+        nameEntry(f, name)
+        if eat(60) {
+            var moreTypes = true
+            while moreTypes {
+                let g = identifier()
+                let m = workGet(f + 50)
+                if m >= 8 || named(name, "main") {
+                    stop(if m >= 8 { "E212 a function has at most 8 type parameters" } else { "E212 main has no type parameters" })
+                }
+                for i in 0..m {
+                    if workGet(f + 51 + i) == g {
+                        workSet(2, cursor() - 1)
+                        stop("E212 the type parameter " + spelling(g) + " stands twice")
+                    }
+                }
+                workSet(f + 51 + m, g)
+                workSet(f + 50, m + 1)
+                moreTypes = eat(44)
+            }
+            want(62)
+        }
+        want(40)
+        var count = 0
+        if current() != 41 {
+            var more = true
+            while more {
+                if count == 16 {
+                    stop("E105 a function has at most 16 parameters, put several values into a record")
+                }
+                workSet(f + 16 + count * 2, identifier())
+                want(58)
+                let t = parseType()
+                workSet(f + 17 + count * 2, t)
+                count += 1
+                more = eat(44)
+            }
+        }
+        want(41)
+        workSet(f + 3, count)
+        if eat(45 * 256 + 62) {
+            workSet(f + 4, parseType())
+        }
+        workSet(f + 6, 1)
+        workSet(f + 9, -1)
+        var explicit = false
+        while current() != 123 {
+            if keyword("uses") && !explicit {
+                explicit = true
+                workSet(f + 6, permissions())
+            } else if keyword("noalloc") && workGet(f + 8) == 0 {
+                workSet(f + 8, 1)
+            } else if keyword("retains") && workGet(f + 9) < 0 {
+                let result = workGet(f + 4)
+                if result != 3 && result != 4 && kind(result) != 1 && kind(result) != 3 {
+                    stop("E206 retains requires Bytes, Text, List or record")
+                }
+                workSet(f + 9, byteLimit())
+            } else if keyword("peak") && workGet(f + 61) == 0 {
+                let peak = byteLimit()
+                if peak < 1 { stop("E306 a peak limit must be positive") }
+                workSet(f + 61, peak)
+            } else {
+                expected("E105 expected { or one of uses, noalloc, retains and peak")
+            }
+        }
+        // The program starts in its entry file. Other files keep theirs to themselves.
+        if named(name, "main") && fileAt(begin(workGet(f + 15))) == workGet(1012) {
+            if count != 0 || workGet(f + 4) != 0 {
+                workSet(2, workGet(f + 15) + 1)
+                stop("E113 main has neither parameters nor a result, use arg(i) and exitProgram(code)")
+            }
+            workSet(8, f)
+        }
+    }
+    workSet(f + 1, cursor())
+    // The brackets and braces that are open, each by its token.
+    workSet(700, cursor())
+    var depth = 1
+    advance()
+    while depth != 0 {
+        let c = current()
+        if c == 0 || c >= 1120000 && declarationHere(cursor()) {
+            unfinished(f, c)
+            depth = 0
+        } else {
+            if c == 40 || c == 91 || c == 123 {
+                if depth >= 256 { stop(tooDeep()) }
+                workSet(700 + depth, cursor())
+                depth += 1
+            }
+            if c == 41 || c == 93 || c == 125 { depth = closesBracket(c, depth) }
+            if c == 129 { preparedPattern() }
+            advance()
+        }
+    }
+    workSet(f + 2, cursor())
+}
+
+// How many brackets and braces stay open behind this closing one.
+fn closesBracket(c: Int, open: Int) -> Int uses workspace, console {
+    var depth = open
+    let before = workGet(699 + depth)
+    let other = token(before)
+    if c == 41 && other == 40 || c == 93 && other == 91 || c == 125 && other == 123 { return depth - 1 }
+    let at = cursor()
+    let text = spanText(begin(at), end(at))
+    if other == 123 { problem("E106 nothing is open that this " + text + " could close") }
+    else if c != 125 { problem("E106 this " + text + " does not close the " + spanText(begin(before), end(before)) + " from line " + intText(line(before))) }
+    else {
+        workSet(2, before)
+        problem("E106 this " + spanText(begin(before), end(before)) + " is never closed")
+        workSet(2, at)
+        while depth > 1 && token(workGet(699 + depth)) != 123 { depth -= 1 }
+        return depth - 1
+    }
+    return depth
+}
+
+// The last brace of a function is missing. Nobody can say more about its body.
+fn unfinished(f: Int, next: Int) uses workspace, console {
+    var what = "the test"
+    if workGet(f + 48) != 1 { what = "the function " + spelling(workGet(f)) }
+    var place = "at the end of the file"
+    if next != 0 { place = "before this line" }
+    problem("E102 a } is missing " + place + ", " + what + " from line " + intText(line(workGet(f + 15))) + " goes on until here")
+    if workGet(48) != 2 { workSet(f + 10, 2) }
+}

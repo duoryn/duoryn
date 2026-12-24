@@ -1,0 +1,242 @@
+// Duoryn's self-hosting compiler for Linux x86-64.
+//
+// The workspace is an array of checked Int cells. No addresses from the
+// workspace enter the generated program. tables.duo says where each table
+// stands. All tables are bounded independently.
+
+use tables
+use scanner
+use standard
+use cache
+use headers
+use constants
+use native
+use machine
+use maps
+use choices
+use waiting
+use assertions
+use numbers
+use enums
+use json
+use builtins
+use ciphers
+use locals
+use arithmetic
+use equality
+use reads
+use inline
+use demand
+use moves
+use places
+use unused
+use hints
+use parser
+use linker
+use aggregates
+use modules
+use names
+use manual
+use guide
+use commands
+use verify
+use maintenance
+use packages
+use check
+use answers
+use editor
+use disk
+use usage
+use values
+use reuse
+use divide
+use improve
+use assign
+use encode
+use optimizer
+use owners
+use objects
+use lending
+use ways
+
+fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, console, executable {
+    feed(core)
+    workSet(4, workGet(1))
+    loadProgram(path)
+    headers()
+    if executable && workGet(17) == 0 && workGet(8) == 0 {
+        reportAt(path, 1, 0, 0, "E113 fn main() is missing in this file, every program starts there")
+    }
+    if executable { elfStart() }
+    let user = prepareRuntime()
+    compileUser(user)
+    analyze()
+    if executable { optimize(user, workGet(35), false) }
+}
+
+fn pathToSource(file: Text) -> Text uses files {
+    if file.len == 0 { return "src/main.duo" }
+    let path = file.asBytes()
+    if path.len >= 4 && path.slice(path.len - 4, path.len).asText() == ".duo" {
+        return file
+    }
+    match readFile(file + "/src/main.duo", 16777216) {
+        Ok(data) { return file + "/src/main.duo" }
+        Err(error) {
+            if startsAt(error.asBytes(), 0, "longer than the limit") { return file + "/src/main.duo" }
+            return file
+        }
+    }
+}
+
+fn main() uses args, files, console, workspace, executable, database, input {
+    placeTables()
+    let action = if argCount() == 0 { "--help" } else { arg(0) }
+    if action == "--help" || action == "-h" || action == "help" {
+        showHelp(if argCount() > 1 { arg(1) } else { "" })
+        return
+    }
+    if action == "--version" || action == "-V" {
+        print("duoryn " + VERSION + " (linux-x86_64)")
+        return
+    }
+    if formsOfCommand(action).len == 0 { failure(unknownCommand(action)) }
+    if argCount() == 2 && (arg(1) == "--help" || arg(1) == "-h") {
+        showHelp(action)
+        return
+    }
+    if action == "lsp" {
+        if argCount() != 1 { wrongUse(action) }
+        editor()
+        return
+    }
+    if action == "guide" {
+        if argCount() > 2 { wrongUse(action) }
+        guide(if argCount() == 1 { "" } else { arg(1) })
+        return
+    }
+    if action == "install" || action == "rollback" { manageInstall(action == "install") return }
+    if action == "add" || action == "remove" { changePackage(action == "remove") return }
+    if action == "db" { maintainDatabase() return }
+    if action == "verify" {
+        let long = argCount() == 2 && arg(1) == "--production"
+        if argCount() != 1 && !long { wrongUse(action) }
+        verifyProject()
+        if long {
+            verifyCompiler()
+            verifyCompiler()
+            checkExample("tests/stress.duo", false)
+            print("Extended local verification passed")
+        }
+        return
+    }
+    if action == "new" {
+        if argCount() != 2 || arg(1) == "" || arg(1).startsWith("-") { wrongUse(action) }
+        scaffold(arg(1))
+        return
+    }
+    let boot = action == "bootstrap"
+    let build = action == "build"
+    let run = action == "run" || action == "simulate" || action == "profile"
+    let testing = action == "test"
+    let diff = action == "diff"
+    let inspect = action == "tree" || action == "lock" || action == "lint" || action == "check" || action == "explain" || action == "doc" || diff
+    var allowEmpty = false
+    var skip = argCount()
+    var first = ""
+    var second = ""
+    var output = ""
+    var verify = false
+    var i = 1
+    // An editor or a script that asks for JSON gets errors of this line so, too.
+    while i < argCount() && (inspect || run) {
+        if arg(i) == "--" { i = argCount() } else if arg(i) == "--json" { workSet(21, 1) }
+        i += 1
+    }
+    i = 1
+    while i < argCount() {
+        let value = arg(i)
+        if value == "--" && run {
+            skip = i + 1
+            i = argCount()
+        } else if value == "--allow-empty" && testing {
+            allowEmpty = true
+        } else if value == "-o" && (build || boot) && i + 1 < argCount() && output == "" {
+            i += 1
+            output = arg(i)
+        } else if value == "--symbols" && build {
+            workSet(23, 1)
+        } else if value == "--all" && action == "check" {
+            workSet(83, 1)
+        } else if value == "--memory" && action == "explain" {
+            workSet(47, 1)
+        } else if value == "--json" && (inspect || action == "simulate" || action == "profile") {
+            workSet(21, 1)
+        } else if value == "--check" && (action == "fmt" || action == "lock") {
+            verify = true
+        } else if first == "" && value.len > 0 && value.asBytes()[0] != 45 {
+            first = value
+        } else if second == "" && (diff || boot) {
+            second = value
+        } else {
+            stop("E601 unexpected argument " + value + ", write duoryn " + commandForm(formsOfCommand(action)[0]))
+        }
+        i += 1
+    }
+    if (boot || diff) && second == "" || boot && output == "" { wrongUse(action) }
+    if action == "fmt" {
+        formatFiles(first, verify)
+        return
+    }
+    let path = pathToSource(first)
+    if action == "lint" { workSet(69, 1) }
+    if testing { workSet(17, 1) }
+    if action == "simulate" { workSet(24, 1) }
+    if action == "profile" { workSet(24, 2) }
+    if boot {
+        workSet(36, 1)
+        compile(path, contentsOf(second), true)
+    } else {
+        if workGet(83) == 1 { checkAll(path, standardCore()) }
+        compile(path, standardCore(), !inspect)
+    }
+    if testing && workGet(18) == 0 && !allowEmpty { failure("No tests found in " + path) }
+    if action == "tree" { printModules(workGet(21) == 1) return }
+    if action == "lock" { dependencyLock(path, verify, false) return }
+    if build || run || testing { dependencyLock(path, true, true) }
+    if action == "lint" {
+        lintBindings(true)
+        if workGet(58) > 0 { exitProgram(1) }
+    }
+    let json = workGet(21) == 1
+    if diff {
+        let before = snapshot()
+        resetCompiler()
+        if json { workSet(21, 1) }
+        compile(pathToSource(second), standardCore(), false)
+        compareContracts(before, snapshot(), json)
+    } else if inspect {
+        if json {
+            print(summary(true))
+        } else if action == "check" || action == "lint" {
+            print("OK   " + path)
+        } else {
+            report(action == "doc")
+        }
+    } else if testing || run {
+        link()
+        launchBuild(image(), skip)
+    } else {
+        if output == "" {
+            let _ = newFolder("build")
+            output = filename(path)
+        }
+        link()
+        if boot { done(writeExecutable(output, image())) } else { writeBuild(output, image()) }
+        print(output)
+    }
+}
+
+fn standardCore() -> Bytes {
+    return bundledCore()
+}

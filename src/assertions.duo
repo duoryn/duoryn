@@ -1,0 +1,197 @@
+// assert(condition) and assert(condition, reason). A failed comparison shows
+// both of its values, such as 11 == 12. A condition that holds costs no more
+// than the comparison itself.
+
+// The operator of a condition that is one comparison, as its token, or 0.
+fn comparisonAhead() -> Int uses workspace {
+    var depth = 0
+    var found = 0
+    var at = cursor()
+    while token(at) != 0 {
+        let c = token(at)
+        if depth == 0 && (c == 41 || c == 44) { return found }
+        if c == 40 || c == 91 || c == 123 { depth += 1 }
+        if c == 41 || c == 93 || c == 125 { depth -= 1 }
+        if c == 60 && typesHere(at) { at = closing(at, 60, 62) - 1 } else if depth == 0 {
+            let rank = precedence(c)
+            if rank == 1 || rank == 2 || found != 0 && (rank == 3 || rank == 4) { return 0 }
+            if rank == 3 || rank == 4 { found = at }
+        }
+        at += 1
+    }
+    return 0
+}
+
+fn assertion() uses workspace, console {
+    let at = comparisonAhead()
+    if at == 0 || internal() {
+        typedValue(2)
+        let fine = branch(true)
+        unmet()
+        bind(fine)
+        return
+    }
+    let op = token(at)
+    let floor = locals()
+    let held = workGet(53)
+    var t = expression(5)
+    if t == 0 { givesNothing() }
+    // Something in front of the operator is wrong, and the caller says what.
+    if cursor() != at { return }
+    if t == 1 {
+        let left = declare(0, 1, false)
+        save(left)
+        advance()
+        typed(5, 1)
+        let right = declare(0, 1, false)
+        save(right)
+        loadInto(1, left)
+        emit("51")
+        combine(op, 1)
+        let fine = branch(true)
+        load(left)
+        pushValue()
+        load(right)
+        pushValue()
+        pushReason(op, false)
+        runtime("__assertInts")
+        bind(fine)
+        workSet(13, floor)
+        return
+    }
+    let left = kept(t)
+    advance()
+    if precedence(op) == 4 && t != 3 && t != 5 { combine(op, t) }
+    expect(t)
+    if precedence(op) == 3 {
+        // Whether a Text equals Bytes can be asked in both orders.
+        let start = cursor()
+        let got = expression(5)
+        if got == 0 { givesNothing() }
+        if suits(t, got) { t = got } else if !suits(got, t) {
+            workSet(2, start)
+            checkType(got, t)
+        }
+    } else { typed(5, t) }
+    let right = kept(t)
+    compareKept(op, t, left, right)
+    let fine = branch(true)
+    if t == 4 {
+        load(left)
+        pushValue()
+        load(right)
+        pushValue()
+        pushReason(op, false)
+        runtime("__assertBytes")
+    } else if shows(t) {
+        showKept(left, t)
+        showKept(right, t)
+        pushReason(op, true)
+        runtime("__assertValues")
+    } else { unmet() }
+    bind(fine)
+    if managed(t) {
+        dropLocal(left)
+        dropLocal(right)
+    }
+    workSet(13, floor)
+    workSet(53, held)
+}
+
+// The end of an assert that shows no values, with the reason if there is one.
+fn unmet() uses workspace, console {
+    if eat(44) {
+        openBlock(MAYBE_BLOCK, 0, false)
+        typedValue(3)
+        closeBlock()
+        pushValue()
+        runtime("__assertText")
+    } else { runtime("__assertFailed") }
+}
+
+// Push the reason or 0, and the number of the operator. The two values in front
+// of them can be texts that belong to this assert.
+fn pushReason(op: Int, owned: Bool) uses workspace, console {
+    if eat(44) {
+        waiting(owned)
+        waiting(owned)
+        openBlock(MAYBE_BLOCK, 0, false)
+        typedValue(3)
+        closeBlock()
+        arrived(2)
+        pushValue()
+    } else { emit("6a 00") }
+    var number = 6
+    if op == 61 * 257 { number = 1 }
+    if op == 33 * 256 + 61 { number = 2 }
+    if op == 60 { number = 3 }
+    if op == 60 * 256 + 61 { number = 4 }
+    if op == 62 { number = 5 }
+    emit("6a")
+    out(number)
+}
+
+// Keep the value in RAX until the end of the assert. A value that belongs to a
+// variable stays there, so that nothing may move meanwhile.
+fn kept(t: Int) -> Int uses workspace, console {
+    let own = lent()
+    let p = declare(0, t, false)
+    save(p)
+    if own {
+        workSet(p + 2, 2)
+        workSet(53, workGet(53) + 1)
+    }
+    return p
+}
+
+// Compare two kept values, with the answer in RAX.
+fn compareKept(op: Int, t: Int, left: Int, right: Int) uses workspace, console {
+    load(left)
+    if t == 3 && precedence(op) == 4 {
+        pushValue()
+        runtime("__dup")
+        pushValue()
+        load(right)
+        pushValue()
+        runtime("__dup")
+        combine(op, t)
+        return
+    }
+    pushValue()
+    load(right)
+    if !managed(t) {
+        combine(op, t)
+        return
+    }
+    pushValue()
+    if t == 3 || t == 4 { runtime("__isText") } else {
+        if describeShape(t) { effect(64) }
+        pushValue()
+        emit("6a 00")
+        runtime("__sameValues")
+    }
+    if op != 61 * 257 { emit("48 83 f0 01") }
+}
+
+// Whether a message can show the values of a type: all that toJson writes, and
+// a Result or an Option of them.
+fn shows(t: Int) -> Bool uses workspace {
+    var inside = t
+    if kind(t) == 2 || kind(t) == 5 { inside = workGet(t + 1) }
+    for part in typesWithin(inside) { if jsonShape(part) == 0 { return false } }
+    return true
+}
+
+// Push a kept value as a text.
+fn showKept(p: Int, t: Int) uses workspace, console {
+    load(p)
+    if managed(t) {
+        pushValue()
+        runtime("__dup")
+    }
+    pushValue()
+    if kind(t) == 2 || kind(t) == 5 { jsonSchema(workGet(t + 1)) } else { jsonSchema(t) }
+    pushValue()
+    if kind(t) == 2 { runtime("__resultText") } else if kind(t) == 5 { runtime("__optionText") } else { runtime("__toJson") }
+    pushValue()
+}

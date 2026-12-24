@@ -1,0 +1,1157 @@
+use client
+use crypto
+use time
+
+// A client for TLS 1.3 (RFC 8446). This module does the handshake and checks
+// certificates. The runtime encrypts what sendData() and receiveData() move
+// afterwards.
+
+/// Secure an open connection to a host, before any other data. The server has
+/// to prove its name with a certificate that leads to an authority in the file
+/// `roots`, or in the list of the system for an empty name. `protocol` is a
+/// name for ALPN such as "http/1.1", or empty. Return the digest of the
+/// certificate, which some protocols bind their login to. After an error only
+/// closeConnection() is of use.
+fn tlsStart(id: Int, host: Text, protocol: Text, roots: Text, end: Int) -> Result<Bytes> uses connect, files, clock, random {
+    return tlsBegin(id, host, protocol, roots, true, end)
+}
+
+/// The same without a check of the name, for a private authority that only
+/// signs certificates of this one server.
+fn tlsStartUnnamed(id: Int, host: Text, protocol: Text, roots: Text, end: Int) -> Result<Bytes> uses connect, files, clock, random {
+    return tlsBegin(id, host, protocol, roots, false, end)
+}
+
+private fn tlsBegin(id: Int, host: Text, protocol: Text, roots: Text, named: Bool, end: Int) -> Result<Bytes> uses connect, files, clock, random {
+    var task = TLS_NOTHING
+    match tlsOpen(id, host, protocol, roots, named) { Ok(opened) { task = opened } Err(reason) { return Err(tlsFailure(id, task, reason)) } }
+    while true {
+        if task.reply.len > 0 { match sendData(id, task.reply, clientTime(end)) { Ok(_sent) {} Err(reason) { return Err(tlsFailure(id, task, reason)) } } }
+        if task.stage == 8 {
+            if !tlsSettled(id, task) { return Err(tlsFailure(id, task, "connection is not open")) }
+            return Ok(task.binding)
+        }
+        match receiveData(id, 16384, clientTime(end)) {
+            Ok(data) { match tlsTake(id, task, data) { Ok(next) { task = next } Err(reason) { return Err(tlsFailure(id, task, reason)) } } }
+            Err(reason) { return Err(tlsFailure(id, task, reason)) }
+        }
+    }
+}
+
+/// For the module client: tell the server why a handshake ends, and give the
+/// reason for the caller.
+fn tlsFailure(id: Int, task: TlsTask, problem: Text) -> Text uses connect {
+    var reason = problem
+    // Old servers find nothing in common, and few say why.
+    if task.stage == 1 && (reason == "TLS refused by the server: protocol version" || reason == "TLS refused by the server: handshake failure") { reason = "TLS refused by the server: it may not support TLS 1.3, which this client needs" }
+    alertConnection(id, tlsCode(reason))
+    if reason == "timed out" || reason == "connection lost" || reason.asBytes().take(3) == "TLS" { return reason }
+    return "TLS: " + reason
+}
+
+// The alert that fits to a problem.
+private fn tlsCode(reason: Text) -> Int {
+    if reason == "unexpected message" { return 10 }
+    if reason == "malformed message" { return 50 }
+    if reason == "unsupported extension" { return 110 }
+    if reason == tlsOld() { return 70 }
+    if reason == "invalid signature of the server" || reason == "the handshake was altered" { return 51 }
+    if reason.startsWith("certificate has expired") || reason.startsWith("certificate is not valid yet") { return 45 }
+    if reason.startsWith("unknown certificate authority") || reason.startsWith("certificate has signed itself") || reason.startsWith("no trusted authorities") { return 48 }
+    if reason == "malformed certificate" || reason == "no certificate" { return 42 }
+    if reason.startsWith("cert") { return 46 }
+    return 47
+}
+
+private fn tlsOld() -> Text { return "the server does not support TLS 1.3, which this client needs" }
+
+private record TlsExtension {
+    kind: Int
+    value: Bytes
+}
+
+private record TlsAnswer {
+    retry: Bool
+    suite: Int
+    group: Int
+    key: Bytes
+    cookie: Bytes
+}
+
+/// For the module client: a handshake that is under way. tlsOpen() starts it and
+/// tlsTake() goes on with what the server sends. The caller sends the reply after
+/// each of them and never has to wait inside. The stage tells what comes next: 1 the answer
+/// of the server, 2 the one to a second greeting, 3 its settings, 4 its
+/// certificate or first a wish for one of this client, 5 its certificate, 6 the
+/// signature, 7 the end, and 8 nothing more. When the last reply has left,
+/// tlsSettled() turns to the keys for data.
+record TlsTask {
+    host: Text
+    protocol: Text
+    roots: Text
+    named: Bool
+    stage: Int
+    random: Bytes
+    group: Int
+    secret: Bytes
+    suite: Int
+    log: Bytes
+    data: Bytes
+    reply: Bytes
+    keys: TlsKeys
+    asked: Bool
+    leaf: List<TlsCertificate>
+    binding: Bytes
+}
+
+/// For the module client: no handshake at all.
+const TLS_NOTHING: TlsTask = TlsTask { host: "", protocol: "", roots: "", named: true, stage: 0, random: bytes(0), group: 29, secret: bytes(0), suite: 0, log: bytes(0), data: bytes(0), reply: bytes(0), keys: TlsKeys { mine: bytes(0), theirs: bytes(0), main: bytes(0) }, asked: false, leaf: [], binding: bytes(0) }
+
+/// For the module client: begin a handshake on an open connection. The caller
+/// sends the reply in the task.
+fn tlsOpen(id: Int, host: Text, protocol: Text, roots: Text, named: Bool) -> Result<TlsTask> uses connect, random {
+    if !secureConnection(id, 0, 0, bytes(0), bytes(0)) { return Err("connection is not open") }
+    let noise = randomBytes(96)?
+    var t = TLS_NOTHING
+    t.host = host
+    t.protocol = protocol
+    t.roots = roots
+    t.named = named
+    t.stage = 1
+    t.random = noise.slice(0, 64)
+    t.secret = noise.slice(64, 96)
+    let share = curveKey(25519, t.secret)?
+    t.reply = tlsHello(t.random, cipherSuites(), host, protocol, t.group, share, bytes(0))
+    t.log = t.reply
+    return Ok(t)
+}
+
+/// For the module client: go on with what the server has sent. The caller sends
+/// the new reply.
+fn tlsTake(id: Int, task: TlsTask, data: Bytes) -> Result<TlsTask> uses connect, files, clock, random {
+    if data.len == 0 { return Err("connection closed during the handshake") }
+    var t = task
+    t.data = t.data + data
+    t.reply = bytes(0)
+    while t.data.len >= 4 {
+        let size = 4 + tlsNumber(t.data, 1, 3)
+        if size > 131072 || size > 65536 && t.stage != 4 && t.stage != 5 { return Err("message of the server is too large") }
+        if t.data.len < size { return Ok(t) }
+        let message = t.data.slice(0, size)
+        t.data = t.data.slice(size, t.data.len)
+        if t.stage < 3 {
+            let next = tlsAnswered(id, t, message)?
+            t = next
+        } else {
+            let next = tlsProceed(t, message)?
+            t = next
+        }
+    }
+    return Ok(t)
+}
+
+// The first answer of the server. Later messages use other keys, so they start
+// in a new record.
+private fn tlsAnswered(id: Int, task: TlsTask, message: Bytes) -> Result<TlsTask> uses connect, random {
+    var t = task
+    let answer = tlsAnswer(message, t.random.slice(32, 64), cipherSuites())?
+    let bits = tlsBits(answer.suite)
+    if answer.retry {
+        // The server asks for a key on the other curve or for its cookie.
+        if t.stage == 2 || t.data.len > 0 { return Err("unexpected message") }
+        if answer.group == 29 || answer.group != 0 && answer.group != 23 || answer.group == 0 && answer.cookie.len == 0 { return Err("invalid answer of the server") }
+        if answer.group == 23 {
+            t.group = 23
+            let more = randomBytes(32)?
+            t.secret = more
+        }
+        let share = curveKey(tlsCurve(t.group), t.secret)?
+        t.reply = tlsHello(t.random, cipherSuites(), t.host, t.protocol, t.group, share, answer.cookie)
+        t.log = tlsMessage(254, digest(bits, t.log)) + message + t.reply
+        t.suite = answer.suite
+        t.stage = 2
+        return Ok(t)
+    }
+    if t.stage == 2 && answer.suite != t.suite || answer.group != t.group { return Err("invalid answer of the server") }
+    if t.data.len > 0 { return Err("unexpected message") }
+    t.log = t.log + message
+    let shared = curveShared(tlsCurve(t.group), t.secret, answer.key)?
+    t.suite = answer.suite
+    t.keys = tlsKeys(bits, shared, t.log)
+    t.stage = 3
+    if !secureConnection(id, t.suite, 1, t.keys.mine, t.keys.theirs) { return Err("connection is not open") }
+    return Ok(t)
+}
+
+private fn tlsCurve(group: Int) -> Int {
+    if group == 23 { return 256 }
+    return 25519
+}
+
+// The messages behind the first answer.
+private fn tlsProceed(task: TlsTask, message: Bytes) -> Result<TlsTask> uses files, clock {
+    var t = task
+    let bits = tlsBits(t.suite)
+    if t.stage == 3 {
+        let _settled = tlsSettings(message, t.protocol)?
+        t.stage = 4
+    } else if t.stage == 4 && message[0] == 13 {
+        // This client has no certificate of its own to show.
+        if message.len < 7 || message[4] != 0 { return Err("malformed message") }
+        t.asked = true
+        t.stage = 5
+    } else if t.stage < 6 {
+        let chain = tlsChain(message)?
+        let leaf = certTrusted(chain, t.host, t.named, t.roots, unixMillis() / 1000)?
+        t.leaf = [leaf]
+        t.stage = 6
+    } else if t.stage == 6 {
+        if !tlsProven(message, t.leaf[0], digest(bits, t.log)) { return Err("invalid signature of the server") }
+        t.stage = 7
+    } else {
+        if t.stage > 7 || message[0] != 20 || t.data.len > 0 { return Err("unexpected message") }
+        if !sameSecret(message, tlsFinished(bits, t.keys.theirs, t.log)) { return Err("the handshake was altered") }
+        t.stage = 8
+    }
+    t.log = t.log + message
+    if t.stage < 8 { return Ok(t) }
+    let whole = digest(bits, t.log)
+    if t.asked { t.reply = tlsMessage(11, bytes(4)) }
+    t.reply = t.reply + tlsFinished(bits, t.keys.mine, t.log + t.reply)
+    t.keys = TlsKeys { mine: tlsExpand(bits, t.keys.main, "c ap traffic", whole), theirs: tlsExpand(bits, t.keys.main, "s ap traffic", whole), main: bytes(0) }
+    // RFC 5929 names the digest of the signature, and at least SHA-256.
+    t.binding = digest(max(256, t.leaf[0].method % 1000), t.leaf[0].raw)
+    return Ok(t)
+}
+
+/// For the module client: use the keys for data from now on.
+fn tlsSettled(id: Int, task: TlsTask) -> Bool uses connect {
+    return secureConnection(id, task.suite, 2, task.keys.mine, task.keys.theirs)
+}
+
+// The secrets of both sides for the handshake, and the one for what follows.
+private record TlsKeys {
+    mine: Bytes
+    theirs: Bytes
+    main: Bytes
+}
+
+private fn tlsKeys(bits: Int, shared: Bytes, log: Bytes) -> TlsKeys {
+    let none = digest(bits, bytes(0))
+    let zeros = bytes(none.len)
+    let early = keyedDigest(bits, zeros, zeros)
+    let handshake = keyedDigest(bits, tlsExpand(bits, early, "derived", none), shared)
+    let mark = digest(bits, log)
+    return TlsKeys {
+        mine: tlsExpand(bits, handshake, "c hs traffic", mark),
+        theirs: tlsExpand(bits, handshake, "s hs traffic", mark),
+        main: keyedDigest(bits, tlsExpand(bits, handshake, "derived", none), zeros)
+    }
+}
+
+// The message that ends one side of the handshake and covers all before it.
+private fn tlsFinished(bits: Int, secret: Bytes, log: Bytes) -> Bytes {
+    return tlsMessage(20, keyedDigest(bits, tlsExpand(bits, secret, "finished", bytes(0)), digest(bits, log)))
+}
+
+private fn tlsBits(suite: Int) -> Int {
+    if suite == 2 { return 384 }
+    return 256
+}
+
+private fn tlsNumber(data: Bytes, at: Int, size: Int) -> Int {
+    var value = 0
+    for i in at..at + size { value = 256 * value + data[i] }
+    return value
+}
+
+// Contents after their size.
+private fn tlsSized(size: Int, data: Bytes) -> Bytes {
+    var head = bytes(size)
+    var left = data.len
+    for i in 0..size {
+        head[size - 1 - i] = left % 256
+        left /= 256
+    }
+    return head + data
+}
+
+private fn tlsMessage(kind: Int, body: Bytes) -> Bytes { return bytes(1, kind) + tlsSized(3, body) }
+
+private fn tlsHex(digits: Text) -> Bytes {
+    let data = digits.asBytes()
+    var out = bytes(data.len / 2)
+    for i in 0..out.len { out[i] = clientHex(data.slice(2 * i, 2 * i + 2)) }
+    return out
+}
+
+// HKDF-Expand-Label for one digest.
+private fn tlsExpand(bits: Int, secret: Bytes, label: Text, context: Bytes) -> Bytes {
+    let size = bytes(1) + bytes(1, bits / 8)
+    return keyedDigest(bits, secret, size + tlsSized(1, "tls13 " + label) + tlsSized(1, context) + bytes(1, 1))
+}
+
+private fn tlsHello(random: Bytes, suites: Bytes, host: Text, protocol: Text, group: Int, share: Bytes, cookie: Bytes) -> Bytes {
+    var more = bytes(0)
+    let name = certHost(host)
+    if certAddress(host).len == 0 { more = bytes(2) + tlsSized(2, tlsSized(2, bytes(1) + tlsSized(2, name))) }
+    // Groups x25519 and secp256r1, then the signatures, the last three of them
+    // only within certificates.
+    more = more + tlsHex("000a00060004001d0017") + tlsHex("000d0012001004030503080408050806040105010601")
+    if protocol != "" { more = more + tlsHex("0010") + tlsSized(2, tlsSized(2, tlsSized(1, protocol))) }
+    more = more + tlsHex("002b0003020304")
+    if cookie.len > 0 { more = more + tlsHex("002c") + tlsSized(2, cookie) }
+    let entry = bytes(1) + bytes(1, group) + tlsSized(2, share)
+    more = more + tlsHex("0033") + tlsSized(2, tlsSized(2, entry))
+    let body = tlsHex("0303") + random.slice(0, 32) + tlsSized(1, random.slice(32, 64)) + tlsSized(2, suites) + tlsHex("0100") + tlsSized(2, more)
+    return tlsMessage(1, body)
+}
+
+private fn tlsExtensions(data: Bytes) -> Result<List<TlsExtension>> {
+    var list = emptyList<TlsExtension>()
+    var at = 0
+    while at < data.len {
+        if at + 4 > data.len || list.len > 63 { return Err("malformed message") }
+        let kind = tlsNumber(data, at, 2)
+        let to = at + 4 + tlsNumber(data, at + 2, 2)
+        if to > data.len { return Err("malformed message") }
+        for old in list { if old.kind == kind { return Err("malformed message") } }
+        list.push(TlsExtension { kind: kind, value: data.slice(at + 4, to) })
+        at = to
+    }
+    return Ok(list)
+}
+
+// Read ServerHello, or a request to try again that looks like one.
+private fn tlsAnswer(message: Bytes, session: Bytes, suites: Bytes) -> Result<TlsAnswer> {
+    if message[0] != 2 { return Err("unexpected message") }
+    let d = message.slice(4, message.len)
+    if d.len < 38 || d[34] > 32 || d.len < 38 + d[34] { return Err("malformed message") }
+    let at = 35 + d[34]
+    var list = emptyList<TlsExtension>()
+    if d.len > at + 3 {
+        if d.len < at + 5 || tlsNumber(d, at + 3, 2) != d.len - at - 5 { return Err("malformed message") }
+        let found = tlsExtensions(d.slice(at + 5, d.len))?
+        list = found
+    }
+    var version = tlsNumber(d, 0, 2)
+    for e in list { if e.kind == 43 && e.value.len == 2 { version = tlsNumber(e.value, 0, 2) } }
+    if version != 772 || tlsNumber(d, 0, 2) != 771 {
+        // A server that could do better says so within its random bytes.
+        if d.slice(26, 33) == "DOWNGRD" { return Err("somebody on the way prevents TLS 1.3") }
+        return Err(tlsOld())
+    }
+    if d.slice(35, at) != session || d[at + 2] != 0 { return Err("invalid answer of the server") }
+    var suite = 0
+    for i in 0..suites.len / 2 { if suites.slice(2 * i, 2 * i + 2) == d.slice(at, at + 2) { suite = d[at + 1] } }
+    if suite == 0 { return Err("invalid answer of the server") }
+    let retry = d.slice(2, 34) == digest(256, "HelloRetryRequest")
+    var group = 0
+    var key = bytes(0)
+    var cookie = bytes(0)
+    for e in list {
+        let n = e.value.len
+        if e.kind == 51 {
+            if n < 2 || retry && n != 2 || !retry && (n < 5 || tlsNumber(e.value, 2, 2) != n - 4) { return Err("malformed message") }
+            group = tlsNumber(e.value, 0, 2)
+            if !retry { key = e.value.slice(4, n) }
+        } else if e.kind == 44 && retry {
+            if n < 3 || tlsNumber(e.value, 0, 2) != n - 2 { return Err("malformed message") }
+            cookie = e.value
+        } else if e.kind != 43 { return Err("unsupported extension") }
+    }
+    return Ok(TlsAnswer { retry: retry, suite: suite, group: group, key: key, cookie: cookie })
+}
+
+// Encrypted extensions. Only answers to what the client has offered.
+private fn tlsSettings(message: Bytes, protocol: Text) -> Result<Bool> {
+    if message[0] != 8 { return Err("unexpected message") }
+    if message.len < 6 || tlsNumber(message, 4, 2) != message.len - 6 { return Err("malformed message") }
+    let list = tlsExtensions(message.slice(6, message.len))?
+    for e in list {
+        if e.kind == 16 && protocol != "" {
+            if e.value != tlsSized(2, tlsSized(1, protocol)) { return Err("the server chose another protocol") }
+        } else if e.kind != 0 && e.kind != 10 { return Err("unsupported extension") }
+    }
+    return Ok(true)
+}
+
+// The certificates of the server, its own first.
+private fn tlsChain(message: Bytes) -> Result<List<Bytes>> {
+    if message[0] != 11 { return Err("unexpected message") }
+    if message.len < 8 || message[4] != 0 || tlsNumber(message, 5, 3) != message.len - 8 { return Err("malformed message") }
+    var chain = emptyList<Bytes>()
+    var at = 8
+    while at < message.len {
+        if at + 3 > message.len { return Err("malformed message") }
+        let to = at + 3 + tlsNumber(message, at, 3)
+        if to + 2 > message.len || to == at + 3 || chain.len == 16 { return Err("malformed message") }
+        if tlsNumber(message, to, 2) != 0 { return Err("unsupported extension") }
+        chain.push(message.slice(at + 3, to))
+        at = to + 2
+    }
+    if chain.len == 0 { return Err("no certificate") }
+    return Ok(chain)
+}
+
+// Whether the server holds the key of its certificate.
+private fn tlsProven(message: Bytes, leaf: TlsCertificate, log: Bytes) -> Bool {
+    if message[0] != 15 || message.len < 8 || tlsNumber(message, 6, 2) != message.len - 8 { return false }
+    let scheme = tlsNumber(message, 4, 2)
+    var method = 0
+    if scheme == 1027 && leaf.kind == 256 { method = 3256 }
+    if scheme == 1283 && leaf.kind == 384 { method = 3384 }
+    if scheme == 2052 { method = 2256 }
+    if scheme == 2053 { method = 2384 }
+    if scheme == 2054 { method = 2512 }
+    let signed = bytes(64, 32) + "TLS 1.3, server CertificateVerify" + bytes(1) + log
+    return certVerify(method, leaf, signed, message.slice(8, message.len))
+}
+
+// Certificates (RFC 5280). Everything here comes from somebody else, so each
+// step checks its bounds, and what it cannot judge is refused.
+
+// One DER element with its contents between two positions. A malformed one has
+// the tag 0.
+private record AsnPart {
+    tag: Int
+    from: Int
+    to: Int
+}
+
+private fn asnPart(d: Bytes, at: Int, end: Int) -> AsnPart {
+    let span = asnSpan(d, at, end)
+    if span == 0 { return AsnPart { tag: 0, from: end, to: end } }
+    return AsnPart { tag: d[at], from: span % 4294967296, to: span / 4294967296 }
+}
+
+// Both positions in one number, or zero.
+private fn asnSpan(d: Bytes, at: Int, end: Int) -> Int {
+    if at + 2 > end || d[at] % 32 == 31 { return 0 }
+    var size = d[at + 1]
+    var from = at + 2
+    if size > 127 {
+        // A long size takes one to three bytes and no more than needed.
+        let count = size - 128
+        if count < 1 || count > 3 || from + count > end || d[from] == 0 { return 0 }
+        size = 0
+        for i in 0..count { size = 256 * size + d[from + i] }
+        if size < 128 { return 0 }
+        from += count
+    }
+    if size > end - from { return 0 }
+    return from + 4294967296 * (from + size)
+}
+
+private fn asnFirst(d: Bytes, outer: AsnPart) -> AsnPart { return asnPart(d, outer.from, outer.to) }
+
+private fn asnBytes(d: Bytes, part: AsnPart) -> Bytes { return d.slice(part.from, part.to) }
+
+// The bytes of a positive number without its sign, or nothing.
+private fn asnPositive(d: Bytes, part: AsnPart) -> Bytes {
+    let n = part.to - part.from
+    if part.tag != 2 || n == 0 || d[part.from] > 127 { return bytes(0) }
+    if d[part.from] > 0 { return asnBytes(d, part) }
+    if n == 1 || d[part.from + 1] < 128 { return bytes(0) }
+    return d.slice(part.from + 1, part.to)
+}
+
+// Whether the numbers of an object identifier are complete and as short as
+// possible.
+private fn asnNumbers(d: Bytes, part: AsnPart) -> Bool {
+    var before = 0
+    for i in part.from..part.to {
+        if before < 128 && d[i] == 128 { return false }
+        before = d[i]
+    }
+    return before < 128 && part.to > part.from
+}
+
+// Whether everything between two positions is strict DER: all sizes fit and
+// simple values have a possible form. Certificates never nest as deep as this.
+private fn asnSound(d: Bytes, start: Int, end: Int, level: Int) -> Bool {
+    var at = start
+    while at < end {
+        let part = asnPart(d, at, end)
+        let tag = part.tag
+        let n = part.to - part.from
+        if tag == 0 || level > 20 { return false }
+        if tag / 32 % 2 == 1 {
+            // Lists. Text in pieces exists only outside DER.
+            if tag < 64 && tag != 48 && tag != 49 || !asnSound(d, part.from, part.to, level + 1) { return false }
+        } else if tag < 7 && tag != 4 {
+            if n == 0 { if tag != 5 { return false } } else {
+                let first = d[part.from]
+                let last = d[part.to - 1]
+                if tag == 5 || tag == 1 && (n > 1 || first != 0 && first != 255) { return false }
+                if tag == 2 && n > 1 && (first == 0 && d[part.from + 1] < 128 || first == 255 && d[part.from + 1] > 127) { return false }
+                if tag == 3 && (first > 7 || n == 1 && first > 0 || bitAnd(last, shiftLeft(1, first) - 1) != 0 && n > 1) { return false }
+                if tag == 6 && !asnNumbers(d, part) { return false }
+            }
+        } else if tag == 12 { match tryText(asnBytes(d, part)) { Ok(text) {} Err(reason) { return false } } }
+        if tag == 16 || tag == 17 || tag == 28 && n % 4 != 0 || tag == 30 && n % 2 != 0 { return false }
+        // Text of two bytes each has no halves of pairs.
+        if tag == 30 { for i in 0..n / 2 { if d[part.from + 2 * i] / 8 == 27 { return false } } }
+        at = part.to
+    }
+    return true
+}
+
+// The method of a signature is its digest in bits plus 1000 for RSA with the
+// old padding, 2000 for PSS and 3000 for ECDSA. The kind of a key is 1 for RSA
+// or the size of its curve. The authority is 1 for one, 0 for others and 2
+// for an old certificate that cannot tell. The purpose is 1 for a server, 2
+// for any or 0 for others. Usage, purpose and depth are -1 without a limit.
+private record TlsCertificate {
+    raw: Bytes
+    signed: Bytes
+    method: Int
+    seal: Bytes
+    issuer: Bytes
+    subject: Bytes
+    from: Int
+    until: Int
+    kind: Int
+    key: Bytes
+    exponent: Bytes
+    authority: Int
+    depth: Int
+    usage: Int
+    purpose: Int
+    names: Bytes
+    limits: Bytes
+    problem: Text
+}
+
+private fn certRead(raw: Bytes) -> Result<TlsCertificate> {
+    let bad = "malformed certificate"
+    let whole = asnPart(raw, 0, raw.len)
+    let body = asnFirst(raw, whole)
+    let method = asnPart(raw, body.to, whole.to)
+    let seal = asnPart(raw, method.to, whole.to)
+    if !asnSound(raw, 0, raw.len, 0) || whole.tag != 48 || whole.to != raw.len || body.tag != 48 || method.tag != 48 || seal.tag != 3 || seal.to != raw.len || seal.to - seal.from < 2 || raw[seal.from] != 0 { return Err(bad) }
+    var version = 1
+    var at = body.from
+    let head = asnFirst(raw, body)
+    if head.tag == 160 {
+        let number = asnFirst(raw, head)
+        if number.tag != 2 || number.to != head.to || number.to - number.from != 1 || raw[number.from] > 2 { return Err(bad) }
+        version = raw[number.from] + 1
+        at = head.to
+    }
+    let serial = asnPart(raw, at, body.to)
+    let inner = asnPart(raw, serial.to, body.to)
+    let issuer = asnPart(raw, inner.to, body.to)
+    let times = asnPart(raw, issuer.to, body.to)
+    let subject = asnPart(raw, times.to, body.to)
+    let key = asnPart(raw, subject.to, body.to)
+    if serial.tag != 2 || inner.tag != 48 || issuer.tag != 48 || times.tag != 48 || subject.tag != 48 || key.tag != 48 || !certNaming(raw, issuer) || !certNaming(raw, subject) { return Err(bad) }
+    if asnBytes(raw, inner) != asnBytes(raw, method) { return Err(bad) }
+    let start = asnFirst(raw, times)
+    let stop = asnPart(raw, start.to, times.to)
+    let free = -1
+    var c = TlsCertificate {
+        raw: raw,
+        signed: raw.slice(whole.from, body.to),
+        method: certMethod(raw, method),
+        seal: raw.slice(seal.from + 1, seal.to),
+        issuer: asnBytes(raw, issuer),
+        subject: asnBytes(raw, subject),
+        from: certTime(raw, start),
+        until: certTime(raw, stop),
+        kind: 0,
+        key: bytes(0),
+        exponent: bytes(0),
+        authority: 2,
+        depth: free,
+        usage: free,
+        purpose: free,
+        names: bytes(0),
+        limits: bytes(0),
+        problem: ""
+    }
+    if c.from < 0 || c.until < 0 || stop.to != times.to { return Err(bad) }
+    // The key.
+    let system = asnFirst(raw, key)
+    let value = asnPart(raw, system.to, key.to)
+    let name = asnFirst(raw, system)
+    let more = asnPart(raw, name.to, system.to)
+    if system.tag != 48 || value.tag != 3 || value.to != key.to || value.to - value.from < 2 || raw[value.from] != 0 || name.tag != 6 || name.to < system.to && more.to != system.to { return Err(bad) }
+    let kind = hexText(asnBytes(raw, name))
+    if kind == "2a864886f70d010101" {
+        let pair = asnPart(raw, value.from + 1, value.to)
+        let modulus = asnFirst(raw, pair)
+        let exponent = asnPart(raw, modulus.to, pair.to)
+        c.key = asnPositive(raw, modulus)
+        c.exponent = asnPositive(raw, exponent)
+        if pair.tag != 48 || pair.to != value.to || exponent.to != pair.to || c.key.len == 0 || c.exponent.len == 0 || more.tag != 5 && name.to < system.to { return Err(bad) }
+        if rsaStrong(c.key) { c.kind = 1 }
+    } else if kind == "2a8648ce3d0201" && more.tag == 6 {
+        let curve = hexText(asnBytes(raw, more))
+        c.key = raw.slice(value.from + 1, value.to)
+        if curve == "2a8648ce3d030107" && c.key.len == 65 && c.key[0] == 4 { c.kind = 256 }
+        if curve == "2b81040022" && c.key.len == 97 && c.key[0] == 4 { c.kind = 384 }
+    }
+    if c.kind == 0 { c.problem = "certificate has a weak or unsupported key" }
+    if version == 3 { c.authority = 0 }
+    // Two old kinds of numbers may stand before the extensions.
+    at = key.to
+    for tag in 129..131 {
+        let number = asnPart(raw, at, body.to)
+        if number.tag == tag { at = number.to }
+    }
+    if at == body.to { return Ok(c) }
+    let box = asnPart(raw, at, body.to)
+    let list = asnFirst(raw, box)
+    if version != 3 || box.tag != 163 || box.to != body.to || list.tag != 48 || list.to != box.to { return Err(bad) }
+    var seen = emptyList<Bytes>()
+    at = list.from
+    while at < list.to {
+        let item = asnPart(raw, at, list.to)
+        let what = asnFirst(raw, item)
+        var content = asnPart(raw, what.to, item.to)
+        var critical = false
+        if content.tag == 1 {
+            critical = raw[content.from] != 0
+            content = asnPart(raw, content.to, item.to)
+        }
+        if item.tag != 48 || what.tag != 6 || content.tag != 4 || content.to != item.to || seen.len > 63 { return Err(bad) }
+        let id = asnBytes(raw, what)
+        for old in seen { if old == id { return Err(bad) } }
+        seen.push(id)
+        let next = certExtended(c, hexText(id), asnBytes(raw, content), critical)?
+        c = next
+        at = item.to
+    }
+    return Ok(c)
+}
+
+// Whether a name consists of sets of pairs, each a kind and some text.
+private fn certNaming(d: Bytes, name: AsnPart) -> Bool {
+    var at = name.from
+    while at < name.to {
+        let set = asnPart(d, at, name.to)
+        if set.tag != 49 || set.from == set.to { return false }
+        at = set.from
+        while at < set.to {
+            let pair = asnPart(d, at, set.to)
+            let kind = asnFirst(d, pair)
+            let value = asnPart(d, kind.to, pair.to)
+            let tag = value.tag
+            if pair.tag != 48 || kind.tag != 6 || value.to != pair.to || tag != 12 && (tag < 18 || tag > 20) && tag != 22 && tag != 30 { return false }
+            at = pair.to
+        }
+    }
+    return true
+}
+
+// Apply one extension.
+private fn certExtended(before: TlsCertificate, id: Text, d: Bytes, critical: Bool) -> Result<TlsCertificate> {
+    let bad = "malformed certificate"
+    var c = before
+    let p = asnPart(d, 0, d.len)
+    let known = id == "551d13" || id == "551d0f" || id == "551d25" || id == "551d11" || id == "551d1e"
+    if p.to != d.len || p.tag == 0 || known && !asnSound(d, 0, d.len, 0) { return Err(bad) }
+    if id == "551d13" {
+        // Whether it is an authority, and for how many levels.
+        if p.tag != 48 { return Err(bad) }
+        var at = p.from
+        let flag = asnPart(d, at, p.to)
+        if flag.tag == 1 {
+            if d[flag.from] != 0 { c.authority = 1 }
+            at = flag.to
+        }
+        let depth = asnPart(d, at, p.to)
+        if at < p.to && (depth.tag != 2 || depth.to != p.to || depth.to == depth.from || depth.to - depth.from > 2 || d[depth.from] > 127) { return Err(bad) }
+        if at < p.to { c.depth = tlsNumber(d, depth.from, depth.to - depth.from) }
+    } else if id == "551d0f" {
+        if p.tag != 3 { return Err(bad) }
+        c.usage = 0
+        if p.to - p.from > 1 { c.usage = d[p.from + 1] }
+    } else if id == "551d25" {
+        var at = p.from
+        if p.tag != 48 || p.to == p.from { return Err(bad) }
+        c.purpose = 0
+        while at < p.to {
+            let purpose = asnPart(d, at, p.to)
+            if purpose.tag != 6 { return Err(bad) }
+            let which = hexText(asnBytes(d, purpose))
+            if which == "2b06010505070301" { c.purpose = bitOr(c.purpose, 1) }
+            if which == "551d2500" { c.purpose = bitOr(c.purpose, 2) }
+            at = purpose.to
+        }
+    } else if id == "551d11" {
+        if p.tag != 48 || p.to == p.from { return Err(bad) }
+        var at = p.from
+        while at < p.to {
+            let name = asnPart(d, at, p.to)
+            if !certNameSound(d, name) { return Err(bad) }
+            at = name.to
+        }
+        c.names = asnBytes(d, p)
+    } else if id == "551d1e" {
+        if p.tag != 48 || p.to == p.from || !certLimitsSound(d, p) { return Err(bad) }
+        c.limits = asnBytes(d, p)
+    } else if critical && id != "551d20" { c.problem = "certificate has an unsupported critical extension" }
+    return Ok(c)
+}
+
+// Nine kinds of names: addresses, hosts, directory names and others.
+private fn certNameSound(d: Bytes, name: AsnPart) -> Bool {
+    let kind = name.tag % 32 + 128
+    let inner = asnFirst(d, name)
+    if name.tag != kind && name.tag != kind + 32 || kind > 136 || (kind == 128 || kind > 130 && kind < 134) != (name.tag > 159) { return false }
+    if kind == 136 && !asnNumbers(d, name) || name.tag > 159 && inner.tag == 0 { return false }
+    return kind != 132 || inner.tag == 48 && inner.to == name.to && certNaming(d, inner)
+}
+
+// The limits of an authority are the names that it permits and those that it
+// excludes, each a list of names that has at least one.
+private fn certLimitsSound(d: Bytes, limits: AsnPart) -> Bool {
+    var at = limits.from
+    var last = 159
+    while at < limits.to {
+        let group = asnPart(d, at, limits.to)
+        if group.tag <= last || group.tag > 161 || group.from == group.to { return false }
+        last = group.tag
+        var i = group.from
+        while i < group.to {
+            let tree = asnPart(d, i, group.to)
+            let base = asnFirst(d, tree)
+            if tree.tag != 48 || base.to != tree.to || !certNameSound(d, base) { return false }
+            i = tree.to
+        }
+        at = group.to
+    }
+    return true
+}
+
+// Seconds since 1970, or -1.
+private fn certTime(d: Bytes, part: AsnPart) -> Int {
+    var t = asnBytes(d, part)
+    if part.tag == 23 && t.len == 13 {
+        if t[0] < 53 { t = "20" + t } else { t = "19" + t }
+    } else if part.tag != 24 { return -1 }
+    if t.len != 15 || t[14] != 90 { return -1 }
+    for i in 0..14 { if t[i] < 48 || t[i] > 57 { return -1 } }
+    let year = 1000 * t[0] + 100 * t[1] + 10 * t[2] + t[3] - 53328
+    let month = 10 * t[4] + t[5] - 528
+    let day = 10 * t[6] + t[7] - 528
+    let hour = 10 * t[8] + t[9] - 528
+    let minute = 10 * t[10] + t[11] - 528
+    let second = 10 * t[12] + t[13] - 528
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 { return -1 }
+    // Count from March, so that the leap day comes last.
+    var y = year
+    var m = month - 3
+    if m < 0 {
+        y -= 1
+        m += 12
+    }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 719469
+    return 86400 * days + 3600 * hour + 60 * minute + second
+}
+
+private fn certMethod(d: Bytes, part: AsnPart) -> Int {
+    let name = asnFirst(d, part)
+    let id = hexText(asnBytes(d, name))
+    if name.tag != 6 { return 0 }
+    if id == "2a864886f70d01010b" { return 1256 }
+    if id == "2a864886f70d01010c" { return 1384 }
+    if id == "2a864886f70d01010d" { return 1512 }
+    if id == "2a8648ce3d040302" { return 3256 }
+    if id == "2a8648ce3d040303" { return 3384 }
+    if id == "2a8648ce3d040304" { return 3512 }
+    if id != "2a864886f70d01010a" { return 0 }
+    // PSS names its digest twice and the size of the salt.
+    let list = asnPart(d, name.to, part.to)
+    let main = asnFirst(d, list)
+    let mask = asnPart(d, main.to, list.to)
+    let salt = asnPart(d, mask.to, list.to)
+    let size = asnPositive(d, asnFirst(d, salt))
+    let bits = certDigest(d, asnFirst(d, main))
+    let way = asnFirst(d, mask)
+    let kind = asnFirst(d, way)
+    if list.tag != 48 || main.tag != 160 || mask.tag != 161 || salt.tag != 162 || salt.to != list.to || bits == 0 || size != bytes(1, bits / 8) { return 0 }
+    if hexText(asnBytes(d, kind)) != "2a864886f70d010108" || certDigest(d, asnPart(d, kind.to, way.to)) != bits { return 0 }
+    return 2000 + bits
+}
+
+private fn certDigest(d: Bytes, part: AsnPart) -> Int {
+    let id = hexText(asnBytes(d, asnFirst(d, part)))
+    if part.tag != 48 { return 0 }
+    if id == "608648016503040201" { return 256 }
+    if id == "608648016503040202" { return 384 }
+    if id == "608648016503040203" { return 512 }
+    return 0
+}
+
+// Check a signature over data with the key of a certificate.
+private fn certVerify(method: Int, signer: TlsCertificate, data: Bytes, seal: Bytes) -> Bool {
+    let bits = method % 1000
+    let family = method / 1000
+    if family == 3 && signer.kind > 1 {
+        // Two numbers in DER.
+        let size = signer.kind / 8
+        let pair = asnPart(seal, 0, seal.len)
+        let one = asnFirst(seal, pair)
+        let two = asnPart(seal, one.to, pair.to)
+        let r = asnPositive(seal, one)
+        let s = asnPositive(seal, two)
+        if pair.tag != 48 || pair.to != seal.len || two.to != pair.to || r.len == 0 || s.len == 0 || r.len > size || s.len > size { return false }
+        return curveVerify(signer.kind, signer.key, digest(bits, data), bytes(size - r.len) + r + bytes(size - s.len) + s)
+    }
+    if family < 1 || family > 2 || signer.kind != 1 || seal.len != signer.key.len { return false }
+    if family == 1 { return rsaSigned(signer.key, signer.exponent, digest(bits, data), seal) }
+    match rsaPower(signer.key, signer.exponent, seal) {
+        Ok(block) { return certPadded(signer.key[0], block, digest(bits, data)) }
+        Err(reason) { return false }
+    }
+}
+
+// The padding PSS with a salt as long as the digest. `top` is the first byte
+// of the key.
+private fn certPadded(top: Int, whole: Bytes, hash: Bytes) -> Bool {
+    let size = hash.len
+    let bits = 8 * size
+    // The padding is one bit shorter than the key.
+    var limit = 1
+    while limit <= top / 2 { limit *= 2 }
+    if whole[0] >= limit { return false }
+    var block = whole
+    if top == 1 {
+        block = whole.slice(1, whole.len)
+        limit = 256
+    }
+    let n = block.len - size - 1
+    if n < size + 1 || block[block.len - 1] != 188 { return false }
+    let mark = block.slice(n, n + size)
+    var plain = bytes(0)
+    var round = 0
+    while plain.len < n {
+        plain = plain + digest(bits, mark + bytes(3) + bytes(1, round))
+        round += 1
+    }
+    // Zeros, a one and the salt.
+    for i in 0..n - size {
+        var c = bitXor(block[i], plain[i])
+        if i == 0 { c = c % limit }
+        if i < n - size - 1 && c != 0 || i == n - size - 1 && c != 1 { return false }
+    }
+    var salt = bytes(size)
+    for i in 0..size { salt[i] = bitXor(block[n - size + i], plain[n - size + i]) }
+    return digest(bits, bytes(8) + hash + salt) == mark
+}
+
+/// A host name in small letters without a dot at its end.
+fn certHost(host: Text) -> Bytes {
+    let name = certLower(host)
+    if name.len > 1 && name[name.len - 1] == 46 { return name.take(name.len - 1) }
+    return name
+}
+
+private fn certLower(data: Bytes) -> Bytes {
+    var out = data
+    for i in 0..data.len { if data[i] > 64 && data[i] < 91 { out[i] = data[i] + 32 } }
+    return out
+}
+
+// The four or sixteen bytes of a numeric address, or nothing.
+private fn certAddress(host: Text) -> Bytes {
+    var data = host.asBytes()
+    if data.len > 1 && data[0] == 91 && data[data.len - 1] == 93 { data = data.slice(1, data.len - 1) }
+    let place = numericAddress(data.asText(), 0)
+    if place.len == 16 { return place.slice(4, 8) }
+    if place.len == 28 { return place.slice(8, 24) }
+    return bytes(0)
+}
+
+// Whether a certificate names this host. Only alternative names count, and a
+// star stands for exactly one label at the start.
+private fn certNamed(c: TlsCertificate, host: Text) -> Bool {
+    let address = certAddress(host)
+    let wanted = certHost(host)
+    let dot = wanted.indexOf(46, 0)
+    var at = 0
+    while at < c.names.len {
+        let item = asnPart(c.names, at, c.names.len)
+        if item.tag == 0 { return false }
+        if address.len > 0 { if item.tag == 135 && asnBytes(c.names, item) == address { return true } } else if item.tag == 130 {
+            let name = certLower(asnBytes(c.names, item))
+            if name == wanted && name.len > 0 { return true }
+            if name.take(2) == "*." && dot > 0 && dot < wanted.len {
+                let base = name.slice(1, name.len)
+                if base == wanted.slice(dot, wanted.len) && base.indexOf(46, 1) < base.len { return true }
+            }
+        }
+        at = item.to
+    }
+    return false
+}
+
+// Whether the limits of an authority allow all names of a certificate.
+private fn certAllowed(limits: Bytes, c: TlsCertificate) -> Bool {
+    if c.subject.len > 0 && !certWithin(limits, 164, c.subject) { return false }
+    var at = 0
+    while at < c.names.len {
+        let item = asnPart(c.names, at, c.names.len)
+        var value = asnBytes(c.names, item)
+        if item.tag == 164 { value = asnBytes(value, asnPart(value, 0, value.len)) }
+        if item.tag == 0 || !certWithin(limits, item.tag, value) { return false }
+        at = item.to
+    }
+    return true
+}
+
+private fn certWithin(limits: Bytes, tag: Int, name: Bytes) -> Bool {
+    var limited = false
+    var inside = false
+    var at = 0
+    while at < limits.len {
+        let group = asnPart(limits, at, limits.len)
+        var i = group.from
+        while i < group.to {
+            let tree = asnPart(limits, i, group.to)
+            let base = asnFirst(limits, tree)
+            if base.tag == tag {
+                let hit = certCovers(tag, asnBytes(limits, base), name, group.tag == 161)
+                if group.tag == 161 && hit { return false }
+                if group.tag == 160 { limited = true }
+                if hit { inside = true }
+            }
+            i = tree.to
+        }
+        at = group.to
+    }
+    return !limited || inside
+}
+
+// Whether a limit covers a name. In doubt it covers what it excludes and
+// nothing that it permits.
+private fn certCovers(tag: Int, base: Bytes, name: Bytes, excluding: Bool) -> Bool {
+    if tag == 130 {
+        var a = certLower(name)
+        var b = certLower(base)
+        if b.len == 0 { return true }
+        if b[0] != 46 { b = bytes(1, 46) + b }
+        let star = a.take(2) == "*."
+        if star { a = a.slice(2, a.len) }
+        let full = bytes(1, 46) + a
+        if full.len >= b.len && full.slice(full.len - b.len, full.len) == b && (full.len > b.len || star || base[0] != 46) { return true }
+        // The star could also stand for the excluded name.
+        return star && excluding && b.len > full.len && b.slice(b.len - full.len, b.len) == full
+    }
+    if tag == 135 {
+        if base.len != 8 && base.len != 32 { return excluding }
+        if base.len != 2 * name.len { return false }
+        for i in 0..name.len { if bitAnd(bitXor(name[i], base[i]), base[name.len + i]) != 0 { return false } }
+        return true
+    }
+    if tag == 164 {
+        let outer = asnPart(base, 0, base.len)
+        let a = certFolded(name)
+        let b = certFolded(asnBytes(base, outer))
+        if outer.tag != 48 || outer.to != base.len || a.len == 0 && name.len > 0 || b.len == 0 && outer.to > outer.from { return excluding }
+        return a.len >= b.len && a.take(b.len) == b
+    }
+    return excluding
+}
+
+// The parts of a directory name with small letters, single spaces and one type
+// of text. Nothing for a malformed name.
+private fn certFolded(name: Bytes) -> Bytes {
+    var out = bytes(0)
+    var at = 0
+    while at < name.len {
+        let set = asnPart(name, at, name.len)
+        if set.tag != 49 { return bytes(0) }
+        var all = bytes(0)
+        var i = set.from
+        while i < set.to {
+            let pair = asnPart(name, i, set.to)
+            let kind = asnFirst(name, pair)
+            let value = asnPart(name, kind.to, pair.to)
+            if pair.tag != 48 || kind.tag != 6 || value.tag == 0 || value.to != pair.to { return bytes(0) }
+            var tag = value.tag
+            var text = asnBytes(name, value)
+            if tag == 12 || tag == 19 || tag == 20 || tag == 22 {
+                tag = 12
+                let lower = certLower(text)
+                var n = 0
+                for k in 0..lower.len {
+                    if lower[k] != 32 || n > 0 && text[n - 1] != 32 {
+                        text[n] = lower[k]
+                        n += 1
+                    }
+                }
+                if n > 0 && text[n - 1] == 32 { n -= 1 }
+                text = text.take(n)
+            }
+            all = all + tlsSized(2, asnBytes(name, kind)) + bytes(1, tag) + tlsSized(3, text)
+            i = pair.to
+        }
+        out = out + tlsSized(3, all)
+        at = set.to
+    }
+    return out
+}
+
+// Check the certificates of a server and return its own.
+private fn certTrusted(chain: List<Bytes>, host: Text, named: Bool, roots: Text, now: Int) -> Result<TlsCertificate> uses files {
+    let leaf = certRead(chain[0])?
+    if leaf.problem != "" { return Err(leaf.problem) }
+    if now < leaf.from { return Err("certificate is not valid yet, only from " + isoTime(1000 * leaf.from)) }
+    if now > leaf.until { return Err("certificate has expired at " + isoTime(1000 * leaf.until)) }
+    if named && !certNamed(leaf, host) { return Err("certificate is not for this host, only for " + certNames(leaf)) }
+    if leaf.usage >= 0 && leaf.usage < 128 || leaf.purpose >= 0 && leaf.purpose % 2 == 0 { return Err("certificate is not for a server") }
+    var others = emptyList<TlsCertificate>()
+    for i in 1..chain.len {
+        // Servers also send things that no path needs.
+        match certRead(chain[i]) { Ok(c) { others.push(c) } Err(reason) {} }
+    }
+    let anchors = certAnchors(roots, leaf, others)?
+    for anchor in anchors { if anchor.raw == leaf.raw { return Ok(leaf) } }
+    let found = certSearch([leaf], others, anchors, now, 24)
+    if found.problem != "" { return Err(found.problem) }
+    return Ok(leaf)
+}
+
+// The authorities of a file that can matter for these certificates.
+private fn certAnchors(roots: Text, leaf: TlsCertificate, others: List<TlsCertificate>) -> Result<List<TlsCertificate>> uses files {
+    var data = bytes(0)
+    if roots != "" {
+        match readFile(roots) { Ok(found) { data = found } Err(reason) { return Err("cannot read trusted authorities: " + reason) } }
+    } else {
+        for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"] {
+            if data.len == 0 { match readFile(path) { Ok(found) { data = found } Err(reason) {} } }
+        }
+    }
+    var list = emptyList<TlsCertificate>()
+    var count = 0
+    for raw in pemBlocks(data, "CERTIFICATE") {
+        let subject = certSubject(raw)
+        var useful = subject == leaf.issuer || raw == leaf.raw
+        for c in others { if subject == c.issuer { useful = true } }
+        if useful { match certRead(raw) { Ok(c) { list.push(c) } Err(reason) {} } }
+        count += 1
+    }
+    if count == 0 { return Err(if roots == "" { "no trusted authorities on this system, install its package ca-certificates or name a PEM file in roots" } else { "no trusted authorities in the file " + roots + ", expected certificates in PEM" }) }
+    return Ok(list)
+}
+
+// The names that a certificate is for, up to five of them.
+private fn certNames(c: TlsCertificate) -> Text {
+    var names = emptyList<Text>()
+    var more = 0
+    var at = 0
+    while at < c.names.len {
+        let item = asnPart(c.names, at, c.names.len)
+        let value = asnBytes(c.names, item)
+        if item.tag == 130 || item.tag == 135 {
+            if names.len == 5 { more += 1 } else { names.push(if item.tag == 130 { certText(value) } else { certNumbers(value) }) }
+        }
+        at = item.to
+    }
+    if names.len == 0 { return "nobody, since it has no alternative names" }
+    return names.join(", ") + if more > 0 { " and " + intText(more) + " more" } else { "" }
+}
+
+private fn certText(data: Bytes) -> Text {
+    match tryText(data) {
+        Ok(text) { return quoted(text) }
+        Err(_other) { return hexText(data) }
+    }
+}
+
+private fn certNumbers(address: Bytes) -> Text {
+    if address.len != 4 { return hexText(address) }
+    return [address[0], address[1], address[2], address[3]].map(n => intText(n)).join(".")
+}
+
+// What people call the owner of a name: its common name, or the last other
+// part that has a text.
+private fn certCalled(name: Bytes) -> Text {
+    var called = "without a name"
+    var at = 0
+    while at < name.len {
+        let set = asnPart(name, at, name.len)
+        let pair = asnFirst(name, set)
+        let kind = asnFirst(name, pair)
+        let value = asnPart(name, kind.to, pair.to)
+        if value.tag != 30 { called = certText(asnBytes(name, value)) }
+        if hexText(asnBytes(name, kind)) == "550403" { return called }
+        at = set.to
+    }
+    return called
+}
+
+// The subject of a certificate and nothing else, since a list of authorities
+// is long.
+private fn certSubject(raw: Bytes) -> Bytes {
+    let body = asnSpan(raw, asnSpan(raw, 0, raw.len) % 4294967296, raw.len)
+    let end = body / 4294967296
+    var at = body % 4294967296
+    if at < end && raw[at] == 160 { at = asnSpan(raw, at, end) / 4294967296 }
+    for i in 0..4 { at = asnSpan(raw, at, end) / 4294967296 }
+    return asnBytes(raw, asnPart(raw, at, end))
+}
+
+private record CertSearch {
+    problem: Text
+    left: Int
+}
+
+// Look for a way from the last certificate of a path to an authority. Each
+// check of a signature counts, so that a server cannot keep a client busy.
+private fn certSearch(path: List<TlsCertificate>, others: List<TlsCertificate>, anchors: List<TlsCertificate>, now: Int, budget: Int) -> CertSearch {
+    let last = path[path.len - 1]
+    var left = budget
+    var problem = "unknown certificate authority " + certCalled(last.issuer) + ", a PEM file with its certificate can be named in roots"
+    if last.issuer == last.subject && path.len == 1 { problem = "certificate has signed itself, a PEM file with it can be named in roots" }
+    if last.method == 0 { return CertSearch { problem: "certificate has a weak or unsupported signature", left: left } }
+    for anchor in anchors {
+        if left > 0 && anchor.subject == last.issuer {
+            let reason = certIssues(anchor, true, path, now)
+            if reason == "" {
+                left -= 1
+                if certVerify(last.method, anchor, last.signed, last.seal) { return CertSearch { problem: "", left: left } }
+                problem = "certificate has an invalid signature"
+            } else { problem = reason }
+        }
+    }
+    if path.len > 7 { return CertSearch { problem: problem, left: left } }
+    for next in others {
+        var used = false
+        for c in path { if c.raw == next.raw { used = true } }
+        if left > 0 && !used && next.subject == last.issuer {
+            let reason = certIssues(next, false, path, now)
+            if reason == "" {
+                left -= 1
+                if certVerify(last.method, next, last.signed, last.seal) {
+                    var longer = path
+                    longer.push(next)
+                    let result = certSearch(longer, others, anchors, now, left)
+                    if result.problem == "" { return result }
+                    left = result.left
+                    problem = result.problem
+                } else { problem = "certificate has an invalid signature" }
+            } else { problem = reason }
+        }
+    }
+    return CertSearch { problem: problem, left: left }
+}
+
+// Why a certificate cannot stand above a path, or an empty text.
+private fn certIssues(c: TlsCertificate, trusted: Bool, path: List<TlsCertificate>, now: Int) -> Text {
+    if c.problem != "" { return c.problem }
+    if now < c.from || now > c.until { return "certificate of the authority " + certCalled(c.subject) + " is valid only from " + isoTime(1000 * c.from) + " to " + isoTime(1000 * c.until) }
+    if c.authority == 0 || c.authority == 2 && !trusted || c.usage >= 0 && bitAnd(c.usage, 4) == 0 || c.purpose == 0 { return "certificate comes from " + certCalled(c.subject) + ", which is no authority" }
+    var levels = 0
+    for i in 0..path.len {
+        let own = path[i].issuer == path[i].subject
+        if i > 0 && !own { levels += 1 }
+        if (i == 0 || !own) && !certAllowed(c.limits, path[i]) { return "certificate is outside the limits of the authority " + certCalled(c.subject) }
+    }
+    if c.depth >= 0 && levels > c.depth { return "certificate stands too many levels below the authority " + certCalled(c.subject) }
+    return ""
+}

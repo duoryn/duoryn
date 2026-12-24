@@ -1,0 +1,36 @@
+// Read orders from JSON and add up what every customer has spent.
+record Item { name: Text, cents: Int, count: Int = 1 }
+record Order { customer: Text, items: List<Item> }
+
+fn spent(orders: List<Order>) -> Map<Text, Int> {
+    var totals = emptyMap<Text, Int>()
+    for order in orders {
+        totals.getOr(order.customer, 0) += order.items.sum(item => item.cents * item.count)
+    }
+    return totals
+}
+
+// The question mark returns the error of the first step that fails.
+fn report(text: Text) -> Result<Text> {
+    let orders = fromJson<List<Order>>(text)?
+    let totals = spent(orders)
+    let names = totals.keys().sortedBy(name => -totals[name])
+    return Ok(names.map(name => name.padEnd(8, ".") + intText(totals[name])).join("\n"))
+}
+
+fn main() {
+    let good = """
+        [
+            {"customer": "Linus", "items": [{"name": "tea", "cents": 250}]},
+            {"customer": "Ada", "items": [{"name": "cake", "cents": 320, "count": 2}]},
+            {"customer": "Linus", "items": [{"name": "bread", "cents": 295}]}
+        ]
+        """
+    let broken = """[{"customer": "Bo", "items": [{"name": "tea", "cents": "2.50"}]}]"""
+    for text in [good, broken] {
+        match report(text) {
+            Ok(lines) { print(lines) }
+            Err(reason) { print(reason) }
+        }
+    }
+}

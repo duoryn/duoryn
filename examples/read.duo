@@ -1,0 +1,7 @@
+// The first bytes of a file. The rest of it is released before they are used.
+// Run: duoryn run examples/read.duo -- README.md
+fn preview(data: Bytes) -> Bytes retains 24B { return data.take(24) }
+
+fn main() uses files, args, console {
+    print(preview(readFile(arg(0))?).asText())
+}

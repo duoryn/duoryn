@@ -1,0 +1,204 @@
+// The element with the index in RAX of the List or Bytes in RCX. A managed one
+// still belongs to its list. All list elements occupy one slot.
+fn elementRead(t: Int, proven: Bool) uses workspace, console {
+    if !proven {
+        emit("48 3b 01 0f 83")
+        if t == 4 { failsAt("__byteIndexFailure") } else { failsAt("__indexFailure") }
+    }
+    if t == 4 {
+        // The bytes of a small value stand behind its descriptor.
+        emit("48 8b 51 10 48 8d 71 18 48 85 d2 48 0f 44 d6 0f 88")
+        let slow = reserve()
+        emit("48 0f b6 04 02")
+        later([slow], 0, READS)
+    } else { emit("48 8b 44 c1 20") }
+}
+
+// The induction variable is nonnegative and strictly below the length
+// of the same immutable collection, including in nested loops.
+fn inRange(p: Int) -> Bool uses workspace {
+    if token(cursor() + 1) != 93 || current() < 1120000 { return false }
+    let i = lookup(current())
+    return i != 0 && workGet(3754000 + (i - 3700000) / 4) == p
+}
+
+// Read what stands behind a variable: a length, a field, an element, or a path
+// such as order.items[i].price. The variable keeps everything on the way
+// alive, so only a managed value at the end gets a reference of its own, or it
+// leaves its record when nobody needs it there again. When an index changes the
+// variable, the value in front of the index gets one, and the caller goes on.
+fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
+    if workGet(54) != 0 { return whole }
+    var t = whole
+    var fields = emptyList<Int>()
+    // Only fields so far. A constant has no variable, but its cell keeps the value
+    // alive as well.
+    var plain = p != 0
+    var steps = 0
+    var more = true
+    while more {
+        more = false
+        if (t == 3 || t == 4 || kind(t) == 1) && current() == 46 && named(token(cursor() + 1), "len") && token(cursor() + 2) != 40 {
+            advance()
+            advance()
+            emit("48 8b 00")
+            workSet(16, -1)
+            return 1
+        }
+        let keeps = steady(p)
+        if keeps && (t == 4 || kind(t) == 1) && eat(91) {
+            // The index does not change the variable, and a call in it that uses the
+            // variable for the last time only borrows it.
+            let proven = plain && steps == 0 && inRange(p)
+            waits(false)
+            workSet(53, workGet(53) + 1)
+            typed(1, 1)
+            workSet(53, workGet(53) - 1)
+            arrived(1)
+            want(93)
+            out(89)
+            workSet(16, -1)
+            elementRead(t, proven)
+            if t == 4 { return 1 }
+            t = workGet(t + 1)
+            if !managed(t) { return t }
+            plain = false
+            more = true
+        } else if keeps && isMap(t) && eat(91) {
+            t = mapItem(t, 0)
+            if !managed(t) { return t }
+            plain = false
+            more = true
+        } else if kind(t) == 3 && current() == 46 && token(cursor() + 2) != 40 {
+            for j in 0..workGet(t + 2) {
+                if !more && token(cursor() + 1) == workGet(workGet(t + 3) + 2 * j) {
+                    advance()
+                    advance()
+                    let transparent = transparentRecord(t)
+                    let field = workGet(workGet(t + 3) + 1 + 2 * j)
+                    workSet(16, -1)
+                    if !transparent {
+                        fieldLoad(fieldPlace(j))
+                        fields.push(fieldPlace(j))
+                    }
+                    if !managed(field) { return field }
+                    t = field
+                    more = true
+                }
+            }
+        }
+        steps += 1
+    }
+    if workGet(40) == 1 && p != 0 { wantedPart(use, plain, t) }
+    if freePart(use) == 1 {
+        takePart(p, use, fields)
+        return t
+    }
+    keepValue()
+    lends(p)
+    return t
+}
+
+// A field of the record in RAX.
+fn fieldLoad(offset: Int) uses workspace, console {
+    emit("48 8b 80")
+    bits(offset, 4)
+}
+
+// Compare the Text or Bytes in RAX with the one behind the operator. Neither a
+// value that belongs to a variable nor a literal is counted for that.
+fn sameText(op: Int, t: Int) uses workspace, console {
+    let left = lent()
+    let next = token(cursor() + 1)
+    let literal = current() == 129 && next != 46 && next != 91 && precedence(next) <= 3
+    if left && literal && end(literalText(cursor())) - begin(literalText(cursor())) == 2 {
+        advance()
+        emit("48 83 38 00")
+        compared(op)
+        return
+    }
+    waits(!left)
+    if left { workSet(53, workGet(53) + 1) }
+    let at = cursor()
+    let got = expression(4)
+    arrived(1)
+    if got != 3 && got != 4 {
+        workSet(2, at)
+        checkType(got, t)
+    }
+    if left { workSet(53, workGet(53) - 1) }
+    let right = literal || lent()
+    if left && right {
+        // Most texts differ in their length.
+        emit("48 89 c1 58 48 8b 10 48 3b 11 0f 85")
+        let other = reserve()
+        emit("50 51")
+        runtime("__isText")
+        let done = jump()
+        bind(other)
+        emit("31 c0")
+        bind(done)
+        if op != 61 * 257 { emit("48 83 f0 01") }
+        return
+    }
+    pushValue()
+    if left || right {
+        if left { emit("6a 02") } else { emit("6a 01") }
+        runtime("__sameDrop")
+    } else { runtime("__same") }
+    if op != 61 * 257 { emit("48 83 f0 01") }
+}
+
+// Whether the path goes on behind a value of this type without a call.
+fn readsOn(t: Int) -> Bool uses workspace {
+    if current() == 91 { return t == 4 || kind(t) == 1 || isMap(t) }
+    if current() != 46 || token(cursor() + 2) == 40 { return false }
+    return kind(t) == 3 || (t == 3 || t == 4 || kind(t) == 1) && named(token(cursor() + 1), "len")
+}
+
+// A fresh, never-escaped allocation whose only operations are scalar
+// reads and byte stores cannot acquire aliases, shared spans or a new base.
+// Examine the entire binding, including all iterations of every loop.
+fn directBuffer(p: Int) -> Bool uses workspace {
+    if workGet(40) != 2 || workGet(p + 1) != 4 { return false }
+    let node = binding(p)
+    if workGet(node + 6) != 1 { return false }
+    var u = workGet(node + 3)
+    while u != 0 {
+        let op = workGet(u + 2)
+        if op != 1 && op != 2 && op != 6 && op < NEW_VALUE && !(op == 8 && workGet(u + 3) == 1) { return false }
+        // A loop over the buffer keeps the old bytes while its body writes.
+        if op == 6 && workGet(u + 3) < 0 && cursor() > workGet(u + 1) && cursor() < workGet(u + 4) { return false }
+        u = workGet(u)
+    }
+    return true
+}
+
+// buffer[index] = value, from the index on. A sole owner of one unshared
+// range is written in place. RCX holds the index and RDX the descriptor.
+// Every other case takes the checked path behind the function.
+fn storeByte(p: Int) uses workspace, console {
+    typed(1, 1)
+    waits(false)
+    want(93)
+    want(61)
+    typed(1, 1)
+    arrived(1)
+    emit("59")
+    loadInto(2, p)
+    emit("48 3d ff 00 00 00 0f 87")
+    var sites = [reserve()]
+    emit("48 3b 0a 0f 83")
+    sites.push(reserve())
+    if directBuffer(p) { emit("48 8b 72 10") } else {
+        emit("48 83 7a 08 01 0f 85")
+        sites.push(reserve())
+        emit("48 8b 72 10 48 85 f6 0f 8e")
+        sites.push(reserve())
+        emit("48 83 7a 18 00 0f 85")
+        sites.push(reserve())
+    }
+    emit("88 04 0e")
+    later(sites, p, STORES)
+}
+

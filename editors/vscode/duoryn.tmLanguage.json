@@ -1,0 +1,110 @@
+{
+  "name": "Duoryn",
+  "scopeName": "source.duoryn",
+  "fileTypes": ["duo"],
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#declarations" },
+        { "include": "#numbers" },
+        { "include": "#words" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.duoryn", "match": "///.*$" },
+        { "name": "comment.line.double-slash.duoryn", "match": "//.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.duoryn",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [{ "include": "#escapes" }]
+        },
+        {
+          "name": "string.quoted.double.duoryn",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [{ "include": "#escapes" }]
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        { "name": "constant.character.escape.duoryn", "match": "\\\\(u[0-9A-Fa-f]{4}|[nrt0\"\\\\/bf])" },
+        { "name": "invalid.illegal.escape.duoryn", "match": "\\\\." }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b([0-9]+)(B|KiB|MiB)\\b",
+          "captures": { "1": { "name": "constant.numeric.duoryn" }, "2": { "name": "keyword.other.unit.duoryn" } }
+        },
+        { "name": "constant.numeric.duoryn", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?\\b" }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "^\\s*(use)\\s+([A-Za-z0-9_./-]+)(?:\\s+(as)\\s+([A-Za-z_][A-Za-z0-9_]*))?",
+          "captures": {
+            "1": { "name": "keyword.control.import.duoryn" },
+            "2": { "name": "entity.name.namespace.duoryn" },
+            "3": { "name": "keyword.control.import.duoryn" },
+            "4": { "name": "entity.name.namespace.duoryn" }
+          }
+        },
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.function.duoryn" }, "2": { "name": "entity.name.function.duoryn" } }
+        },
+        {
+          "match": "\\b(record|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.duoryn" }, "2": { "name": "entity.name.type.duoryn" } }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.duoryn" }, "2": { "name": "variable.other.constant.duoryn" } }
+        },
+        {
+          "match": "\\b(let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.duoryn" }, "2": { "name": "variable.other.duoryn" } }
+        },
+        { "match": "^\\s*(test)(?=\\s*\")", "captures": { "1": { "name": "storage.type.function.duoryn" } } },
+        { "name": "storage.modifier.duoryn", "match": "^\\s*private\\b" },
+        {
+          "begin": "\\b(uses)\\b",
+          "beginCaptures": { "1": { "name": "storage.modifier.duoryn" } },
+          "end": "(?=\\{|=|$)",
+          "patterns": [
+            {
+              "name": "support.constant.permission.duoryn",
+              "match": "\\b(none|console|args|input|env|clock|random|files|database|net|connect|process|workspace|executable)\\b"
+            },
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "words": {
+      "patterns": [
+        { "name": "keyword.control.duoryn", "match": "\\b(if|else|while|for|in|match|return|break|continue)\\b" },
+        { "name": "storage.modifier.duoryn", "match": "\\b(noalloc|retains|peak)\\b(?!\\s*[(.=:])" },
+        { "name": "constant.language.duoryn", "match": "\\b(true|false|None)\\b" },
+        { "name": "support.function.constructor.duoryn", "match": "\\b(Some|Ok|Err)\\b" },
+        { "name": "support.type.duoryn", "match": "\\b(Int|Float|Bool|Text|Bytes|List|Map|Option|Result)\\b" },
+        { "name": "entity.name.type.duoryn", "match": "\\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\\b" },
+        { "name": "variable.other.constant.duoryn", "match": "\\b[A-Z][A-Z0-9_]+\\b" },
+        { "name": "entity.name.function.duoryn", "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*(<[A-Za-z<>, .]*>)?\\()" },
+        { "name": "keyword.operator.duoryn", "match": "=>|->|\\.\\.|&&|\\|\\||[=!<>]=|[-+*/%]=|[-+*/%<>!=?]" }
+      ]
+    }
+  }
+}

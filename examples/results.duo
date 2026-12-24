@@ -1,0 +1,24 @@
+/// Return the best score, with a recoverable error for an empty list.
+fn best(scores: List<Int>) -> Result<Int> {
+    if scores.len == 0 { return Err("No scores yet") }
+    var highest = scores[0]
+    for score in scores {
+        if score > highest { highest = score }
+    }
+    return Ok(highest)
+}
+
+fn main() {
+    let firstRound = [72, 98]
+    var corrected = firstRound
+    corrected[1] = 89
+    assert(firstRound[1] == 98)
+    match best(corrected) {
+        Ok(score) { print(score) }
+        Err(reason) { print(reason) }
+    }
+    match best([]) {
+        Ok(score) { print(score) }
+        Err(reason) { print(reason) }
+    }
+}

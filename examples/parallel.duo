@@ -1,0 +1,31 @@
+fn checksum(chunk: Bytes) -> Int {
+    var sum = 0
+    for b in chunk { sum += b }
+    return sum
+}
+
+fn title(name: Text) -> Text { return name.slice(0, 1).upper() + name.slice(1) }
+
+fn main() {
+    let data = bytes(16384, 2)
+    match [data.slice(0, 8192), data.slice(4096, 16384)].parallelMap(checksum) {
+        Ok(sums) { for sum in sums { print(sum) } }
+        Err(reason) { print(reason) }
+    }
+    match ["ada", "grace"].parallelMap(title) {
+        Ok(titles) { print(titles.join(" and ")) }
+        Err(reason) { print(reason) }
+    }
+}
+
+fn mustBePositive(n: Int) -> Int {
+    assert(n > 0)
+    return n * 2
+}
+
+test "a failed item stops the others and is named" {
+    match [2, -1, 3].parallelMap(mustBePositive) {
+        Ok(numbers) { assert(false) }
+        Err(reason) { assert(reason.startsWith("item 1 of parallelMap failed: ")) }
+    }
+}

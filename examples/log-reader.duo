@@ -1,0 +1,54 @@
+// Scan a stable, seekable file in the format used by the everyday log
+// benchmark. A window ends at the last complete line. Reading again from
+// that position avoids concatenating blocks or guessing the total size.
+fn milliseconds(data: Bytes, start: Int, end: Int) -> Int {
+    assert(start < end && end - start < 10, "invalid response time")
+    var n = 0
+    for i in start..end {
+        let c = data[i]
+        assert(c >= 48 && c <= 57, "invalid digit")
+        n = n * 10 + c - 48
+    }
+    return n
+}
+
+fn main() peak 8MiB uses files, args, input, console {
+    let path = arg(0)
+    let size = 262144
+    var ids = emptyList<Bytes>()
+    var at = 0
+    var lines = 0
+    var total = 0
+    var data = bytes(size)
+    while true {
+        data = readRangeInto(path, at, data)?
+        var start = 0
+        while start < data.len {
+            let end = data.indexOf(10, start)
+            if end == size { break }
+            lines += 1
+            if end - start > 40 && data[start + 25] == 69 {
+                let id = data.indexOf(32, start + 31) + 5
+                assert(id < end, "missing request ID")
+                let after = data.indexOf(32, id)
+                assert(after + 1 < end, "missing user")
+                let ms = data.indexOf(32, after + 1) + 4
+                assert(ms < end, "missing response time")
+                let timeEnd = data.indexOf(32, ms)
+                assert(timeEnd <= end, "incomplete log entry")
+                total += milliseconds(data, ms, timeEnd)
+                ids = ids.push(data.slice(id, after))
+            }
+            start = end + 1
+        }
+        if data.len < size { break }
+        assert(start > 0, "line exceeds window")
+        at += start
+    }
+    print(lines)
+    print(ids.len)
+    print(total)
+    print("ready")
+    let _wait = readLine()
+    if ids.len > 0 { print(ids[0].asText() + " " + ids[ids.len - 1].asText()) }
+}

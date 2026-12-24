@@ -1,0 +1,210 @@
+// Lines and names that nothing uses. Such a line does nothing, or another one
+// has the wrong name in it.
+
+// A line whose value nothing uses. push and withItem return a changed copy, so
+// such a line changes nothing. A Result would hide its failure. Any other value
+// means that the line does nothing, unless it calls a function of the program.
+fn unusedValue(t: Int, effects: Int, edges: Int, before: Int) uses workspace, console {
+    if t == 0 || internal() { return }
+    var open = before
+    var depth = 0
+    for j in before..cursor() {
+        if token(j) == 41 { depth -= 1 }
+        if token(j) == 40 {
+            if depth == 0 { open = j }
+            depth += 1
+        }
+    }
+    if open > before && token(cursor() - 1) == 41 && (called(token(open - 1)) == 0 || workGet(692) == open - 1) && (named(token(open - 1), "push") || named(token(open - 1), "withItem") || (isMap(t) || kind(t) == 1) && (named(token(open - 1), "put") || named(token(open - 1), "remove") || named(token(open - 1), "dropLast") || named(token(open - 1), "insert"))) {
+        workSet(2, before)
+        stop("E213 " + spelling(token(open - 1)) + " returns a changed copy and nothing uses it, assign the result or update a var in place")
+    }
+    if workGet(40) == 2 { return }
+    if mayFail(t) {
+        var what = "this Result"
+        if kind(t) == 1 { what = "the Results in this list" }
+        uselessLine(before, "E502 nothing looks at " + what + ", so a failure would go unnoticed, use match, or ? to pass it on, or let _ = to ignore it")
+        return
+    }
+    if effects != 0 && effects != 64 { return }
+    for i in edges..workGet(10) {
+        let target = workGet(callCells(i) + 1)
+        if target != 0 && workGet(target + 10) != 1 { return }
+    }
+    // The body of a small function can stand in the place of its call.
+    for j in before..cursor() - 1 {
+        if token(j) >= 1120000 && token(j + 1) == 40 && called(token(j)) != 0 && workGet(called(token(j)) + 10) != 1 { return }
+    }
+    uselessLine(before, "E213 nothing uses the " + describeType(t) + " from this line, assign it, or write let _ = in front when only the work matters")
+}
+
+// A Result, or a list with the Results of several steps.
+fn mayFail(t: Int) -> Bool uses workspace {
+    return kind(t) == 2 || kind(t) == 1 && kind(workGet(t + 1)) == 2
+}
+
+// A new variable that nothing uses. Its line does nothing, or a later line uses
+// the wrong name. An underscore at the start of the name says that this is meant.
+// Where only one error is shown, the first such name waits in the cells 484 and
+// 485 for the end of the function, so that it hides no wrong type behind it.
+fn unusedName(id: Int, t: Int, at: Int) uses workspace, console {
+    if workGet(40) == 2 || internal() || source(workGet(id)) == 95 { return }
+    if mentioned(id, cursor(), workGet(active() + 2)) { return }
+    if lenient() || workGet(69) == 1 {
+        tellUnused(at, t)
+    } else if workGet(484) == 0 {
+        workSet(484, at)
+        workSet(485, t)
+    }
+}
+
+fn tellUnused(at: Int, t: Int) uses workspace, console {
+    let name = spelling(token(at))
+    if mayFail(t) {
+        uselessLine(at, "E502 nothing looks at " + name + ", so a failure would go unnoticed, use match, or ? behind the value to pass it on, or call it _" + name + " to ignore it")
+    } else {
+        uselessLine(at, "E501 " + neverUsed(token(at), at + 1, workGet(active() + 2)))
+    }
+}
+
+fn neverUsed(id: Int, from: Int, last: Int) -> Text uses workspace {
+    let name = spelling(id)
+    for at in from..last {
+        if token(at) == 129 && braced(at, id) { return "nothing uses " + name + ", because {" + name + "} in a text stays as it is, " + joinParts(id) }
+    }
+    if onlyChanged(id, from, last) { return "nothing reads " + name + ", other lines only change it, delete it there and here, or call it _" + name + " when only the work matters" }
+    return "nothing uses " + name + ", delete this line, or call it _" + name + " when only the work matters"
+}
+
+// Whether the text of this token has the name between braces.
+fn braced(at: Int, id: Int) -> Bool uses workspace {
+    let n = workGet(id + 1)
+    let start = workGet(id)
+    for i in begin(at)..end(at) - n - 1 {
+        if source(i) == 123 && source(i + 1 + n) == 125 {
+            var same = 0
+            while same < n && source(i + 1 + same) == source(start + same) { same += 1 }
+            if same == n { return true }
+        }
+    }
+    return false
+}
+
+fn joinParts(id: Int) -> Text uses workspace {
+    let name = spelling(id)
+    return "join the parts with +, such as \"n = \" + " + name + " for a Text or \"n = \" + intText(" + name + ") for an Int"
+}
+
+// Whether something reads a variable before the end of its block. A name behind
+// a dot or in front of a colon is that of a field, and one in front of a
+// parenthesis that of a function. Lines such as total += n and
+// errors.push(text) only change a variable.
+fn mentioned(id: Int, from: Int, last: Int) -> Bool uses workspace {
+    var depth = 0
+    for j in from..last {
+        if token(j) == 123 { depth += 1 }
+        if token(j) == 125 { depth -= 1 }
+        if depth < 0 { return false }
+        if standsAt(id, j) && !assignment(token(pathEnd(j))) {
+            if !fills(j) { return true }
+            return readBesides(id, from, last)
+        }
+    }
+    return false
+}
+
+// Whether a variable stands at a token.
+fn standsAt(id: Int, at: Int) -> Bool uses workspace { return token(at) == id && token(at - 1) != 46 && token(at + 1) != 58 && token(at + 1) != 40 }
+
+// Whether push, put, remove, dropLast or insert of the language changes the
+// variable at a token, when nothing uses the value of the line.
+fn fills(at: Int) -> Bool uses workspace { return !mayBeOwn(token(pathEnd(at) + 1)) && placeUpdate(at) > 1 }
+
+// The same for a variable that such lines fill. The last line of a part gives
+// its value, so there a push reads the variable.
+fn readBesides(id: Int, from: Int, last: Int) -> Bool uses workspace {
+    // For every open block 1 when something takes the value of its last line,
+    // and 2 more when something takes that of the statement around the block.
+    var blocks = [workGet(IN_PART)]
+    // Where the blocks of the statements around open, twice this and 1 when
+    // something takes the value.
+    var opens = emptyList<Int>()
+    var taken = 0
+    for j in from..last {
+        let c = token(j)
+        if c == 123 {
+            if opens.len > 0 && opens[opens.len - 1] / 2 == j {
+                taken = opens[opens.len - 1] % 2
+                opens.dropLast()
+            }
+            let behindArrow = token(j - 1) == 61 * 256 + 62
+            blocks.push(if behindArrow || opensRecord(j - 1) { 1 + 2 * taken } else { 3 * taken })
+        } else if c == 125 {
+            taken = blocks[blocks.len - 1] / 2
+            blocks.dropLast()
+            if blocks.len == 0 { return false }
+        } else if named(c, "for") || named(c, "while") || named(c, "if") || named(c, "match") {
+            if named(c, "for") || named(c, "while") { taken = 0 } else if !named(token(j - 1), "else") { taken = if !startsLine(j) || lastValue(blocks, behindChoice(j)) { 1 } else { 0 } }
+            opens.push(2 * blockAt(j + 1) + taken)
+        } else if standsAt(id, j) {
+            let end = pathEnd(j)
+            if !assignment(token(end)) && (!startsLine(j) || !fills(j) || lastValue(blocks, closing(end + 2, 40, 41))) { return true }
+        }
+    }
+    return false
+}
+
+// Whether a statement can start at this token, by the one in front of it.
+fn startsLine(at: Int) -> Bool uses workspace { return token(at - 1) == 123 || token(at - 1) == 59 || endsValue(token(at - 1)) }
+
+// Whether the block ends at this token and something takes its last value.
+fn lastValue(blocks: List<Int>, at: Int) -> Bool uses workspace { return blocks[blocks.len - 1] % 2 == 1 && token(at) == 125 }
+
+// Whether lines that only change a variable stand behind its declaration.
+fn onlyChanged(id: Int, from: Int, last: Int) -> Bool uses workspace {
+    var depth = 0
+    for j in from..last {
+        if token(j) == 123 { depth += 1 }
+        if token(j) == 125 { depth -= 1 }
+        if depth < 0 { return false }
+        if standsAt(id, j) { return true }
+    }
+    return false
+}
+
+// Which of these places were told: their number, and where they stand in the
+// source. The processes of check --all share the list. check.duo and answers.duo
+// use the cells in front of it, and the lines for the parent stand behind it.
+fn toldPlaces() -> Int uses workspace { return sharedCells() + 3700 }
+
+fn toldAt(where: Int) -> Bool uses workspace {
+    for i in 0..workGet(toldPlaces()) { if workGet(toldPlaces() + 1 + i) == where { return true } }
+    return false
+}
+
+fn keepPlace(where: Int) uses workspace {
+    let count = workGet(toldPlaces())
+    if count < 390 {
+        workSet(toldPlaces() + 1 + count, where)
+        workSet(toldPlaces(), count + 1)
+    }
+}
+
+// The function around such a line is complete, so a lenient run goes on with it,
+// and so does lint. One version of a generic function speaks for all of them.
+fn uselessLine(before: Int, text: Text) uses workspace, console {
+    let f = active()
+    if f != 0 && workGet(f + 59) != 0 && workGet(f + 60) != 0 { return }
+    let after = cursor()
+    workSet(2, before)
+    if workGet(69) == 1 && !lenient() {
+        warn(text)
+        keepPlace(begin(before))
+    } else {
+        workSet(59, 2)
+        showHere(text)
+        workSet(59, 0)
+        if !lenient() { exitProgram(1) }
+    }
+    workSet(2, after)
+}

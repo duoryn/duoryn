@@ -1,0 +1,977 @@
+use client
+use crypto
+use tls
+
+/// How to reach a PostgreSQL server. postgresAt() reads it from a URL. At
+/// most `connections` are open at once in all workers together, and a request
+/// waits for a free one. The time limit covers one whole call. `sslmode` is
+/// "disable", "verify-ca" or "verify-full", and `roots` a PEM file with the
+/// authorities to trust, or empty for those of the system. `channelBinding` ties
+/// the login to the certificate of the server: "prefer" if the server can do it,
+/// "require" or "disable". With `prepare`,
+/// each connection remembers up to 127 statements that had values, and the
+/// server parses them only once.
+record Postgres {
+    host: Text
+    port: Int = 5432
+    user: Text
+    password: Text = ""
+    database: Text
+    connections: Int = 16
+    timeoutMillis: Int = 10000
+    sslmode: Text = "disable"
+    roots: Text = ""
+    channelBinding: Text = "prefer"
+    prepare: Bool = true
+}
+
+/// The result of one statement. None stands for NULL. `affected` counts the
+/// rows that the statement selected or changed. `open` tells whether a
+/// transaction is in progress, and `types` holds the number that the server
+/// gives to the type of each column.
+record Rows {
+    columns: List<Text> = []
+    rows: List<List<Option<Text>>> = []
+    affected: Int = 0
+    open: Bool = false
+    types: List<Int> = []
+}
+
+/// What pgStatement() returns.
+record PgStatement {
+    sql: Text
+    values: List<Option<Text>> = []
+}
+
+/// A statement with its values for pgQueryAll().
+fn pgStatement(sql: Text, values: List<Option<Text>>) -> PgStatement { return PgStatement { sql: sql, values: values } }
+
+/// Read "postgres://user:password@host:5432/database". A local socket goes
+/// into the query: "postgres://user@/database?host=/run/postgresql", with
+/// `port` for another one than 5432. With
+/// `sslmode=verify-full` or `require` the connection uses TLS 1.3, and the
+/// server has to prove its name with a certificate. `verify-ca` leaves out the
+/// name. `sslrootcert=/path/ca.pem` names the authority to trust instead of
+/// those of the system. `channel_binding=require` refuses a server that cannot
+/// tie the login to its certificate. Without `sslmode` nothing is encrypted. Add
+/// `prepare=false` if a proxy such as PgBouncer hands every transaction to
+/// another session and does not know prepared statements.
+fn postgresAt(url: Text) -> Result<Postgres> {
+    let data = url.asBytes()
+    let from = if url.startsWith("postgres://") { 11 } else { 13 }
+    if from == 13 && !url.startsWith("postgresql://") { return Err("expected a URL that starts with postgres:// or postgresql://, found " + urlStart(url)) }
+    let slash = data.indexOf(47, from)
+    let mark = data.indexOf(63, slash)
+    var at = from - 1
+    for i in from..slash { if data[i] == 64 { at = i } }
+    if at < from {
+        if data.slice(slash, mark).indexOf(64) < mark - slash { return Err("the postgres URL has a / in front of its @, write it as %2F in a password") }
+        return Err("the postgres URL names no user, expected postgres://user:password@host:5432/database")
+    }
+    let colon = data.slice(0, at).indexOf(58, from)
+    var db = Postgres { host: data.slice(at + 1, slash).asText(), user: pgDecoded(data.slice(from, colon))?, database: "" }
+    if colon < at { db.password = pgDecoded(data.slice(colon + 1, at))? }
+    if db.host != "" {
+        let place = hostAndPort(db.host, 5432)?
+        db.host = place.host
+        db.port = place.port
+    }
+    db.database = db.user
+    if slash + 1 < mark { db.database = pgDecoded(data.slice(slash + 1, mark))? }
+    if mark < data.len {
+        for part in url.slice(mark + 1).split("&") {
+            let equal = part.indexOf("=")
+            if equal == part.len { return Err("the option " + quoted(part) + " of the postgres URL has no value, expected name=value") }
+            let value = pgDecoded(part.slice(equal + 1))?
+            match part.slice(0, equal) {
+                "host" { db.host = value }
+                "port" {
+                    db.port = parseInt(value).getOr(0)
+                    if db.port < 1 || db.port > 65535 { return Err("expected a port from 1 to 65535 in the postgres URL, found " + quoted(value)) }
+                }
+                "sslmode" {
+                    if value == "prefer" || value == "allow" { return Err("sslmode=" + value + " does not protect anything, use verify-full or disable") }
+                    db.sslmode = if value == "require" { "verify-full" } else { value }
+                    if !PG_SSLMODES.contains(db.sslmode) { return Err("expected sslmode=disable, verify-ca, verify-full or require in the postgres URL, found " + quoted(value)) }
+                }
+                "sslrootcert" { db.roots = if value == "system" { "" } else { value } }
+                "channel_binding" {
+                    if !PG_BINDINGS.contains(value) { return Err("expected channel_binding=prefer, require or disable in the postgres URL, found " + quoted(value)) }
+                    db.channelBinding = value
+                }
+                "prepare" {
+                    if value != "true" && value != "false" { return Err("expected prepare=true or prepare=false in the postgres URL, found " + quoted(value)) }
+                    db.prepare = value == "true"
+                }
+                else { return Err("unknown option " + quoted(part.slice(0, equal)) + " in the postgres URL, there are host, port, sslmode, sslrootcert, channel_binding and prepare") }
+            }
+        }
+    }
+    if db.host.startsWith("/") { db.host = "unix:" + db.host + "/.s.PGSQL." + intText(db.port) }
+    if db.user == "" { return Err("the postgres URL names no user, expected postgres://user:password@host:5432/database") }
+    if db.host == "" { return Err("the postgres URL names no host, expected postgres://user:password@host:5432/database or ?host=/run/postgresql") }
+    if db.sslmode != "disable" && db.host.startsWith("unix:") { return Err("a local socket has no TLS, leave out sslmode") }
+    if db.sslmode == "disable" && db.channelBinding == "require" { return Err("channel_binding=require needs TLS, add sslmode=verify-full") }
+    return Ok(db)
+}
+
+private const PG_SSLMODES: List<Text> = ["disable", "verify-ca", "verify-full"]
+
+private const PG_BINDINGS: List<Text> = ["prefer", "require", "disable"]
+
+/// Run one statement on a pooled connection. Values replace $1, $2 and so
+/// on. They travel apart from the statement, so they cannot change it. An
+/// error text from the server starts with its five-character code. Any other
+/// ends with the host and the port.
+fn pgQuery(db: Postgres, sql: Text, values: List<Option<Text>>) -> Result<Rows> uses connect, files, clock, random {
+    let end = clientEnd(db.timeoutMillis)?
+    let id = pgBorrow(db, end)?
+    let result = pgTexts(id, db, sql, values, end)
+    if !pgKept(id, end) { return Err<Rows>(pgLeftOpen()) }
+    return result
+}
+
+/// Run several statements that do not need each other in one round trip on one
+/// pooled connection. The server works on them one after another, each in a
+/// transaction of its own, so one that fails leaves the others alone. The
+/// results stand in the order of the statements. One that the server had to
+/// prepare again may run after the others. Once the time limit of the whole
+/// call is over, a statement without a result has run or not.
+fn pgQueryAll(db: Postgres, statements: List<PgStatement>) -> List<Result<Rows>> uses connect, files, clock, random {
+    if statements.len == 0 { return [] }
+    match clientEnd(db.timeoutMillis) {
+        Ok(end) {
+            match pgBorrow(db, end) {
+                Ok(id) { return pgAll(id, db, statements, end) }
+                Err(reason) { return filledList(statements.len, Err<Rows>(reason)) }
+            }
+        }
+        Err(reason) { return filledList(statements.len, Err<Rows>(reason)) }
+    }
+}
+
+private fn pgAll(id: Int, db: Postgres, statements: List<PgStatement>, end: Int) -> List<Result<Rows>> uses connect, files, clock, random {
+    var plans = emptyList<PgPlan>()
+    var planned = emptyMap<Int, Int>()
+    var message = bytes(0)
+    for s in statements {
+        if pgInvalid(s.sql, s.values) == "" {
+            let plan = pgPlan(id, db, s.sql, s.values, planned)
+            message += plan.message
+            if plan.place > 0 { planned.put(plan.place, plan.first) }
+            plans.push(plan)
+        } else { plans.push(PgPlan { message: bytes(0), place: 0, first: 0, second: 0, known: false }) }
+    }
+    var results = emptyList<Result<Rows>>()
+    var again = emptyList<Int>()
+    var sent = 0
+    var raw = bytes(0)
+    var at = 0
+    var lost = ""
+    // Where the transaction began that is still open.
+    var begun = statements.len
+    for i in 0..statements.len {
+        let problem = pgInvalid(statements[i].sql, statements[i].values)
+        if problem != "" || lost != "" {
+            if problem != "" { results.push(Err<Rows>(problem)) } else { results.push(Err<Rows>(lost)) }
+        } else {
+            match pgExchange(id, message, sent, raw, at, false, end) {
+                Ok(answer) {
+                    sent = answer.sent
+                    raw = answer.raw
+                    at = answer.at
+                    if !pgSettled(id, plans[i], answer) { again.push(i) }
+                    if !answer.open { begun = statements.len } else if begun == statements.len { begun = i }
+                    results.push(pgRows(statements[i].sql, answer))
+                }
+                Err(reason) {
+                    lost = pgAt(db, reason)
+                    pgAbandon(id, db)
+                    results.push(Err<Rows>(lost))
+                }
+            }
+        }
+    }
+    if lost != "" { return results }
+    if begun == statements.len {
+        for i in again {
+            if lost == "" {
+                match pgSent(id, db, statements[i].sql, statements[i].values, false, end) {
+                    Ok(answer) { results[i] = pgRows(statements[i].sql, answer) }
+                    Err(reason) {
+                        lost = pgAt(db, reason)
+                        pgAbandon(id, db)
+                    }
+                }
+            }
+            if lost != "" { results[i] = Err<Rows>(lost) }
+        }
+        if lost != "" { return results }
+    }
+    if !pgKept(id, end) { for i in begun..statements.len { results[i] = Err<Rows>(pgLeftOpen()) } }
+    return results
+}
+
+private fn pgRows(sql: Text, answer: PgAnswer) -> Result<Rows> {
+    let problem = pgFailure(sql, answer)
+    if problem != "" { return Err<Rows>(problem) }
+    return Ok(Rows { columns: answer.columns, rows: answer.rows, affected: answer.affected, open: answer.open, types: answer.types })
+}
+
+/// The rows of pgQueryAll() or pgQuery() as records, with the same rules as in
+/// pgSelect(). The error of a statement stays what it is.
+fn pgRecords<T>(answer: Result<Rows>) -> Result<List<T>> {
+    let r = answer?
+    var leads = emptyList<Text>()
+    for name in r.columns { leads.push(pgLead(name, leads.len)) }
+    var types = r.types
+    while types.len < r.columns.len { types.push(25) }
+    var json = "["
+    for row in r.rows {
+        if json.len > 1 { json += "," }
+        for i in 0..row.len {
+            json += leads[i]
+            match row[i] { Some(text) { json += pgJson(types[i], text) } None { json += "null" } }
+        }
+        if row.len == 0 { json += "{" }
+        json += "}"
+    }
+    json += "]"
+    match fromJson<List<T>>(json) {
+        Ok(rows) { return Ok(rows) }
+        Err(reason) { return Err(pgMisfit(r.columns, types, json, reason)) }
+    }
+}
+
+/// Borrow one connection for several statements, for example a transaction.
+/// Return it with pgFinish(). A handler that ends early closes it, and the
+/// server then rolls back.
+fn pgBegin(db: Postgres) -> Result<Int> uses connect, files, clock, random { return pgBorrow(db, clientEnd(db.timeoutMillis)?) }
+
+private fn pgBorrow(db: Postgres, end: Int) -> Result<Int> uses connect, files, clock, random {
+    if db.connections < 1 { return Err("expected at least 1 in connections, found " + intText(db.connections)) }
+    // The password stays out of the shared table.
+    let full = sha256([db.host, intText(db.port), db.user, db.password, db.database, db.sslmode, db.roots, db.channelBinding].join("\n"))
+    let name = "postgres " + hexText(full.take(16))
+    match keptConnection(name, db.connections, clientTime(end)) {
+        Ok(kept) { if kept > 0 { return Ok(kept) } }
+        Err(_none) { return Err(pgAt(db, "no free connection within " + intText(db.timeoutMillis) + " ms, " + intText(db.connections) + " in use")) }
+    }
+    let link = pgOpen(db, name, end)?
+    match pgLogin(link.id, db, link.binding, end) {
+        Ok(_done) { return Ok(link.id) }
+        Err(reason) {
+            closeConnection(link.id)
+            return Err(pgAt(db, reason))
+        }
+    }
+}
+
+// A reason with the server that it is about. One that the server has given
+// starts with its code and says enough.
+private fn pgAt(db: Postgres, reason: Text) -> Text {
+    let data = reason.asBytes()
+    if data.len > 5 && data[5] == 32 && pgCode(data.take(5)) { return reason }
+    let what = if reason == "timed out" { "timed out after " + intText(db.timeoutMillis) + " ms" } else { reason }
+    return what + ": " + placeText(db.host, db.port)
+}
+
+private fn pgCode(data: Bytes) -> Bool {
+    for c in data { if c < 48 || c > 57 && c < 65 || c > 90 { return false } }
+    return true
+}
+
+// A new connection, and the digest of the certificate if it is secure.
+private record PgLink {
+    id: Int
+    binding: Bytes
+}
+
+private fn pgOpen(db: Postgres, name: Text, end: Int) -> Result<PgLink> uses connect, files, clock, random {
+    if !PG_SSLMODES.contains(db.sslmode) { return Err("expected the sslmode disable, verify-ca or verify-full, found " + quoted(db.sslmode)) }
+    if !PG_BINDINGS.contains(db.channelBinding) { return Err("expected the channelBinding prefer, require or disable, found " + quoted(db.channelBinding)) }
+    let id = dial(db.host, db.port, name, end)?
+    if db.sslmode == "disable" { return Ok(PgLink { id: id, binding: bytes(0) }) }
+    match pgSecure(id, db, end) {
+        Ok(binding) { return Ok(PgLink { id: id, binding: binding }) }
+        Err(reason) {
+            closeConnection(id)
+            return Err(pgAt(db, reason))
+        }
+    }
+}
+
+// Ask for TLS. The answer is one byte, and whatever somebody adds to it is
+// left for the handshake, which refuses it.
+private fn pgSecure(id: Int, db: Postgres, end: Int) -> Result<Bytes> uses connect, files, clock, random {
+    let _sent = sendData(id, pgWord(8, 4) + pgWord(80877103, 4), clientTime(end))?
+    let answer = receiveData(id, 1, clientTime(end))?
+    if answer.len == 0 { return Err("connection closed by the server") }
+    if answer[0] != 83 { return Err("the server does not offer TLS, which sslmode=" + db.sslmode + " needs") }
+    if db.sslmode == "verify-ca" { return tlsStartUnnamed(id, db.host, "postgresql", db.roots, end) }
+    return tlsStart(id, db.host, "postgresql", db.roots, end)
+}
+
+/// Run one statement on a borrowed connection. An error of the server
+/// starts with its code and leaves the connection open. Any other error, for
+/// example a time-out, cancels the statement and closes the connection.
+fn pgQueryOn(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>) -> Result<Rows> uses connect, files, clock, random {
+    return pgTexts(id, db, sql, values, clientEnd(db.timeoutMillis)?)
+}
+
+private fn pgTexts(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>, end: Int) -> Result<Rows> uses connect, files, clock, random {
+    let answer = pgRun(id, db, sql, values, false, end)?
+    return Ok(Rows { columns: answer.columns, rows: answer.rows, affected: answer.affected, open: answer.open, types: answer.types })
+}
+
+/// Run one statement on a pooled connection and return its rows as records.
+/// Each field takes the column of its name, or of the name behind its `as`,
+/// and an Option takes NULL as None. Columns with integers fit Int and Float,
+/// float8 and float4 fit Float, boolean fits Bool, and json and jsonb fit
+/// whatever fromJson() would read from them. Everything else is a Text, also
+/// dates and numeric. A cast such as `total::int8` chooses another type, and
+/// `to_json(tags) as tags` turns an array into a List.
+fn pgSelect<T>(db: Postgres, sql: Text, values: List<Option<Text>>) -> Result<List<T>> uses connect, files, clock, random {
+    let end = clientEnd(db.timeoutMillis)?
+    let id = pgBorrow(db, end)?
+    let result = pgTyped<T>(id, db, sql, values, end)
+    if !pgKept(id, end) { return Err(pgLeftOpen()) }
+    return result
+}
+
+/// The same on a borrowed connection, for example within a transaction.
+fn pgSelectOn<T>(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>) -> Result<List<T>> uses connect, files, clock, random {
+    return pgTyped<T>(id, db, sql, values, clientEnd(db.timeoutMillis)?)
+}
+
+private fn pgTyped<T>(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>, end: Int) -> Result<List<T>> uses connect, files, clock, random {
+    let answer = pgRun(id, db, sql, values, true, end)?
+    match fromJson<List<T>>(answer.json) {
+        Ok(rows) { return Ok(rows) }
+        Err(reason) { return Err(pgMisfit(answer.columns, answer.types, answer.json, reason)) }
+    }
+}
+
+// What one exchange brought. The rows are lists of texts or, for records, one
+// JSON text. A problem is an error of the server and starts with its code.
+// `undone` stands for a rollback, `parsed` tells whether the statement is
+// prepared, and `bound` whether the values went in. Without that, nothing has
+// run. The last three are for the answer to the next statement: how much of the
+// message has left, and what has arrived, of which the part before `at` is
+// done with.
+private record PgAnswer {
+    columns: List<Text>
+    types: List<Int>
+    rows: List<List<Option<Text>>>
+    json: Text
+    affected: Int
+    open: Bool
+    problem: Text
+    undone: Bool
+    parsed: Bool
+    bound: Bool
+    sent: Int
+    raw: Bytes
+    at: Int
+}
+
+private fn pgRun(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>, typed: Bool, end: Int) -> Result<PgAnswer> uses connect, files, clock, random {
+    let invalid = pgInvalid(sql, values)
+    if invalid != "" { return Err<PgAnswer>(invalid) }
+    match pgSent(id, db, sql, values, typed, end) {
+        Ok(answer) {
+            if answer.problem != "" || answer.undone {
+                let problem = pgFailure(sql, answer)
+                if problem != "" { return Err<PgAnswer>(problem) }
+            }
+            return Ok(answer)
+        }
+        Err(reason) {
+            pgAbandon(id, db)
+            return Err<PgAnswer>(pgAt(db, reason))
+        }
+    }
+}
+
+private fn pgInvalid(sql: Text, values: List<Option<Text>>) -> Text {
+    if values.len > 65535 { return "a statement takes up to 65535 values, found " + intText(values.len) }
+    let zero = sql.asBytes().indexOf(0)
+    if zero < sql.len { return "a statement has no character with the code 0, found one at position " + intText(zero) }
+    return ""
+}
+
+// What the caller of a statement has to know as an error, or "".
+private fn pgFailure(sql: Text, answer: PgAnswer) -> Text {
+    if answer.problem != "" || !answer.undone { return answer.problem }
+    // The server answers a commit after an error with ROLLBACK.
+    if sql.trim().lower().startsWith("commit") || sql.trim().lower().startsWith("end") { return "a statement of the transaction had failed, so nothing was committed" }
+    return ""
+}
+
+// A statement with values is prepared at its first use on a connection and
+// afterwards only named. Its name is made from its text, so that even behind
+// a proxy that mixes sessions no other statement can run in its place. The
+// numbers of a connection hold what is prepared on it, two for each statement
+// from place 2, and place 1 the state after the last exchange.
+private fn pgSent(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>, typed: Bool, end: Int) -> Result<PgAnswer> uses connect, clock {
+    let plan = pgPlan(id, db, sql, values, emptyMap<Int, Int>())
+    let answer = pgExchange(id, plan.message, 0, bytes(0), 0, typed, end)?
+    if answer.bound && plan.known || pgSettled(id, plan, answer) { return Ok(answer) }
+    let other = pgPlan(id, db, sql, values, emptyMap<Int, Int>())
+    let result = pgExchange(id, other.message, 0, bytes(0), 0, typed, end)?
+    let _done = pgSettled(id, other, result)
+    return Ok(result)
+}
+
+// How a statement travels: with its text and unnamed (place 0), prepared in
+// this place, or only named because it is known there.
+private record PgPlan {
+    message: Bytes
+    place: Int
+    first: Int
+    second: Int
+    known: Bool
+}
+
+// `planned` tells what the statements before this one in the same message will
+// have prepared, by place.
+private fn pgPlan(id: Int, db: Postgres, sql: Text, values: List<Option<Text>>, planned: Map<Int, Int>) -> PgPlan uses connect, clock {
+    if values.len > 0 && db.prepare && sql.len <= 16384 {
+        let hash = sha256(sql)
+        let first = bitOr(pgWide(hash, 0), 1)
+        let second = bitOr(pgWide(hash, 8), 1)
+        let place = pgPlace(id, first, second, planned)
+        let name = pgName(first, second)
+        let held = connectionMark(id, place)
+        if held == first && planned.len == 0 || planned.getOr(place, held) == first { return PgPlan { message: pgBind(name, values), place: place, first: first, second: second, known: true } }
+        // The entry becomes valid when the server has confirmed the statement.
+        if !planned.has(place) && markConnection(id, place, 0) {
+            var message = pgClose(name)
+            if held != 0 { message += pgClose(pgName(held, connectionMark(id, place + 1))) }
+            return PgPlan { message: message + pgParse(name, sql) + pgBind(name, values), place: place, first: first, second: second, known: false }
+        }
+    }
+    return PgPlan { message: pgParse("", sql) + pgBind("", values), place: 0, first: 0, second: 0, known: false }
+}
+
+// Note what is prepared now. The result is false if the statement has to run
+// again: the session has forgotten it, a table has changed, or a value does
+// not fit. Nothing has run then, so a new try is safe unless a transaction has
+// just failed with it (25P02 is one that had before).
+private fn pgSettled(id: Int, plan: PgPlan, answer: PgAnswer) -> Bool uses connect {
+    if plan.place == 0 { return true }
+    if !plan.known {
+        if answer.parsed && markConnection(id, plan.place + 1, plan.second) { markConnection(id, plan.place, plan.first) }
+        return true
+    }
+    if answer.bound || answer.problem == "" || answer.problem.startsWith("25P02") { return true }
+    if connectionMark(id, plan.place) == plan.first {
+        markConnection(id, plan.place, 0)
+        if answer.problem.startsWith("26000") { for i in 0..127 { markConnection(id, 2 * i + 2, 0) } }
+    }
+    return answer.open
+}
+
+// Where a statement stands or may stand. When all places of its window are
+// taken, one of them has to make room.
+private fn pgPlace(id: Int, first: Int, second: Int, planned: Map<Int, Int>) -> Int uses connect, clock {
+    let home = shiftRight(first, 1) % 127
+    for i in home..home + 16 {
+        let place = 2 + 2 * (i % 127)
+        if planned.len > 0 && planned.has(place) { if planned.getOr(place, 0) == first { return place } } else {
+            let held = connectionMark(id, place)
+            if held == 0 || held == first && connectionMark(id, place + 1) == second { return place }
+        }
+    }
+    return 2 + 2 * ((home + monotonicNanos() % 16) % 127)
+}
+
+private fn pgName(first: Int, second: Int) -> Text { return "d" + hexText(pgWord(first, 8) + pgWord(second, 8)) }
+
+private fn pgClose(name: Text) -> Bytes { return pgPacket(67, "S" + name + bytes(1)) }
+
+private fn pgParse(name: Text, sql: Text) -> Bytes {
+    return pgPacket(80, name + bytes(1) + sql + bytes(3))
+}
+
+// Give the values to a statement, ask for its columns, run it and end the
+// implicit transaction.
+private fn pgBind(name: Text, values: List<Option<Text>>) -> Bytes {
+    var size = name.len + 12
+    for value in values {
+        match value { Some(text) { size += 4 + text.len } None { size += 4 } }
+    }
+    var out = bytes(1, 66) + pgWord(size, 4) + bytes(1) + name + bytes(3) + pgWord(values.len, 2)
+    for value in values {
+        match value {
+            Some(text) { out += pgWord(text.len, 4) + text }
+            None { out += bytes(4, 255) }
+        }
+    }
+    return out + bytes(2) + PG_RUN
+}
+
+private const PG_RUN: Bytes = pgPacket(68, "P" + bytes(1)) + pgPacket(69, bytes(5)) + pgPacket(83, bytes(0))
+
+// Give a connection back, but never with an open transaction. If nothing is
+// known about its state, pgFinish() asks for it.
+private fn pgKept(id: Int, end: Int) -> Bool uses connect, clock {
+    let state = connectionMark(id, 1)
+    if state == 1 { keepConnection(id) } else { pgReturned(id, end) }
+    return state != 2
+}
+
+private fn pgLeftOpen() -> Text { return "a transaction needs pgBegin and pgQueryOn" }
+
+// Without a request to cancel, the server would go on with a statement
+// whose client has left.
+private fn pgAbandon(id: Int, db: Postgres) uses connect, files, clock, random {
+    let mark = connectionMark(id, 0)
+    closeConnection(id)
+    if mark == 0 { return }
+    match pgOpen(db, "", monotonicNanos() + 1000000000) {
+        Ok(link) {
+            let other = link.id
+            let message = pgWord(16, 4) + pgWord(80877102, 4) + pgWord(shiftRight(mark, 32), 4) + pgWord(bitAnd(mark, 4294967295), 4)
+            match sendData(other, message, 1000) { Ok(done) {} Err(reason) {} }
+            closeConnection(other)
+        }
+        Err(reason) {}
+    }
+}
+
+// Send what is left of the message and take the answer to one statement.
+private fn pgExchange(id: Int, message: Bytes, before: Int, received: Bytes, done: Int, typed: Bool, end: Int) -> Result<PgAnswer> uses connect, clock {
+    var sent = before
+    if sent < message.len {
+        let next = sendSome(id, message, sent)?
+        sent = next
+    }
+    var columns = emptyList<Text>()
+    var types = emptyList<Int>()
+    var rows = emptyList<List<Option<Text>>>()
+    var leads = emptyList<Text>()
+    var json = "["
+    var affected = 0
+    var problem = ""
+    var undone = false
+    var parsed = false
+    var bound = false
+    var described = false
+    var ended = false
+    var raw = received
+    var at = done
+    var total = 0
+    while true {
+        // Handle every complete message, then wait for more.
+        while raw.len - at >= 5 && raw.len - at > pgLong(raw, at + 1) {
+            let kind = raw[at]
+            let size = pgLong(raw, at + 1) - 4
+            if size < 0 || (kind == 68 || kind == 84) && size < 2 { return Err<PgAnswer>(PG_INVALID) }
+            let p = at + 5
+            let next = p + size
+            // The columns come once and before the rows, and every row has all of them.
+            if kind == 68 && pgShort(raw, p) != columns.len || kind == 84 && described { return Err<PgAnswer>(PG_INVALID) }
+            if kind == 68 || kind == 84 { described = true }
+            if kind == 68 && typed {
+                if json.len > 1 { json += "," }
+                var i = p + 2
+                for column in 0..columns.len {
+                    if i + 4 > next { return Err<PgAnswer>(PG_INVALID) }
+                    let n = pgLong(raw, i)
+                    i += 4
+                    json += leads[column]
+                    if n == 4294967295 { json += "null" } else {
+                        if n > next - i { return Err<PgAnswer>(PG_INVALID) }
+                        let text = tryText(raw.slice(i, i + n))?
+                        json += pgJson(types[column], text)
+                        i += n
+                    }
+                }
+                if columns.len == 0 { json += "{" }
+                json += "}"
+            } else if kind == 68 {
+                var row = emptyList<Option<Text>>()
+                var i = p + 2
+                for column in 0..columns.len {
+                    if i + 4 > next { return Err<PgAnswer>(PG_INVALID) }
+                    let n = pgLong(raw, i)
+                    i += 4
+                    if n == 4294967295 { row.push(None<Text>()) } else {
+                        if n > next - i { return Err<PgAnswer>(PG_INVALID) }
+                        let text = tryText(raw.slice(i, i + n))?
+                        row.push(Some(text))
+                        i += n
+                    }
+                }
+                rows.push(row)
+            } else if kind == 84 {
+                var i = p + 2
+                for column in 0..pgShort(raw, p) {
+                    let stop = raw.indexOf(0, i)
+                    if stop + 19 > next { return Err<PgAnswer>(PG_INVALID) }
+                    let text = tryText(raw.slice(i, stop))?
+                    columns.push(text)
+                    types.push(pgLong(raw, stop + 7))
+                    if typed { leads.push(pgLead(text, column)) }
+                    i = stop + 19
+                }
+            } else if kind == 67 {
+                // The number at the end of a text such as "INSERT 0 1".
+                ended = true
+                undone = size > 8 && raw.slice(p, p + 8) == "ROLLBACK"
+                affected = 0
+                var i = next - 2
+                var unit = 1
+                while i > p && raw[i] >= 48 && raw[i] <= 57 && unit < 1000000000000000000 {
+                    affected += unit * (raw[i] - 48)
+                    unit *= 10
+                    i -= 1
+                }
+            } else if kind == 49 { parsed = true } else if kind == 50 { bound = true } else if kind == 73 { ended = true } else if kind == 69 {
+                ended = true
+                if problem == "" { problem = pgProblem(raw.slice(p, next)) }
+            } else if kind == 90 && size == 1 {
+                // A statement ends before this, unless only the state was asked for.
+                if !ended && message.len > 5 { return Err<PgAnswer>(PG_INVALID) }
+                // "I" is idle. After a failure within a transaction only
+                // rollback is possible, and the caller gets the error.
+                let open = raw[p] != 73
+                if open { markConnection(id, 1, 2) } else { markConnection(id, 1, 1) }
+                return Ok(PgAnswer {
+                    columns: columns,
+                    types: types,
+                    rows: rows,
+                    json: json + "]",
+                    affected: affected,
+                    open: open,
+                    problem: problem,
+                    undone: undone,
+                    parsed: parsed,
+                    bound: bound,
+                    sent: sent,
+                    raw: raw,
+                    at: next
+                })
+            } else if kind == 71 || kind == 72 || kind == 87 {
+                return Err<PgAnswer>("COPY is not supported, use INSERT or SELECT")
+            }
+            at = next
+        }
+        if at > 0 {
+            raw = raw.slice(at, raw.len)
+            at = 0
+        }
+        if monotonicNanos() >= end { return Err<PgAnswer>("timed out") }
+        var wait = clientTime(end)
+        if sent < message.len {
+            // The server takes no more statements while nobody takes its
+            // answers, so go on with both.
+            if waitConnections([id], [id], wait).len == 0 { return Err<PgAnswer>("timed out") }
+            let next = sendSome(id, message, sent)?
+            sent = next
+            wait = 0
+        }
+        match receiveData(id, 1048576, wait) {
+            Ok(part) {
+                if part.len == 0 { return Err<PgAnswer>("connection closed by the server") }
+                total += part.len
+                if total > 67108864 { return Err<PgAnswer>("the result is larger than 64 MiB, ask for fewer rows with LIMIT") }
+                raw += part
+            }
+            Err(reason) { if reason != "timed out" || wait > 0 { return Err<PgAnswer>(reason) } }
+        }
+    }
+    return Err<PgAnswer>("")
+}
+
+private fn pgLead(name: Text, column: Int) -> Text {
+    if column == 0 { return "{" + jsonQuote(name) + ":" }
+    return "," + jsonQuote(name) + ":"
+}
+
+// A value of a column with this type in JSON.
+private fn pgJson(type: Int, text: Text) -> Text {
+    match type {
+        16 {
+            if text == "t" { return "true" }
+            return "false"
+        }
+        20, 21, 23, 26, 700, 701 {
+            // JSON has neither NaN nor Infinity.
+            let last = if text == "" { 0 } else { text.asBytes()[text.len - 1] }
+            if last >= 48 && last <= 57 { return text }
+        }
+        114, 3802 { return text }
+        else {}
+    }
+    return jsonQuote(text)
+}
+
+// A reason of fromJson() such as "expected Int at /7/price, found a text" in the
+// words of the result: which column, of which type and in which row.
+private fn pgMisfit(columns: List<Text>, types: List<Int>, json: Text, answer: Text) -> Text {
+    let parts = answer.split(", found ")
+    var reason = answer
+    if parts.len > 1 { reason = answer.slice(0, answer.len - parts[parts.len - 1].len - 8) }
+    let cut = reason.indexOf(" at /", 0)
+    if cut == reason.len { return reason }
+    let problem = reason.slice(0, cut)
+    let path = reason.slice(cut + 5, reason.len).split("/")
+    if path.len < 2 { return problem + ", but each row is a record with the columns " + columns.join(", ") }
+    let name = path[1].replace("~1", "/").replace("~0", "~")
+    let column = columns.indexOf(name)
+    if column == columns.len { return "the result has no column " + name }
+    if problem == "name occurs twice" && path.len == 2 { return "the result has two columns " + name }
+    var row = path[0]
+    match parseInt(path[0]) { Ok(n) { row = intText(n + 1) } Err(other) {} }
+    if path.len > 2 {
+        let inner = reason.slice(cut + 5 + path[0].len + 1 + path[1].len, reason.len)
+        return "column " + name + ": " + problem + " at " + inner + " in row " + row
+    }
+    var found = pgTypeName(types[column])
+    match jsonRaw(json, "/" + path[0] + "/" + path[1]) {
+        Ok(value) {
+            if value == "null" { return "column " + name + " is NULL in row " + row + ", so its field has to be an Option" }
+            if value.startsWith("\"") && found.startsWith("float") { return "column " + name + " is " + value.slice(1, value.len - 1) + " in row " + row + ", which JSON does not have" }
+        }
+        Err(other) {}
+    }
+    var hint = ""
+    if problem == "expected Int" { hint = ", cast it with ::int8" }
+    if problem == "expected Float" { hint = ", cast it with ::float8" }
+    if problem == "expected Bool" { hint = ", cast it with ::bool" }
+    if problem == "expected Text" { hint = ", cast it with ::text" }
+    if problem == "expected a list" { hint = ", select it with to_json()" }
+    if problem == "expected an object" { hint = ", cast it with ::json" }
+    return "column " + name + ": " + problem + ", found " + found + " in row " + row + hint
+}
+
+private fn pgTypeName(type: Int) -> Text {
+    match type {
+        16 { return "bool" }
+        17 { return "bytea" }
+        20 { return "int8" }
+        21 { return "int2" }
+        23 { return "int4" }
+        25 { return "text" }
+        114 { return "json" }
+        700 { return "float4" }
+        701 { return "float8" }
+        1043 { return "varchar" }
+        1082 { return "date" }
+        1114 { return "timestamp" }
+        1184 { return "timestamptz" }
+        1700 { return "numeric" }
+        2950 { return "uuid" }
+        3802 { return "jsonb" }
+        199, 1000, 1005, 1007, 1009, 1015, 1016, 1021, 1022, 1115, 1182, 1185, 1231, 2951, 3807 { return "an array" }
+        else { return "type " + intText(type) }
+    }
+}
+
+/// Return a borrowed connection after "commit" or "rollback". A transaction
+/// that is still open ends here with a rollback.
+fn pgFinish(id: Int, db: Postgres) -> Bool uses connect, clock {
+    match clientEnd(db.timeoutMillis) {
+        Ok(end) { return pgReturned(id, end) }
+        Err(_reason) {
+            closeConnection(id)
+            return false
+        }
+    }
+}
+
+private fn pgReturned(id: Int, end: Int) -> Bool uses connect, clock {
+    var state = connectionMark(id, 1)
+    if state == 0 {
+        // Nobody has noted the state. Ask for it.
+        match pgExchange(id, pgPacket(83, bytes(0)), 0, bytes(0), 0, false, end) {
+            Ok(answer) {
+                state = 1
+                if answer.open { state = 2 }
+            }
+            Err(reason) {}
+        }
+    }
+    if state == 2 {
+        state = 0
+        match pgExchange(id, pgParse("", "rollback") + pgBind("", []), 0, bytes(0), 0, false, end) {
+            Ok(answer) { if !answer.open { state = 1 } }
+            Err(reason) {}
+        }
+    }
+    if state == 1 { return keepConnection(id) }
+    closeConnection(id)
+    return false
+}
+
+/// One value by row and column name, or None for NULL and unknown names.
+fn pgValue(r: Rows, row: Int, column: Text) -> Option<Text> {
+    let i = r.columns.indexOf(column)
+    return if row < 0 || row >= r.rows.len || i == r.columns.len { None } else { r.rows[row][i] }
+}
+
+// A number in as many bytes, the highest first.
+private fn pgWord(value: Int, size: Int) -> Bytes {
+    var out = bytes(size)
+    for i in 0..size { out[i] = bitAnd(shiftRight(value, 8 * (size - 1 - i)), 255) }
+    return out
+}
+
+private fn pgShort(data: Bytes, at: Int) -> Int { return data[at] * 256 + data[at + 1] }
+
+private fn pgLong(data: Bytes, at: Int) -> Int {
+    return data[at] * 16777216 + data[at + 1] * 65536 + data[at + 2] * 256 + data[at + 3]
+}
+
+private fn pgWide(data: Bytes, at: Int) -> Int { return bitOr(shiftLeft(pgLong(data, at), 32), pgLong(data, at + 4)) }
+
+private fn pgPacket(kind: Int, body: Bytes) -> Bytes {
+    return bytes(1, kind) + pgWord(body.len + 4, 4) + body
+}
+
+// "23505 duplicate key value violates unique constraint". The place in the
+// statement and the hint of the server follow. Its details stay out, since they
+// can have values of a row.
+private fn pgProblem(fields: Bytes) -> Text {
+    var code = "XX000"
+    var message = "unknown error"
+    var place = ""
+    var hint = ""
+    var i = 0
+    while i < fields.len && fields[i] != 0 {
+        let stop = fields.indexOf(0, i)
+        match tryText(fields.slice(i + 1, stop)) {
+            Ok(text) {
+                if fields[i] == 67 { code = text }
+                if fields[i] == 77 { message = text }
+                if fields[i] == 80 { place = " at character " + text }
+                if fields[i] == 72 { hint = ". " + text }
+            }
+            Err(reason) {}
+        }
+        i = stop + 1
+    }
+    return code + " " + message + place + hint
+}
+
+private fn pgDecoded(data: Bytes) -> Result<Text> {
+    var out = bytes(data.len)
+    var n = 0
+    var i = 0
+    while i < data.len {
+        var c = data[i]
+        if c == 37 {
+            if i + 2 < data.len { c = clientHex(data.slice(i + 1, i + 3)) } else { c = -1 }
+            if c < 0 { return Err<Text>("a % in the postgres URL stands in front of two hexadecimal digits, write %25 for the character itself") }
+            i += 2
+        }
+        out[n] = c
+        n += 1
+        i += 1
+    }
+    return tryText(out.take(n))
+}
+
+// Start a session and prove the password without sending it. The server
+// has to prove that it knows the password as well.
+private fn pgLogin(id: Int, db: Postgres, binding: Bytes, end: Int) -> Result<Bool> uses connect, clock, random {
+    var body = pgWord(196608, 4)
+    for text in ["user", db.user, "database", db.database, "client_encoding", "UTF8"] {
+        if text == "" || text.contains("\u0000") { return Err("the user and the database have a name without the character with the code 0") }
+        body = body + text + bytes(1)
+    }
+    sendData(id, pgWord(body.len + 5, 4) + body + bytes(1), clientTime(end))?
+    var raw = bytes(0)
+    var first = ""
+    var proof = bytes(0)
+    var proved = false
+    // Whether the server has said that the login is complete. One that skips
+    // this could also skip the proof that it knows the password.
+    var welcome = false
+    // How the login is bound to the certificate, so that nobody in the middle
+    // can pass it on: not at all, not by this server, or by its digest.
+    var method = "SCRAM-SHA-256"
+    var bound = "n,,".asBytes()
+    let binds = binding.len > 0 && db.channelBinding != "disable"
+    if binds { bound = "y,," }
+    let unbound = "the server cannot tie the login to its certificate, which channel_binding=require asks for"
+    while true {
+        if monotonicNanos() >= end { return Err("timed out") }
+        while raw.len < 5 || raw.len <= pgLong(raw, 1) {
+            let part = receiveData(id, 65536, clientTime(end))?
+            if part.len == 0 { return Err<Bool>("connection closed by the server") }
+            raw = raw + part
+            if raw.len > 262144 { return Err<Bool>(PG_INVALID) }
+        }
+        let kind = raw[0]
+        let next = 1 + pgLong(raw, 1)
+        if next < 5 { return Err<Bool>(PG_INVALID) }
+        let p = raw.slice(5, next)
+        raw = raw.slice(next, raw.len)
+        if kind == 69 { return Err<Bool>(pgProblem(p)) }
+        if kind == 90 {
+            if !welcome { return Err<Bool>(PG_INVALID) }
+            markConnection(id, 1, 1)
+            return Ok(true)
+        }
+        // The key that a later request to cancel needs.
+        if kind == 75 && p.len == 8 { markConnection(id, 0, pgWide(p, 0)) }
+        if kind == 82 {
+            if p.len < 4 { return Err<Bool>(PG_INVALID) }
+            let step = pgLong(p, 0)
+            let rest = p.slice(4, p.len)
+            if step == 0 {
+                if first != "" && !proved { return Err(PG_UNPROVED) }
+                if db.channelBinding == "require" && method == "SCRAM-SHA-256" { return Err(unbound) }
+                welcome = true
+            } else if step == 10 && first == "" {
+                tryText(rest)?
+                if binds && pgContains(rest, "SCRAM-SHA-256-PLUS" + bytes(1)) {
+                    method = "SCRAM-SHA-256-PLUS"
+                    bound = "p=tls-server-end-point,,"
+                } else if db.channelBinding == "require" { return Err(unbound) } else if !pgContains(rest, "SCRAM-SHA-256" + bytes(1)) { return Err(PG_METHODS) }
+                let random = randomBytes(18)?
+                first = "n=,r=" + base64(random)
+                let message = bound + first.asBytes()
+                if method == "SCRAM-SHA-256-PLUS" { bound = bound + binding }
+                sendData(id, pgPacket(112, method + bytes(1) + pgWord(message.len, 4) + message), clientTime(end))?
+            } else if step == 11 && first != "" && proof.len == 0 {
+                let challenge = tryText(rest)?
+                let parts = split(challenge, ",")
+                let own = first.asBytes().slice(5, first.len)
+                if parts.len < 3 || parts[0].asBytes().take(2) != "r=" || parts[1].asBytes().take(2) != "s=" || parts[2].asBytes().take(2) != "i=" { return Err<Bool>(PG_INVALID) }
+                let nonce = parts[0].asBytes().slice(2, parts[0].len)
+                if nonce.len <= own.len || nonce.take(own.len) != own { return Err<Bool>(PG_INVALID) }
+                let salt = fromBase64(parts[1].asBytes().slice(2, parts[1].len).asText())?
+                let rounds = parseInt(parts[2].asBytes().slice(2, parts[2].len).asText())?
+                if rounds < 1 || rounds > 1000000 { return Err<Bool>(PG_INVALID) }
+                let salted = pbkdf2Sha256(db.password, salt, rounds)
+                let key = hmacSha256(salted, "Client Key")
+                let last = "c=" + base64(bound) + ",r=" + nonce.asText()
+                let all = first + "," + challenge + "," + last
+                var mine = hmacSha256(sha256(key), all)
+                for i in 0..32 { mine[i] = bitXor(mine[i], key[i]) }
+                proof = hmacSha256(hmacSha256(salted, "Server Key"), all)
+                sendData(id, pgPacket(112, last + ",p=" + base64(mine)), clientTime(end))?
+            } else if step == 12 && proof.len == 32 {
+                let answer = tryText(rest)?
+                if !sameSecret(answer, "v=" + base64(proof)) { return Err(PG_UNPROVED) }
+                proved = true
+            } else { return Err(PG_METHODS) }
+        }
+    }
+    return Ok(true)
+}
+
+private const PG_INVALID = "invalid message from the server"
+
+private const PG_UNPROVED = "the server did not prove that it knows the password, so it may be another one"
+
+private const PG_METHODS = "the server asks for another password method than scram-sha-256. Set password_encryption to scram-sha-256 there and give the user its password again"
+
+private fn pgContains(data: Bytes, part: Bytes) -> Bool {
+    for i in 0..data.len - part.len + 1 { if data.slice(i, i + part.len) == part { return true } }
+    return false
+}

@@ -1,0 +1,26 @@
+use math
+
+fn main() {
+    assert(dot(emptyList<Float>(), emptyList<Float>()) == 0.0)
+    assert(dot([2.5], [-4.0]) == -10.0)
+    assert(dot([1.0, 2.0], [3.0, 4.0]) == 11.0)
+    assert(dot([1e30, -1e30, 1.0], [1.0, 1.0, 1.0]) == 1.0)
+    var q = bytes(12)
+    q[2] = 128
+    q[3] = 63
+    q[7] = 192
+    q[10] = 64
+    q[11] = 64
+    assert(dot32(q, q) == 14.0)
+    assert(dot32(q.take(8), q.slice(4, 12)) == -8.0)
+    assert(dot32At(q, 4, q.take(4)) == -2.0)
+    assert(dot32At(q, 12, bytes(0)) == 0.0)
+    var matrix = bytes(40)
+    for j in 0..40 { matrix[j] = q[j % 12] }
+    let products = dot32Rows(matrix, q.take(8))
+    assert(products.len == 5)
+    for i in 0..5 { assert(products[i] == dot32At(matrix, 8 * i, q.take(8))) }
+    let odd = dot32Rows(matrix.take(36), q)
+    assert(odd.len == 3 && odd[2] == 14.0)
+    assert(dot32Rows(bytes(0), q).len == 0)
+}

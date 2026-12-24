@@ -1,0 +1,53 @@
+fn main() {
+    assert("\u03c0\uD83C\uDF10" == "π🌐")
+    let name = "π\n\"🌐\""
+    match jsonGet(jsonQuote(name), "") {
+        Ok(decoded) { assert(decoded == name) }
+        Err(message) { assert(false) }
+    }
+    match jsonGet("{\"a/b\":[null,{\"~\":\"\\ud83c\\udf10\"}]}", "/a~1b/1/~0") {
+        Ok(decoded) { assert(decoded == "🌐") }
+        Err(message) { assert(false) }
+    }
+    match jsonGet("[1,]", "") {
+        Ok(wrong) { assert(false) }
+        Err(message) { assert(message.len > 0) }
+    }
+    match parseInt("9223372036854775808") {
+        Ok(wrong) { assert(false) }
+        Err(message) { assert(message == "the number 9223372036854775808 does not fit an Int of 64 bits") }
+    }
+    match tryText(bytes(1, 255)) {
+        Ok(wrong) { assert(false) }
+        Err(message) { assert(message == "invalid UTF-8 at byte 0") }
+    }
+    assert(memoryLive() == 0)
+    print("Value checks passed")
+}
+
+record Labels {
+    names: Option<Map<Text, Text>>
+}
+
+fn labelsOf(name: Text) -> Result<Map<Text, Text>> {
+    if name == "" { return Err("no name") }
+    var out = emptyMap<Text, Text>()
+    out.put("name", name)
+    return Ok(out)
+}
+
+test "a map inside of an Option and a Result" {
+    var labels = Labels { names: None<Map<Text, Text>>() }
+    match labelsOf("a") {
+        Ok(found) { labels.names = Some(found) }
+        Err(_reason) { assert(false) }
+    }
+    match labels.names {
+        Some(names) { assert(names.getOr("name", "") == "a") }
+        None { assert(false) }
+    }
+    match labelsOf("") {
+        Ok(_found) { assert(false) }
+        Err(reason) { assert(reason == "no name") }
+    }
+}

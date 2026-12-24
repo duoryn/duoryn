@@ -1,0 +1,74 @@
+use projection
+
+// 100,000 deterministic cases spanning alignments, sizes, and aliases.
+fn sample(seed: Int) {
+    let n = 1 + seed % 16384
+    let at = seed / 13 % n
+    let offset = seed / 7 % (at + 1)
+    let byte = seed % 256
+    let other = (byte + 1) % 256
+    var a = bytes(n, byte)
+    var b = a.slice(offset, n)
+    let c = b.take(at - offset + 1)
+    a[at] = other
+    assert(b[at - offset] == byte && a[at] == other)
+    b[at - offset] = (byte + 2) % 256
+    assert(c[c.len - 1] == byte)
+    assert(b[at - offset] == (byte + 2) % 256 && a[at] == other)
+    let xs = [n, at, offset, seed]
+    let index = seed % 5
+    match xs.tryGet(index) {
+        Ok(x) { assert(index < 4 && x == xs[index]) }
+        Err(reason) { assert(index == 4 && reason.len > 0) }
+    }
+}
+
+fn main() {
+    checkProjection()
+    checkWorkers()
+    var seed = 1709
+    for i in 0..100000 {
+        seed = seed * 48271 % 2147483647
+        sample(seed)
+        assert(memoryLive() == 0)
+    }
+    print("100000 randomized memory and collection cases passed")
+}
+
+fn validJob(n: Int) -> Int noalloc uses none {
+    assert(n > 0)
+    return n + 1
+}
+
+fn checkWorkers() {
+    match parallelMap(emptyList<Int>(), validJob) {
+        Ok(empty) { assert(empty.len == 0) }
+        Err(reason) { assert(false) }
+    }
+
+    // Fail after the first batch. No partial result may escape, and the same
+    // parent must be able to compute the next batch in input order.
+    match parallelMap([1, 2, 3, 4, 5, 6, 7, 8, 0, 10, 11], validJob) {
+        Ok(partial) { assert(false) }
+        Err(reason) { assert(reason.len > 0) }
+    }
+    var jobs = emptyList<Bytes>()
+    for i in 0..25 {
+        var page = bytes(8192, i)
+        jobs = jobs.push(page.slice(0, 4096))
+        page[0] = 255
+        jobs = jobs.push(page.take(4096))
+    }
+    match parallelMap(jobs, packetSum) {
+        Ok(sums) {
+            assert(sums.len == 50)
+            for i in 0..25 {
+                assert(sums[2 * i] == 4096 * i)
+                assert(sums[2 * i + 1] == 4095 * i + 255)
+            }
+        }
+        Err(reason) { assert(false) }
+    }
+    assert(memoryLive() == 0)
+    print("Parallel recovery and snapshot checks passed")
+}

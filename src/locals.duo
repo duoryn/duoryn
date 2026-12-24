@@ -1,0 +1,216 @@
+// Locals own managed values. Direct reads borrow the live slot. Arguments
+// can transfer ownership at their final unconditional use.
+fn locals() -> Int uses workspace {
+    return workGet(13)
+}
+
+fn local(i: Int) -> Int {
+    return 3700000 + 4 * i
+}
+
+// The variable of a name, or 0.
+fn lookup(id: Int) -> Int uses workspace {
+    var i = locals()
+    while i > 0 {
+        i -= 1
+        if workGet(local(i)) == id { return local(i) }
+    }
+    return 0
+}
+
+// The place of a name that a variable is about to get, at or before the cursor.
+fn declaredAt(id: Int) -> Int uses workspace {
+    let body = workGet(active() + 1)
+    var at = cursor()
+    while at > workGet(active() + 15) {
+        if token(at) == id && bindsHere(at, at > body) { return at }
+        at -= 1
+    }
+    return cursor() - 1
+}
+
+// A new variable. The word _ stands for a value that nobody needs, so it names
+// nothing and can stand as often as one likes.
+fn declare(word: Int, t: Int, writable: Bool) -> Int uses workspace, console {
+    var id = word
+    if named(word, "_") { id = 0 }
+    if t == 0 {
+        // The value starts behind the sign =, if it is on the same line.
+        var at = declaredAt(word)
+        while at < cursor() - 1 && token(at) != 61 { at += 1 }
+        if line(at + 1) == line(at) { at += 1 }
+        workSet(2, at)
+        stop(if nameAt(at) == "" { "E206 a variable needs a value" } else { "E206 " + nameAt(at) + " gives no value" })
+    }
+    if workGet(54) != 0 && id != 0 { probed(3, t, id) }
+    if id != 0 && lookup(id) != 0 {
+        workSet(2, declaredAt(id))
+        stop("E205 " + spelling(id) + " is the name of another variable of this function, choose a new one")
+    }
+    let i = locals()
+    if i >= 1024 {
+        stop("E412 a function has at most 1,024 variables, move a part into a function of its own")
+    }
+    let p = local(i)
+    workSet(p, id)
+    workSet(p + 1, t)
+    workSet(p + 2, 0)
+    if writable {
+        workSet(p + 2, 1)
+    }
+    workSet(p + 3, 1)
+    workSet(3750000 + i, -1)
+    workSet(3754000 + i, 0)
+    workSet(3760000 + i, 0)
+    bindIR(p, t, id)
+    workSet(13, i + 1)
+    if i >= workGet(14) {
+        workSet(14, i + 1)
+    }
+    return p
+}
+
+fn displacement(p: Int) -> Int uses workspace {
+    // The caller already pushed each argument and consumes the entire area
+    // on return. Its slots can hold live parameters for the duration of a call.
+    let slot = (p - 3700000) / 4
+    let args = workGet(active() + 3)
+    if slot < args { return 16 + 8 * (args - slot - 1) }
+    return -8 * (1 + slot - args)
+}
+
+fn load(p: Int) uses workspace, console {
+    // After an error the blocks may be other ones than they seem. So a run that
+    // goes on behind it can meet a variable that has given its value away.
+    assert(p != 0 && (workGet(p + 3) == 1 || lenient()))
+    loadInto(0, p)
+}
+
+// Load a variable into RAX, RCX or RDX, by the number of the register.
+fn loadInto(register: Int, p: Int) uses workspace, console {
+    emit("48 8b")
+    operand(register, p)
+}
+
+// The operands of an instruction: a register and the word of a variable
+fn operand(register: Int, p: Int) uses workspace, console {
+    let d = displacement(p)
+    if d >= -128 && d <= 127 {
+        out(69 + 8 * register)
+        bits(d, 1)
+    } else {
+        out(133 + 8 * register)
+        bits(d, 4)
+    }
+}
+
+// Store the value in RAX. It stays there.
+fn save(p: Int) uses workspace, console {
+    emit("48 89")
+    operand(0, p)
+}
+
+// Compare RAX with a variable.
+fn compareLimit(p: Int) uses workspace, console {
+    emit("48 3b")
+    operand(0, p)
+}
+
+fn incrementIndex(p: Int) uses workspace, console {
+    emit("48 ff")
+    operand(0, p)
+}
+
+// Whether a variable uses a value that belongs to somebody else. It never
+// gives the value away and does not release it.
+fn borrowed(p: Int) -> Bool uses workspace { return workGet(p + 2) == 2 }
+
+fn dropLocal(p: Int) uses workspace, console {
+    if borrowed(p) { return }
+    if workGet(40) == 2 && !internal() && workGet(27) < 1470 && workGet(p) != 0 {
+        let event = 3704100 + workGet(27) * 4
+        workSet(27, workGet(27) + 1)
+        workSet(event, workGet(active() + 63))
+        workSet(event + 1, workGet(p))
+        workSet(event + 2, line(cursor() - 1))
+        workSet(event + 3, workGet(p + 1))
+        workSet(active() + 63, event)
+    }
+    load(p)
+    dropValue()
+}
+
+// Only retire locals declared in this block. A parent may need its
+// values after a branch or on another iteration. Return paths have their
+// own cleanup code and must leave compiler state for other paths intact.
+// The last one goes first: it may be a part of an earlier one, which then
+// keeps it without a count of its own.
+fn retire(first: Int, leaving: Bool) uses workspace, console {
+    for i in first..locals() {
+        let p = local(first + locals() - 1 - i)
+        if managed(workGet(p + 1)) && workGet(p + 3) == 1 {
+            if leaving || workGet(workGet(p) + 3) < cursor() {
+                dropLocal(p)
+                if !leaving {
+                    workSet(p + 3, 0)
+                }
+            }
+        }
+    }
+}
+
+// A result stays when its variable ends, but the variable lends it no longer. The
+// number is the first variable that ends.
+fn keepResult(floor: Int) uses workspace { if workGet(28) == pc() && workGet(LENDER) >= local(floor) { workSet(28, -1) } }
+
+fn finishFunction(result: Int) uses workspace, console {
+    if result != 0 {
+        if workGet(active() + 9) >= 0 && (result == 3 || result == 4) {
+            pushValue()
+            immediate(workGet(active() + 9))
+            pushValue()
+            runtime("__bound")
+        }
+    }
+    releaseWaiting(0, result != 0)
+    var cleaning = false
+    for i in 0..locals() {
+        let p = local(i)
+        if managed(workGet(p + 1)) && workGet(p + 3) == 1 { cleaning = true }
+    }
+    if cleaning {
+        if result != 0 { pushValue() }
+        retire(0, true)
+        if result != 0 { out(88) }
+    }
+    if workGet(active() + 61) > 0 {
+        if result != 0 { pushValue() }
+        load(local(workGet(active() + 3)))
+        pushValue()
+        runtime("__leavePeak")
+        if result != 0 { out(88) }
+    }
+    emit("c9 c3")
+}
+
+fn precedence(op: Int) -> Int {
+    if op == 124 * 257 {
+        return 1
+    }
+    if op == 38 * 257 {
+        return 2
+    }
+    if op == 61 * 257 || op == 33 * 256 + 61 {
+        return 3
+    }
+    if op == 60 || op == 62 || op == 60 * 256 + 61 || op == 62 * 256 + 61 {
+        return 4
+    }
+    if op == 43 || op == 45 {
+        return 5
+    }
+    if op == 42 || op == 47 || op == 37 {
+        return 6
+    }
+    return 0
+}

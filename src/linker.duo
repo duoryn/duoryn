@@ -1,0 +1,244 @@
+fn permissionWords() -> List<Text> { return ["console", "args", "files", "input", "workspace", "executable", "", "net", "database", "env", "random", "clock", "connect", "process"] }
+
+// The permissions that a function needs but does not declare, by name.
+fn permissionNames(needed: Int, declared: Int) -> Text {
+    var out = ""
+    var bit = 1
+    for name in permissionWords() {
+        if has(needed, bit) && !has(declared, bit) && name != "" {
+            if out != "" { out = out + ", " }
+            out = out + name
+        }
+        bit *= 2
+    }
+    return out
+}
+
+// The first call of a function that needs a missing permission, for the message
+// about it.
+fn neededBy(f: Int) -> Text uses workspace {
+    let allowed = workGet(f + 6)
+    for i in workGet(f + 1)..workGet(f + 2) {
+        let id = token(i)
+        if id >= 1120000 && token(i - 1) != 58 && token(i + 1) != 58 {
+            var name = ""
+            var g = workGet(id + 4)
+            if g == 0 && token(i + 1) == 40 { name = operationNeeds(spelling(id), allowed) }
+            while g != 0 && name == "" {
+                if g != f { name = permissionNames(workGet(g + 7), allowed) }
+                g = workGet(g + 60)
+            }
+            if name != "" { return ", " + spelling(id) + " in line " + intText(line(i)) + " needs " + name }
+        }
+    }
+    return ""
+}
+
+// The permission of an operation of the language that is not in a mask.
+fn operationNeeds(name: Text, allowed: Int) -> Text {
+    for entry in referenceLines(name) {
+        let form = partOfLine(entry, 2).asBytes()
+        var inside = false
+        for at in 0..form.len {
+            if startsAt(form, at, " uses ") { inside = true }
+            var bit = 1
+            for word in permissionWords() {
+                if inside && word != "" && !has(allowed, bit) && startsAt(form, at, " " + word) { return word }
+                bit *= 2
+            }
+        }
+    }
+    return ""
+}
+
+// Which functions the program needs: main or the tests, what its start calls, and
+// all that these call. A build has only their code.
+fn findLive() uses workspace {
+    for i in 0..workGet(6) {
+        let f = func(i)
+        workSet(f + 12, if workGet(17) == 1 && workGet(f + 48) == 1 || workGet(17) == 0 && f == workGet(8) { 1 } else { 0 })
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..workGet(10) {
+            let edge = callCells(i)
+            let callee = workGet(edge + 1)
+            if workGet(callee + 12) == 0 && (workGet(edge) == 0 || workGet(workGet(edge) + 12) == 1) {
+                workSet(callee + 12, 1)
+                changed = true
+            }
+        }
+    }
+}
+
+// Propagate permissions to a fixed point over all calls. Functions that the
+// program does not need are still checked.
+fn analyze() uses workspace, console {
+    findLive()
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..workGet(10) {
+            let edge = callCells(i)
+            let caller = workGet(edge)
+            let callee = workGet(edge + 1)
+            if caller != 0 {
+                let old = workGet(caller + 7)
+                let extra = workGet(callee + 7)
+                if old != extra && extra != 0 {
+                    let mask = merge(old, extra)
+                    if old != mask {
+                        workSet(caller + 7, mask)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..workGet(6) {
+        let f = func(i)
+        workSet(2, workGet(f + 15))
+        if workGet(f + 48) < 3 { advance() }
+        let actual = workGet(f + 7)
+        let allowed = workGet(f + 6)
+        if merge(allowed + 64, actual) != allowed + 64 {
+            var what = ""
+            if workGet(f + 48) == 1 {
+                let title = workGet(f + 15) + 1
+                what = " in test " + spanText(begin(title), end(title))
+            } else if workGet(f + 48) == 2 { what = " in constant " + fullName(workGet(f)) } else { what = " in function " + fullName(workGet(f)) }
+            problem("E303 missing permission " + permissionNames(actual, allowed) + what + neededBy(f) + ". Write uses " + permissionNames(actual, 0))
+        }
+        if workGet(f + 49) == 1 && merge(actual, 64) != 64 {
+            problem("E305 parallelMap needs a function without permissions, but " + fullName(workGet(f)) + " uses " + permissionNames(actual, 0))
+        }
+        if workGet(f + 8) == 1 && (actual != 0 || managed(workGet(f + 4))) {
+            let used = permissionNames(actual, 0)
+            problem("E302 the function " + fullName(workGet(f)) + " is noalloc, but it " + if used == "" { "takes memory" } else { "uses " + used })
+        }
+    }
+}
+
+// The code of a function that the program needs moves down to its final place.
+fn moveCode(f: Int) uses workspace, console {
+    if workGet(f + 12) != 1 { return }
+    let shift = workGet(1016)
+    let from = workGet(f + 5)
+    placeFunction(f)
+    workSet(f + 14, pc())
+    for j in from..workGet(f + 13) { out(workGet(shift + j)) }
+}
+
+fn link() uses workspace, console {
+    workSet(9, workGet(12))
+    var f = workGet(CODE_FIRST)
+    while f != 0 {
+        moveCode(f)
+        f = workGet(irTable(f) + 7)
+    }
+    for i in 0..workGet(10) {
+        let edge = callCells(i)
+        let from = workGet(edge)
+        let to = workGet(edge + 1)
+        if from == 0 || workGet(from + 12) == 1 {
+            var at = workGet(edge + 2)
+            if from != 0 {
+                at += workGet(from + 14) - workGet(from + 5)
+            }
+            patch(at, workGet(to + 14) - at - 4)
+        }
+    }
+    if workGet(23) == 1 { linkSymbols() }
+    linkLocations()
+    // Mark images emitted by this toolchain, outside executable paths.
+    for ch in "\nDuoryn ELF v1\n".asBytes() { out(ch) }
+    patch(96, pc())
+    patch(104, pc())
+    var room = 66560
+    if workGet(25) > 0 { room = workGet(26) - 268435456 + 16 * workGet(25) }
+    patch(160, room)
+}
+
+// Function names for perf, gdb and similar tools: a section for the code, one
+// for the symbols and one for all names. A running program never reads them.
+fn linkSymbols() uses workspace, console {
+    let names = pc()
+    for name in ["", ".text", ".symtab", ".strtab"] { symbolName(name) }
+    let first = pc() - names
+    for i in 0..workGet(6) { if workGet(func(i) + 12) == 1 { symbolName(fullName(workGet(func(i)))) } }
+    while pc() % 8 != 0 { out(0) }
+    let table = pc()
+    for i in 0..3 { bits(0, 8) }
+    var at = first
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if workGet(f + 12) == 1 {
+            bits(at, 4)
+            // A global function in section 1
+            bits(18 + 65536, 4)
+            bits(4194304 + workGet(f + 14), 8)
+            bits(workGet(f + 13) - workGet(f + 5), 8)
+            at += fullName(workGet(f)).len + 1
+        }
+    }
+    let sections = pc()
+    for i in 0..8 { bits(0, 8) }
+    section([1, 1, 6, 4194536, 232, names - 232, 0, 16, 0])
+    section([7, 2, 0, 0, table, sections - table, 3 + 4294967296, 8, 24])
+    section([15, 3, 0, 0, names, table - names, 0, 1, 0])
+    patch(40, sections)
+    // Three program headers, four sections of 64 bytes, names in the last one
+    patch(56, 3 + 65536 * 64)
+    patch(60, 4 + 65536 * 3)
+}
+
+fn symbolName(name: Text) uses workspace, console {
+    for ch in name.asBytes() { out(ch) }
+    out(0)
+}
+
+// Name and kind have four bytes each. Link and first global share a word.
+fn section(fields: List<Int>) uses workspace, console {
+    for i in 0..fields.len { if i < 2 { bits(fields[i], 4) } else { bits(fields[i], 8) } }
+}
+
+fn linkLocation(address: Int, at: Int) uses workspace, console {
+    let path = filePath(begin(at))
+    let label = path.asBytes().slice(directory(path).len, path.len).asText() + ":" + intText(line(at)) + ": "
+    bits(address, 4)
+    bits(label.len, 4)
+    for ch in label.asBytes() { out(ch) }
+}
+
+fn image() -> Bytes uses workspace {
+    let n = pc()
+    let code = workGet(1016)
+    var data = bytes(n)
+    for i in 0..n {
+        data[i] = workGet(code + i)
+    }
+    return data
+}
+
+// Which place in the source belongs to the return address of each call. The table
+// stands behind the code and names files, never absolute paths.
+fn linkLocations() uses workspace, console {
+    let start = pc()
+    // The calls of the runtime come first and have no place in the program.
+    for i in workGet(35)..workGet(10) {
+        let edge = callCells(i)
+        let f = workGet(edge)
+        let address = workGet(edge + 2) + workGet(f + 14) - workGet(f + 5)
+        if workGet(f + 12) == 1 && workGet(workGet(1016) + address - 1) == 232 {
+            // A small function in the place of its call adds the call.
+            linkLocation(address + 4, workGet(edge + 3))
+            var call = workGet(edge + 4)
+            while call != 0 {
+                linkLocation(address + 4, workGet(call))
+                call = workGet(call + 1)
+            }
+        }
+    }
+    bits(start, 8)
+}

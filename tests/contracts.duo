@@ -1,0 +1,42 @@
+fn choose(left: Bool) {
+    let a = bytes(10)
+    let b = bytes(12)
+    if left {
+        assert(memoryLive() == 10)
+        assert(a.len == 10)
+    } else {
+        assert(memoryLive() == 12)
+        assert(b.len == 12)
+    }
+    assert(memoryLive() == 0)
+}
+
+fn header(xs: Bytes) -> Bytes retains 4B {
+    return xs.take(4)
+}
+
+fn first<T>(items: List<T>) -> T {
+    return items[0]
+}
+
+fn main() {
+    choose(true)
+    choose(false)
+    let packets = [bytes(8193, 5), bytes(100, 7)]
+    let view = header(first(packets))
+    assert(memoryLive() == 4)
+    assert(view[3] == 5)
+    assert(memoryLive() == 0)
+    assert(first([true, false]))
+    var count = 0
+    for i in 0..100 {
+        let large = bytes(16384, i)
+        let edge = large.slice(4095, 8193)
+        let middle = edge.slice(1, 4097)
+        assert(memoryLive() == 4096)
+        count += middle[4095]
+    }
+    assert(count == 4950)
+    assert(memoryLive() == 0)
+    print("Contract checks passed")
+}

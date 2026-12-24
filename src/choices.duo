@@ -1,0 +1,359 @@
+// Values that depend on a case: if ready { a } else { b } and
+// match state { Open { 1 } else { 2 } }. The last line of each part is the
+// value, or it leaves with return, break or continue, see waiting.duo.
+
+// if or match as a value, with the cursor on the word.
+fn chosenValue() -> Int uses workspace, console {
+    let at = cursor()
+    var wanted = 0
+    if workGet(95) == at { wanted = workGet(94) }
+    var t = 0
+    if keyword("if") { t = choice(wanted, false) } else {
+        advance()
+        t = matched(locals(), wanted)
+    }
+    let word = spelling(token(at))
+    if t == 0 {
+        workSet(2, at)
+        stop("E206 every part of this " + word + " leaves, so it gives no value")
+    }
+    if current() == 46 || current() == 91 || current() == 63 { stop("E206 put parentheses around the whole " + word + " whose value goes on") }
+    workSet(16, -1)
+    return t
+}
+
+// if ready { a } else { b }, with the cursor behind the if. The type is a
+// guess, or settled by a part before this one. The answer is the type, or 0
+// when all parts leave.
+fn choice(wanted: Int, settled: Bool) -> Int uses workspace, console {
+    let start = cursor() - 1
+    let others = decide(false)
+    let ways = openChoice()
+    openBlock(ARM_BLOCK, ways, true)
+    let yes = part(locals(), wanted, settled)
+    closeBlock()
+    var done = 0
+    if yes != 0 { done = jump() }
+    for site in others { bind(site) }
+    if !keyword("else") {
+        workSet(2, start)
+        stop("E206 an if that gives a value needs an else")
+    }
+    var t = wanted
+    if yes != 0 { t = yes }
+    openBlock(ARM_BLOCK, ways, true)
+    if keyword("if") {
+        t = choice(t, settled || yes != 0)
+        if t == 0 { blockLeaves(NOT_AT_ALL, 0) }
+    } else {
+        t = part(locals(), t, settled || yes != 0)
+    }
+    closeBlock()
+    closeChoice(ways, false)
+    if done != 0 { bind(done) }
+    if t == 0 { return yes }
+    return t
+}
+
+// One part in braces. The answer is its type, or 0 when it leaves. The names
+// that its arm has declared since first end with it.
+fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
+    want(123)
+    let own = locals()
+    let at = lastStatement(cursor())
+    let word = token(at)
+    let around = workGet(IN_PART)
+    workSet(IN_PART, 1)
+    // The statement around this part goes on behind it, and it can be an update.
+    let before = workGet(STATEMENT)
+    let steps = if cursor() < at { keepSteps() } else { [] }
+    while cursor() < at {
+        workSet(84, 0)
+        if statement(own) || workGet(84) == 1 { stop("E204 unreachable statement") }
+        eat(59)
+        retire(own, false)
+    }
+    restoreSteps(steps)
+    workSet(STATEMENT, before)
+    workSet(IN_PART, around)
+    if named(word, "return") || named(word, "break") || named(word, "continue") {
+        let held = workGet(53)
+        // Nothing of this expression follows on this path, so the last statement
+        // can take values out of variables like every other one.
+        workSet(53, 0)
+        statement(own)
+        workSet(53, held)
+        workSet(STATEMENT, before)
+        eat(59)
+        if current() != 125 { stop("E204 unreachable statement") }
+        advance()
+        workSet(13, first)
+        return 0
+    }
+    if word == 125 || named(word, "let") || named(word, "var") || named(word, "for") || named(word, "while") || word >= 1120000 && assignment(token(pathEnd(at))) { stop(noValue()) }
+    expect(wanted)
+    var t = expression(1)
+    eat(59)
+    if t == 0 || current() != 125 { stop(noValue()) }
+    if suits(t, wanted) { t = wanted }
+    if settled && t != wanted {
+        workSet(2, at)
+        checkType(t, wanted)
+    }
+    advance()
+    var owned = false
+    for i in first..locals() {
+        if managed(workGet(local(i) + 1)) && workGet(local(i) + 3) == 1 { owned = true }
+    }
+    if owned {
+        pushValue()
+        retire(first, true)
+        emit("58")
+    }
+    workSet(13, first)
+    keepResult(first)
+    return t
+}
+
+fn noValue() -> Text { return "E206 this part needs a value, so its last line has to be an expression, or return, break or continue" }
+
+// Where the last statement of a part in braces starts, whose first one starts
+// at this token.
+fn lastStatement(first: Int) -> Int uses workspace {
+    var at = first
+    while true {
+        var next = behindStatement(at)
+        while token(next) == 59 { next += 1 }
+        if next == at || token(next) == 125 || token(next) == 0 { return at }
+        at = next
+    }
+    return at
+}
+
+// The token behind the statement that starts at a token. Two values never stand
+// side by side, so an expression ends where another one starts.
+fn behindStatement(start: Int) -> Int uses workspace {
+    let word = token(start)
+    var at = start
+    if named(word, "break") || named(word, "continue") { return at + 1 }
+    if named(word, "for") || named(word, "while") { return behindBlock(at + 1) }
+    if named(word, "let") || named(word, "var") {
+        while token(at) != 61 && token(at) != 125 && token(at) != 0 { at += 1 }
+    } else if named(word, "return") && (line(at + 1) != line(at) || token(at + 1) == 125) { return at + 1 }
+    // Whether the value up to here is complete.
+    var whole = false
+    if at > start || named(word, "return") { at += 1 }
+    while token(at) != 0 {
+        let c = token(at)
+        let before = token(at - 1)
+        if whole {
+            if c == 60 && typesHere(at) {
+                while token(at) != 40 { at += 1 }
+                at = closing(at, 40, 41)
+            } else if c == 40 && before >= 1120000 { at = closing(at, 40, 41) } else if c == 91 && (before >= 1120000 || before == 41 || before == 93 || before == 63) { at = closing(at, 91, 93) } else if c == 123 && opensRecordHere(at - 1) { at = closing(at, 123, 125) } else if c == 46 { at += 2 } else if c == 63 { at += 1 } else if precedence(c) > 0 || assignment(c) {
+                whole = false
+                at += 1
+            } else { return at }
+        } else {
+            whole = c != 33 && c != 45 && c != SIGN
+            if named(c, "if") || named(c, "match") { at = behindChoice(at) } else if c == 40 { at = closing(at, 40, 41) } else if c == 91 { at = closing(at, 91, 93) } else if c == 125 || c == 41 || c == 93 || c == 123 { return at } else { at += 1 }
+        }
+    }
+    return at
+}
+
+// The token behind an if with all its else parts, or behind a match.
+fn behindChoice(start: Int) -> Int uses workspace {
+    var at = behindBlock(start + 1)
+    while named(token(start), "if") && named(token(at), "else") { at = behindBlock(at + if named(token(at + 1), "if") { 2 } else { 1 }) }
+    return at
+}
+
+// The token behind the block whose head starts at a token.
+fn behindBlock(start: Int) -> Int uses workspace { return closing(blockAt(start), 123, 125) }
+
+// The brace that opens this block. The head can have an if or a match in it.
+fn blockAt(start: Int) -> Int uses workspace {
+    var at = start
+    while token(at) != 0 && (token(at) != 123 || opensRecordHere(at - 1)) {
+        let c = token(at)
+        if named(c, "if") || named(c, "match") { at = behindChoice(at) } else if c == 40 { at = closing(at, 40, 41) } else if c == 91 { at = closing(at, 91, 93) } else if c == 123 { at = closing(at, 123, 125) } else { at += 1 }
+    }
+    return at
+}
+
+// Whether the name at a token opens a record, such as Point {} as well.
+fn opensRecordHere(at: Int) -> Bool uses workspace { return token(at) >= 1120000 && (opensRecord(at) || token(at + 2) == 125 && knownType(3, trueName(token(at))) != 0) }
+
+// The body of an arm. Without a wanted type (-1) it is a block of statements,
+// and the answer is 1, or 0 when it leaves.
+fn armBody(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
+    if wanted >= 0 { return part(first, wanted, settled) }
+    if block(first) { return 0 }
+    return 1
+}
+
+// The head of a match can be a variable, or a field of one. When somebody needs
+// it again further down, it only lends its value to the match. The answer is this
+// variable with the value in RAX, or 0 when the head is still to be worked out.
+fn lentHead() -> Int uses workspace, console {
+    let at = cursor()
+    var end = at + 1
+    while token(end) == 46 && token(end + 1) >= 1120000 && token(end + 2) != 40 { end += 2 }
+    if current() < 1120000 || token(end) != 123 || opensRecord(at) || workGet(54) != 0 { return 0 }
+    let p = lookup(current())
+    if p == 0 || !managed(workGet(p + 1)) || workGet(p + 3) != 1 { return 0 }
+    let t = placeType(at, end)
+    if !managed(t) || enumOf(t) == 0 && t != 3 && kind(t) != 2 && kind(t) != 5 { return 0 }
+    let use = readAt(p, at, false)
+    if lastRead(use) != 0 || freePart(use) == 1 { return 0 }
+    advance()
+    if workGet(40) == 1 { readIR(p, workGet(p + 1)) }
+    workSet(2, end)
+    if workGet(40) == 1 { wantedPart(workGet(binding(p) + 4), true, t) }
+    load(p)
+    for place in fieldPlaces(at, end) { fieldLoad(place) }
+    return p
+}
+
+// The places of the fields that lead from the variable at a token to the end of
+// this path, from record to record. A record with a single field is stored as it.
+fn fieldPlaces(start: Int, end: Int) -> List<Int> uses workspace {
+    var places = emptyList<Int>()
+    var at = start + 1
+    while at < end {
+        let t = placeType(start, at)
+        for i in 0..workGet(t + 2) {
+            if workGet(workGet(t + 3) + 2 * i) == token(at + 1) && !transparentRecord(t) { places.push(fieldPlace(i)) }
+        }
+        at += 2
+    }
+    return places
+}
+
+// match behind its word, as a statement (wanted is -1) or as a value whose type
+// is a guess. The answer is 0 when all arms leave, else 1 or the type.
+fn matched(floor: Int, wanted: Int) -> Int uses workspace, console {
+    let head = cursor()
+    let lent = lentHead()
+    let t = if lent != 0 { placeType(head, cursor()) } else { expression(1) }
+    let optional = kind(t) == 2 || kind(t) == 5
+    if !optional && enumOf(t) == 0 && t != 1 && t != 3 {
+        stop("E206 match requires a Result, an Option, an enum, an Int or a Text")
+    }
+    want(123)
+    let outer = locals()
+    // The value stays here until an arm has taken it apart.
+    let value = declare(0, t, false)
+    save(value)
+    if lent == 0 {
+        workSet(value + 3, 0)
+        retire(floor, false)
+        workSet(value + 3, 1)
+        load(value)
+    } else { workSet(value + 2, 2) }
+    let ways = openChoice()
+    let result = if optional { resultArms(t, value, lent, head, ways, wanted) } else { matchCases(t, value, lent, head, ways, wanted) }
+    closeChoice(ways, false)
+    workSet(value + 3, 0)
+    workSet(13, outer)
+    keepResult(outer)
+    return result
+}
+
+// The two arms for a Result or an Option, which can stand in either order.
+fn resultArms(t: Int, value: Int, lent: Int, head: Int, ways: Int, wanted: Int) -> Int uses workspace, console {
+    let failureFirst = named(current(), "Err") || named(current(), "None")
+    emit("48 8b 40 20")
+    let other = branch(failureFirst)
+    let one = resultArm(t, !failureFirst, value, lent, head, ways, wanted, false)
+    var done = 0
+    if one != 0 { done = jump() }
+    bind(other)
+    let two = resultArm(t, failureFirst, value, lent, head, ways, if wanted >= 0 && one != 0 { one } else { wanted }, one != 0)
+    if done != 0 { bind(done) }
+    want(125)
+    return if two == 0 { one } else { two }
+}
+
+fn resultArm(t: Int, success: Bool, value: Int, lent: Int, head: Int, ways: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
+    if workGet(54) != 0 { probed(4, t, current()) }
+    let first = locals()
+    let at = cursor()
+    openBlock(ARM_BLOCK, ways, wanted >= 0)
+    let optional = kind(t) == 5
+    if success && !keyword(if optional { "Some" } else { "Ok" }) || !success && !keyword(if optional { "None" } else { "Err" }) {
+        expected(if optional { "E214 a match of an Option has the arms Some(value) { } and None { }" } else { "E214 a match of a Result has the arms Ok(value) { } and Err(reason) { }" })
+    }
+    var names = emptyList<Int>()
+    var tokens = emptyList<Int>()
+    if success || !optional {
+        want(40)
+        tokens = [cursor()]
+        names = [identifier()]
+        want(41)
+        if named(names[0], "_") { names = [0] }
+    }
+    takeNames(value, lent, head, at, names, tokens, [if success { workGet(t + 1) } else { 3 }])
+    let given = armBody(first, wanted, settled)
+    closeBlock()
+    holdAgain(value, lent)
+    return given
+}
+
+// The names of an arm take values out of the one of the match, and nobody needs
+// the rest of it. Name 0 leaves one out. A variable that has only lent the value
+// keeps it, except when nobody needs the variable again behind the start of this
+// arm, whose first token this is.
+fn takeNames(value: Int, lent: Int, head: Int, at: Int, names: List<Int>, tokens: List<Int>, types: List<Int>) uses workspace, console {
+    var places = emptyList<Int>()
+    for i in 0..names.len { if names[i] != 0 && managed(types[i]) { places.push(fieldPlace(i + 1)) } }
+    if lent != 0 && places.len > 0 { takeHead(value, lent, head, at) }
+    let after = cursor()
+    for i in 0..names.len {
+        if names[i] != 0 {
+            load(value)
+            fieldLoad(fieldPlace(i + 1))
+            if borrowed(value) && managed(types[i]) { keepValue() }
+            workSet(2, tokens[i] + 1)
+            save(declare(names[i], types[i], false))
+            workSet(2, after)
+        }
+    }
+    if managed(workGet(value + 1)) && !borrowed(value) {
+        load(value)
+        for place in places { handOver([place]) }
+        save(value)
+        dropLocal(value)
+        workSet(value + 3, 0)
+    }
+}
+
+// The next arm finds the value like this one has.
+fn holdAgain(value: Int, lent: Int) uses workspace {
+    workSet(value + 3, 1)
+    if lent != 0 { workSet(value + 2, 2) }
+}
+
+// The variable at the head of a match gives the value away at the start of an arm
+// when no way from there needs it again.
+fn takeHead(value: Int, lent: Int, head: Int, at: Int) uses workspace, console {
+    var end = head + 1
+    while token(end) == 46 { end += 2 }
+    if workGet(40) == 1 {
+        useIR(lent, at, ASKED, head, 0)
+        if end > head + 1 { workSet(workGet(binding(lent) + 4) + 6, 4 + 64 * end) }
+        return
+    }
+    let use = readAt(lent, at, true)
+    if lastRead(use) == 0 && freePart(use) == 0 { return }
+    load(lent)
+    if end == head + 1 { giveAway(lent, 2) } else {
+        let places = fieldPlaces(head, end)
+        for place in places { fieldLoad(place) }
+        takePart(lent, use, places)
+    }
+    save(value)
+    workSet(value + 2, 0)
+}
+

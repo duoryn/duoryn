@@ -1,0 +1,731 @@
+// Records without memory. An Option that a match takes apart at once, the three numbers
+// of a vector, the state of a loop: a function needs no block of memory for them. Their
+// words become variables, so they stand in registers and are known, reused and left out
+// like all other values.
+//
+// MAKE makes an object. None and the variants without values are fixed ones that stand
+// in the program. OWN, HAND_OVER and PHI nodes pass an object on, and so does a call that
+// lets fields go. All of them that can be the same object form a group. A group opens when the function uses its objects only in
+// ways that are known here, and when that costs less than their memory. Where an open
+// object goes to another function or into a list, it gets its memory there.
+//
+// In memory an object has one count for all of its owners, and its parts belong to it.
+// An open one has no count: each owner has a share of every part instead. One owner more
+// is one more for each part, and HAND_OVER only passes on the share of this owner. What
+// follows is that OWN has nothing to do: a change is never seen by anybody else.
+//
+// A slot can hold a number in one variant and an owned value in another one. It has two
+// variables then, the word and its owner: the same value again, or NOTHING. Their PHI
+// nodes know each other, the word has its owner in cell 3 and the owner its word in 4.
+//
+// A function that gives an Option or a Result back does so without memory as well. Two
+// words come back in RAX and RDX: 1 for a value or 0 for None and Err, and the value or
+// the reason. The caller makes an object of them, which mostly opens.
+//
+// Notes in a node:
+//   14 1 for an object that may open
+//   15 the way to the first object of its group, which has the group in 16
+//   17 the first of its variables, two for each slot
+//   18 for a PHI that opens: the PHI nodes of its words
+// A group has these cells:
+//   0 the next group
+//   1 0 not decided, 1 it opens, 2 it stays in memory, 3 a later round looks at it
+//   2, 3 what it costs in memory and what it costs without
+//   4 the cells of a call that gives one of its objects memory, or 0 when all of them
+//     are fixed ones
+//   5 how many slots its objects have
+//   6 the objects in which its own ones stand: the next one, their group, how often
+//   7 how many objects it has
+//   8.. for each slot who owns the word: 1 the object, 2 nobody, 3 one or the other
+
+// Larger objects stay in memory. An object with its memory costs about as much as so
+// many simple instructions.
+const MOST_SLOTS = 16
+const PRICE_OF_MEMORY = 24
+const MOST_ROUNDS = 8
+const GROUPS = 3700081
+const NEXT_VARIABLE = 3700082
+const TRIMMER = 3700083
+
+// How a function gives an Option or a Result back: 0 as an object, or as two words, and
+// then 1 when the second one always has an owner, 2 when it has none, 3 when only a
+// reason has one. Functions whose address is a value are called without this knowledge.
+fn pairOf(f: Int) -> Int uses workspace {
+    if isOfRuntime(f) { return if !hasTrait(f, PAIR) { 0 } else if hasTrait(f, REASON) { 3 } else { 1 } }
+    let t = workGet(f + 4)
+    if kind(t) != 2 && kind(t) != 5 || workGet(f + 48) != 0 || workGet(irTable(f) + 3) == 1 || f == workGet(8) { return 0 }
+    return if managed(workGet(t + 1)) { 1 } else if kind(t) == 5 { 2 } else { 3 }
+}
+
+fn openObjects() uses workspace, console {
+    let gives = pairOf(workGet(SUBJECT))
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(i) + 2)
+        while n != 0 {
+            let next = workGet(n + 7)
+            if workGet(n) == CALL && pairOf(calledBy(n)) > 0 { splitCall(n) } else if workGet(n) == RETURN && gives > 0 { splitReturn(n, gives) }
+            n = next
+        }
+    }
+    settle()
+    keepUsed()
+    var rounds = 0
+    while rounds < MOST_ROUNDS && openSome() {
+        settle()
+        keepUsed()
+        rounds += 1
+    }
+    forgetObjects()
+}
+
+// The cells of a call that comes with another one, for the same place in the source
+fn cellsLike(cells: Int, target: Int) -> Int uses workspace, console { return listOf([workGet(SUBJECT), target, 0, workGet(cells + 3), workGet(cells + 4)]) }
+
+// An object of the two words that a call gives back
+fn splitCall(n: Int) uses workspace, console {
+    let what = pairOf(calledBy(n))
+    let call = newNode(CALL, workGet(n + 1), workGet(n + 2))
+    let second = newNode(SECOND, 0, 0)
+    workSet(call + 6, workGet(n + 6))
+    placeBefore(call, n)
+    placeBefore(second, n)
+    let owned = if what == 1 { second } else if what == 2 { known(NOTHING) } else { ownedWhen(4, call, second, n) }
+    let record = newNode(MAKE, listOf([call, known(NOTHING), second, owned]), 4)
+    workSet(record + 5, listOf([if what == 1 { 2 } else { 0 }]))
+    workSet(record + 6, cellsLike(workGet(n + 6), workGet(RECORD)))
+    placeBefore(record, n)
+    workSet(n + 11, record)
+    takeOut(n)
+}
+
+// A return takes the object apart, and the caller gets the share of its value.
+fn splitReturn(n: Int, what: Int) uses workspace, console {
+    let object = standsFor(workGet(n + 1))
+    workSet(n + 1, wordBefore(n, object, fieldPlace(0)))
+    workSet(n + 2, wordBefore(n, object, fieldPlace(1)))
+    var rest = object
+    if what != 2 {
+        rest = newNode(HAND_OVER, object, 0)
+        workSet(rest + 5, 1)
+        workSet(rest + 6, listOf([if what == 1 { fieldPlace(1) } else { -fieldPlace(1) }]))
+        placeBefore(rest, n)
+    }
+    let release = newNode(RELEASE, rest, 0)
+    workSet(release + 6, listOf([workGet(SUBJECT), workGet(DROP), 0, workGet(workGet(SUBJECT) + 15), 0]))
+    placeBefore(release, n)
+}
+
+fn wordBefore(next: Int, object: Int, offset: Int) -> Int uses workspace, console {
+    let n = newNode(LOAD, object, 0)
+    workSet(n + 5, offset)
+    workSet(n + 6, 1)
+    placeBefore(n, next)
+    return n
+}
+
+// An object that stands in the program: None, or a variant without values
+fn isFixed(n: Int) -> Bool uses workspace { return if workGet(n) == LITERAL { longAt(workGet(n + 5) - workGet(RAW) + 16) == -1 } else { isConstant(n) && workGet(n + 5) == NONE } }
+
+// Its first word, which tells the variant
+fn tagOf(n: Int) -> Int uses workspace, console { return known(if workGet(n) == LITERAL { longAt(workGet(n + 5) - workGet(RAW) + 32) } else { 0 }) }
+
+// What stands in a variable whose object has gone elsewhere, or in one without a value
+fn isNobody(n: Int) -> Bool uses workspace { return workGet(n) == UNKNOWN || isConstant(n) && workGet(n + 5) == NOTHING }
+
+fn isObject(n: Int) -> Bool uses workspace { return workGet(n + 14) == 1 }
+
+fn isOpen(n: Int) -> Bool uses workspace { return isObject(n) && workGet(groupOf(n) + 1) == 1 }
+
+fn groupOf(n: Int) -> Int uses workspace { return workGet(leaderOf(n) + 16) }
+
+fn leaderOf(n: Int) -> Int uses workspace {
+    var x = n
+    while workGet(x + 15) != x {
+        workSet(x + 15, workGet(workGet(x + 15) + 15))
+        x = workGet(x + 15)
+    }
+    return x
+}
+
+fn forgetObjects() uses workspace {
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(i) + 2)
+        while n != 0 {
+            for cell in n + 14..n + 19 { workSet(cell, 0) }
+            n = workGet(n + 7)
+        }
+    }
+}
+
+// One round opens the outermost objects. The next one finds those that stood in them.
+fn openSome() -> Bool uses workspace, console {
+    forgetObjects()
+    let nodes = findObjects()
+    if nodes.len == 0 { return false }
+    findLoops()
+    findRare()
+    findGroups(nodes)
+    lookAtUses()
+    if !decideGroups() { return false }
+    makeWays()
+    openAll()
+    return true
+}
+
+// Find the nodes that are surely objects of this kind on every way. The list is empty
+// when none of them needs memory now.
+fn findObjects() -> List<Int> uses workspace, console {
+    var nodes = emptyList<Int>()
+    var made = false
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(orderedBlock(i) + 2)
+        while n != 0 {
+            let op = workGet(n)
+            if op == MAKE && workGet(n + 2) <= 2 * MOST_SLOTS {
+                workSet(n + 14, 1)
+                nodes.push(n)
+                made = true
+            } else if passes(n) { nodes.push(n) }
+            n = workGet(n + 7)
+        }
+    }
+    if !made { return emptyList<Int>() }
+    // First all that can be one on some way, and then those less that are something
+    // else on another way.
+    var changed = true
+    while changed {
+        changed = false
+        for n in nodes {
+            if !isObject(n) && passesObject(n, false) {
+                workSet(n + 14, 1)
+                changed = true
+            }
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for n in nodes {
+            if isObject(n) && workGet(n) != MAKE && !passesObject(n, true) {
+                workSet(n + 14, 0)
+                changed = true
+            }
+        }
+    }
+    return nodes
+}
+
+// Whether a node passes an object on: on some way, or on every way.
+fn passesObject(n: Int, always: Bool) -> Bool uses workspace {
+    if workGet(n) != PHI { return isObject(passedObject(n, 0)) || isFixed(passedObject(n, 0)) }
+    if always && wordPhi(n) != 0 && !isObject(wordPhi(n)) { return false }
+    for i in 0..workGet(n + 2) {
+        let value = workGet(workGet(n + 1) + i)
+        if isObject(value) || isFixed(value) { if !always { return true } } else if always && !isNobody(value) { return false }
+    }
+    return always
+}
+
+// The PHI of the word that belongs to the owner in this one, or 0 when nobody reads it
+fn wordPhi(n: Int) -> Int uses workspace {
+    let word = workGet(n + 4)
+    return if word != 0 && workGet(word + 11) == 0 && workGet(word + 10) > 0 { word } else { 0 }
+}
+
+// Who owns the word that a PHI gets on a way: the word itself, or NOTHING
+fn ownerOnWay(n: Int, i: Int) -> Int uses workspace {
+    let owner = workGet(n + 3)
+    if owner == 0 { return standsFor(workGet(workGet(n + 1) + i)) }
+    return standsFor(if workGet(owner + 11) == 0 { workGet(workGet(owner + 1) + i) } else { owner })
+}
+
+fn findGroups(nodes: List<Int>) uses workspace, console {
+    workSet(GROUPS, 0)
+    for n in nodes { workSet(n + 15, n) }
+    for n in nodes {
+        if isObject(n) && workGet(n) != MAKE {
+            for i in 0..passedObjects(n) {
+                let value = passedObject(n, i)
+                if isObject(value) { workSet(leaderOf(value) + 15, leaderOf(n)) }
+            }
+        }
+    }
+    for n in nodes {
+        if isObject(n) {
+            if groupOf(n) == 0 {
+                let g = cleared(8 + MOST_SLOTS)
+                workSet(g, workGet(GROUPS))
+                workSet(GROUPS, g)
+                workSet(leaderOf(n) + 16, g)
+            }
+            joinGroup(n, groupOf(n))
+        }
+    }
+}
+
+// What a node passes on: one object, or one for each way
+fn passedObjects(n: Int) -> Int uses workspace { return if workGet(n) == PHI { workGet(n + 2) } else { 1 } }
+
+fn passedObject(n: Int, i: Int) -> Int uses workspace { return if hasList(workGet(n)) { workGet(workGet(n + 1) + i) } else { workGet(n + 1) } }
+
+fn passes(n: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    return op == PHI || op == OWN || op == HAND_OVER || isTrim(n)
+}
+
+// Whether a node lets the fields of a record go that later lines don't need.
+fn isTrim(n: Int) -> Bool uses workspace { return workGet(n) == CALL && calledBy(n) == workGet(TRIMMER) }
+
+// Add what an object tells about the others of its group.
+fn joinGroup(n: Int, g: Int) uses workspace {
+    workSet(g + 7, workGet(g + 7) + 1)
+    if workGet(n) != MAKE {
+        for i in 0..passedObjects(n) { if isFixed(passedObject(n, i)) { noteSlot(g, 0, 2) } }
+        return
+    }
+    workSet(g + 4, workGet(n + 6))
+    workSet(g + 2, workGet(g + 2) + PRICE_OF_MEMORY * heat(workGet(n + 9)))
+    for j in 0..workGet(n + 2) / 2 {
+        let owned = workGet(workGet(n + 1) + 2 * j + 1)
+        noteSlot(g, j, if hasBit(workGet(n + 5), j) { 1 } else if isNobody(owned) { 2 } else if owned == workGet(workGet(n + 1) + 2 * j) { 1 } else { 3 })
+    }
+}
+
+fn noteSlot(g: Int, j: Int, owner: Int) uses workspace {
+    workSet(g + 5, max(workGet(g + 5), j + 1))
+    workSet(g + 8 + j, bitOr(workGet(g + 8 + j), owner))
+}
+
+// The object in which an address lies, and OFFSET from its start. The address of an
+// object is the object itself.
+fn objectAt(address: Int) -> Int uses workspace {
+    var base = standsFor(address)
+    var offset = 0
+    while isStep(base) {
+        offset += workGet(standsFor(workGet(base + 2)) + 5)
+        base = standsFor(workGet(base + 1))
+    }
+    workSet(OFFSET, offset)
+    return base
+}
+
+// Whether a node only adds the distance of a slot to an address.
+fn isStep(n: Int) -> Bool uses workspace { return workGet(n) == ADD && workGet(n + 6) == 0 && smallConstant(standsFor(workGet(n + 2))) }
+
+// The slot at a distance from the start of an object, or -1
+fn slotAt(g: Int, offset: Int) -> Int uses workspace {
+    let j = (offset - 32) / 8
+    return if offset < 32 || offset % 8 != 0 || j >= workGet(g + 5) { -1 } else { j }
+}
+
+fn lookAtUses() uses workspace, console {
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        var n = workGet(b + 2)
+        while n != 0 {
+            for j in 0..operandsOf(n) {
+                let value = workGet(operandCell(n, j))
+                let object = if value == 0 { 0 } else { objectAt(value) }
+                if object != 0 && isObject(object) { lookAtUse(n, j, value, object, heat(if workGet(n) == PHI { workGet(workGet(b + 6) + j) } else { b })) }
+            }
+            n = workGet(n + 7)
+        }
+    }
+}
+
+// Add what operand j of a node costs its group, or let the group stay in memory when
+// nobody knows what the node does with the object.
+fn lookAtUse(n: Int, j: Int, value: Int, object: Int, often: Int) uses workspace, console {
+    let op = workGet(n)
+    let g = groupOf(object)
+    if isStep(n) && j == 0 { return }
+    if (op == LOAD || op == STORE) && j == 0 && workGet(n + 2) == 0 || op == OWN_AT {
+        let slot = slotAt(g, workGet(OFFSET) + if op == OWN_AT { 0 } else { workGet(n + 5) })
+        let owner = if slot < 0 { 0 } else { workGet(g + 8 + slot) }
+        if slot >= 0 && (op == LOAD || owner == 1 || op == STORE && owner == 2) { addCost(g, 2, often) } else { workSet(g + 1, 2) }
+        return
+    }
+    if value != object {
+        workSet(g + 1, 2)
+        return
+    }
+    if op == RETAIN || op == RELEASE || op == CALL && calledBy(n) == workGet(DROP) {
+        addCost(g, 2, 2 * often)
+        for k in 0..workGet(g + 5) { if workGet(g + 8 + k) != 2 { addCost(g, 3, 2 * often) } }
+        return
+    }
+    if op == OWN || op == PHI && isObject(n) { return }
+    if isTrim(n) {
+        addCost(g, 2, 8 * often)
+        return
+    }
+    if op == PHI {
+        // The word speaks for its owner. Without one it has gone elsewhere already.
+        let owner = ownerOnWay(n, j)
+        if wordPhi(n) != 0 { if isObject(wordPhi(n)) { workSet(g + 1, 2) } } else if owner == object { addCost(g, 3, PRICE_OF_MEMORY * often) } else if !isNobody(owner) { workSet(g + 1, 2) }
+        return
+    }
+    if op == HAND_OVER {
+        let slot = slotAt(g, abs(workGet(workGet(n + 6))))
+        if slot < 0 || workGet(n + 5) > 1 && workGet(g + 8 + slot) != 1 { workSet(g + 1, 2) }
+        return
+    }
+    if op == MAKE {
+        let word = standsFor(workGet(workGet(n + 1) + j / 2 * 2))
+        let owned = standsFor(workGet(workGet(n + 1) + j / 2 * 2 + 1))
+        if word != owned { workSet(g + 1, 2) } else if j % 2 == 0 { standsIn(g, n, often) }
+        return
+    }
+    if op == STORE && j == 2 { standsIn(g, objectAt(workGet(n + 1)), often) } else if op == RETURN || op == CALL && takesOver(calledBy(n), j) { addCost(g, 3, PRICE_OF_MEMORY * often) } else { workSet(g + 1, 2) }
+}
+
+fn addCost(g: Int, cell: Int, cost: Int) uses workspace { workSet(g + cell, workGet(g + cell) + cost) }
+
+// An object becomes a part of another one. It needs memory only when that has it.
+fn standsIn(g: Int, holder: Int, often: Int) uses workspace, console {
+    if !isObject(holder) {
+        addCost(g, 3, PRICE_OF_MEMORY * often)
+        return
+    }
+    let entry = irSpace(3)
+    workSet(entry, workGet(g + 6))
+    workSet(entry + 1, groupOf(holder))
+    workSet(entry + 2, often)
+    workSet(g + 6, entry)
+}
+
+// Whether a function gets an owner of its own with this argument, or only looks at it.
+fn takesOver(f: Int, i: Int) -> Bool uses workspace { return !isOfRuntime(f) || hasTrait(f, TAKES_LAST) && i == workGet(f + 3) - 1 }
+
+// Decide about each group behind those in which its objects stand. Returns whether one
+// of them opens now.
+fn decideGroups() -> Bool uses workspace {
+    var some = false
+    var changed = true
+    var used = FRAME_WORDS
+    while changed {
+        changed = false
+        var g = workGet(GROUPS)
+        while g != 0 {
+            let state = if workGet(g + 1) == 0 { stateFor(g) } else { 0 }
+            if state != 0 {
+                let variables = 2 * workGet(g + 5) * workGet(g + 7)
+                let fits = state == 1 && used + variables <= MOST_VARIABLES
+                if fits {
+                    used += variables
+                    some = true
+                }
+                workSet(g + 1, if state == 1 && !fits { 2 } else { state })
+                changed = true
+            }
+            g = workGet(g)
+        }
+    }
+    return some
+}
+
+// The decision about a group, or 0 when it has to wait. An object that can stand in one
+// of its own group waits for ever and stays in memory. Fixed objects need none.
+fn stateFor(g: Int) -> Int uses workspace {
+    if workGet(g + 4) == 0 { return 2 }
+    var cost = workGet(g + 3)
+    var later = false
+    var entry = workGet(g + 6)
+    while entry != 0 {
+        let holder = workGet(workGet(entry + 1) + 1)
+        if holder == 0 { return 0 }
+        if holder == 2 { cost += PRICE_OF_MEMORY * workGet(entry + 2) } else { later = true }
+        entry = workGet(entry)
+    }
+    return if later { 3 } else if cost < workGet(g + 2) { 1 } else { 2 }
+}
+
+// An object that needs memory on one of two ways out of a block gets it in a block of
+// its own there.
+fn makeWays() uses workspace, console {
+    var some = false
+    for i in 0..workGet(ORDERED) {
+        let to = orderedBlock(i)
+        for j in 0..workGet(to + 7) {
+            let from = workGet(workGet(to + 6) + j)
+            if workGet(from + 5) != 0 && needsMemoryOnWay(to, j) {
+                let between = blockBehind(from, from)
+                comesFrom(between, from)
+                workSet(between + 4, to)
+                workSet(workGet(to + 6) + j, between)
+                workSet(from + if workGet(from + 4) == to { 4 } else { 5 }, between)
+                some = true
+            }
+        }
+    }
+    if some { renumberBlocks() }
+}
+
+fn needsMemoryOnWay(to: Int, j: Int) -> Bool uses workspace {
+    var phi = workGet(to + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        if !isObject(phi) && isOpen(standsFor(workGet(workGet(phi + 1) + j))) { return true }
+        phi = workGet(phi + 7)
+    }
+    return false
+}
+
+// Walk through the function, with a variable for each word of the open objects.
+fn openAll() uses workspace, console {
+    workSet(NEXT_VARIABLE, FRAME_WORDS)
+    var phis = emptyList<Int>()
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        workSet(SERIAL, workGet(SERIAL) + 1)
+        workSet(b + 16, workGet(SERIAL))
+        workSet(b + 13, workGet(b + 7))
+        workSet(b + 14, 0)
+        workSet(b + 10, 0)
+    }
+    for i in 0..workGet(ORDERED) {
+        let b = orderedBlock(i)
+        startBlock(b)
+        var n = workGet(b + 2)
+        while n != 0 {
+            let next = workGet(n + 7)
+            if workGet(n) == PHI && isOpen(n) { phis.push(n) }
+            openNode(n)
+            n = next
+        }
+        giveMemoryAtEnd(b)
+        endBlock(b)
+    }
+    for phi in phis { fillWords(phi) }
+}
+
+fn openNode(n: Int) uses workspace, console {
+    let op = workGet(n)
+    if op == MAKE || passes(n) {
+        if isOpen(n) {
+            workSet(n + 17, workGet(NEXT_VARIABLE))
+            workSet(NEXT_VARIABLE, workGet(NEXT_VARIABLE) + 2 * workGet(groupOf(n) + 5))
+            if op == PHI { openPhi(n, groupOf(n)) } else if op == MAKE { openMade(n, groupOf(n)) } else { openPassed(n, groupOf(n)) }
+            takeOut(n)
+            return
+        }
+        if op != MAKE { return }
+    }
+    if op == LOAD || op == STORE || op == OWN_AT {
+        let object = objectAt(workGet(n + 1))
+        if isOpen(object) {
+            useSlot(n, object, slotAt(groupOf(object), workGet(OFFSET) + if op == OWN_AT { 0 } else { workGet(n + 5) }))
+            return
+        }
+    }
+    if op == RETAIN || op == RELEASE || op == CALL && calledBy(n) == workGet(DROP) {
+        let object = standsFor(if op == CALL { workGet(workGet(n + 1)) } else { workGet(n + 1) })
+        if isOpen(object) {
+            countParts(n, object)
+            return
+        }
+    }
+    if op != CALL && op != STORE && op != MAKE && op != RETURN { return }
+    for j in 0..operandsOf(n) {
+        let cell = operandCell(n, j)
+        let object = if workGet(cell) == 0 { 0 } else { standsFor(workGet(cell)) }
+        if object != 0 && isOpen(object) {
+            workSet(cell, withMemory(object, n))
+            // The second word of a slot is the same object, not another one.
+            if op == MAKE { workSet(cell + 1, workGet(cell)) }
+        }
+    }
+}
+
+// A word of an open or fixed object, or with part 1 the one that belongs to its owner,
+// where the walk stands or at the end of a block
+fn wordOf(object: Int, g: Int, j: Int, part: Int, from: Int) -> Int uses workspace, console {
+    let owner = workGet(g + 8 + j)
+    if part == 1 && owner == 2 { return known(NOTHING) }
+    if isObject(object) {
+        let v = workGet(object + 17) + 2 * j + if owner == 3 { part } else { 0 }
+        return if from == 0 { variableNow(v) } else { leaving(from, v) }
+    }
+    if j == 0 && part == 0 && isFixed(object) { return tagOf(object) }
+    return if part == 1 || owner == 1 { known(NOTHING) } else { workGet(UNDEFINED) }
+}
+
+fn setWord(object: Int, g: Int, j: Int, word: Int, owned: Int) uses workspace {
+    setVariable(workGet(object + 17) + 2 * j, word)
+    if workGet(g + 8 + j) == 3 { setVariable(workGet(object + 17) + 2 * j + 1, owned) }
+}
+
+fn openMade(n: Int, g: Int) uses workspace, console {
+    for j in 0..workGet(g + 5) {
+        if 2 * j < workGet(n + 2) { setWord(n, g, j, standsFor(workGet(workGet(n + 1) + 2 * j)), standsFor(workGet(workGet(n + 1) + 2 * j + 1))) } else { setWord(n, g, j, if workGet(g + 8 + j) == 1 { known(NOTHING) } else { workGet(UNDEFINED) }, known(NOTHING)) }
+    }
+}
+
+// OWN gives the same object on. HAND_OVER leaves NOTHING where a part has been. Other
+// owners of the object keep it as it is.
+fn openPassed(n: Int, g: Int) uses workspace, console {
+    let object = standsFor(passedObject(n, 0))
+    for j in 0..workGet(g + 5) { setWord(n, g, j, wordOf(object, g, j, 0, 0), wordOf(object, g, j, 1, 0)) }
+    if workGet(n) == OWN { return }
+    if workGet(n) == CALL {
+        trimParts(n, g)
+        return
+    }
+    let j = slotAt(g, abs(workGet(workGet(n + 6))))
+    let owner = workGet(g + 8 + j)
+    if owner == 2 { return }
+    let word = wordOf(n, g, j, 0, 0)
+    var left = known(NOTHING)
+    if workGet(n + 5) > 1 {
+        // The part itself loses one of its parts.
+        left = newNode(HAND_OVER, word, 0)
+        workSet(left + 5, workGet(n + 5) - 1)
+        workSet(left + 6, workGet(n + 6) + 1)
+        placeBefore(left, n)
+    }
+    setWord(n, g, j, if owner == 1 { left } else { word }, left)
+}
+
+// Every word gets a PHI of its own. They are complete when all blocks are done.
+fn openPhi(n: Int, g: Int) uses workspace, console {
+    let words = cleared(2 * workGet(g + 5))
+    workSet(n + 18, words)
+    for j in 0..workGet(g + 5) {
+        let v = workGet(n + 17) + 2 * j
+        for part in 0..if workGet(g + 8 + j) == 3 { 2 } else { 1 } {
+            workSet(words + 2 * j + part, makePhi(workGet(n + 9), v + part))
+            setVariable(v + part, workGet(words + 2 * j + part))
+        }
+        if workGet(g + 8 + j) == 3 {
+            workSet(workGet(words + 2 * j) + 3, workGet(words + 2 * j + 1))
+            workSet(workGet(words + 2 * j + 1) + 4, workGet(words + 2 * j))
+        }
+    }
+}
+
+fn fillWords(n: Int) uses workspace, console {
+    let g = groupOf(n)
+    let b = workGet(n + 9)
+    for j in 0..workGet(g + 5) {
+        let word = workGet(workGet(n + 18) + 2 * j)
+        let owner = workGet(workGet(n + 18) + 2 * j + 1)
+        var same = owner != 0
+        for i in 0..workGet(n + 2) {
+            let object = standsFor(workGet(workGet(n + 1) + i))
+            let from = workGet(workGet(b + 6) + i)
+            workSet(workGet(word + 1) + i, wordOf(object, g, j, 0, from))
+            if owner != 0 {
+                workSet(workGet(owner + 1) + i, wordOf(object, g, j, 1, from))
+                let arrived = standsFor(workGet(workGet(word + 1) + i))
+                let owned = standsFor(workGet(workGet(owner + 1) + i))
+                if arrived != owned && !(arrived == word && owned == owner) { same = false }
+            }
+        }
+        // A word that has an owner on every way is its own one.
+        if same {
+            workSet(owner + 11, word)
+            workSet(word + 3, 0)
+            takeOut(owner)
+        }
+    }
+}
+
+// Read or change a word of an open object.
+fn useSlot(n: Int, object: Int, j: Int) uses workspace, console {
+    let g = groupOf(object)
+    if workGet(n) == LOAD { workSet(n + 11, wordOf(object, g, j, 0, 0)) } else if workGet(n) == STORE { setWord(object, g, j, standsFor(workGet(n + 3)), 0) } else {
+        let own = newNode(OWN, wordOf(object, g, j, 0, 0), 0)
+        workSet(own + 6, cellsLike(workGet(n + 6), workGet(OWNER)))
+        placeBefore(own, n)
+        setWord(object, g, j, own, 0)
+        workSet(n + 11, own)
+    }
+    takeOut(n)
+}
+
+// One owner more or less of an open object: the same for its share of each part
+fn countParts(n: Int, object: Int) uses workspace, console {
+    let g = groupOf(object)
+    for j in 0..workGet(g + 5) {
+        let part = ownerHere(wordOf(object, g, j, 1, 0), workGet(n + 9))
+        if !isImmortal(part) {
+            let one = newNode(if workGet(n) == RETAIN { RETAIN } else { RELEASE }, part, 0)
+            workSet(one + 6, workGet(n + 6))
+            placeBefore(one, n)
+        }
+    }
+    takeOut(n)
+}
+
+// Later lines need only some of the slots, so this owner gives its other parts up now.
+fn trimParts(n: Int, g: Int) uses workspace, console {
+    var needed = workGet(workGet(workGet(n + 1) + 1) + 5)
+    for j in 0..workGet(g + 5) {
+        if needed % 2 == 0 && workGet(g + 8 + j) != 2 {
+            let part = ownerHere(wordOf(n, g, j, 1, 0), workGet(n + 9))
+            if !isImmortal(part) {
+                let one = newNode(RELEASE, part, 0)
+                workSet(one + 6, cellsLike(workGet(n + 6), workGet(DROP)))
+                placeBefore(one, n)
+            }
+            setWord(n, g, j, if workGet(g + 8 + j) == 1 { known(NOTHING) } else { wordOf(n, g, j, 0, 0) }, known(NOTHING))
+        }
+        needed /= 2
+    }
+}
+
+// A word that only sometimes has an owner, in a block where a question about its flag
+// has been answered already
+fn ownerHere(owned: Int, block: Int) -> Int uses workspace {
+    if workGet(owned) != CHOOSE { return owned }
+    var b = block
+    while workGet(b + 7) == 1 {
+        let from = workGet(workGet(b + 6))
+        let condition = conditionOf(from, b)
+        if condition / 2 == 2 {
+            let question = workGet(from + 3)
+            if standsFor(workGet(question + 1)) == standsFor(workGet(owned + 1)) && standsFor(workGet(question + 2)) == standsFor(workGet(owned + 2)) { return standsFor(workGet(owned + if condition == workGet(owned + 5) { 3 } else { 4 })) }
+        }
+        b = from
+    }
+    return owned
+}
+
+// An open object with memory, made in front of a node or at the end of the block at hand
+fn withMemory(object: Int, next: Int) -> Int uses workspace, console {
+    let g = groupOf(object)
+    let slots = workGet(g + 5)
+    let list = irSpace(2 * slots)
+    let always = cleared(1)
+    for j in 0..slots {
+        let word = wordOf(object, g, j, 0, 0)
+        if workGet(g + 8 + j) == 1 { setBit(always, j) }
+        workSet(list + 2 * j, if workGet(word) == UNKNOWN { known(0) } else { word })
+        workSet(list + 2 * j + 1, wordOf(object, g, j, 1, 0))
+    }
+    let n = if next == 0 { make(MAKE, list, 2 * slots) } else { newNode(MAKE, list, 2 * slots) }
+    if next != 0 { placeBefore(n, next) }
+    workSet(n + 5, always)
+    workSet(n + 6, workGet(g + 4))
+    return n
+}
+
+// The same for all objects that a block brings to PHI nodes in memory. A word and its
+// owner are the same object, and nobody looks at a word that has gone elsewhere.
+fn giveMemoryAtEnd(b: Int) uses workspace, console {
+    let to = workGet(b + 4)
+    if to == 0 || workGet(b + 5) != 0 { return }
+    var way = 0
+    while workGet(workGet(to + 6) + way) != b { way += 1 }
+    var phi = workGet(to + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        let cell = workGet(phi + 1) + way
+        let object = if workGet(cell) == 0 { 0 } else { standsFor(workGet(cell)) }
+        if object != 0 && !isObject(phi) && wordPhi(phi) == 0 && isOpen(object) {
+            let owned = !isNobody(ownerOnWay(phi, way))
+            let word = if owned { withMemory(object, 0) } else { known(NOTHING) }
+            workSet(cell, word)
+            if owned && workGet(phi + 3) != 0 { workSet(workGet(workGet(phi + 3) + 1) + way, word) }
+        }
+        phi = workGet(phi + 7)
+    }
+}

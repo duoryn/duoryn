@@ -1,0 +1,1038 @@
+// The language server. It speaks JSON-RPC over standard input and output, as
+// the Language Server Protocol describes.
+//
+// This process keeps the texts of the open documents and compiles nothing. A
+// child process answers each request and makes each check, with the open texts
+// in place of their files (check.duo and answers.duo). So neither an error in
+// a text nor a fault of the compiler ends the server. The program in the
+// editor never runs. Checks wait until no message is left, and give way to the
+// next one.
+
+// What a request brings, as far as the server reads it. Columns count units of
+// UTF-16.
+record Spot { line: Int = 0, character: Int = 0 }
+
+record Span { start: Spot, end: Spot }
+
+record Change { range: Option<Span> = None, text: Text = "" }
+
+record Document { uri: Text = "", text: Text = "", version: Option<Int> = None }
+
+record Wish { includeDeclaration: Bool = true }
+
+record Details {
+    textDocument: Document = Document {}
+    contentChanges: List<Change> = []
+    position: Spot = Spot {}
+    newName: Text = ""
+    context: Wish = Wish {}
+}
+
+record Asked { params: Details }
+
+// What the server sends.
+record Diagnostic {
+    range: Span
+    severity: Int
+    code: Text
+    source: Text
+    message: Text
+    tags: List<Int>
+}
+
+record Location { uri: Text, range: Span }
+
+record Highlight { range: Span }
+
+record Edit { range: Span, newText: Text }
+
+record Leaf {
+    name: Text
+    detail: Text
+    kind: Int
+    range: Span
+    selectionRange: Span
+}
+
+record Branch {
+    name: Text
+    detail: Text
+    kind: Int
+    range: Span
+    selectionRange: Span
+    children: List<Leaf>
+}
+
+// A place that uses a declaration, with its first and last byte in the file.
+record Use { path: Text, first: Int, last: Int, range: Span }
+
+// An open document and the entry file of its program. What is wrong in it can
+// be shown late, see publish.
+record Open {
+    uri: Text
+    path: Text
+    text: Text
+    version: Option<Int>
+    entry: Text = ""
+    late: Bool = false
+}
+
+// A program with an open document: what the last check found, whether the next
+// one waits, and how many checks gave way since then.
+record Program {
+    entry: Text
+    files: List<Text> = []
+    findings: List<Finding> = []
+    waiting: Bool = true
+    gaveWay: Int = 0
+}
+
+record Session {
+    documents: List<Open> = []
+    programs: List<Program> = []
+    ready: Bool = false
+    closing: Bool = false
+}
+
+enum Frame { Body(text: Text) Damaged Over }
+
+fn editor() uses input, console, executable, files, workspace {
+    shareCells()
+    var session = Session {}
+    while true {
+        let next = session.programs.map(program => program.waiting).indexOf(true)
+        if session.ready && !session.closing && next < session.programs.len && !inputWaiting() {
+            session = checked(session, next, false)
+        } else {
+            match readFrame() {
+                Body(text) { session = received(session, text) }
+                Damaged { refuse("null", -32700, "a message is JSON in UTF-8") }
+                Over {
+                    finish(session)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// The input has ended without the message exit. Somebody may still read what
+// the last checks find.
+fn finish(last: Session) uses input, console, executable, files, workspace {
+    if !last.ready || last.closing { return }
+    var session = last
+    while session.programs.any(program => program.waiting) { session = checked(session, session.programs.map(program => program.waiting).indexOf(true), true) }
+}
+
+fn readFrame() -> Frame uses input {
+    var size = -1
+    var more = true
+    while more {
+        match readLine() {
+            Ok(found) {
+                match found {
+                    Some(line) {
+                        if line == "" { more = false } else if line.lower().startsWith("content-length:") {
+                            size = parseInt(line.slice(15, line.len).trim()).getOr(-1)
+                        }
+                    }
+                    None { return Frame.Over }
+                }
+            }
+            Err(reason) { return Frame.Over }
+        }
+    }
+    if size < 0 { return Frame.Over }
+    var data = bytes(0)
+    while data.len < size {
+        match readExact(min(size - data.len, 16777216)) {
+            Ok(part) { data = data + part }
+            Err(reason) { return Frame.Over }
+        }
+    }
+    match tryText(data) {
+        Ok(text) { return Frame.Body(text) }
+        Err(reason) { return Frame.Damaged }
+    }
+}
+
+fn frame(body: Text) uses console {
+    print("Content-Length: " + intText(body.len + 1) + "\r\n\r\n" + body)
+}
+
+fn answerWith(id: Text, result: Text) uses console { frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}") }
+
+fn refuse(id: Text, code: Int, reason: Text) uses console {
+    frame("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + intText(code) + ",\"message\":" + jsonQuote(reason) + "}}")
+}
+
+const ABILITIES = "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"Duoryn\",\"version\":\"" + VERSION + "\"}}"
+
+// One message of the client. A request has an id and gets exactly one answer.
+fn received(before: Session, message: Text) -> Session uses input, console, executable, files, workspace {
+    var session = before
+    let id = jsonRaw(message, "/id").getOr("")
+    let method = jsonGet(message, "/method").getOr("")
+    if method == "" {
+        if jsonRaw(message, "").getOr("") == "" { refuse("null", -32700, "a message is JSON in UTF-8") } else if id != "" && jsonRaw(message, "/result").getOr("") == "" && jsonRaw(message, "/error").getOr("") == "" { refuse(id, -32600, "a request needs a method") }
+        return session
+    }
+    if method == "exit" { exitProgram(if session.closing { 0 } else { 1 }) }
+    if !session.ready || session.closing || method == "initialize" {
+        if method == "initialize" && !session.ready && id != "" {
+            session.ready = true
+            answerWith(id, ABILITIES)
+        } else if id != "" { refuse(id, if session.ready { -32600 } else { -32002 }, if session.ready { "the server is " + if session.closing { "shutting down" } else { "ready already" } } else { "initialize comes first" }) }
+        return session
+    }
+    if method == "shutdown" {
+        session.closing = true
+        answerWith(id, "null")
+        return session
+    }
+    if !method.startsWith("textDocument/") {
+        // Another tool may have changed any file.
+        if method == "workspace/didChangeWatchedFiles" { return allWaiting(session) }
+        if id != "" { refuse(id, -32601, "unknown method " + method) }
+        return session
+    }
+    match fromJson<Asked>(message) {
+        Ok(asked) {
+            let details = asked.params
+            let at = documentAt(session, details.textDocument.uri)
+            match method {
+                "textDocument/didOpen" { return opened(session, details.textDocument) }
+                "textDocument/didChange" { return edited(session, at, details) }
+                "textDocument/didSave" { return allWaiting(session) }
+                "textDocument/didClose" { return closed(session, at) }
+                "textDocument/definition", "textDocument/hover", "textDocument/completion", "textDocument/signatureHelp", "textDocument/references", "textDocument/documentHighlight", "textDocument/documentSymbol", "textDocument/formatting", "textDocument/prepareRename" { question(session, at, id, method, details) }
+                "textDocument/rename" { rename(session, at, id, details) }
+                else { if id != "" { refuse(id, -32601, "unknown method " + method) } }
+            }
+        }
+        Err(reason) {
+            if id != "" { refuse(id, -32602, reason) }
+            // Nobody knows the text of this document any more.
+            let uri = jsonGet(message, "/params/textDocument/uri").getOr("")
+            if method == "textDocument/didChange" { return closed(session, documentAt(session, uri)) }
+        }
+    }
+    return session
+}
+
+fn documentAt(session: Session, uri: Text) -> Int { return session.documents.map(document => document.uri).indexOf(uri) }
+
+fn pathAt(session: Session, path: Text) -> Int { return session.documents.map(document => document.path).indexOf(path) }
+
+fn opened(before: Session, new: Document) -> Session uses console, executable, files, workspace {
+    var session = before
+    let document = Open { uri: new.uri, path: uriPath(new.uri), text: new.text, version: new.version }
+    let at = documentAt(session, new.uri)
+    if at < session.documents.len { session.documents[at] = document } else { session.documents.push(document) }
+    return allWaiting(settled(session, at))
+}
+
+fn edited(before: Session, at: Int, details: Details) -> Session uses console, executable, files, workspace {
+    if at == before.documents.len { return before }
+    var session = before
+    var text = before.documents[at].text
+    for change in details.contentChanges {
+        match change.range {
+            Some(span) { text = replaced(text, span, change.text) }
+            None { text = change.text }
+        }
+    }
+    session.documents[at].text = text
+    session.documents[at].version = details.textDocument.version
+    if startsProgram(text) != startsProgram(before.documents[at].text) { session = settled(session, at) }
+    return allWith(session, at)
+}
+
+fn closed(before: Session, at: Int) -> Session uses console, executable, files, workspace {
+    if at == before.documents.len { return before }
+    var session = before
+    session.documents.remove(at)
+    return allWaiting(swept(session))
+}
+
+fn allWaiting(before: Session) -> Session {
+    var session = before
+    for i in 0..before.programs.len { session.programs[i].waiting = true }
+    return session
+}
+
+// All programs with this document wait for a check. A program that could not
+// be loaded has no files.
+fn allWith(before: Session, at: Int) -> Session {
+    var session = before
+    let document = before.documents[at]
+    for i in 0..before.programs.len {
+        let program = before.programs[i]
+        if program.entry == document.path || program.entry == document.entry || program.files.contains(document.path) { session.programs[i].waiting = true }
+    }
+    return session
+}
+
+// Find the program of a document. It waits for its first check.
+fn settled(before: Session, at: Int) -> Session uses console, executable, files, workspace {
+    var session = before
+    let entry = entryOf(before, before.documents[at])
+    session.documents[at].entry = entry
+    // Nobody can change the modules of the compiler, and only it can use what
+    // they use.
+    let place = before.programs.map(program => program.entry).indexOf(entry)
+    if place < before.programs.len {
+        if entry != before.documents[at].entry && !before.programs[place].files.contains(before.documents[at].path) { session.programs[place].waiting = true }
+    } else if !standardCopy(entry, session.documents[at].text) { session.programs.push(Program { entry: entry }) }
+    return swept(session)
+}
+
+// Forget the programs that no open document needs, with all that they show.
+fn swept(before: Session) -> Session uses console {
+    var session = before
+    session.programs = before.programs.filter(program => before.documents.any(document => document.entry == program.entry))
+    for program in before.programs {
+        if !session.programs.any(other => other.entry == program.entry) { for path in pathsOf(program.findings) { session = publish(session, path) } }
+    }
+    return session
+}
+
+fn pathsOf(findings: List<Finding>) -> List<Text> {
+    var paths = emptyList<Text>()
+    for finding in findings { if !paths.contains(finding.path) { paths.push(finding.path) } }
+    return paths
+}
+
+fn startsProgram(text: Text) -> Bool { return text.startsWith("fn main(") || text.contains("\nfn main(") }
+
+// The entry file of the program around a document: itself, main.duo in its
+// folder or above, another open document, or a file beside it that loads it.
+// Without any of them the document stands alone.
+fn entryOf(session: Session, document: Open) -> Text uses console, executable, files, workspace {
+    if startsProgram(document.text) || !document.path.startsWith("/") { return document.path }
+    match session.programs.find(program => program.files.contains(document.path) && program.entry != document.path) {
+        Some(program) { return program.entry }
+        None {}
+    }
+    var entries = emptyList<Text>()
+    for folder in foldersAbove(document.path) { entries.push(folder + "main.duo") }
+    for other in session.documents { if startsProgram(other.text) { entries.push(other.path) } }
+    let folder = directory(document.path)
+    let name = document.path.slice(folder.len, document.path.len)
+    for file in listDir(folder).getOr([]).sorted() {
+        if file.endsWith(".duo") && file != name && entries.len < 60 {
+            let text = fileText(session, folder + file)
+            if startsProgram(text) && text.contains(name.slice(0, name.len - 4)) { entries.push(folder + file) }
+        }
+    }
+    for entry in entries { if entry != document.path && loads(session, entry, document.path) { return entry } }
+    return document.path
+}
+
+// The folder of a file and up to eight above it.
+fn foldersAbove(path: Text) -> List<Text> {
+    var folders = emptyList<Text>()
+    var folder = directory(path)
+    while folder.len > 1 && folders.len < 9 {
+        folders.push(folder)
+        folder = directory(folder.slice(0, folder.len - 1))
+    }
+    return folders
+}
+
+fn fileText(session: Session, path: Text) -> Text uses files {
+    let at = pathAt(session, path)
+    if at < session.documents.len { return session.documents[at].text }
+    return readText(path, 16777216).getOr("")
+}
+
+fn standardCopy(path: Text, text: Text) -> Bool {
+    let folder = directory(path)
+    if !folder.endsWith("/std/") || !path.endsWith(".duo") { return false }
+    return text != "" && standardModule(path.slice(folder.len, path.len - 4)) == text
+}
+
+fn loads(session: Session, entry: Text, path: Text) -> Bool uses console, executable, files, workspace {
+    forgetNotes()
+    if forkWait() == 0 {
+        workSet(48, 2)
+        loadOpen(session, entry)
+        if fileWith(path) != 0 { note(ANSWERED, 1) }
+        exitProgram(0)
+    }
+    return noted(ANSWERED) == 1
+}
+
+// The place of a file in the table of paths, or 0.
+fn fileWith(path: Text) -> Int uses workspace {
+    var file = workGet(1012)
+    while file < workGet(22) {
+        if samePath(file, path) { return file }
+        file = nextFile(file)
+    }
+    return 0
+}
+
+// Load a program with the texts of the open documents, see readSource in
+// modules.duo.
+fn loadOpen(session: Session, entry: Text) uses console, files, workspace {
+    for document in session.documents {
+        let path = document.path.asBytes()
+        let text = document.text.asBytes()
+        let at = noteSpace(3 + path.len + text.len)
+        workSet(at, workGet(39))
+        workSet(at + 1, path.len)
+        workSet(at + 2, text.len)
+        for i in 0..path.len { workSet(at + 3 + i, path[i]) }
+        for i in 0..text.len { workSet(at + 3 + path.len + i, text[i]) }
+        workSet(39, at)
+    }
+    feed(standardCore())
+    workSet(4, workGet(1))
+    match readSource(entry) {
+        Ok(data) { loadBelow(entry, data, if startsProgram(tryText(data).getOr("")) { "" } else { rootOf(entry) }) }
+        Err(reason) { exitProgram(1) }
+    }
+}
+
+// The folder where the modules of a file without fn main() are.
+fn rootOf(path: Text) -> Text uses files {
+    for folder in foldersAbove(path) {
+        if fileInfo(folder + "main.duo").getOr([]).len > 0 || fileInfo(folder + "lib.duo").getOr([]).len > 0 { return folder }
+        if fileInfo(folder + "duoryn.toml").getOr([]).len > 0 { return if path.startsWith(folder + "src/") { folder + "src/" } else { folder } }
+    }
+    return ""
+}
+
+// Check a program and show what is wrong in all its files. A check that must
+// not wait any longer is patient: it gives way to no message.
+fn checked(before: Session, at: Int, patient: Bool) -> Session uses input, console, executable, files, workspace {
+    var session = before
+    let program = before.programs[at]
+    let result = findingsOf(before, program.entry, patient || program.gaveWay >= 5)
+    if noted(GAVE_WAY) == 1 {
+        session.programs[at].gaveWay += 1
+        return session
+    }
+    session.programs[at] = Program { entry: program.entry, files: if result.files.len > 0 { result.files } else { [program.entry] }, findings: result.findings, waiting: false }
+    for path in pathsOf(program.findings + result.findings) { session = publish(session, path) }
+    for document in before.documents { if document.entry == program.entry && !result.findings.any(finding => finding.path == document.path) && !program.findings.any(finding => finding.path == document.path) { session = publish(session, document.path) } }
+    // A document can move into the program or out of it.
+    for i in 0..before.documents.len {
+        let document = before.documents[i]
+        let inside = result.files.contains(document.path)
+        let alone = document.entry == document.path && document.entry != program.entry && !startsProgram(document.text)
+        if inside && alone {
+            session.documents[i].entry = program.entry
+            session = publish(swept(session), document.path)
+        }
+        if !inside && result.files.len > 0 && document.entry == program.entry && document.path != program.entry {
+            session = publish(settled(session, i), document.path)
+        }
+    }
+    for document in session.documents { if document.late { session = publish(session, document.path) } }
+    return session
+}
+
+record Outcome { files: List<Text>, findings: List<Finding> }
+
+fn findingsOf(session: Session, entry: Text, patient: Bool) -> Outcome uses input, console, executable, files, workspace {
+    forgetNotes()
+    if patient { note(PATIENT, 1) }
+    if forkWait() == 0 {
+        workSet(48, 1)
+        loadOpen(session, entry)
+        var file = workGet(1012)
+        while file < workGet(22) {
+            if !standardFile(file) && !tell(toJson(pathOf(file))) { note(CUT, 1) }
+            file = nextFile(file)
+        }
+        checkLoaded()
+        exitProgram(0)
+    }
+    var result = Outcome { files: [], findings: [] }
+    for line in told() {
+        if line.startsWith("{") {
+            match fromJson<Finding>(line) {
+                Ok(finding) { result.findings.push(shownIn(entry, finding)) }
+                Err(reason) {}
+            }
+        } else { result.files.push(fromJson<Text>(line).getOr("")) }
+    }
+    return result
+}
+
+// An error in a module of the compiler stands at the start of the program.
+fn shownIn(entry: Text, finding: Finding) -> Finding {
+    if finding.path.startsWith("/") || finding.path == entry { return finding }
+    return Finding { path: entry, row: 1, first: 0, last: 0, warning: finding.warning, code: finding.code, message: finding.path + " line " + intText(finding.row) + ": " + finding.message }
+}
+
+// Show everything that the programs found in a file. The list replaces the one
+// before. While a program with this document waits for its check, the document
+// can have changed since the last one, so its list comes later.
+fn publish(before: Session, path: Text) -> Session uses console {
+    var session = before
+    let at = pathAt(before, path)
+    if at < before.documents.len {
+        let entry = before.documents[at].entry
+        let late = before.programs.any(program => program.waiting && (program.entry == entry || program.files.contains(path)))
+        session.documents[at].late = late
+        if late { return session }
+    }
+    var shown = emptyList<Diagnostic>()
+    for program in session.programs {
+        for finding in program.findings {
+            if finding.path == path {
+                let row = finding.row - 1
+                let span = Span { start: Spot { line: row, character: finding.first }, end: Spot { line: row, character: finding.last } }
+                let next = Diagnostic { range: span, severity: if finding.warning { 2 } else { 1 }, code: finding.code, source: "duoryn", message: finding.message, tags: if finding.code == "E501" { [1] } else { [] } }
+                if !shown.contains(next) { shown.push(next) }
+            }
+        }
+    }
+    shown = shown.sortedBy(item => item.range.start.line * 1000000 + min(item.range.start.character, 999999))
+    var version = ""
+    if at < session.documents.len {
+        match session.documents[at].version {
+            Some(number) { version = ",\"version\":" + intText(number) }
+            None {}
+        }
+    }
+    frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + jsonQuote(uriOf(session, path)) + version + ",\"diagnostics\":" + toJson(shown) + "}}")
+    return session
+}
+
+fn hexDigit(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if smallLetter(c) >= 97 && smallLetter(c) <= 102 { return smallLetter(c) - 87 }
+    return -1
+}
+
+// The path of a file, or the whole address of a document without one.
+fn uriPath(uri: Text) -> Text {
+    if !uri.startsWith("file://") { return uri }
+    let data = uri.asBytes()
+    var at = 7
+    while at < data.len && data[at] != 47 { at += 1 }
+    var out = bytes(data.len)
+    var n = 0
+    while at < data.len {
+        var c = data[at]
+        if c == 37 && at + 2 < data.len && hexDigit(data[at + 1]) >= 0 && hexDigit(data[at + 2]) >= 0 {
+            c = 16 * hexDigit(data[at + 1]) + hexDigit(data[at + 2])
+            at += 2
+        }
+        out[n] = c
+        n += 1
+        at += 1
+    }
+    match tryText(out.take(n)) {
+        Ok(path) { return plainPath(path) }
+        Err(reason) { return uri }
+    }
+}
+
+// The address of a file. An open document keeps the one of the client.
+fn uriOf(session: Session, path: Text) -> Text {
+    let at = pathAt(session, path)
+    if at < session.documents.len { return session.documents[at].uri }
+    let digits = "0123456789ABCDEF".asBytes()
+    let data = path.asBytes()
+    var out = bytes(7 + 3 * data.len)
+    var n = 0
+    for c in "file://".asBytes() {
+        out[n] = c
+        n += 1
+    }
+    for c in data {
+        if inName(c) || c == 45 || c == 46 || c == 47 || c == 126 {
+            out[n] = c
+            n += 1
+        } else {
+            out[n] = 37
+            out[n + 1] = digits[c / 16]
+            out[n + 2] = digits[c % 16]
+            n += 3
+        }
+    }
+    return out.take(n).asText()
+}
+
+// The byte of a place in a text. One behind the end of its line means the end.
+fn offsetOf(data: Bytes, spot: Spot) -> Int {
+    var at = 0
+    var row = spot.line
+    while row > 0 && at < data.len {
+        if data[at] == 10 { row -= 1 }
+        at += 1
+    }
+    var left = spot.character
+    while row == 0 && left > 0 && at < data.len && data[at] != 10 && !(data[at] == 13 && at + 1 < data.len && data[at + 1] == 10) {
+        left -= unitsOf(data[at])
+        at += 1
+        while at < data.len && data[at] >= 128 && data[at] < 192 { at += 1 }
+    }
+    return at
+}
+
+fn replaced(text: Text, span: Span, part: Text) -> Text {
+    let data = text.asBytes()
+    let first = offsetOf(data, span.start)
+    let last = max(first, offsetOf(data, span.end))
+    return data.take(first).asText() + part + data.slice(last, data.len).asText()
+}
+
+// The place of a byte in the source, whose line is known.
+fn spotAt(position: Int, row: Int) -> Spot uses workspace {
+    var start = position
+    while start > 0 && source(start - 1) != 10 { start -= 1 }
+    return Spot { line: row - 1, character: sourceUnits(start, position) }
+}
+
+fn spanOf(first: Int, last: Int) -> Span uses workspace {
+    return Span { start: spotAt(begin(first), line(first)), end: spotAt(end(last), line(last)) }
+}
+
+// The first byte of the last name in a token such as orders.total.
+fn nameStart(at: Int) -> Int uses workspace {
+    if token(at) < 1120000 { return begin(at) }
+    return end(at) - workGet(token(at) + 1)
+}
+
+fn nameSpan(at: Int) -> Span uses workspace { return Span { start: spotAt(nameStart(at), line(at)), end: spotAt(end(at), line(at)) } }
+
+// The token of a file at a place in the source. A name in front of the place
+// goes before the sign behind it.
+fn tokenAt(file: Int, position: Int) -> Int uses workspace {
+    var low = workGet(file + 2)
+    var high = lastToken(file)
+    while low < high {
+        let middle = (low + high) / 2
+        if end(middle) < position { low = middle + 1 } else { high = middle }
+    }
+    if low >= lastToken(file) || begin(low) > position { return -1 }
+    if token(low) < 1120000 && low + 1 < lastToken(file) && begin(low + 1) == position { return low + 1 }
+    return low
+}
+
+// Answer a request in a child. Without an answer from there it is null.
+fn question(session: Session, at: Int, id: Text, method: Text, details: Details) uses console, executable, files, workspace {
+    forgetNotes()
+    if at < session.documents.len && forkWait() == 0 {
+        workSet(48, 2)
+        answerWith(id, answerTo(session, at, method, details))
+        note(CURRENT, -1)
+        exitProgram(0)
+    }
+    if noted(CURRENT) != -1 { answerWith(id, "null") }
+}
+
+fn answerTo(session: Session, at: Int, method: Text, details: Details) -> Text uses console, executable, files, workspace {
+    let document = session.documents[at]
+    if method == "textDocument/formatting" { return formatted(document.text) }
+    if method == "textDocument/documentSymbol" { return outline(document.text) }
+    if method == "textDocument/completion" { return completion(session, at, details.position) }
+    loadOpen(session, document.entry)
+    let file = fileWith(document.path)
+    if file == 0 { return "null" }
+    let position = workGet(file) + offsetOf(document.text.asBytes(), details.position)
+    if method == "textDocument/signatureHelp" { return signatureHelp(file, position) }
+    let place = tokenAt(file, position)
+    if place < 0 || token(place) < 1120000 {
+        if method == "textDocument/definition" { return moduleOnLine(session, file, position) }
+        return "null"
+    }
+    match method {
+        "textDocument/hover" { return hover(place) }
+        "textDocument/definition" {
+            // The first part of orders.total is the module.
+            if position < nameStart(place) - 1 { return moduleOnLine(session, file, position) }
+            return locationOf(session, declarationFor(place))
+        }
+        "textDocument/prepareRename" {
+            if declarationFor(place) < 0 || atMain(declarationFor(place)) { return "null" }
+            return toJson(nameSpan(place))
+        }
+        "textDocument/documentHighlight" { return toJson(usesOf(place, file).map(use => Highlight { range: use.range })) }
+        else {
+            let target = declarationFor(place)
+            var locations = emptyList<Location>()
+            for use in usesOf(place, 0) { if details.context.includeDeclaration || use.first + workGet(fileAt(target)) != target || use.path != pathOf(fileAt(target)) { locations.push(Location { uri: uriOf(session, use.path), range: use.range }) } }
+            return toJson(locations)
+        }
+    }
+}
+
+fn formatted(text: Text) -> Text uses console, workspace {
+    // The formatter must not step over an error.
+    workSet(48, 4)
+    let data = text.asBytes()
+    let new = renderSource(data, false)
+    if new == data { return "[]" }
+    return toJson([Edit { range: Span { start: Spot {}, end: endOf(data) }, newText: new.asText() }])
+}
+
+fn endOf(data: Bytes) -> Spot {
+    var spot = Spot {}
+    for c in data {
+        if c == 10 { spot = Spot { line: spot.line + 1 } } else { spot.character += unitsOf(c) }
+    }
+    return spot
+}
+
+// The declarations of a file with their fields and variants.
+fn outline(text: Text) -> Text uses console, workspace {
+    feed(text.asBytes())
+    scan(0)
+    var found = emptyList<Branch>()
+    let last = workGet(3) - 1
+    var at = 0
+    while at < last {
+        let next = declarationEnd(at, last)
+        let first = if named(token(at), "private") { at + 1 } else { at }
+        let what = declares(token(first))
+        if (what > 0 || named(token(first), "test")) && titleAt(first + 1) != "" {
+            let children = if what > 2 { partsBetween(first + 2, next, if what == 3 { 8 } else { 22 }) } else { [] }
+            let detail = if what == 1 { shortened(declarationText(first, last)) } else { nameAt(first) }
+            // The words in front of the next declaration do not belong to this one.
+            var end = next - 1
+            while end > first + 1 && (named(token(end), "private") || line(end) > line(end - 1) && token(end) >= 1120000 && what != 2) { end -= 1 }
+            found.push(Branch { name: titleAt(first + 1), detail: detail, kind: [12, 12, 14, 23, 10][what], range: spanOf(at, end), selectionRange: spanOf(first + 1, first + 1), children: children })
+        }
+        at = next
+    }
+    return toJson(found)
+}
+
+// The name of a declaration, or the text of a test.
+fn titleAt(at: Int) -> Text uses workspace {
+    if token(at) != 129 { return nameAt(at) }
+    let title = spanText(begin(at) + 1, max(begin(at) + 1, end(at) - 1)).trim()
+    return if title == "" { "test" } else { title }
+}
+
+fn partsBetween(from: Int, to: Int, form: Int) -> List<Leaf> uses workspace {
+    var parts = emptyList<Leaf>()
+    var depth = 0
+    var i = from
+    while i < to {
+        let c = token(i)
+        if c == 125 || c == 41 { depth -= 1 }
+        if depth == 1 && c == 61 && form == 8 { i = defaultEnd(i + 1) - 1 }
+        if depth == 1 && c >= 1120000 && (form == 22 && token(i + 1) != 129 || token(i + 1) == 58) {
+            let last = min(if form == 22 { variantEnd(i) } else { typeEnd(i + 2) - 1 }, to - 1)
+            let detail = if last > i { spanText(end(if form == 22 { i } else { i + 1 }), end(last)).trim() } else { "" }
+            parts.push(Leaf { name: nameAt(i), detail: detail, kind: form, range: spanOf(i, last), selectionRange: spanOf(i, i) })
+        }
+        if c == 123 || c == 40 { depth += 1 }
+        i += 1
+    }
+    return parts
+}
+
+// The place of the declaration that a name leads to, in the source, or -1.
+fn declarationFor(at: Int) -> Int uses console, executable, workspace {
+    let role = roleAt(declarationStart(fileAt(begin(at)), at), at)
+    if role == IN_BODY && ask(DEFINITION, at) { return told().map(line => parseInt(line).getOr(-1))[0] }
+    let place = meantByTokens(at)
+    if place < 0 { return -1 }
+    return begin(place)
+}
+
+fn hover(at: Int) -> Text uses console, executable, workspace {
+    let role = roleAt(declarationStart(fileAt(begin(at)), at), at)
+    var text = ""
+    if role == IN_BODY && ask(HOVER, at) { text = fromJson<Text>(told()[0]).getOr("") } else {
+        let place = meantByTokens(at)
+        if place >= 0 { text = aboutPlace(place) } else if role == IN_BODY { text = aboutOperation(spelling(token(at)), "") }
+        // Without the parser only the name of a variable is known.
+        if text == "" && place >= 0 { text = asCode(nameAt(place)) }
+    }
+    if text == "" { return "null" }
+    return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + jsonQuote(text) + "},\"range\":" + toJson(nameSpan(at)) + "}"
+}
+
+// Where a client finds a file. A module of the compiler is inside it, and an
+// installed compiler has a copy beside it.
+fn addressOf(session: Session, file: Int) -> Text uses files, workspace {
+    if !standardFile(file) { return uriOf(session, pathOf(file)) }
+    let path = appDirectory() + pathOf(file)
+    if fileText(session, path) != standardModule(spelling(workGet(file + 4))) { return "" }
+    return uriOf(session, path)
+}
+
+fn locationOf(session: Session, position: Int) -> Text uses files, workspace {
+    if position < 0 { return "null" }
+    let file = fileAt(position)
+    let uri = addressOf(session, file)
+    let at = tokenAt(file, position)
+    if uri == "" || at < 0 { return "null" }
+    return toJson(Location { uri: uri, range: nameSpan(at) })
+}
+
+// The module that a line with use loads, or the one in front of a dot.
+fn moduleOnLine(session: Session, file: Int, position: Int) -> Text uses files, workspace {
+    var first = position
+    while first > workGet(file) && inName(source(first - 1)) { first -= 1 }
+    var last = position
+    while inName(source(last)) { last += 1 }
+    var load = workGet(file + 3)
+    let word = spanText(first, last)
+    while load != 0 && spelling(workGet(load + 1)) != word && spelling(workGet(workGet(load + 2) + 4)) != word { load = workGet(load) }
+    if load == 0 || word == "" { return "null" }
+    let uri = addressOf(session, workGet(load + 2))
+    if uri == "" { return "null" }
+    return toJson(Location { uri: uri, range: Span { start: Spot {}, end: Spot {} } })
+}
+
+// All places that use the declaration of a name, itself included. With a file
+// only the ones in it.
+fn usesOf(at: Int, only: Int) -> List<Use> uses console, executable, workspace {
+    let target = declarationFor(at)
+    if target < 0 { return [] }
+    let file = fileAt(target)
+    let place = tokenAt(file, target)
+    let first = declarationStart(file, place)
+    let role = roleAt(first, place)
+    let inside = role == IN_BODY || role == IN_LABEL && declares(token(first)) == 1
+    note(TARGET, target)
+    note(INSIDE, if inside { 1 } else { 0 })
+    note(ONLY_FILE, only)
+    var positions = [target]
+    if ask(USES, place) { for line in told() { positions.push(parseInt(line).getOr(target)) } }
+    // The headers and the names of the declarations need no parser.
+    let id = plainName(trueName(token(place)))
+    if !inside {
+        var other = workGet(1012)
+        while other < workGet(22) {
+            if (only == 0 || other == only) && !standardFile(other) {
+                let last = lastToken(other)
+                var from = workGet(other + 2)
+                while from < last {
+                    let next = declarationEnd(from, last)
+                    for i in from..next {
+                        if token(i) >= 1120000 && plainName(trueName(token(i))) == id && roleAt(from, i) == IN_TYPE && begin(max(0, declaredPlace(token(i)))) == target { positions.push(begin(i)) }
+                    }
+                    from = next
+                }
+            }
+            other = nextFile(other)
+        }
+    }
+    var found = emptyList<Use>()
+    var before = -1
+    for position in positions.sorted() {
+        let here = fileAt(position)
+        if position != before && (only == 0 || here == only) {
+            let i = tokenAt(here, position)
+            found.push(Use { path: pathOf(here), first: nameStart(i) - workGet(here), last: end(i) - workGet(here), range: nameSpan(i) })
+        }
+        before = position
+    }
+    return found
+}
+
+fn signatureHelp(file: Int, position: Int) -> Text uses console, executable, workspace {
+    let first = workGet(file + 2)
+    var i = lastToken(file) - 1
+    while i >= first && end(i) > position { i -= 1 }
+    var depth = 0
+    var commas = 0
+    var callee = -1
+    while i > first && callee < 0 {
+        let c = token(i)
+        if c == 41 || c == 93 || c == 125 { depth += 1 }
+        if c == 44 && depth == 0 { commas += 1 }
+        if c == 40 || c == 91 || c == 123 {
+            if depth > 0 { depth -= 1 } else {
+                if c == 123 && !named(token(i - 1), "else") { return "null" }
+                if c == 40 && token(i - 1) >= 1120000 && !named(token(i - 1), "if") && !named(token(i - 1), "while") && !named(token(i - 1), "return") && !named(token(i - 1), "in") { callee = i - 1 }
+                if c == 40 && token(i - 1) == 62 {
+                    var start = i - 1
+                    while start > first && token(start) != 60 { start -= 1 }
+                    if typesHere(start) { callee = start - 1 }
+                }
+                if callee < 0 { commas = 0 }
+            }
+        }
+        i -= 1
+    }
+    if callee < 0 { return "null" }
+    note(COMMAS, commas)
+    if !ask(SIGNATURE, callee) {
+        note(TOLD, 0)
+        tellForms(meantByTokens(callee), token(callee - 1) == 46, "", token(callee))
+    }
+    if noted(TOLD) == 0 { return "null" }
+    return told()[0]
+}
+
+// Everything that can stand at a place. The word there, or nothing, gives way
+// to a name that nobody has, so that the parser comes to it.
+fn completion(before: Session, at: Int, spot: Spot) -> Text uses console, executable, files, workspace {
+    let data = before.documents[at].text.asBytes()
+    let position = offsetOf(data, spot)
+    var first = position
+    while first > 0 && inName(data[first - 1]) { first -= 1 }
+    var last = position
+    while last < data.len && inName(data[last]) { last += 1 }
+    if first < position && digit(data[first]) { return "null" }
+    if first < position { note(LETTER, smallLetter(data[first])) }
+    var start = first
+    while start > 0 && data[start - 1] != 10 { start -= 1 }
+    let line = data.slice(start, first).asText().trim()
+    if line == "use" || line.startsWith("use ") { return offered(modulesFor(before, before.documents[at].path, line)) }
+    note(USE_LINE, lineForUse(data))
+    var session = before
+    let name = "cursor_here_"
+    session.documents[at].text = data.take(first).asText() + name + data.slice(last, data.len).asText()
+    loadOpen(session, before.documents[at].entry)
+    let file = fileWith(before.documents[at].path)
+    if file == 0 { return "null" }
+    let place = tokenAt(file, workGet(file) + first)
+    // The place may be in a text or in a comment.
+    if place < 0 || !named(token(place), name) { return "null" }
+    let from = declarationStart(file, place)
+    let role = roleAt(from, place)
+    let load = if token(place - 1) == 46 { moduleHere(file, token(place - 2)) } else { 0 }
+    if load != 0 && variableBefore(token(place - 2), place) < 0 { offerModule(workGet(load + 2)) } else if role != IN_BODY { offerHeader(from, place) } else if bindsHere(place, true) { return "null" } else if !ask(COMPLETION, place) {
+        note(TOLD, 0)
+        if token(place - 1) != 46 { offerNames(place) }
+    }
+    return offered(told())
+}
+
+fn offered(entries: List<Text>) -> Text uses workspace {
+    return "{\"isIncomplete\":" + toJson(noted(CUT) == 1) + ",\"items\":[" + entries.join(",") + "]}"
+}
+
+// The line behind the last use, or the first one with code.
+fn lineForUse(data: Bytes) -> Int {
+    let lines = data.asText().lines()
+    var place = -1
+    for i in 0..lines.len {
+        if lines[i].startsWith("use ") { place = i + 1 } else if lines[i] != "" && !lines[i].startsWith("//") { return if place < 0 { i } else { place } }
+    }
+    return max(place, 0)
+}
+
+// The files that a line with use can load, and the modules of the compiler.
+fn modulesFor(session: Session, path: Text, line: Text) -> List<Text> uses files, workspace {
+    let written = if line == "use" { "" } else { line.slice(4, line.len).trim() }
+    let part = directory(written)
+    var folder = plainPath(directory(path) + part)
+    if !folder.endsWith("/") { folder += "/" }
+    var names = listDir(folder).getOr([])
+    for document in session.documents {
+        let name = if document.path.startsWith(folder) { document.path.slice(folder.len, document.path.len) } else { "/" }
+        if !name.contains("/") && !names.contains(name) { names.push(name) }
+    }
+    for name in names.sorted() {
+        if name.endsWith(".duo") && folder + name != path { offer(name.slice(0, name.len - 4), 9, folder + name, 0, "") } else if fileInfo(folder + name).getOr([0, 0, 0])[2] == 1 && !name.startsWith(".") { offer(name, 19, folder + name, 1, "") }
+    }
+    if part == "" { for name in standardNames() { offer(name, 9, "a module of the compiler", 2, "") } }
+    return told()
+}
+
+// Give a declaration and all its uses another name. The new texts are checked
+// first: they must have no new error, and as many uses as before.
+fn rename(session: Session, at: Int, id: Text, details: Details) uses input, console, executable, files, workspace {
+    let word = details.newName
+    let data = word.asBytes()
+    var fine = data.len > 0 && !digit(data[0])
+    for c in data { if !inName(c) { fine = false } }
+    if !fine || at == session.documents.len {
+        refuse(id, -32602, "a name has letters, digits and _, and starts with no digit")
+        return
+    }
+    let document = session.documents[at]
+    let offset = offsetOf(document.text.asBytes(), details.position)
+    let places = usesFrom(session, at, offset)
+    if places.len == 0 {
+        refuse(id, -32803, if nameAround(document.text.asBytes(), offset) == "main" { "the program starts at main, so main keeps its name" } else { "there is nothing here that can get another name" })
+        return
+    }
+    var changed = session
+    var edits = emptyList<Text>()
+    var moved = offset
+    var paths = emptyList<Text>()
+    for place in places { if !paths.contains(place.path) { paths.push(place.path) } }
+    for path in paths {
+        let old = fileText(session, path).asBytes()
+        var new = ""
+        var from = 0
+        var parts = emptyList<Edit>()
+        for place in places {
+            if place.path == path {
+                new += old.slice(from, place.first).asText()
+                if path == document.path && place.first <= offset && offset <= place.last { moved = new.len }
+                new += word
+                from = place.last
+                parts.push(Edit { range: place.range, newText: word })
+            }
+        }
+        new += old.slice(from, old.len).asText()
+        let known = pathAt(session, path)
+        if known < session.documents.len { changed.documents[known].text = new } else { changed.documents.push(Open { uri: uriOf(session, path), path: path, text: new, version: None }) }
+        edits.push(jsonQuote(uriOf(session, path)) + ":" + toJson(parts))
+    }
+    let before = findingsOf(session, document.entry, true).findings.filter(finding => !finding.warning)
+    let after = findingsOf(changed, document.entry, true).findings.filter(finding => !finding.warning)
+    if after.len > before.len {
+        for finding in after { if !before.any(other => other.path == finding.path && other.row == finding.row && other.code == finding.code) {
+            refuse(id, -32803, finding.message)
+            return
+        } }
+    }
+    if usesFrom(changed, at, moved).len != places.len {
+        refuse(id, -32803, word + " has another meaning at one of the places")
+        return
+    }
+    answerWith(id, "{\"changes\":{" + edits.join(",") + "}}")
+}
+
+// The name around a place of a text.
+fn nameAround(data: Bytes, offset: Int) -> Bytes {
+    var start = offset
+    var end = offset
+    while start > 0 && inName(data[start - 1]) { start -= 1 }
+    while end < data.len && inName(data[end]) { end += 1 }
+    return data.slice(start, end)
+}
+
+// Whether the name that is declared at a place is the start of the program.
+fn atMain(place: Int) -> Bool uses workspace {
+    if fileAt(place) != workGet(1012) { return false }
+    let at = tokenAt(workGet(1012), place)
+    return at > 0 && spelling(token(at)) == "main" && spelling(token(at - 1)) == "fn"
+}
+
+// The uses of the name at a place of a document, by a child process.
+fn usesFrom(session: Session, at: Int, offset: Int) -> List<Use> uses console, executable, files, workspace {
+    forgetNotes()
+    let document = session.documents[at]
+    if forkWait() == 0 {
+        workSet(48, 2)
+        loadOpen(session, document.entry)
+        let file = fileWith(document.path)
+        let place = if file == 0 { -1 } else { tokenAt(file, workGet(file) + offset) }
+        if place < 0 || token(place) < 1120000 { exitProgram(0) }
+        let target = declarationFor(place)
+        if target < 0 || standardFile(fileAt(target)) || atMain(target) { exitProgram(0) }
+        let places = usesOf(place, 0)
+        if noted(CUT) == 1 { exitProgram(0) }
+        note(TOLD, 0)
+        for use in places { if !tell(toJson(use)) { note(CUT, 1) } }
+        exitProgram(0)
+    }
+    if noted(CUT) == 1 { return [] }
+    var places = emptyList<Use>()
+    for line in told() {
+        match fromJson<Use>(line) {
+            Ok(place) { places.push(place) }
+            Err(reason) {}
+        }
+    }
+    return places
+}

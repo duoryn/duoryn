@@ -1,0 +1,428 @@
+// Built-in functions for outgoing TLS and the machine code beneath them.
+fn cipherName(id: Int) -> Bool uses workspace {
+    if named(id, "digest") || named(id, "keyedDigest") || named(id, "stretchedKey") || named(id, "sealBytes") || named(id, "openBytes") { return true }
+    if named(id, "curveKey") || named(id, "curveShared") || named(id, "curveVerify") || named(id, "rsaPower") || named(id, "pemBlocks") { return true }
+    return named(id, "cipherSuites") || named(id, "secureConnection") || named(id, "alertConnection")
+}
+
+// The result type, or -1 when this is no such call.
+fn cipherCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "digest") && sig == 14 {
+        effect(64)
+        runtime("__digest")
+        return 4
+    }
+    if named(id, "keyedDigest") && sig == 144 {
+        effect(64)
+        runtime("__keyedDigest")
+        return 4
+    }
+    if named(id, "stretchedKey") && sig == 441 {
+        effect(64)
+        runtime("__stretchedKey")
+        return 4
+    }
+    if named(id, "sealBytes") && sig == 14444 {
+        effect(64)
+        runtime("__sealBytes")
+        return 4
+    }
+    if named(id, "openBytes") && sig == 14444 {
+        effect(64)
+        runtime("__openBytes")
+        return typeOf(2, 4)
+    }
+    if named(id, "curveKey") && sig == 14 {
+        effect(64)
+        runtime("__curveKey")
+        return typeOf(2, 4)
+    }
+    if named(id, "curveShared") && sig == 144 {
+        effect(64)
+        runtime("__curveShared")
+        return typeOf(2, 4)
+    }
+    if named(id, "curveVerify") && sig == 1444 {
+        effect(64)
+        runtime("__curveVerify")
+        return 2
+    }
+    if named(id, "rsaPower") && sig == 444 {
+        effect(64)
+        runtime("__rsaPower")
+        return typeOf(2, 4)
+    }
+    if named(id, "pemBlocks") && sig == 43 {
+        effect(64)
+        runtime("__pemBlocks")
+        return typeOf(1, 4)
+    }
+    if named(id, "cipherSuites") && sig == 0 {
+        effect(64)
+        runtime("__cipherSuites")
+        return 4
+    }
+    if named(id, "secureConnection") && sig == 11144 {
+        effect(4096)
+        runtime("__secureConnection")
+        return 2
+    }
+    if named(id, "alertConnection") && sig == 11 {
+        effect(4096)
+        runtime("__alertConnection")
+        return 2
+    }
+    return -1
+}
+
+// Machine code for the runtime. scripts/ciphers.py writes it from the
+// assembler sources in scripts/ciphers.s, or checks it with --check.
+fn cipherPrimitive(id: Int, signature: Int) -> Int uses workspace, console {
+    // Generated code starts here.
+    // Processor features. __cpuid(leaf, out) stores EAX, EBX, ECX and EDX.
+    if named(id, "__cpuid") {
+        checkType(signature, 11)
+        emit("0f1f8400170001025f584889de31c90fa28907895f04894f0889570c4889f3")
+        return 0
+    }
+    // SHA-256 with the SHA instructions. __shaNew(state, data, blocks), the state
+    // is eight 32-bit words. Four rounds per step, message words in XMM3-XMM6.
+    if named(id, "__shaNew") {
+        checkType(signature, 111)
+        emit("0f1f8400120202035a5e5f4885d20f8406020000e9130100000f1f00982f8a4291443771cffbc0b5a5dbb5e95bc25639")
+        emit("f111f159a4823f92d55e1cab98aa07d8015b8312be853124c37d0c55745dbe72feb1de80a706dc9b74f19bc1c1699be4")
+        emit("8647beefc69dc10fcca10c246f2ce92daa84744adca9b05cda88f97652513e986dc631a8c82703b0c77f59bff30be0c6")
+        emit("4791a7d55163ca0667292914850ab72738211b2efc6d2c4d130d385354730a65bb0a6a762ec9c281852c7292a1e8bfa2")
+        emit("4b661aa8708b4bc2a3516cc719e892d1240699d685350ef470a06a1016c1a419086c371e4c774827b5bcb034b30c1c39")
+        emit("4aaad84e4fca9c5bf36f2e68ee828f746f63a5781478c8840802c78cfaffbe90eb6c50a4f7a3f9bef27871c603020100")
+        emit("070605040b0a09080f0e0d0c488d0de9fefffff3440f6f05e0fffffff30f6f0ff30f6f5710660f70c9b1660f70d21b66")
+        emit("0f6ff9660f3a0fca08660f3a0ed7f066440f6fc966440f6fd2f30f6f1ef30f6f6610f30f6f6e20f30f6f763066410f38")
+        emit("00d866410f3800e066410f3800e866410f3800f031c0f30f6f0401660ffec30f38cbd1660f70c00e0f38cbca0f38ccdc")
+        emit("660f6ffe660f3a0ffd04660ffedf0f38cdde660f6ffb660f6fdc660f6fe5660f6fee660f6ff783c0103d0001000075b6")
+        emit("66410ffec966410ffed24883c64048ffca0f8568ffffff660f70c91b660f70d2b1660f6ff9660f3a0ecaf0660f3a0fd7")
+        emit("08f30f7f0ff30f7f5710")
+        return 0
+    }
+    // SHA-256 with plain instructions, for other processors.
+    if named(id, "__shaOld") {
+        checkType(signature, 111)
+        emit("0f1f8400980203035a5e5f4885d20f848c020000535541544155415641574881ec200100004889bc24000100004889b4")
+        emit("24080100004889942410010000e9020100006690982f8a4291443771cffbc0b5a5dbb5e95bc25639f111f159a4823f92")
+        emit("d55e1cab98aa07d8015b8312be853124c37d0c55745dbe72feb1de80a706dc9b74f19bc1c1699be48647beefc69dc10f")
+        emit("cca10c246f2ce92daa84744adca9b05cda88f97652513e986dc631a8c82703b0c77f59bff30be0c64791a7d55163ca06")
+        emit("67292914850ab72738211b2efc6d2c4d130d385354730a65bb0a6a762ec9c281852c7292a1e8bfa24b661aa8708b4bc2")
+        emit("a3516cc719e892d1240699d685350ef470a06a1016c1a419086c371e4c774827b5bcb034b30c1c394aaad84e4fca9c5b")
+        emit("f36f2e68ee828f746f63a5781478c8840802c78cfaffbe90eb6c50a4f7a3f9bef27871c6488bb4240801000031c98b04")
+        emit("0e0fc889040c83c10483f94075f08b440cc489c389c2c1c807c1cb12c1ea0331d831d08b5c0cf889da89ddc1cb11c1ca")
+        emit("13c1ed0a31d331eb01d803440cc003440ce489040c83c10481f90001000075be488bbc2400010000448b07448b4f0444")
+        emit("8b5708448b5f0c448b6710448b6f14448b7718448b7f1c488d3576feffff31c944033c0e44033c0c4489e04489e34489")
+        emit("e2c1c806c1cb0bc1ca1931d831d04101c74489eb4431f34421e34431f34101df4489c04489c34489c2c1c802c1cb0dc1")
+        emit("ca1631d831d04489c34489c24421cb4409ca4421d209d301d84401f84501df4489fb4589f74589ee4589e54189dc4589")
+        emit("d34589ca4589c14189c083c10481f9000100000f8577ffffff44010744014f044401570844015f0c4401671044016f14")
+        emit("4401771844017f1c48838424080100004048ff8c24100100000f85b5feffff4881c420010000415f415e415d415c5d5b")
+        return 0
+    }
+    // SHA-512 and SHA-384. The state is eight 64-bit words, a block 128 bytes.
+    if named(id, "__shaLong") {
+        checkType(signature, 111)
+        emit("0f1f8400440404035a5e5f4885d20f8438040000535541544155415641574881eca00200004889bc24800200004889b4")
+        emit("24880200004889942490020000e986020000660f1f44000022ae28d7982f8a42cd65ef23914437712f3b4deccffbc0b5")
+        emit("bcdb8981a5dbb5e938b548f35bc2563919d005b6f111f1599b4f19afa4823f9218816ddad55e1cab420203a398aa07d8")
+        emit("be6f7045015b83128cb2e44ebe853124e2b4ffd5c37d0c556f897bf2745dbe72b196163bfeb1de803512c725a706dc9b")
+        emit("942669cf74f19bc1d24af19ec1699be4e3254f388647beefb5d58c8bc69dc10f659cac77cca10c2475022b596f2ce92d")
+        emit("83e4a66eaa84744ad4fb41bddca9b05cb5531183da88f976abdf66ee52513e981032b42d6dc631a83f21fb98c82703b0")
+        emit("e40eefbec77f59bfc28fa83df30be0c625a70a934791a7d56f8203e05163ca06706e0e0a67292914fc2fd246850ab727")
+        emit("26c9265c38211b2eed2ac45afc6d2c4ddfb3959d130d3853de63af8b54730a65a8b2773cbb0a6a76e6aeed472ec9c281")
+        emit("3b358214852c72926403f14ca1e8bfa2013042bc4b661aa89197f8d0708b4bc230be5406a3516cc71852efd619e892d1")
+        emit("10a96555240699d62a20715785350ef4b8d1bb3270a06a10c8d0d2b816c1a41953ab4151086c371e99eb8edf4c774827")
+        emit("a8489be1b5bcb034635ac9c5b30c1c39cb8a41e34aaad84e73e363774fca9c5ba3b8b2d6f36f2e68fcb2ef5dee828f74")
+        emit("602f17436f63a57872abf0a11478c884ec39641a0802c78c281e6323faffbe90e9bd82deeb6c50a41579c6b2f7a3f9be")
+        emit("2b5372e3f27871c69c6126eace3e27ca07c2c021c7b886d11eebe0cdd67ddaea78d16eee7f4f7df5ba6f1772aa67f006")
+        emit("a698c8a2c57d630aae0df9be04983f111b471c13350b711b847d0423f577db289324c7407babca32bcbec9150abe9e3c")
+        emit("4c0d109cc4671d43b6423ecbbed4c54c2a7e65fc9c297f59ecfad63aab6fcb5f1758474a8c19446c488bb42488020000")
+        emit("31c9488b040e480fc84889040c83c10881f98000000075ea488b440c884889c34889c248d1c848c1cb0848c1ea074831")
+        emit("d84831d0488b5c0cf04889da4889dd48c1cb1348c1ca3d48c1ed064831d34831eb4801d84803440c804803440cc84889")
+        emit("040c83c10881f98002000075ab488bbc24800200004c8b074c8b4f084c8b57104c8b5f184c8b67204c8b6f284c8b7730")
+        emit("4c8b7f38488d35ddfcffff31c94c033c0e4c033c0c4c89e04c89e34c89e248c1c80e48c1cb1248c1ca294831d84831d0")
+        emit("4901c74c89eb4c31f34c21e34c31f34901df4c89c04c89c34c89c248c1c81c48c1cb2248c1ca274831d84831d04c89c3")
+        emit("4c89c24c21cb4c09ca4c21d24809d34801d84c01f84d01df4c89fb4d89f74d89ee4d89e54989dc4d89d34d89ca4d89c1")
+        emit("4989c083c10881f9800200000f856bffffff4c01074c014f084c0157104c015f184c0167204c016f284c0177304c017f")
+        emit("3848818424880200008000000048ff8c24900200000f858dfeffff4881c4a0020000415f415e415d415c5d5b")
+        return 0
+    }
+    // The first state of SHA-256, SHA-384 or SHA-512. __shaStart(bits, state)
+    if named(id, "__shaStart") {
+        checkType(signature, 11)
+        emit("0f1f8400d80005025f5ae9a000000067e6096a85ae67bb72f36e3c3af54fa57f520e518c68059babd9831f19cde05bd8")
+        emit("9e05c15d9dbbcb07d57c362a299a6217dd70305a01599139590ef7d8ec2f15310bc0ff6726336711155868874ab48ea7")
+        emit("8ff9640d2e0cdba44ffabe1d48b54708c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d1")
+        emit("82e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b488d3559ffffffb92000000081fa000100")
+        emit("00741b488d3565ffffffb94000000081fa800100007407488d3591fffffff3a4")
+        return 0
+    }
+    // __shaWords(from, to, words, size) copies words of 4 or 8 bytes and turns
+    // their bytes around.
+    if named(id, "__shaWords") {
+        checkType(signature, 1111)
+        emit("0f1f8400340006045a595f5e83fa0874158b060fc889074883c6044883c70448ffc975edeb16488b06480fc848890748")
+        emit("83c6084883c70848ffc975ea")
+        return 0
+    }
+    // AES key schedule. __aesKeys(key, size, out) takes 16 or 32 bytes and returns
+    // the number of rounds. The round keys follow each other in memory.
+    if named(id, "__aesKeys") {
+        checkType(signature, 111)
+        emit("0f1f8400390507035f595ef30f6f06f30f7f074883f9200f8426020000660f3adfc801660f70c9ff660f6fd0660f73fa")
+        emit("04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc802660f70c9ff660f")
+        emit("6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc80466")
+        emit("0f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f0766")
+        emit("0f3adfc808660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c7")
+        emit("10f30f7f07660f3adfc810660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc266")
+        emit("0fefc14883c710f30f7f07660f3adfc820660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa")
+        emit("04660fefc2660fefc14883c710f30f7f07660f3adfc840660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660f")
+        emit("efc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc880660f70c9ff660f6fd0660f73fa04660fefc266")
+        emit("0f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc81b660f70c9ff660f6fd0660f73fa")
+        emit("04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc836660f70c9ff660f")
+        emit("6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07b80a000000e9fe")
+        emit("020000f3440f6f4610f3440f7f47104883c71066410f3adfc801660f70c9ff660f6fd0660f73fa04660fefc2660f73fa")
+        emit("04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc800660f70c9aa66410f6fd0660f73fa0466")
+        emit("440fefc2660f73fa0466440fefc2660f73fa0466440fefc266440fefc14883c710f3440f7f0766410f3adfc802660f70")
+        emit("c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3a")
+        emit("dfc800660f70c9aa66410f6fd0660f73fa0466440fefc2660f73fa0466440fefc2660f73fa0466440fefc266440fefc1")
+        emit("4883c710f3440f7f0766410f3adfc804660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04")
+        emit("660fefc2660fefc14883c710f30f7f07660f3adfc800660f70c9aa66410f6fd0660f73fa0466440fefc2660f73fa0466")
+        emit("440fefc2660f73fa0466440fefc266440fefc14883c710f3440f7f0766410f3adfc808660f70c9ff660f6fd0660f73fa")
+        emit("04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc800660f70c9aa6641")
+        emit("0f6fd0660f73fa0466440fefc2660f73fa0466440fefc2660f73fa0466440fefc266440fefc14883c710f3440f7f0766")
+        emit("410f3adfc810660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883")
+        emit("c710f30f7f07660f3adfc800660f70c9aa66410f6fd0660f73fa0466440fefc2660f73fa0466440fefc2660f73fa0466")
+        emit("440fefc266440fefc14883c710f3440f7f0766410f3adfc820660f70c9ff660f6fd0660f73fa04660fefc2660f73fa04")
+        emit("660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07660f3adfc800660f70c9aa66410f6fd0660f73fa046644")
+        emit("0fefc2660f73fa0466440fefc2660f73fa0466440fefc266440fefc14883c710f3440f7f0766410f3adfc840660f70c9")
+        emit("ff660f6fd0660f73fa04660fefc2660f73fa04660fefc2660f73fa04660fefc2660fefc14883c710f30f7f07b80e0000")
+        emit("00")
+        return 1
+    }
+    // AES in counter mode. __aesCounter(keys, rounds, counter, from, to, n) mixes n
+    // bytes with the key stream. The counter block ends with a big-endian number
+    // of 32 bits and moves on. The output may lie before the input.
+    if named(id, "__aesCounter") {
+        checkType(signature, 111111)
+        emit("0f1f8400ae0208065a5f5e4158594159c1e104f3450f6f08418b400c0fc84881fa800000000f82e2010000448d10410f")
+        emit("ca66410f6fc166410f3a22c203448d5001410fca66410f6fc966410f3a22ca03448d5002410fca66410f6fd166410f3a")
+        emit("22d203448d5003410fca66410f6fd966410f3a22da03448d5004410fca66410f6fe166410f3a22e203448d5005410fca")
+        emit("66410f6fe966410f3a22ea03448d5006410fca66410f6ff166410f3a22f203448d5007410fca66410f6ff966410f3a22")
+        emit("fa0383c008f3450f6f0166410fefc066410fefc866410fefd066410fefd866410fefe066410fefe866410feff066410f")
+        emit("eff841bb10000000f3470f6f041966410f38dcc066410f38dcc866410f38dcd066410f38dcd866410f38dce066410f38")
+        emit("dce866410f38dcf066410f38dcf84183c3104139cb75c1f3470f6f041966410f38ddc066410f38ddc866410f38ddd066")
+        emit("410f38ddd866410f38dde066410f38dde866410f38ddf066410f38ddf8f3440f6f0666410fefc0f3440f6f461066410f")
+        emit("efc8f3440f6f462066410fefd0f3440f6f463066410fefd8f3440f6f464066410fefe0f3440f6f465066410fefe8f344")
+        emit("0f6f466066410feff0f3440f6f467066410feff8f30f7f07f30f7f4f10f30f7f5720f30f7f5f30f30f7f6740f30f7f6f")
+        emit("50f30f7f7760f30f7f7f704881c6800000004881c7800000004881ea800000004881fa800000000f831efeffff4885d2")
+        emit("0f849a0000004189c2410fca66410f6fc166410f3a22c203ffc0f3450f6f0166410fefc041bb10000000f3470f6f0419")
+        emit("66410f38dcc04183c3104139cb75ebf3470f6f041966410f38ddc04883fa10721ef3440f6f0666410fefc0f30f7f0748")
+        emit("83c6104883c7104883ea107599eb3166490f7ec2660f73d80841bb080000000fb60e4430d1880f48ffc648ffc749c1ea")
+        emit("0841ffcb750566490f7ec248ffca75df0fc84189400c")
+        return 0
+    }
+    // Prepare a hash key. __ghashKey(h, table) stores the products of h with x and
+    // with its own first eight powers, each as 16 bytes.
+    if named(id, "__ghashKey") {
+        checkType(signature, 11)
+        emit("0f1f8400dc0009025f5ef30f6f06eb300f0e0d0c0b0a09080706050403020100010000000000000000000000000000c2")
+        emit("010000000000000001000000000000c2f3440f6f05c7ffffff66410f3800c0f30f6f3dc9fffffff30f6f35d1ffffff66")
+        emit("0f70c8d3660f72e11f660fd4c0660fdbce660fefc1f30f7f07660f6fe8b907000000660f6fcd660f3a44c800660f6fd5")
+        emit("660f3a44d001660f6fdd660f3a44d810660fefd3660f3a44e811660f6fdf660f3a44d901660f70c94e660fefd1660fef")
+        emit("d3660f6fdf660f3a44da01660f70d24e660fefea660fefeb4883c710f30f7f2fffc9759e")
+        return 0
+    }
+    // GHASH. __ghash(table, sum, data, n) adds n bytes, with zeros up to a whole
+    // block. Eight blocks share one reduction.
+    if named(id, "__ghash") {
+        checkType(signature, 1111)
+        emit("0f1f840055010a045a5e5f59eb200f0e0d0c0b0a09080706050403020100010000000000000000000000000000c2f344")
+        emit("0f6f05d7fffffff30f6f3ddffffffff30f6f0766410f3800c041b8800000004881fa80000000734b4885d20f84f20000")
+        emit("0041b8100000004883fa107336660fefc94883ec10f30f7f0c244531c9428a040e4288040c49ffc14939d175f0f30f6f")
+        emit("34244883c410ba1000000066410f3800f0eb0af30f6f3666410f3800f0660feff0660fefc9660fefd2660fefdb4589c1")
+        emit("4531d2f3420f6f6c09f0660f6fe6660f3a44e500660fefcc660f6fe6660f3a44e501660fefd4660f6fe6660f3a44e510")
+        emit("660fefd4660f3a44f511660fefde4183c2104183e910740ef3420f6f341666410f3800f0ebad660f6fe7660f3a44e101")
+        emit("660f70c94e660fefd1660fefd4660f6fe7660f3a44e201660f70d24e660fefda660fefdc660f6fc34c01c64c29c2e9f6")
+        emit("feffff66410f3800c0f30f7f07")
+        return 0
+    }
+    // ChaCha20. __chacha(state, from, to, n) mixes n bytes with the key stream. The
+    // state is 16 words of 32 bits, and its counter in word 12 moves on.
+    if named(id, "__chacha") {
+        checkType(signature, 1111)
+        emit("0f1f840096010b045a5f5e41584885d20f8488010000f3450f6f00f3450f6f4810f3450f6f5020f3450f6f5830b80100")
+        emit("000066440f6ee066410f6fc066410f6fc966410f6fd266410f6fdbb914000000660ffec1660fefd8f20f70dbb1f30f70")
+        emit("dbb1660ffed3660fefca660f6fe1660f72f10c660f72d414660febcc660ffec1660fefd8660f6fe3660f72f308660f72")
+        emit("d418660febdc660ffed3660fefca660f6fe1660f72f107660f72d419660febccffc9f7c1010000007411660f70c93966")
+        emit("0f70d24e660f70db93eb85660f70c993660f70d24e660f70db3985c90f856effffff66410ffec066410ffec966410ffe")
+        emit("d266410ffedb66450ffedc4883fa40724af30f6f26f30f6f6e10f30f6f7620f30f6f7e30660fefc4660fefcd660fefd6")
+        emit("660fefdff30f7f07f30f7f4f10f30f7f5720f30f7f5f304883c6404883c7404883ea400f85eefeffffeb4d4883ec40f3")
+        emit("0f7f0424f30f7f4c2410f30f7f542420f30f7f5c243031c98a040e32040c88040f48ffc14839d175ef660fefc0f30f7f")
+        emit("0424f30f7f442410f30f7f442420f30f7f4424304883c440f3450f7f5830")
+        return 0
+    }
+    // Poly1305 over whole blocks. __poly(state, data, n) with the state h in three
+    // words, r in two and s in two. Numbers below 2^130, folded with 2^130 = 5.
+    if named(id, "__poly") {
+        checkType(signature, 111)
+        emit("0f1f8400ce000c035a5e5f535541544155415641574989d74c8b37488b5f08488b6f104c8b5f184c8b67204d89e549c1")
+        emit("ed024d01e54983ef100f82820000004c033648135e084883d501488d76104c89e049f7e64989c14989d24c89d849f7e6")
+        emit("4989c64989d04c89d848f7e34901c14911d24c89e848f7e34889eb4901c64911d0490fafdd4901d94c89c34983d20049")
+        emit("0fafeb4c01cb48c7c0fcffffff4911ea4c21d04c89d549c1ea024883e5034c01d04901c64883d3004883d500e974ffff")
+        emit("ff4c893748895f0848896f10415f415e415d415c5d5b")
+        return 0
+    }
+    // The tag of Poly1305. __polyEnd(state, out) reduces h and adds s.
+    if named(id, "__polyEnd") {
+        checkType(signature, 11)
+        emit("0f1f840047000d025e5f4c8b074c8b4f084c8b57104c89c04c89ca4883c0054883d2004983d20049c1ea0249f7da4c31")
+        emit("c04c31ca4c21d04c21d24c31c04c31ca480347284813573048890648895608")
+        return 0
+    }
+    // Arithmetic modulo an odd number of n words. __limbs(steps, count, registers,
+    // field) runs steps such as "CA*B DC+E" for C = A * B and D = C + E, with *, + or
+    // -. Register A comes first in memory, a letter further down n words later.
+    // Products are Montgomery products: they carry a factor 2^(-64 n). The field
+    // holds n, the negative inverse of the modulus in 64 bits and the modulus. The
+    // upper half of n is 1 if the processor has MULX, ADCX and ADOX. The time depends
+    // on the steps and n only.
+    if named(id, "__limbs") {
+        checkType(signature, 1111)
+        emit("0f1f84004b100e0441585f595e4885c90f843d10000053554154415541564157458b08418378040074144183f9040f84")
+        emit("740300004183f9060f84ee0700004889e54a8d04cd480000004883e0f04829c448894df8488975f048897de84d8d7810")
+        emit("488b75f0440fb616440fb65e010fb64602440fb666034883c605488975f04183ea414183eb414183ec414d0fafd14d0f")
+        emit("afd94d0fafe1488b7de84e8d14d74e8d1cdf4e8d24e73c2a0f84810000003c2b745131c931c0498b14cb480fbae00049")
+        emit("1b14cc0f92c0488914cc48ffc14c39c975e40fb6c048f7d84989c531c931c0498b14cf4c21ea480fbae000481314cc0f")
+        emit("92c0498914ca48ffc14c39c975e1e99302000031c931c0498b14cb480fbae000491314cc0f92c0488914cc48ffc14c39")
+        emit("c975e40fb6c04a8904cce91802000031c031c9488904cc48ffc14c39c976f431ff41f7c1030000000f855d0100004183")
+        emit("7804000f8452010000498b14fb4c89e64989e64c89c948c1e9024531edc4e2fbf61e66490f38f6c5f3490f38f6064989")
+        emit("06c462fbf66e0866480f38f6c3f3490f38f6460849894608c4e2fbf65e1066490f38f6c5f3490f38f6461049894610c4")
+        emit("62fbf66e1866480f38f6c3f3490f38f6461849894618488d76204d8d7620488d49ffe302eb97b800000000664c0f38f6")
+        emit("e8f34c0f38f6e84e012ccc0f92c0488945e0488b1424490faf50084c89fe4989e64c89c948c1e9024531edc4e2fbf61e")
+        emit("66490f38f6c5f3490f38f606498946f8c462fbf66e0866480f38f6c3f3490f38f64608498906c4e2fbf65e1066490f38")
+        emit("f6c5f3490f38f6461049894608c462fbf66e1866480f38f6c3f3490f38f6461849894610488d76204d8d7620488d49ff")
+        emit("e302eb97b800000000664c0f38f6e8f34c0f38f6e84e032ccc488b45e04883d0004e896cccf84a8904cc48ffc74c39cf")
+        emit("0f85b3feffffe99c000000498b1cfb31c94531ed498b04cc48f7e34c01e84883d200480104cc4883d2004989d548ffc1")
+        emit("4c39c975df4531f64e012ccc4983d600488b1c24490faf5808498b0748f7e3480304244883d2004989d5b9010000004c")
+        emit("39c97426498b04cf48f7e34c01e84883d200480304cc4883d200488944ccf84989d548ffc14c39c975da4e032ccc4983")
+        emit("d6004e896cccf84e8934cc48ffc74c39cf0f8564ffffff31c931c0488b14cc480fbae000491b14cf0f92c0498914ca48")
+        emit("ffc14c39c975e44a8b14cc480fbae0004883da004d19ed31c9488b04cc498b14ca4831d04c21e84831d0498904ca48ff")
+        emit("c14c39c975e348ff4df80f85c0fcffff4889ece9a10c00004883ec2848890c24488974240848897c24104c89c5488b4c")
+        emit("24084c8b7c24100fb6010fb671010fb651020fb679034883c10548894c24086bc0206bf6206bff20498d8407e0f7ffff")
+        emit("498db437e0f7ffff498dbc3fe0f7ffff488944241880fa2a0f84810000004c8b264c8b6e084c8b46104c8b4e1880fa2b")
+        emit("744e4c2b274c1b6f084c1b47104c1b4f184819c948894c24204c89e04c89eb4c89c14c89ca4803451048135d1848134d")
+        emit("204813552848837c242000490f44c4490f44dd490f44c8490f44d1e9940300004c03274c136f084c1347104c134f1849")
+        emit("c7c2000000004983d200e9450300004531c04531c94531d24531db4531e44531ed488b1631c0c4e2fbf61f664c0f38f6")
+        emit("c0f34c0f38f6cbc4e2fbf65f08664c0f38f6c8f34c0f38f6d3c4e2fbf65f10664c0f38f6d0f34c0f38f6dbc4e2fbf65f")
+        emit("18664c0f38f6d8f34c0f38f6e3b800000000664c0f38f6e0f34c0f38f6e8664c0f38f6e84c89c2480faf550831c0c4e2")
+        emit("fbf65d10664c0f38f6c0f34c0f38f6cbc4e2fbf65d18664c0f38f6c8f34c0f38f6d3c4e2fbf65d20664c0f38f6d0f34c")
+        emit("0f38f6dbc4e2fbf65d28664c0f38f6d8f34c0f38f6e3b800000000664c0f38f6e0f34c0f38f6e8664c0f38f6e8488b56")
+        emit("0831c0c4e2fbf61f664c0f38f6c8f34c0f38f6d3c4e2fbf65f08664c0f38f6d0f34c0f38f6dbc4e2fbf65f10664c0f38")
+        emit("f6d8f34c0f38f6e3c4e2fbf65f18664c0f38f6e0f34c0f38f6ebb800000000664c0f38f6e8f34c0f38f6c0664c0f38f6")
+        emit("c04c89ca480faf550831c0c4e2fbf65d10664c0f38f6c8f34c0f38f6d3c4e2fbf65d18664c0f38f6d0f34c0f38f6dbc4")
+        emit("e2fbf65d20664c0f38f6d8f34c0f38f6e3c4e2fbf65d28664c0f38f6e0f34c0f38f6ebb800000000664c0f38f6e8f34c")
+        emit("0f38f6c0664c0f38f6c0488b561031c0c4e2fbf61f664c0f38f6d0f34c0f38f6dbc4e2fbf65f08664c0f38f6d8f34c0f")
+        emit("38f6e3c4e2fbf65f10664c0f38f6e0f34c0f38f6ebc4e2fbf65f18664c0f38f6e8f34c0f38f6c3b800000000664c0f38")
+        emit("f6c0f34c0f38f6c8664c0f38f6c84c89d2480faf550831c0c4e2fbf65d10664c0f38f6d0f34c0f38f6dbc4e2fbf65d18")
+        emit("664c0f38f6d8f34c0f38f6e3c4e2fbf65d20664c0f38f6e0f34c0f38f6ebc4e2fbf65d28664c0f38f6e8f34c0f38f6c3")
+        emit("b800000000664c0f38f6c0f34c0f38f6c8664c0f38f6c8488b561831c0c4e2fbf61f664c0f38f6d8f34c0f38f6e3c4e2")
+        emit("fbf65f08664c0f38f6e0f34c0f38f6ebc4e2fbf65f10664c0f38f6e8f34c0f38f6c3c4e2fbf65f18664c0f38f6c0f34c")
+        emit("0f38f6cbb800000000664c0f38f6c8f34c0f38f6d0664c0f38f6d04c89da480faf550831c0c4e2fbf65d10664c0f38f6")
+        emit("d8f34c0f38f6e3c4e2fbf65d18664c0f38f6e0f34c0f38f6ebc4e2fbf65d20664c0f38f6e8f34c0f38f6c3c4e2fbf65d")
+        emit("28664c0f38f6c0f34c0f38f6cbb800000000664c0f38f6c8f34c0f38f6d0664c0f38f6d04c89e04c89eb4c89c14c89ca")
+        emit("482b4510481b5d18481b4d20481b55284983da00490f42c4490f42dd490f42c8490f42d14c8b6c24184989450049895d")
+        emit("0849894d104989551848ff0c240f859afbffff4883c428e91d0800004883ec2848890c24488974240848897c24104c89")
+        emit("c5488b4c24084c8b7c24100fb6010fb671010fb651020fb679034883c10548894c24086bc0306bf6306bff30498d8407")
+        emit("d0f3ffff498db437d0f3ffff498dbc3fd0f3ffff488944241880fa2a0f84af0000004c8b364c8b7e084c8b46104c8b4e")
+        emit("184c8b56204c8b5e2880fa2b746c4c2b374c1b7f084c1b47104c1b4f184c1b57204c1b5f284819c948894c24204c89f0")
+        emit("4c89fb4c89c14c89ca4c89d64c89df4803451048135d1848134d20481355284813753048137d3848837c242000490f44")
+        emit("c6490f44df490f44c8490f44d1490f44f2490f44fbe9020700004c03374c137f084c1347104c134f184c1357204c135f")
+        emit("2849c7c4000000004983d400e9950600004531c04531c94531d24531db4531e44531ed4531f64531ff488b1631c0c4e2")
+        emit("fbf61f664c0f38f6c0f34c0f38f6cbc4e2fbf65f08664c0f38f6c8f34c0f38f6d3c4e2fbf65f10664c0f38f6d0f34c0f")
+        emit("38f6dbc4e2fbf65f18664c0f38f6d8f34c0f38f6e3c4e2fbf65f20664c0f38f6e0f34c0f38f6ebc4e2fbf65f28664c0f")
+        emit("38f6e8f34c0f38f6f3b800000000664c0f38f6f0f34c0f38f6f8664c0f38f6f84c89c2480faf550831c0c4e2fbf65d10")
+        emit("664c0f38f6c0f34c0f38f6cbc4e2fbf65d18664c0f38f6c8f34c0f38f6d3c4e2fbf65d20664c0f38f6d0f34c0f38f6db")
+        emit("c4e2fbf65d28664c0f38f6d8f34c0f38f6e3c4e2fbf65d30664c0f38f6e0f34c0f38f6ebc4e2fbf65d38664c0f38f6e8")
+        emit("f34c0f38f6f3b800000000664c0f38f6f0f34c0f38f6f8664c0f38f6f8488b560831c0c4e2fbf61f664c0f38f6c8f34c")
+        emit("0f38f6d3c4e2fbf65f08664c0f38f6d0f34c0f38f6dbc4e2fbf65f10664c0f38f6d8f34c0f38f6e3c4e2fbf65f18664c")
+        emit("0f38f6e0f34c0f38f6ebc4e2fbf65f20664c0f38f6e8f34c0f38f6f3c4e2fbf65f28664c0f38f6f0f34c0f38f6fbb800")
+        emit("000000664c0f38f6f8f34c0f38f6c0664c0f38f6c04c89ca480faf550831c0c4e2fbf65d10664c0f38f6c8f34c0f38f6")
+        emit("d3c4e2fbf65d18664c0f38f6d0f34c0f38f6dbc4e2fbf65d20664c0f38f6d8f34c0f38f6e3c4e2fbf65d28664c0f38f6")
+        emit("e0f34c0f38f6ebc4e2fbf65d30664c0f38f6e8f34c0f38f6f3c4e2fbf65d38664c0f38f6f0f34c0f38f6fbb800000000")
+        emit("664c0f38f6f8f34c0f38f6c0664c0f38f6c0488b561031c0c4e2fbf61f664c0f38f6d0f34c0f38f6dbc4e2fbf65f0866")
+        emit("4c0f38f6d8f34c0f38f6e3c4e2fbf65f10664c0f38f6e0f34c0f38f6ebc4e2fbf65f18664c0f38f6e8f34c0f38f6f3c4")
+        emit("e2fbf65f20664c0f38f6f0f34c0f38f6fbc4e2fbf65f28664c0f38f6f8f34c0f38f6c3b800000000664c0f38f6c0f34c")
+        emit("0f38f6c8664c0f38f6c84c89d2480faf550831c0c4e2fbf65d10664c0f38f6d0f34c0f38f6dbc4e2fbf65d18664c0f38")
+        emit("f6d8f34c0f38f6e3c4e2fbf65d20664c0f38f6e0f34c0f38f6ebc4e2fbf65d28664c0f38f6e8f34c0f38f6f3c4e2fbf6")
+        emit("5d30664c0f38f6f0f34c0f38f6fbc4e2fbf65d38664c0f38f6f8f34c0f38f6c3b800000000664c0f38f6c0f34c0f38f6")
+        emit("c8664c0f38f6c8488b561831c0c4e2fbf61f664c0f38f6d8f34c0f38f6e3c4e2fbf65f08664c0f38f6e0f34c0f38f6eb")
+        emit("c4e2fbf65f10664c0f38f6e8f34c0f38f6f3c4e2fbf65f18664c0f38f6f0f34c0f38f6fbc4e2fbf65f20664c0f38f6f8")
+        emit("f34c0f38f6c3c4e2fbf65f28664c0f38f6c0f34c0f38f6cbb800000000664c0f38f6c8f34c0f38f6d0664c0f38f6d04c")
+        emit("89da480faf550831c0c4e2fbf65d10664c0f38f6d8f34c0f38f6e3c4e2fbf65d18664c0f38f6e0f34c0f38f6ebc4e2fb")
+        emit("f65d20664c0f38f6e8f34c0f38f6f3c4e2fbf65d28664c0f38f6f0f34c0f38f6fbc4e2fbf65d30664c0f38f6f8f34c0f")
+        emit("38f6c3c4e2fbf65d38664c0f38f6c0f34c0f38f6cbb800000000664c0f38f6c8f34c0f38f6d0664c0f38f6d0488b5620")
+        emit("31c0c4e2fbf61f664c0f38f6e0f34c0f38f6ebc4e2fbf65f08664c0f38f6e8f34c0f38f6f3c4e2fbf65f10664c0f38f6")
+        emit("f0f34c0f38f6fbc4e2fbf65f18664c0f38f6f8f34c0f38f6c3c4e2fbf65f20664c0f38f6c0f34c0f38f6cbc4e2fbf65f")
+        emit("28664c0f38f6c8f34c0f38f6d3b800000000664c0f38f6d0f34c0f38f6d8664c0f38f6d84c89e2480faf550831c0c4e2")
+        emit("fbf65d10664c0f38f6e0f34c0f38f6ebc4e2fbf65d18664c0f38f6e8f34c0f38f6f3c4e2fbf65d20664c0f38f6f0f34c")
+        emit("0f38f6fbc4e2fbf65d28664c0f38f6f8f34c0f38f6c3c4e2fbf65d30664c0f38f6c0f34c0f38f6cbc4e2fbf65d38664c")
+        emit("0f38f6c8f34c0f38f6d3b800000000664c0f38f6d0f34c0f38f6d8664c0f38f6d8488b562831c0c4e2fbf61f664c0f38")
+        emit("f6e8f34c0f38f6f3c4e2fbf65f08664c0f38f6f0f34c0f38f6fbc4e2fbf65f10664c0f38f6f8f34c0f38f6c3c4e2fbf6")
+        emit("5f18664c0f38f6c0f34c0f38f6cbc4e2fbf65f20664c0f38f6c8f34c0f38f6d3c4e2fbf65f28664c0f38f6d0f34c0f38")
+        emit("f6dbb800000000664c0f38f6d8f34c0f38f6e0664c0f38f6e04c89ea480faf550831c0c4e2fbf65d10664c0f38f6e8f3")
+        emit("4c0f38f6f3c4e2fbf65d18664c0f38f6f0f34c0f38f6fbc4e2fbf65d20664c0f38f6f8f34c0f38f6c3c4e2fbf65d2866")
+        emit("4c0f38f6c0f34c0f38f6cbc4e2fbf65d30664c0f38f6c8f34c0f38f6d3c4e2fbf65d38664c0f38f6d0f34c0f38f6dbb8")
+        emit("00000000664c0f38f6d8f34c0f38f6e0664c0f38f6e04c89f04c89fb4c89c14c89ca4c89d64c89df482b4510481b5d18")
+        emit("481b4d20481b5528481b7530481b7d384983dc00490f42c6490f42df490f42c8490f42d1490f42f2490f42fb4c8b6c24")
+        emit("184989450049895d0849894d10498955184989752049897d2848ff0c240f85fef7ffff4883c428eb00415f415e415d41")
+        emit("5c5d5b")
+        return 0
+    }
+    // -1/n modulo 2^64 for an odd number n, by doubling the correct bits.
+    if named(id, "__inverse") {
+        checkType(signature, 1)
+        emit("0f1f840024000f015a4889d041b8050000004889c1480fafca48f7d94883c102480fafc141ffc875e948f7d8")
+        return 1
+    }
+    // __swapIf(bit, a, b, words) exchanges two numbers when the bit is 1, in the
+    // same time either way.
+    if named(id, "__swapIf") {
+        checkType(signature, 1111)
+        emit("0f1f84002f001004595f5e5a48f7da488b44cef84c8b44cff84989c14d31c14921d14c31c84d31c8488944cef84c8944")
+        emit("cff848ffc975d8")
+        return 0
+    }
+    // __pick(table, count, index, words, out) copies one entry and reads all.
+    if named(id, "__pick") {
+        checkType(signature, 11111)
+        emit("0f1f84004d0011055f595a41585e41544531c931c04a8904cf49ffc14939c975f44531d24c89d04831d04883e8014d19")
+        emit("db4531c94e8b24ce4d21dc4e0924cf49ffc14939c975ed488d34ce49ffc24d39c275d1415c")
+        return 0
+    }
+    // __tagDiffers(a, b, n) is 0 when n bytes agree. It always reads all of them.
+    if named(id, "__tagDiffers") {
+        checkType(signature, 111)
+        emit("0f1f840019001203595f5e31c04885c9740f8a540eff32540fff08d048ffc975f1")
+        return 1
+    }
+    // Decode base64. __decodeLetters(from, to, n) takes 16 letters at a time, stops at
+    // anything else and returns how many it has read. Every step writes 16 bytes,
+    // of which 12 count. The output may lie at or before the input.
+    if named(id, "__decodeLetters") {
+        checkType(signature, 111)
+        emit("0f1f8400420113035a5f5eeb7015111111111111111111131a1b1b1b1a10100102040804081010101010101010001013")
+        emit("04bfbfb9b900000000000000000201000605040a09080e0d0cffffffff2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f400140")
+        emit("0140014001400140014001400100100100001001000010010000100100f3440f6f0587fffffff3440f6f0d8efffffff3")
+        emit("440f6f1595fffffff3440f6f1d9cfffffff3440f6f25a3fffffff3440f6f2daafffffff3440f6f35b1ffffff66450fef")
+        emit("ff31c0488d48104839d1777ef30f6f0406660f6fc8660f72d10466410fdbcc660f6fd066410fdbd466410f6fd9660f38")
+        emit("00d966410f6fe0660f3800e2660fdbdc66410f64df660fd7cb85c9753d660f6fd866410f74dc660ffcd966410f6fe266")
+        emit("0f3800e3660ffcc466410f3804c566410ff5c666410f3800c3f30f7f074883c70c4883c010e979ffffff")
+        return 1
+    }
+    // Generated code ends here.
+    return -1
+}

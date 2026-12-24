@@ -1,0 +1,195 @@
+// == and != for lists, maps, options, results, records and enums with values,
+// and the search for such a value in a list. The runtime walks along both
+// values with a description of their type. The compiler writes it as constant
+// data next to the comparison, a row of words:
+//   the place of the whole value
+//   list 6, map 10, record 8 or values of a variant 9: this number, floats,
+//           the number of parts and the place of each. A list has its items
+//           as the only part and a map its values.
+//   choice: 12, floats and the place of the values of each variant. An Option
+//           is None or Some and a Result is Err or Ok.
+// Places count bytes from the start of the description. Below 8 they mean a
+// plain part: 1 a word, 3 a Text or Bytes and 5 a Float. floats is 1 with a
+// Float anywhere inside, which can differ from itself.
+
+// A record with one part that needs counting is stored as this part.
+fn storedType(t: Int) -> Int uses workspace {
+    var stored = t
+    while transparentRecord(stored) { stored = workGet(workGet(stored + 3) + 1) }
+    return stored
+}
+
+// The place of a plain part, or 0 for a type with parts of its own.
+fn plainPart(t: Int) -> Int uses workspace {
+    if t == 3 || t == 4 { return 3 }
+    if t == 5 { return 5 }
+    if !managed(t) || kind(t) == 4 { return 1 }
+    return 0
+}
+
+// How many variants a choice has, or 0 for another type.
+fn choices(t: Int) -> Int uses workspace {
+    if kind(t) == 2 || kind(t) == 5 { return 2 }
+    if kind(t) == 8 { return workGet(t + 2) }
+    return 0
+}
+
+// The types of the parts of a value, for a choice those of one variant.
+fn partsOf(t: Int, variant: Int) -> List<Int> uses workspace {
+    let k = kind(t)
+    if k == 5 && variant == 0 { return emptyList<Int>() }
+    if k == 2 && variant == 0 { return [3] }
+    if k != 3 && k != 8 { return [storedType(workGet(t + 1))] }
+    var n = workGet(t + 2)
+    var place = workGet(t + 3)
+    if k == 8 {
+        place = variantValues(t, variant) + 1
+        n = workGet(place - 1)
+    }
+    var parts = emptyList<Int>()
+    for i in 0..n { parts = parts.push(storedType(workGet(place + 1 + 2 * i))) }
+    return parts
+}
+
+fn partPlace(t: Int, types: List<Int>, places: List<Int>) -> Int uses workspace {
+    if plainPart(t) != 0 { return plainPart(t) }
+    return places[position(types, t)]
+}
+
+// Whether a Float lies in a value, as far as floats knows it by now.
+fn holdsFloat(t: Int, types: List<Int>, floats: List<Int>) -> Bool uses workspace {
+    var rounds = choices(t)
+    if rounds == 0 { rounds = 1 }
+    for v in 0..rounds {
+        for part in partsOf(t, v) {
+            if part == 5 { return true }
+            if plainPart(part) == 0 && floats[position(types, part)] == 1 { return true }
+        }
+    }
+    return false
+}
+
+fn describeParts(code: Int, float: Int, parts: List<Int>, types: List<Int>, places: List<Int>) uses workspace, console {
+    bits(code, 8)
+    bits(float, 8)
+    bits(parts.len, 8)
+    for part in parts { bits(partPlace(part, types, places), 8) }
+}
+
+// Leave the address of the description of a type in RAX. Returns whether the
+// comparison may need memory for parts that wait.
+fn describeShape(root: Int) -> Bool uses workspace, console {
+    let whole = storedType(root)
+    var types = emptyList<Int>()
+    if plainPart(whole) == 0 { types = [whole] }
+    var places = emptyList<Int>()
+    var floats = emptyList<Int>()
+    var size = 8
+    var i = 0
+    while i < types.len {
+        places = places.push(size)
+        floats = floats.push(0)
+        var rounds = choices(types[i])
+        if rounds > 0 { size += 16 + 8 * rounds } else { rounds = 1 }
+        for v in 0..rounds {
+            let parts = partsOf(types[i], v)
+            size += 24 + 8 * parts.len
+            for part in parts { if plainPart(part) == 0 { types = withType(types, part) } }
+        }
+        i += 1
+    }
+    // Types may contain themselves, so look again until nothing changes.
+    var more = true
+    while more {
+        more = false
+        for k in 0..types.len {
+            if floats[k] == 0 && holdsFloat(types[k], types, floats) {
+                floats = floats.withItem(k, 1)
+                more = true
+            }
+        }
+    }
+    let header = beginData()
+    bits(partPlace(whole, types, places), 8)
+    for k in 0..types.len {
+        let t = types[k]
+        let rounds = choices(t)
+        if rounds > 0 {
+            bits(12, 8)
+            bits(floats[k], 8)
+            var inside = places[k] + 16 + 8 * rounds
+            for v in 0..rounds {
+                bits(inside, 8)
+                inside += 24 + 8 * partsOf(t, v).len
+            }
+            for v in 0..rounds { describeParts(9, floats[k], partsOf(t, v), types, places) }
+        } else {
+            var code = 8
+            if kind(t) == 1 { code = 6 }
+            if isMap(t) { code = 10 }
+            describeParts(code, floats[k], partsOf(t, 0), types, places)
+        }
+    }
+    finishData(header)
+    workSet(16, -1)
+    return types.len > 1
+}
+
+// Whether None or [] stands behind the operator, which only looks at one word
+// of the value in RAX. Returns the place of this word, or -1.
+fn emptyOperand(t: Int) -> Int uses workspace, console {
+    let next = token(cursor() + 1)
+    if kind(t) == 5 && named(current(), "None") && next != 40 && next != 60 && next != 46 && called(current()) == 0 {
+        advance()
+        return 32
+    }
+    let after = token(cursor() + 2)
+    if kind(t) == 1 && current() == 91 && next == 93 && after != 46 && after != 91 && precedence(after) <= 3 {
+        advance()
+        advance()
+        return 0
+    }
+    return -1
+}
+
+// Compare the value in RAX with the one behind the operator. Like a text, a
+// value that belongs to a variable is not counted for that.
+fn sameValue(op: Int, t: Int) uses workspace, console {
+    let left = lent()
+    let empty = emptyOperand(t)
+    if empty >= 0 {
+        if left {
+            emit("48 83 78")
+            out(empty)
+            out(0)
+            compared(op)
+            return
+        }
+        onlyPart(empty, false)
+        emit("48 85 c0")
+        condition(148)
+    } else {
+        waits(!left)
+        if left { workSet(53, workGet(53) + 1) }
+        expect(t)
+        let at = cursor()
+        let got = expression(4)
+        if got == 0 { givesNothing() }
+        if !suits(got, t) && !suits(t, got) {
+            workSet(2, at)
+            checkType(got, t)
+        }
+        arrived(1)
+        if left { workSet(53, workGet(53) - 1) }
+        var owned = 3
+        if lent() { owned = 1 }
+        if left { owned -= 1 }
+        pushValue()
+        if describeShape(t) { effect(64) }
+        pushValue()
+        emit("6a")
+        out(owned)
+        runtime("__sameValues")
+    }
+    if op != 61 * 257 { emit("48 83 f0 01") }
+}

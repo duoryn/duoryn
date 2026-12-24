@@ -1,0 +1,499 @@
+// Durable work in the background, kept in a store file. The module pgjobs has
+// the same functions for PostgreSQL, and jobrules what both have in common.
+//
+// The list "due" of a queue holds each job under the time from which somebody
+// may take it. Taking a job moves its entry to the end of its lease and adds
+// the number of the attempt, so the job of a process that has died comes up
+// again by itself. Every step is one commit of the store, and the entry that it
+// replaces decides which of several processes was the first.
+use jobrules
+
+/// The jobs of one name in a store file, and how they are tried. After a failed
+/// attempt a job waits for `delay` milliseconds, then twice as long each time up
+/// to `maxDelay`. The last of `attempts` makes it a dead letter. A process that
+/// works longer than `timeout` milliseconds on one job is ended.
+record JobQueue {
+    store: Text
+    name: Text
+    attempts: Int = 3
+    delay: Int = 10000
+    maxDelay: Int = 3600000
+    timeout: Int = 60000
+}
+
+/// The key and the text of a new job in the store, and its id.
+record JobEntry {
+    key: Text
+    text: Text
+    id: Text
+}
+
+/// Keep a job until it is done. The result is its id, or the id of the job with
+/// the same key that waits or runs already.
+fn addJob(queue: JobQueue, job: Job) -> Result<Text> uses database, clock, random {
+    let ready = newJob(queue.name, job)?
+    let place = waitingPlace(ready)
+    if ready.key == "" {
+        let _saved = dbPut(queue.store, place, toJson(ready))?
+        wakeJobs(queue)
+        return Ok(ready.id)
+    }
+    let key = keyPlace(ready)
+    while true {
+        let added = dbChange(queue.store, key, None, [key, place], [Some(ready.id), Some(toJson(ready))])?
+        if added {
+            wakeJobs(queue)
+            return Ok(ready.id)
+        }
+        // The other job with this key may have ended since.
+        let other = jobText(queue.store, key)?
+        if other != None { return Ok(other.getOr("")) }
+    }
+    return Ok("")
+}
+
+/// Keep many jobs with one commit. Those with a key follow one by one. The
+/// result has the ids in the same order.
+fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses database, clock, random {
+    var ids = emptyList<Text>()
+    var keys = emptyList<Text>()
+    var texts = emptyList<Text>()
+    var alone = emptyList<Int>()
+    for i in 0..jobs.len {
+        let ready = newJob(queue.name, jobs[i])?
+        ids.push(ready.id)
+        if ready.key == "" {
+            keys.push(waitingPlace(ready))
+            texts.push(toJson(ready))
+        } else { alone.push(i) }
+    }
+    if keys.len > 0 {
+        let _saved = dbBatch(queue.store, keys, texts)?
+        wakeJobs(queue)
+    }
+    for i in alone {
+        let id = addJob(queue, jobs[i])?
+        ids[i] = id
+    }
+    return Ok(ids)
+}
+
+/// Keep a job each time a schedule comes up, once for all processes. Call this
+/// again and again, before takeJob() in the function of `runEvery`. The schedule
+/// is a cron expression such as "0 2 * * *", which counts on the clocks of the
+/// time zone `zone`, for example "Europe/Berlin" or "UTC".
+///
+/// Ok(true) means that this call has added the job. Its `createdAt` is the time
+/// of the schedule. The next one follows when the last one is done or has failed
+/// for good, and times that pass until then, or while the program does not run,
+/// become one job. A new schedule starts with its next time. Two schedules with
+/// the same expression in one queue need different keys.
+fn scheduleJob(queue: JobQueue, cron: Text, zone: Text, job: Job) -> Result<Bool> uses database, files, clock, random {
+    let now = unixMillis()
+    let next = slotJob(queue.name, cron, zone, job, now)?
+    let place = jobList("slot", queue.name) + toJson([cron, zone, next.key])
+    let text = jobText(queue.store, place)?
+    let seen = parseInt(text.getOr("")).getOr(0)
+    // A time far ahead comes from a clock that was wrong.
+    let fresh = seen < 1 || seen > now + 86400000
+    let slot = lastSlot(cron, zone, if fresh { now } else { seen }, now)?
+    if fresh {
+        let _begun = dbChange(queue.store, place, text, [place], [Some(intText(now))])?
+        return Ok(false)
+    }
+    match slot {
+        Some(time) {
+            let earlier = jobText(queue.store, keyPlace(next))?
+            if earlier != None { return Ok(false) }
+            var ready = next
+            ready.createdAt = time
+            // Another process may have been quicker with the time or with the key.
+            return dbChange(queue.store, [place, keyPlace(ready)], [text, None], [place, keyPlace(ready), waitingPlace(ready)], [Some(intText(time)), Some(ready.id), Some(toJson(ready))])
+        }
+        None { return Ok(false) }
+    }
+}
+
+/// The entry of a new job without a key, for a program that keeps it together
+/// with data of its own: `dbBatch(store, ["order 17", entry.key], [order,
+/// entry.text])`. So there is never an order without its job. Call `wakeJobs`
+/// afterwards.
+fn jobEntry(queue: JobQueue, job: Job) -> Result<JobEntry> uses clock, random {
+    if job.key != "" { return Err("a job with a key needs addJob") }
+    let ready = newJob(queue.name, job)?
+    return Ok(JobEntry { key: waitingPlace(ready), text: toJson(ready), id: ready.id })
+}
+
+/// Start the function of `runEvery` that waits for jobs of this queue, without
+/// waiting for the end of its pause. The functions that add jobs do it.
+fn wakeJobs(queue: JobQueue) uses clock { wake(jobSignal(queue.store, queue.name)) }
+
+/// Take the next job that is due, or None. It belongs to this process until one
+/// of the functions below reports what has become of it, for `timeout`
+/// milliseconds at most. Then the process ends, and the job comes up again as
+/// its next attempt. While the server stops, there is no next job.
+fn takeJob(queue: JobQueue) -> Result<Option<Job>> uses database, clock {
+    if queue.name == "" { return Err("a queue needs a name") }
+    let _limit = jobTimeout(queue.timeout)?
+    let list = jobList("due", queue.name)
+    timeLimit(0)
+    wakeOn(jobSignal(queue.store, queue.name))
+    while !stopping() {
+        let now = unixMillis()
+        let places = dbKeys(queue.store, list, "", 8)?
+        if places.len == 0 || jobTime(places[0], list.len) > now { return Ok(None) }
+        for place in places {
+            if jobTime(place, list.len) <= now {
+                let job = takeFrom(queue, place, now)?
+                if job != None { return Ok(job) }
+            }
+        }
+    }
+    return Ok(None)
+}
+
+/// Report the end of an attempt: done after Ok, failed with its reason after
+/// Err. Like the next five functions it returns Ok(false) when the job no longer
+/// belongs to this process.
+fn finishJob<T>(queue: JobQueue, job: Job, outcome: Result<T>) -> Result<Bool> uses database, clock, random {
+    match outcome {
+        Ok(_value) { return doneJob(queue, job) }
+        Err(reason) { return failJob(queue, job, reason) }
+    }
+}
+
+/// The job is done. It never runs again after Ok(true).
+fn doneJob(queue: JobQueue, job: Job) -> Result<Bool> uses database, clock { return settle(queue, job, Ending.Done) }
+
+/// The attempt has failed. The job runs again after a pause, or becomes a dead
+/// letter after the last attempt.
+fn failJob(queue: JobQueue, job: Job, reason: Text) -> Result<Bool> uses database, clock, random {
+    if job.attempt >= queue.attempts { return dropJob(queue, job, reason) }
+    return retryJob(queue, job, reason, unixMillis() + jobPause(job.attempt, queue.delay, queue.maxDelay))
+}
+
+/// The attempt has failed, and the program itself chooses the time of the next
+/// one in Unix milliseconds.
+fn retryJob(queue: JobQueue, job: Job, reason: Text, runAt: Int) -> Result<Bool> uses database, clock {
+    return settle(queue, job, Ending.Again(max(0, min(runAt, JOB_LAST)), jobReason(reason)))
+}
+
+/// The job cannot succeed. It becomes a dead letter at once.
+fn dropJob(queue: JobQueue, job: Job, reason: Text) -> Result<Bool> uses database, clock { return settle(queue, job, Ending.Dead(jobReason(reason))) }
+
+/// Give a job back untouched. The attempt does not count.
+fn releaseJob(queue: JobQueue, job: Job) -> Result<Bool> uses database, clock {
+    let released = settle(queue, job, Ending.Back)
+    wakeJobs(queue)
+    return released
+}
+
+/// Give a long attempt its full time once more.
+fn keepJob(queue: JobQueue, job: Job) -> Result<Bool> uses database, clock {
+    let entry = runningEntry(queue, job)?
+    match entry {
+        Some(found) {
+            var next = found.job
+            next.heldUntil = unixMillis() + queue.timeout + JOB_MARGIN
+            next.heldTicks = ticks() + queue.timeout + JOB_MARGIN
+            let kept = replaceEntry(queue.store, found, Some(next))?
+            if kept { limitJob(next.heldUntil, queue.timeout) }
+            return Ok(kept)
+        }
+        None { return Ok(false) }
+    }
+}
+
+/// The dead letters of a queue, the newest first. For this function and the
+/// next three, the name "" stands for all queues of the store.
+fn failedJobs(queue: JobQueue, limit: Int) -> Result<List<Job>> uses database {
+    let all = dbKeys(queue.store, jobList("failed", queue.name), "", 1000000)?
+    let places = if queue.name == "" { all.sortedBy(place => behindName(place)) } else { all }
+    var jobs = emptyList<Job>()
+    for place in places.slice(0, max(0, min(limit, places.len))) {
+        let entry = entryOf(queue.store, place)?
+        match entry {
+            Some(found) { jobs.push(found.job) }
+            None {}
+        }
+    }
+    return Ok(jobs)
+}
+
+/// Start a dead letter again with all its attempts. Ok(false) means that there
+/// is none with this id.
+fn restartJob(queue: JobQueue, id: Text) -> Result<Bool> uses database, clock {
+    let list = jobList("failed", queue.name)
+    let place = placeOf(queue.store, list, list, "/" + id)?
+    let entry = entryOf(queue.store, place)?
+    match entry {
+        Some(found) {
+            var next = found.job
+            next.attempt = 0
+            next.failedAt = 0
+            next.runAt = unixMillis()
+            let started = replaceEntry(queue.store, found, Some(next))
+            wake(jobSignal(queue.store, next.name))
+            return started
+        }
+        None { return Ok(false) }
+    }
+}
+
+/// Take a job out that waits or has failed for good. Ok(false) means that there
+/// is none with this id, or that it runs.
+fn removeJob(queue: JobQueue, id: Text) -> Result<Bool> uses database {
+    for kind in ["due", "failed"] {
+        let list = jobList(kind, queue.name)
+        let place = placeOf(queue.store, list, list, "/" + id)?
+        let entry = entryOf(queue.store, place)?
+        match entry {
+            Some(found) { return replaceEntry(queue.store, found, None) }
+            None {}
+        }
+    }
+    return Ok(false)
+}
+
+/// Count the jobs of a queue, for example for `/metrics`.
+fn countJobs(queue: JobQueue) -> Result<JobCounts> uses database, clock {
+    let list = jobList("due", queue.name)
+    let places = dbKeys(queue.store, list, "", 1000000)?
+    let failed = dbKeys(queue.store, jobList("failed", queue.name), "", 1000000)?
+    let now = unixMillis()
+    var counts = JobCounts { failed: failed.len }
+    for place in places {
+        let from = if queue.name == "" { place.len - behindName(place).len } else { list.len }
+        let time = jobTime(place, from)
+        // The entry of a running job ends with its attempt.
+        if place.indexOf("/", min(from + 14, place.len)) < place.len && time > now { counts.running += 1 } else {
+            counts.waiting += 1
+            if time <= now {
+                counts.due += 1
+                if counts.oldest == 0 || time < counts.oldest { counts.oldest = time }
+            }
+        }
+    }
+    return Ok(counts)
+}
+
+// End this process before the lease of its job does, after `timeout`
+// milliseconds at the latest.
+private fn limitJob(heldUntil: Int, timeout: Int) uses clock {
+    timeLimit(max(1, min(timeout, heldUntil - JOB_MARGIN - unixMillis())))
+}
+
+// The clock of the computer that nobody can set, in milliseconds.
+private fn ticks() -> Int uses clock { return monotonicNanos() / 1000000 }
+
+private fn jobSignal(store: Text, name: Text) -> Text { return "jobs " + name + " in " + store }
+
+// Quotes keep a name apart from what follows, whatever it contains.
+private fn jobList(kind: Text, name: Text) -> Text {
+    if name == "" { return "jobs/" + kind + "/" }
+    return "jobs/" + kind + "/" + toJson(name) + "/"
+}
+
+// The time, the id and the attempt. None of them contains a quote.
+private fn behindName(place: Text) -> Text {
+    let parts = place.split("\"/")
+    return parts[parts.len - 1]
+}
+
+private fn thirteen(time: Int) -> Text { return intText(time).padStart(13, "0") }
+
+private fn waitingPlace(job: Job) -> Text { return jobList("due", job.name) + thirteen(job.runAt) + "/" + job.id }
+
+private fn runningPlace(job: Job) -> Text {
+    return jobList("due", job.name) + thirteen(job.heldUntil) + "/" + job.id + "/" + intText(job.attempt)
+}
+
+private fn keyPlace(job: Job) -> Text { return jobList("key", job.name) + job.key }
+
+// The newest comes first.
+private fn deadPlace(job: Job) -> Text { return jobList("failed", job.name) + thirteen(JOB_LAST - job.failedAt) + "/" + job.id }
+
+// A job stands in the list of its state.
+private fn placeFor(job: Job) -> Text {
+    if job.failedAt > 0 { return deadPlace(job) }
+    if job.heldUntil > 0 { return runningPlace(job) }
+    return waitingPlace(job)
+}
+
+// A dead letter frees its key for another job.
+private fn deadJob(job: Job, reason: Text) -> Job uses clock {
+    var dead = job
+    dead.error = reason
+    dead.heldUntil = 0
+    dead.heldTicks = 0
+    dead.failedAt = unixMillis()
+    dead.key = ""
+    return dead
+}
+
+private fn jobTime(place: Text, from: Int) -> Int {
+    if place.len < from + 13 { return 0 }
+    return parseInt(tryText(place.asBytes().slice(from, from + 13)).getOr("")).getOr(0)
+}
+
+// The text behind a key, or None when somebody has removed it or there is no
+// store yet.
+private fn jobText(store: Text, place: Text) -> Result<Option<Text>> uses database {
+    return dbGet(store, place)
+}
+
+// The first key of a list behind another one with a certain end, or "". It
+// mostly stands among the first.
+private fn placeOf(store: Text, list: Text, after: Text, end: Text) -> Result<Text> uses database {
+    for limit in [1000, 1000000] {
+        let places = dbKeys(store, list, after, limit)?
+        match places.find(place => place.endsWith(end)) {
+            Some(place) { return Ok(place) }
+            None { if places.len < limit { return Ok("") } }
+        }
+    }
+    return Ok("")
+}
+
+// An entry of the store as it was read.
+private record Entry {
+    place: Text
+    text: Text
+    job: Job
+}
+
+// The entry behind a key, or None when somebody has moved it.
+private fn entryOf(store: Text, place: Text) -> Result<Option<Entry>> uses database {
+    if place == "" { return Ok(None) }
+    let text = jobText(store, place)?
+    match text {
+        Some(source) {
+            let job = fromJson<Job>(source)?
+            return Ok(Some(Entry { place: place, text: source, job: job }))
+        }
+        None { return Ok(None) }
+    }
+}
+
+// The one step from any state to another: replace an entry, or remove it. The
+// job gives up its key with it, or keeps both. Ok(false) means that somebody
+// else has changed the entry since it was read.
+private fn replaceEntry(store: Text, old: Entry, next: Option<Job>) -> Result<Bool> uses database {
+    var keys = [old.place]
+    var texts = [None<Text>()]
+    var key = ""
+    match next {
+        Some(job) {
+            key = job.key
+            keys.push(placeFor(job))
+            texts.push(Some(toJson(job)))
+        }
+        None {}
+    }
+    if old.job.key != "" && key == "" {
+        keys.push(keyPlace(old.job))
+        texts.push(None)
+    }
+    return dbChange(store, old.place, Some(old.text), keys, texts)
+}
+
+// Take the job of one entry, or None when somebody else was faster or the job
+// has used up its attempts.
+private fn takeFrom(queue: JobQueue, place: Text, now: Int) -> Result<Option<Job>> uses database, clock {
+    let text = jobText(queue.store, place)?
+    if text == None { return Ok(None) }
+    let source = text.getOr("")
+    match fromJson<Job>(source) {
+        Ok(job) {
+            let old = Entry { place: place, text: source, job: job }
+            var next = job
+            if job.heldUntil > 0 {
+                // Somebody has set the clock forward, and the attempt still has
+                // time. More than a whole lease comes from another start of the
+                // computer, where the other clock begins again.
+                let rest = job.heldTicks - ticks()
+                if rest > 0 && rest <= queue.timeout + JOB_MARGIN {
+                    next.heldUntil = now + rest
+                    let _moved = replaceEntry(queue.store, old, Some(next))?
+                    return Ok(None)
+                }
+                next.error = "attempt " + intText(job.attempt) + " did not come to its end"
+                if job.attempt >= queue.attempts {
+                    let _buried = replaceEntry(queue.store, old, Some(deadJob(job, next.error)))?
+                    return Ok(None)
+                }
+            }
+            next.attempt += 1
+            next.heldUntil = now + queue.timeout + JOB_MARGIN
+            next.heldTicks = ticks() + queue.timeout + JOB_MARGIN
+            let taken = replaceEntry(queue.store, old, Some(next))?
+            if !taken { return Ok(None) }
+            limitJob(next.heldUntil, queue.timeout)
+            return Ok(Some(next))
+        }
+        Err(reason) {
+            // An entry that nobody can read must not block the others.
+            let broken = Job { payload: source, id: behindName(place).replace("/", " "), name: queue.name }
+            let old = Entry { place: place, text: source, job: broken }
+            let _buried = replaceEntry(queue.store, old, Some(deadJob(broken, jobReason("unreadable job: " + reason))))?
+            return Ok(None)
+        }
+    }
+}
+
+// The entry of a running job. keepJob may have moved it to a later time, or to
+// an earlier one after somebody has set the clock back.
+private fn runningEntry(queue: JobQueue, job: Job) -> Result<Option<Entry>> uses database {
+    let place = runningPlace(job)
+    let entry = entryOf(queue.store, place)?
+    match entry {
+        Some(_found) { return Ok(entry) }
+        None {}
+    }
+    let list = jobList("due", job.name)
+    let end = "/" + job.id + "/" + intText(job.attempt)
+    var other = placeOf(queue.store, list, place, end)?
+    if other == "" { other = placeOf(queue.store, list, list, end)? }
+    return entryOf(queue.store, other)
+}
+
+// How an attempt ends: done, another one later with the reason, a dead letter,
+// or as if it had never started.
+private enum Ending {
+    Done
+    Again(runAt: Int, reason: Text)
+    Dead(reason: Text)
+    Back
+}
+
+private fn settle(queue: JobQueue, job: Job, ending: Ending) -> Result<Bool> uses database, clock {
+    let settled = settleIn(queue, job, ending)
+    timeLimit(0)
+    return settled
+}
+
+// The stored job is the one that counts, not the copy of the caller.
+private fn settleIn(queue: JobQueue, job: Job, ending: Ending) -> Result<Bool> uses database, clock {
+    let entry = runningEntry(queue, job)?
+    match entry {
+        Some(found) {
+            var next = found.job
+            next.heldUntil = 0
+            next.heldTicks = 0
+            match ending {
+                Done { return replaceEntry(queue.store, found, None) }
+                Again(runAt, reason) {
+                    next.runAt = runAt
+                    next.error = reason
+                }
+                Dead(reason) { next = deadJob(next, reason) }
+                Back {
+                    next.runAt = unixMillis()
+                    next.attempt -= 1
+                }
+            }
+            return replaceEntry(queue.store, found, Some(next))
+        }
+        None { return Ok(false) }
+    }
+}

@@ -1,0 +1,503 @@
+# Duoryn on one page
+
+This page is for AI assistants and for people in a hurry. The tests compile every program on it. The [language guide](language.md) has the details.
+
+## Commands
+
+```sh
+duoryn check app.duo --json        # the first error with code, file, line, column and message
+duoryn check app.duo --all --json  # every error of the program at once, one line for each
+duoryn lint app.duo                # also finds private functions that nothing calls
+duoryn test app.duo                # run the tests in the file
+duoryn fmt app.duo                 # rewrite the file in the standard format
+duoryn run app.duo -- first second # compile and run with arguments
+duoryn build app.duo -o app        # one executable without dependencies
+duoryn guide split                 # types, permission and meaning of one operation or function
+duoryn guide time                  # everything in a module
+duoryn guide schedules             # the chapters of the language guide about a word
+duoryn guide Text                  # all operations of a type
+duoryn guide E204                  # what an error means and how to repair it
+```
+
+Read each message to its end. After a form from another language it names the Duoryn way, for example `expected a value, found +, write i += 1`. [Errors of the compiler](errors.md) explains every code.
+
+## A complete program
+
+```duoryn
+record Item {
+    name: Text
+    price: Int
+}
+
+fn total(items: List<Item>) -> Int {
+    var sum = 0
+    for item in items { sum += item.price }
+    return sum
+}
+
+fn parse(line: Text) -> Result<Item> {
+    let parts = line.split(",")
+    if parts.len != 2 { return Err("expected name,price, found " + line) }
+    return Ok(Item { name: parts[0].trim(), price: parseInt(parts[1].trim())? })
+}
+
+fn main() {
+    var items = emptyList<Item>()
+    for line in ["tea, 3", "cake, 5", "broken"] {
+        match parse(line) {
+            Ok(item) { items.push(item) }
+            Err(reason) { print(reason) }
+        }
+    }
+    if items.len == 0 {
+        print("nothing to add")
+    } else if items.len == 1 {
+        print("one item")
+    } else {
+        print("total " + intText(total(items)))
+    }
+}
+
+test "a price needs a number" {
+    assert(parse("tea, 3")?.price == 3)
+    assert(parse("tea, x") == Err("expected an Int, found \"x\""))
+}
+```
+
+`match` needs an arm for every case: `Ok(value)` and `Err(reason)` for a `Result<T>`, `Some(value)` and `None` for an `Option<T>`, every variant for an enum. A variable that nothing reads does not compile, also when other lines still change it, unless its name starts with an underscore, such as `_line`.
+
+## What can fail
+
+Whatever can fail for a reason outside of the program returns a `Result<T>`: files, stores, connections, numbers in a text. A value that can be missing without a failure is an `Option<T>`.
+
+```duoryn
+record Shop { name: Text, port: Int = 8080 }
+
+fn load(path: Text) -> Result<Shop> uses files {
+    let shop = fromJson<Shop>(readText(path)?)?
+    if shop.name == "" { return Err(path + " needs a name for the shop") }
+    return Ok(shop)
+}
+
+fn main() uses args, files, database, console {
+    let shop = load(arg(0))?
+    print(shop.name + " on port " + intText(shop.port))
+    dbPut("shop.db", "name", shop.name)?
+    print(dbGet("shop.db", "owner")?.getOr("nobody"))
+    let _ = deleteFile("old.json")
+}
+```
+
+| Form | Meaning |
+| --- | --- |
+| `load(path)?` | The value. A failure leaves the function, which returns it and so needs a `Result` too. In `main` and in tests it ends the program with the reason and the line. A `?` stands anywhere in an expression, as in `fromJson<Shop>(readText(path)?)?`. |
+| `parseInt(text).getOr(0)` | Another value in place of a failure or of a missing value. It is worked out only when it is needed. |
+| `match load(path) { Ok(shop) { ... } Err(reason) { ... } }` | Both cases |
+| `load(path).isOk()`, `isErr()`, `isSome()`, `isNone()` | Only the question |
+| `let _ = deleteFile(path)` | A failure that does not matter. A `Result` that nothing looks at does not compile. |
+| `match found { Some(x) { x } None { return Err("no such key") } }` | A missing value becomes a failure |
+
+A mistake in the program stops it: an overflow, a division by zero, an index outside of a list, a missing key in `m[key]`. The message names the file, the line, the values and the calls that led there. In a server that ends only the current request. For input that you do not control use the operations with `try` in front, such as `items.tryGet(i)`, `tryAdd(a, b)` and `tryText(bytes)`, which return a `Result`.
+
+## One of several cases
+
+```duoryn
+enum Payment {
+    Cash
+    Card(number: Text, fee: Int)
+    Voucher(code: Text) as "coupon"
+}
+
+enum Size { Small Medium Large }
+
+fn cost(payment: Payment, price: Int) -> Int {
+    match payment {
+        Cash { return price }
+        Card(_, fee) { return price + fee }
+        Voucher(code) {
+            if code == "FREE" { return 0 }
+            return price
+        }
+    }
+}
+
+fn meaning(status: Int) -> Text {
+    match status {
+        200, 201 { return "fine" }
+        404 { return "missing" }
+        else { return "status " + intText(status) }
+    }
+}
+
+fn main() {
+    print(cost(Payment.Card("4111", 2), 10))
+    print(toJson([Payment.Cash, Payment.Voucher("FREE")]))
+    print(Size.Small == Size.Large)
+    print(meaning(500))
+}
+```
+
+This prints 12, `[{"type":"Cash"},{"type":"coupon","code":"FREE"}]`, false and `status 500`. Always write `Payment.Cash` with the name of the enum, except in an arm. `value.name` gives the variant as a Text. A missing arm is an error, `else { }` takes the rest. An Int or a Text needs an `else` arm.
+
+The reason in a `Result` is always a `Text`. When a caller has to tell several errors apart, return an enum:
+
+```duoryn
+enum Outcome { Saved(id: Int) Taken(by: Text) Refused(reason: Text) }
+
+fn book(seats: Map<Int, Text>, seat: Int, name: Text) -> Outcome {
+    if name == "" { return Outcome.Refused("no name") }
+    if seats.has(seat) { return Outcome.Taken(seats[seat]) }
+    return Outcome.Saved(seat)
+}
+
+fn main() {
+    match book(emptyMap<Int, Text>(), 12, "Ada") {
+        Saved(id) { print("seat " + intText(id)) }
+        Taken(by) { print("taken by " + by) }
+        Refused(reason) { print(reason) }
+    }
+}
+```
+
+## What other languages do differently
+
+| You may be used to | In Duoryn |
+| --- | --- |
+| Constants | `const LIMIT = 5`, `const SIZES: List<Int> = [1, 2, 3]` outside of functions. The type is needed for lists, maps and calls. |
+| Global variables | Pass values as parameters or keep them in a store. Only `use`, `const`, `record`, `enum`, `fn` and `test` stand outside of functions. |
+| `cond ? a : b` | `if cond { a } else { b }` and `match state { Open { 1 } Done { 2 } }` are values. The last line of each part is its value, without `return`. |
+| `let n = parse(text) else { return }`, `x ?: return` | `let n = match parseInt(text) { Ok(n) { n } Err(reason) { return 0 } }`. A part may leave with `return`, `break` or `continue`, also after other statements. |
+| `i++`, `0..=n` | `i += 1`, `0..n + 1` |
+| A second `let name = name.trim()` | Another name such as `short`. No variable hides another one or a parameter. |
+| `"n = {n}"` | `"n = " + intText(n)`, and `floatText(x)` for a Float |
+| `'text'`, `/* note */` | `"text"`, `// note` |
+| Raw strings, texts over several lines | `"""` with the text in the lines below and `"""` in a line of its own. The blanks in front of the last quotes belong to no line. Quotes inside need no escape, also in one line: `"""{"open": true}"""`. |
+| `[]`, `null`, `new Map()` | `[]`, `None` and `emptyMap()` where the type is known, such as in a field or behind `return`. Elsewhere `emptyList<Int>()`, `None<Int>()`, `emptyMap<Text, Int>()`. |
+| `switch`, `case A \| B`, `_`, `default` | `match value { A, B { } else { } }`. `_` stands only for a value that nobody needs: `Box(width, _)`, `for _ in 0..3`, `let _ = save(note)`. |
+| `a.equals(b)`, `deepEqual(a, b)`, `x === null` | `a == b` compares values of every type, also lists, maps and records. `note == None` |
+| `assertEqual(a, b)`, `expect(a).toBe(b)` | `assert(a == b)`. When it fails, the message shows both values. |
+| `m[key]`, `m.get(key)`, `key in m` | `m[key]` stops the program when the key is missing. `m.get(key)` gives an `Option`, `m.getOr(key, 0)` another value, `m.has(key)` a Bool. |
+| `defaultdict`, `m.setdefault(key, []).append(x)`, `entry(key).or_insert(0)` | `m.getOr(key, []).push(x)`, `m.getOr(key, 0) += 1` as statements. The map keeps the value, which can also come from a call: `m.getOr(key, load(key)).hits += 1`. |
+| `JSON.stringify(x)`, `JSON.parse(text)` | `toJson(x)`, `fromJson<Item>(text)` gives a `Result<Item>` |
+| `text[0]`, `text.length` | `text.asBytes()[0]`, `text.len`. Both count bytes. |
+| `list[-1]`, `data[2:5]`, `[...a, ...b]` | `list[list.len - 1]`, `data.slice(2, 5)`, `data.slice(2)` up to the end, `a + b` |
+| `x & 1`, `1 << 3`, `0xff` | `bitAnd(x, 1)`, `shiftLeft(1, 3)`, `255` |
+| `(x) => x.price`, `x => { ... }` | `x => x.price`, without parentheses, in `map`, `filter`, `find`, `any`, `all`, `count`, `sum` and `sortedBy` of a list only. It can use all variables around it. Several steps stand in braces, and the last line is the value without `return`: `x => { let net = x.price * 80 net / 100 }`. |
+| `items.reduce(...)`, `items.forEach(...)` | `items.sum(x => x.price)` or a `for` loop |
+| `a ?? b`, `value.unwrap_or(b)` | `value.getOr(b)` for an `Option` or a `Result` |
+| `await`, `async` | Nothing. A call waits, and other workers go on. `fetchAll` sends several requests at once. |
+| `Buffer.from(text)`, `text.encode()` | Nothing. A `Text` can stand wherever `Bytes` are wanted, without a copy. The way back is `tryText(bytes)?`. |
+| `load::<User>(x)`, `load[User](x)` | `load<User>(x)` for `fn load<T>(x: Text) -> Result<T>` |
+| Methods inside a type | Functions. `a.f(b)` calls `f(a, b)`. |
+| Exceptions, `try { }`, `null` | `Result<T>` with `?`, `Option<T>` |
+| `and`, `or`, `not` | `&&`, `\|\|`, `!` |
+| Tuples, type aliases, a set | Records. A set is a `Map<Text, Bool>`. |
+| `Point(1, 2)`, a constructor, `new Point()` | `Point { x: 1, y: 2 }`, in any order. A field declared as `x: Int = 0` can be left out. |
+| `1 + 1.5` | `toFloat(1) + 1.5`. Nothing converts by itself. |
+
+Numbers of either type have `min(a, b)`, `max(a, b)` and `abs(x)`. A `Float` has `sqrt`, `floor`, `ceil` and `round`, which give a `Float`, `toInt()`, which drops the decimals, and `fixed(n)`, which gives a `Text` with n decimals: `(2.0 / 3.0).fixed(2)` is `0.67`. Keep money as whole cents in an `Int`.
+
+A function that only calculates in a few words costs no call, so give conditions and formulas names: `fn isLate(order: Order, now: Int) -> Bool { return order.due < now }`.
+
+## Lists, text and maps
+
+```duoryn
+record Player {
+    name: Text
+    points: Int
+}
+
+fn numberOf(text: Text) -> Map<Text, Int> {
+    var words = emptyMap<Text, Int>()
+    for word in text.lower().split(" ") {
+        if word != "" { words.getOr(word, 0) += 1 }
+    }
+    return words
+}
+
+fn main() {
+    let words = numberOf("To be or not to be")
+    for word in words.keys().sorted() { print(word + " " + intText(words[word])) }
+    match words.get("that") {
+        Some(n) { print(n) }
+        None { print("no that") }
+    }
+    let players = [Player { name: "Ada", points: 7 }, Player { name: "Bo", points: 3 }]
+    for p in players.sortedBy(p => -p.points) { print(p.name.padEnd(5, ".") + intText(p.points)) }
+    print(["a", "b"].join("-") + " " + "2026-12-22".slice(0, 4))
+}
+```
+
+| Value | Operations |
+| --- | --- |
+| `List<T>` | `len`, `items[i]`, `sorted()`, `sortedBy(x => x.name)`, `map(x => x.name)`, `filter(x => x.price > 5)`, `find(x => x.id == id)`, `any(x => x.open)`, `all(x => x.open)`, `count(x => x.open)`, `sum(x => x.price)`, `reversed()`, `slice(from, to)`, `contains(value)`, `indexOf(value)`, `join(separator)`, `tryGet(i)`, `a + b`. Statements: `push(value)`, `insert(i, value)`, `remove(i)`, `dropLast()`, `items += more` |
+| `Text` | `len` in bytes, `split(separator)`, `lines()`, `trim()`, `contains(part)`, `startsWith(part)`, `endsWith(part)`, `indexOf(part, from)`, `slice(from, to)`, `replace(old, new)`, `repeat(n)`, `lower()`, `upper()`, `padStart(n, fill)`, `padEnd(n, fill)`, `chars()` for a list of the characters |
+| `Map<Text, V>`, `Map<Int, V>` | `len`, `m[key]` for a key that is there, `get(key)`, `getOr(key, default)`, `has(key)`, `keys()` and `values()` in the order of insertion. Statements: `m[key] = value`, `put(key, value)`, `remove(key)`, `m[key].price += 1`, `m.getOr(key, []).push(x)` |
+
+`indexOf` gives the length when there is no match. `lower` and `upper` change only the letters A to Z.
+
+## JSON
+
+```duoryn
+record Address {
+    street: Text
+    zip: Option<Text>
+}
+
+record User {
+    id: Int
+    mail: Text as "e-mail"
+    tags: List<Text>
+    home: Option<Address>
+}
+
+fn main() {
+    match fromJson<User>("{\"id\": 7, \"e-mail\": \"a@b.c\", \"tags\": [\"new\"]}") {
+        Ok(user) { print(toJson(user)) }
+        Err(reason) { print(reason) }
+    }
+    match fromJson<List<User>>("[{\"id\": \"7\"}]") {
+        Ok(users) { print(users.len) }
+        Err(reason) { print(reason) }
+    }
+}
+```
+
+This prints `{"id":7,"e-mail":"a@b.c","tags":["new"],"home":null}` and `expected Int at /0/id, found a text`. An `Option` field may be missing or `null`. A field with a default value such as `count: Int = 1` may be missing, every other field is required. An enum is a text, or with values an object with the field `type`. Names that the record does not have are ignored. `jsonGet(text, "/users/0/name")` reads a single value from JSON whose form you do not know.
+
+## Changing values
+
+```duoryn
+record Cart {
+    items: List<Int>
+    total: Int
+}
+
+fn add(cart: Cart, price: Int) -> Cart {
+    var next = cart
+    next.items.push(price)
+    next.total += price
+    return next
+}
+
+fn main() {
+    var cart = Cart { items: [5], total: 5 }
+    let before = cart
+    cart = add(cart, 7)
+    cart.items[0] += 1
+    print(cart.items.len)
+    print(before.items.len)
+}
+```
+
+This prints 2 and 1. Every variable holds its own value, so a change never shows up in another variable. A change starts with a `var` and names the part: `bank.accounts[k].balance -= 5`. It works in place. A part that another variable still holds is copied first, one time. A value whose variable nobody reads again moves on without a copy, as in `cart = add(cart, 7)` or `cart = tryAdd(cart, 7)?`. Avoid `match tryAdd(cart, n) { Ok(next) { cart = next } Err(e) { print(e) } }` in a long loop: the program goes on with the old cart after an error, so the cart is copied at every step. Check `n` in front of the call instead. Parameters, loop variables and `let` bindings cannot change. Start with `var next = cart` instead.
+
+## Permissions
+
+A function declares what it and the functions it calls may do, for example `fn load(path: Text) -> Result<Text> uses files`. Without `uses` it may only print. The message `E303` names a missing permission, the line that needs it and the list to write.
+
+| Permission | Operations |
+| --- | --- |
+| `console` | `print(value)`, `eprint(text)` |
+| `args`, `env`, `input` | `arg(i)`, `argCount()`, `environment(name)`, `readLine()` |
+| `clock`, `random` | `unixMillis()`, `sleepMillis(n)`, `timeLimit(n)`, `randomBytes(n)` |
+| `files` | `readText(path)`, `readFile(path)` for bytes, `writeFile(path, data)`, `createFile(path, data)` for a new file only, `appendFile(path, data)`, `renameFile(from, to)`, `deleteFile(path)`, `createDir(path)`, `listDir(path)`, `fileInfo(path)`, `lockFile(path, write)`, `unlockFile()`. A relative path starts in the folder where the program was started. |
+| `database` | `dbGet(path, key)` gives a `Result<Option<Text>>`, `dbPut(path, key, text)`, `dbKeys(path, prefix, after, limit)`, `dbReplace(path, key, old, new)`, `dbBatch(path, keys, texts)`, `dbDelete(path, key)`, `dbChange(path, key, expected, keys, values)` for several puts (`Some(text)`) and deletions (`None`) as long as `key` holds `expected`, an `Option<Text>`. A list of keys and one of expected texts make several conditions, `dbChange(path, [from, to], [Some(a), Some(b)], keys, values)`. `Ok(false)` means that the key is missing, or for `dbReplace` and `dbChange` that it holds something else. |
+| `net` | `listen(port)`, `serveHttp(handler, workers)`, `runEvery(millis, job)`, `requestHeader(name)`, `responseHeader(name, value)` |
+| `connect` | `fetch(request)`, `fetchAll(requests)`, `pgSelect<T>(db, sql, values)`, `pgQuery(db, sql, values)`, `pgQueryAll(db, statements)`. All also need `files, clock, random`. |
+| `process` | `outputOf("git", ["status"])`, `runCommand(Command { program: "git", arguments: ["status"], folder: folder })` with `use process`. No shell takes part. |
+
+## A web service
+
+[examples/notes.duo](../examples/notes.duo) stores notes and speaks JSON. Start it with `duoryn run examples/notes.duo -- 8080 notes.db`.
+
+```duoryn
+use http
+
+record Note { id: Text, text: Text }
+record NewNote { text: Text }
+record Problem { error: Text }
+
+fn problem(status: Int, reason: Text) -> Response {
+    return jsonResponse(status, toJson(Problem { error: reason }))
+}
+
+// The question mark returns the error of a failed step to the caller.
+fn noteText(body: Bytes) -> Result<Text> {
+    let note = fromJson<NewNote>(tryText(body)?)?
+    if note.text.len > 1000 { return Err("text is longer than 1000 bytes") }
+    return Ok(note.text)
+}
+
+fn listNotes(store: Text) -> Response uses database {
+    match dbKeys(store, "note/", "", 100) {
+        Ok(keys) { return jsonResponse(200, toJson(keys.map(key => key.slice(5, key.len)))) }
+        Err(reason) { return problem(500, reason) }
+    }
+}
+
+fn readNote(store: Text, id: Text) -> Response uses database {
+    match dbGet(store, "note/" + id) {
+        Ok(found) {
+            match found {
+                Some(text) { return jsonResponse(200, toJson(Note { id: id, text: text })) }
+                None { return problem(404, "there is no note " + id) }
+            }
+        }
+        Err(reason) { return problem(500, reason) }
+    }
+}
+
+fn saveNote(store: Text, id: Text, body: Bytes) -> Response uses database {
+    match noteText(body) {
+        Ok(text) {
+            match dbPut(store, "note/" + id, text) {
+                Ok(saved) { return jsonResponse(200, toJson(Note { id: id, text: text })) }
+                Err(reason) { return problem(500, reason) }
+            }
+        }
+        Err(reason) { return problem(400, reason) }
+    }
+}
+
+fn handle(req: Request) -> Response uses database, args {
+    if req.path == "/health" { return jsonResponse(200, "{\"ok\":true}") }
+    if req.path == "/notes" && req.method == "GET" { return listNotes(arg(1)) }
+    let parts = req.path.split("/")
+    if parts.len != 3 || parts[1] != "notes" || parts[2] == "" { return problem(404, "not found") }
+    if req.method == "GET" { return readNote(arg(1), parts[2]) }
+    if req.method == "PUT" { return saveNote(arg(1), parts[2], req.body) }
+    return problem(405, "use GET or PUT")
+}
+
+fn main() uses net, database, args, console {
+    print("http://127.0.0.1:" + intText(listen(parseInt(arg(0))?)?))
+    serveHttp(handle, 8)
+}
+
+test "the text of a note comes from JSON" {
+    assert(noteText("{\"text\":\"tea\"}")? == "tea")
+    assert(noteText("{\"text\":5}") == Err("expected Text at /text, found another number"))
+}
+```
+
+A service in production also needs a log and measurements. Take the time first, then count and log the finished answer.
+
+```duoryn
+use http
+use web
+use metrics
+
+fn answer(req: Request) -> Response uses net {
+    match queryValue("name") {
+        Some(name) { return jsonResponse(200, toJson("hello " + name)) }
+        None { return jsonResponse(400, toJson("expected ?name=")) }
+    }
+}
+
+fn handle(req: Request) -> Response uses net, clock, console {
+    let started = monotonicNanos()
+    if req.path == "/metrics" { return Response { status: 200, contentType: metricsType(), body: metricsText() } }
+    if req.path != "/hello" { return jsonResponse(404, toJson("not found")) }
+    let result = answer(req)
+    observeRequest(req.method, "/hello", result.status, started)
+    logRequest(req, result.status, started, false)
+    return result
+}
+
+fn main() uses net, clock, console {
+    print(listen(8080)?)
+    serveHttp(handle, 8)
+}
+```
+
+Every worker is a process with its own memory and handles one request at a time. They share the store, `addCounter`, and nothing else. A handler that waits for another server occupies its worker, so give such a service 64 or more. If it mainly asks its own database, about as many workers as database connections (16) are fastest. Waiting clients cost no worker.
+
+Work that must not delay an answer belongs into a job. `runEvery(60000, cleanUp)` before `serveHttp` calls `fn cleanUp() uses database { … }` at once and then every minute, in a process of its own.
+
+Work that must not get lost goes through the module `jobs`. The handler calls `addJob(MAILS, Job { payload: toJson(mail) })` and answers. A function of `runEvery` calls `takeJob(MAILS)` until there is none, and `finishJob(MAILS, job, outcome)` for each. With `const MAILS = JobQueue { store: "shop.db", name: "mail" }`, failed jobs come back after 10, 20, 40 … seconds, three attempts in all, and jobs of a process that died come back as well. The work can therefore run twice. [examples/jobs.duo](../examples/jobs.duo) delivers messages this way, and [background jobs](language.md#background-jobs) has all fields and functions. For several machines load `pgjobs` instead, with the same functions and `JobQueue { db: db, name: "mail" }`, and call `createJobs(queue)` once at the start.
+
+Work at certain times is a job too. Call `scheduleJob(MAILS, "0 2 * * *", "Europe/Berlin", Job { payload: text })` before `takeJob(MAILS)` in the same function, each time that it runs. All processes together add one job for each time of the [schedule](language.md#schedules). Two schedules with the same expression need different keys. Do not compare clock times by hand or count runs of `runEvery`.
+
+## Requests to other services
+
+```duoryn
+use client
+use postgres
+
+fn price(id: Text) -> Result<Text> uses connect, files, clock, random {
+    let answer = fetch(FetchRequest { url: "http://127.0.0.1:9000/items/" + id })?
+    if answer.status != 200 { return Err("the shop answered with status " + intText(answer.status)) }
+    return jsonGet(tryText(answer.body)?, "/price")
+}
+
+record Customer {
+    id: Int
+    name: Text
+    phone: Option<Text>
+}
+
+fn customers(db: Postgres, city: Text) -> Result<List<Customer>> uses connect, files, clock, random {
+    return pgSelect<Customer>(db, "select id, name, phone from customers where city = $1 order by name", [Some(city)])
+}
+
+fn rename(db: Postgres, id: Int, name: Text) -> Result<Bool> uses connect, files, clock, random {
+    return Ok(pgQuery(db, "update customers set name = $1 where id = $2", [Some(name), Some(intText(id))])?.affected == 1)
+}
+```
+
+`postgresAt("postgres://user:password@host:5432/database")` returns the `Postgres` value. Values always travel apart from the statement. Never join them into the SQL text. `pgSelect<T>` fills each field of the record from the column of its name: integers fit `Int`, floating point fits `Float`, boolean fits `Bool`, json fits a record or a list, and everything else is `Text`, also dates and `numeric`. Use `Option` for a column that can be NULL and a cast such as `total::int8` for another type. For a transaction call `pgBegin`, `pgQueryOn` with `"begin"` and `"commit"`, and `pgFinish` in every case. See [PostgreSQL](language.md#postgresql). A request takes at most ten seconds. `FetchRequest { method: "POST", url: url, body: bytes, headers: ["Accept: text/plain"], timeoutMillis: 800 }` shows the other fields. Send independent requests with `fetchAll([a, b, c])`, which takes as long as the slowest one and returns a `List<Result<FetchResponse>>` in the same order. Every reason names the step, the limit and the server, such as `timed out after 800 ms without a response: shop.internal:443`, so return or log it as it is. `fetch` does not follow redirects, and `reason.contains("timed out")` recognises a time-out. An `https` address uses TLS 1.3 with the authorities of the system. For PostgreSQL add `?sslmode=verify-full`. Name an own authority with `request.roots = "ca.pem"` or `&sslrootcert=ca.pem`. See [encrypted connections](language.md#encrypted-connections).
+
+## Library
+
+Load a module with `use name` at the top of the file. `use orders/api` loads your file `orders/api.duo`, `use ./time` your own `time.duo` beside a module of the compiler, and `use users/api as people` chooses another name. When two files declare `total`, write `api.total(...)` or `people.total(...)`. This also works for `api.LIMIT`, `api.Item` and `api.Status.Open`. `private` before `fn`, `const`, `record` or `enum` keeps a name to its file.
+
+Your own function, record or enum may have the name of one in a module, such as `mean` or `Request`, or of an operation such as `trim` or `max`. Your code then means yours, `http.Request` means the other one, and the module keeps working. For an operation the first value of a call decides: with a function `trim(order: Order)` of your own, `text.trim()` stays the operation. Only these names are fixed: `print`, `assert`, `len`, `bytes`, `withItem`, `Ok`, `Err`, `Some`, `None`, `emptyList`, `emptyMap`, `serveHttp`, `runEvery` and `parallelMap`.
+
+The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn guide NAME` prints the types, the permissions and the meaning of a function, or of all functions of a module.
+
+| Module | Main functions |
+| --- | --- |
+| `http` | `Request { method, path, body }`, `Response { status: 404, contentType: "text/html", body: text }`, where every field has a default and the body can be a Text or Bytes, `jsonResponse(status, text)` |
+| `web` | `queryValue(name)`, `formFields(text)`, `formParts(request)?` for forms with files, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for every text that you put into HTML, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(Cookie { name: "theme", value: "dark", httpOnly: false })`, `staticFile(folder, request)`, `compressed(response)`, `openSocket(request, tag)`, `lossyText(bytes)` |
+| `csv` | `csvMaps(text, ",")?` for a `List<Map<Text, Text>>` with the names from the first row, `csvRows(text, ",")?` for lists of fields, `csvText(rows, ",")`, `csvLine(fields, ",")` |
+| `cron` | `parseCron("0 2 * * *")?` for a `Cron`, `nextRun(cron, zone, after)` for the next time as an `Option<Int>` |
+| `metrics` | `observeRequest(method, route, status, started)`, `logRequest(request, status, started, proxied)`, `observe(name, labels, started)`, `metricLabel(value)`, `metricsText()` |
+| `time` | `isoTime(millis)`, `parseTime(text)?`, `moment(millis)`, `momentMillis(Moment { year: 2026, month: 12, day: 24 })?`, `daysInMonth(year, month)`, `addMonths(millis, n)`, `weekday(millis)`, `isoDate(millis)`, all in UTC. With `timeZone("Europe/Berlin")?`, best in a constant: `localTime(zone, millis)`, `localMoment(zone, millis)`, `localMillis(zone, moment)?`, `addLocalDays(zone, millis, n)`, `addLocalMonths(zone, millis, n)`, `zoneOffset(zone, millis)`. Never add 24 hours to get the next local day. |
+| `client` | `FetchRequest { url: url }`, `fetchRequest(method, url, body)`, `fetch(request)?`, `fetchAll(requests)`, `fetchedHeader(response, name)` |
+| `postgres` | `postgresAt(url)?`, `pgSelect<T>(db, sql, values)?`, `pgQuery(db, sql, values)?`, `pgValue(rows, row, column)`, `pgQueryAll(db, [pgStatement(sql, values)])`, `pgRecords<T>(answer)?`, `pgBegin(db)?`, `pgSelectOn<T>(id, db, sql, values)?`, `pgQueryOn(id, db, sql, values)?`, `pgFinish(id, db)` |
+| `jobs`, `pgjobs` | `addJob(queue, job)?`, `addJobs(queue, jobs)?`, `scheduleJob(queue, cron, zone, job)?`, `takeJob(queue)?`, `finishJob(queue, job, outcome)?`, `retryJob(queue, job, reason, runAt)?`, `dropJob(queue, job, reason)?`, `keepJob(queue, job)?`, `failedJobs(queue, limit)?`, `restartJob(queue, id)?`, `countJobs(queue)?`. In PostgreSQL also `createJobs(queue)?`, `addJobOn(id, queue, job)?` and `doneJobOn(id, queue, job)?`. |
+| `crypto` | `passwordHash(password)?` for a text to store, `passwordMatches(password, stored)`, `sha256(bytes)`, `hmacSha256(key, bytes)`, `pbkdf2Sha256(password, salt, rounds)`, `encryptBytes(key, bytes)?`, `decryptBytes(key, bytes)?`, `sameSecret(a, b)`, `uuid()`, `timeUuid()`, `signToken(payload, key)`, `tokenPayload(token, key, now)?`, `verifyToken(token, keys, TokenRules { issuer: url, audience: name }, now)?` for tokens of an OpenID provider with the text of its JWKS document, `hexText(bytes)`, `base64(bytes)`, `fromBase64(text)?` |
+| `process` | `outputOf(program, arguments)?` gives the output as a Text, `runCommand(command)?` a result with `status`, `output` and `errors`. A `Command` has the fields `program`, `arguments`, `input`, `folder`, `variables`, `timeoutMillis` and `maxBytes`. |
+| `compress` | `compress("gzip", bytes)` or `compress("br", bytes)`, `crc32(bytes)` |
+| `pattern` | `pattern("\\d+")` for a pattern in the program, prepared once, `tryPattern(text)?` for one from outside, `matches(p, text)`, `firstMatch(p, text)` as an `Option` with `start`, `end` and `groups`, `allMatches(p, text)`, `replaceMatches(p, text, "$1")`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. The usual syntax without look around and `\\1`. Every search takes linear time. |
+| `math` | `exp`, `ln`, `log2`, `log10`, `pow(x, y)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pi()`, `mean(list)`, `clamp(x, low, high)`, `dot(a, b)`, `argmax(list)`, `randomInt(low, high)` with both ends included |
+
+Available without `use`: everything above, `intText`, `parseInt`, `floatText`, `parseFloat`, `toFloat`, `x.toInt()`, `jsonQuote(text)`, `bytes(n)`, `filledList(n, value)`, `items.parallelMap(work)`. The [reference](reference.md) lists all operations with their types.
+
+## Tests
+
+```duoryn
+fn save(folder: Text, note: Text) -> Result<Bool> uses files { return writeFile(folder + "/note.txt", note) }
+
+test "a note can be read again" uses files {
+    let folder = testFolder()
+    save(folder, "hello")?
+    assert(readText(folder + "/note.txt")? == "hello")
+}
+
+test "a missing folder is an error" uses files {
+    assert(save("/nowhere", "hello").isErr(), "it was saved")
+}
+
+fn main() {}
+```
+
+`duoryn test notes.duo` runs every test in a process of its own, so one that stops harms no other. A test names its permissions like a function, and a `?` with a failure ends it with the reason. `testFolder()` gives an empty folder that disappears after the test. Call the handler of a server directly: `assert(answer(Request { path: "/orders" }).status == 200)`.
+
+## Limits
+
+- Native programs run on Linux x86-64. The [portable edition](../portable/README.md) runs console programs on other systems.
+- A request body has at most 1 MiB. `bodyLimit(bytes)` before `serveHttp` changes that, and a larger request gets the status 413. What waits for slow clients has at most 64 MiB, which `bufferLimit(bytes)` changes. Bodies from `staticFile` and `fileBytes` do not count.
+- An answer of `fetch` has at most 8 MiB unless `maxBytes` says otherwise, and one of PostgreSQL 64 MiB. A store has at most 240 MiB of current data, and a function at most 16 parameters.
+- There are no closures, no threads with shared memory and no debugger yet.

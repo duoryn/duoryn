@@ -1,0 +1,147 @@
+name: Duoryn native checks
+on:
+  pull_request:
+  push:
+  schedule:
+    - cron: "17 1 * * *"
+permissions:
+  contents: read
+env:
+  # Every change gets the same random programs, so that a failure comes from the change. Each night brings new ones.
+  SEED: ${{ github.event_name == 'schedule' && github.run_number || 1 }}
+  TIMES: ${{ github.event_name == 'schedule' && 5 || 1 }}
+
+jobs:
+  linux-x86-64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Verify CLI and portable translations
+        run: |
+          ./duoryn fmt tests/applications.duo --check
+          bun portable/check.ts
+          bun portable/compare.ts
+          python3 -B portable/instructions.py --seconds 20
+          mkdir -p build/portable
+          bun portable/build.ts . candidate build/portable
+      - name: Run random programs with the portable edition
+        run: |
+          printf '#!/bin/sh\nexec bun "%s/build/portable/duoryn.mjs" "$@"\n' "$PWD" > build/portable/duoryn
+          chmod +x build/portable/duoryn
+          export DUORYN="$PWD/build/portable/duoryn"
+          printf '%s\n' flow arithmetic enum data parts json |
+            xargs -P 3 -I{} python3 -B tests/{}_fuzz.py --seconds 30 --seed "$SEED"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-cli
+          path: build/portable/duoryn.mjs
+          retention-days: 2
+      - name: Check the embedded standard library and machine routines
+        run: |
+          python3 scripts/embed_std.py --check
+          python3 scripts/machine.py --check
+          python3 scripts/ciphers.py --check
+      - name: Reproduce the bootstrap compiler and run native tests
+        run: ./duoryn verify --production
+      - name: Exercise isolated applications and independent numeric oracles
+        run: python3 -B tests/application_checks.py
+      - name: Close outputs, fill disks and take permissions away
+        run: python3 -B tests/surroundings.py
+      - name: Verify deterministic packaging
+        run: |
+          python3 scripts/package.py build/first
+          python3 scripts/package.py build/second
+          diff -r build/first build/second
+          cd build/first
+          sha256sum --check SHA256SUMS
+          tar -xzf duoryn-*.tar.gz
+          cd duoryn-*-linux-x86_64
+          ./duoryn verify --production
+
+  random-programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare random programs, JSON and stores with models in Python
+        run: python3 -B tests/fuzz.py --seconds $((180 * TIMES)) --seed "$SEED"
+      - name: Damage programs in the language server and compare its answers with the compiler
+        run: |
+          python3 -B tests/editor_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/check_fuzz.py --seconds 40 --seed "$SEED"
+      - name: Check ciphers against published vectors and alter TLS handshakes and certificates
+        run: |
+          ./duoryn run tests/ciphers.duo
+          python3 -c "import cryptography" || sudo apt-get install --yes python3-cryptography
+          python3 -B tests/tls_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/token_fuzz.py --seconds 40 --seed "$SEED"
+      - name: Send many requests at once to servers that misbehave
+        run: |
+          python3 -B tests/client_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/postgres_fuzz.py --seconds 40 --seed "$SEED"
+      - name: Check queues of jobs step by step, then kill their processes
+        run: |
+          python3 -B tests/jobs_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/jobs_kill.py --seconds 60 --seed "$SEED"
+      - name: Do the same with a PostgreSQL server that crashes
+        run: |
+          ls /usr/lib/postgresql/*/bin/initdb || sudo apt-get install --yes postgresql
+          python3 -B tests/jobs_fuzz.py --seconds 45 --seed "$SEED" --postgres own
+          python3 -B tests/jobs_kill.py --seconds 45 --seed "$SEED" --postgres own
+      - name: Compare all time zones and cron expressions with Python and the C library
+        run: |
+          python3 -B tests/zone_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/cron_fuzz.py --seconds 40 --seed "$SEED"
+      - name: Fail and kill the cleaning of a store at every system call
+        run: |
+          command -v strace || sudo apt-get install --yes strace
+          python3 -B tests/store_faults.py
+      - name: Put a service behind the nginx configuration of the examples
+        run: |
+          command -v nginx || sudo apt-get install --yes nginx
+          python3 -B tests/proxy.py
+      - name: Serve random traffic while workers are killed
+        run: python3 -B tests/server_stress.py --seconds 120 --kill --seed "$SEED"
+      - name: Hold up the processes of servers between any two steps
+        run: python3 -B tests/server_pauses.py --seconds 120 --servers 6 --seed "$SEED"
+
+  changed-compilers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Repeat the tests with new and released memory full of junk
+        run: python3 -B tests/junk_memory.py --seconds $((120 * TIMES)) --seed "$SEED"
+      - name: Repeat them with an optimizer that checks each of its conclusions
+        run: python3 -B tests/checked_conclusions.py --seconds $((120 * TIMES)) --seed "$SEED"
+      - name: Repeat them with hardly any registers
+        run: python3 -B tests/few_registers.py --seconds $((120 * TIMES)) --seed "$SEED"
+
+  portable-console:
+    needs: linux-x86-64
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-cli
+      - name: Exercise interactive CLI on this host
+        shell: bash
+        run: python3 -B scripts/test_release.py --console duoryn.mjs

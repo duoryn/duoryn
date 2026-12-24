@@ -1,0 +1,1377 @@
+// The optimizer. The generator writes simple machine code in one go: variables
+// and waiting values stand on the stack, and every step passes through RAX. For
+// each function that a program needs, the optimizer reads this code back into
+// values (this file), leaves out what is repeated, known or useless
+// (improve.duo), gives the rest registers (assign.duo) and writes the code once
+// more (encode.duo).
+//
+// A value is what one instruction computes, and it never changes. A variable
+// that changes is another value after each change. Where ways meet that bring
+// different values of a variable, a PHI stands for the one that has arrived.
+//
+// A value is a node of 20 cells:
+//   0 what it does, one of the numbers below
+//   1..4 its operands: other nodes or 0. A node with a list has the address of
+//        the list in 1 and the number of operands in 2
+//        A record has two words for each of its slots there: what stands in it, and
+//        once more the same when the record owns it, or NOTHING
+//   5 a number: the constant, the offset of an access, the condition, or the
+//     operation whose result EXCEEDS asks about
+//   6 the cells of a call or of the call of a failure, or the factor of the index
+//     CLOSED has the registers with its operands in 3 and those it changes in 4
+//     Bytes that stand between the instructions have the cell of the first one in
+//     5 and their number in 6
+//   7, 8 the next node and the one before it, 9 their block
+//   10 how many operands name it
+//   11 the node that has taken its place, or 0
+//   12..19 notes of the pass at work
+
+// Values without a block of their own
+const CONSTANT = 1
+const PARAMETER = 2
+const LITERAL = 3
+const FUNCTION = 4
+const FRAME = 5
+const UNKNOWN = 6
+
+// Values that only depend on their operands
+const PHI = 8
+const ADD = 10
+const SUB = 11
+const MUL = 12
+const HIGH = 13
+const AND = 14
+const OR = 15
+const XOR = 16
+const SHL = 17
+const SHR = 18
+const SAR = 19
+const NEG = 20
+const DIV = 21
+const REM = 22
+const SET = 23
+const CHOOSE = 24
+const COPY = 26
+const EXCEEDS = 27
+const FADD = 30
+const FSUB = 31
+const FMUL = 32
+const FDIV = 33
+const ROOT = 34
+const FLOATED = 35
+const TRUNCATED = 36
+const FLOAT_SET = 37
+
+// Memory, calls and the ends of blocks
+const LOAD = 40
+const LOAD_BYTE = 41
+const STORE = 42
+const STORE_BYTE = 43
+const CALL = 44
+const CALL_VALUE = 45
+const CLOSED = 46
+const CIPHER = 47
+const SYSTEM = 48
+const SWAP = 49
+const EXPOSE = 50
+const CHECK = 51
+const RETAIN = 52
+const RELEASE = 53
+const OWN = 54
+const OWN_AT = 55
+const HAND_OVER = 56
+const MAKE = 57
+const SECOND = 58
+const BRANCH = 60
+const FLOAT_BRANCH = 61
+const RETURN = 62
+
+// A block is a run of code that is entered only at its start and left only at
+// its end. It has 20 cells:
+//   0, 1 where it starts and ends in the simple code. When all blocks are read, the
+//     block behind it there or 0, and 1 for one behind the mark of rare cases
+//   2, 3 its first and its last node
+//   4 where it goes on, 5 where it goes on when its condition does not hold
+//   6, 7 the list of the blocks that lead here, and their number
+//   8 the innermost block that every way to this one passes
+//   9 its number in an order in which a block stands behind those that lead to
+//     it, except for the ends of loops
+//   10 the first block of the innermost loop around it, or 0
+//   11 how many loops are around it
+//   12 how many words wait on the stack at its start
+//   13 how many of the blocks that lead here have not been read yet
+//   14 the PHI nodes that wait for them
+//   15 1 for a rare case
+//   16 its own number among all blocks of this run
+//   17..19 notes of the pass at work. While functions take the place of their
+//     calls, 19 tells to which one the block belongs, see inline.duo
+
+// Cells of the optimizer. They lie where the generator keeps the variables of
+// the function that it compiles.
+const SUBJECT = 3700000
+const RAW = 3700001
+const RAW_SIZE = 3700002
+const MARKS = 3700003
+const BLOCKS = 3700004
+const BLOCKS_END = 3700005
+const ORDER = 3700006
+const ORDERED = 3700007
+const HOME = 3700008
+const READ = 3700009
+const STACKED = 3700010
+const JUMP = 3700011
+const GOAL = 3700012
+const RARE_FROM = 3700013
+const SERIAL = 3700014
+const FLAGS = 3700015
+const FLAGS_LEFT = 3700016
+const FLAGS_RIGHT = 3700017
+const REGISTER = 3700018
+const OPERAND = 3700019
+const BASE = 3700020
+const INDEX = 3700021
+const FACTOR = 3700022
+const OFFSET = 3700023
+const WRITTEN = 3700024
+const WRITTEN_COUNT = 3700025
+const NOW = 3700026
+const KNOWN = 3700027
+const DEFINED = 3700028
+const DEFINED_ROOM = 3700029
+const DEFINED_COUNT = 3700030
+const UNDEFINED = 3700031
+const FRAME_NODE = 3700032
+const PARAMETERS = 3700033
+const SIMPLE = 3700051
+const BODY = 3700074
+const AROUND = 3700075
+const DROP = 3700076
+const OWNER = 3700077
+const OWNER_AT = 3700078
+const RECORD = 3700079
+const MADE = 3700080
+const ADDER = 3700084
+const SEARCHES = 3700085
+
+// What callers know about a finished function stands in one word: a bit for each
+// register that it changes, 0..15 and 16..31 for the vector registers, KNOWN_CHANGES,
+// ENDLESS when it never comes back, HAS_LOOPS, QUICK_START, see inline.duo, what
+// optimizer.duo tells about functions of the runtime, and who releases the arguments: one
+// bit of LENT and one of LOOKS_AT for each of the first ones, see lending.duo.
+const KNOWN_CHANGES = 4294967296
+const ENDLESS = 8589934592
+const KEEPS_ALL = 17179869184
+const STEADY = 34359738368
+const QUIET = 68719476736
+const COPIES = 137438953472
+const SAME_LENGTH = 274877906944
+const GIVES_LENGTH = 549755813888
+const OWNED = 1099511627776
+const GIVES_PLACE = 2199023255552
+const OWNS_PLACE = 4398046511104
+const HAS_LOOPS = 8796093022208
+const QUICK_START = 17592186044416
+const PAIR = 35184372088832
+const REASON = 70368744177664
+const TAKES_LAST = 140737488355328
+const AGREED = 281474976710656
+const LENT = 562949953421312
+const LOOKS_AT = 72057594037927936
+
+// Variables of the simple code: 16 registers, 16 vector registers, up to 16
+// parameters, and behind them the words of the frame from the top.
+const VECTORS = 16
+const ARGUMENTS = 32
+const FRAME_WORDS = 48
+const MOST_VARIABLES = 16384
+
+fn byteAt(at: Int) -> Int uses workspace { return workGet(workGet(RAW) + at) }
+
+fn shortAt(at: Int) -> Int uses workspace {
+    let n = byteAt(at)
+    return if n < 128 { n } else { n - 256 }
+}
+
+fn wordAt(at: Int) -> Int uses workspace {
+    let p = workGet(RAW) + at
+    let n = workGet(p) + 256 * workGet(p + 1) + 65536 * workGet(p + 2) + 16777216 * workGet(p + 3)
+    return if n < 2147483648 { n } else { n - 4294967296 }
+}
+
+fn longAt(at: Int) -> Int uses workspace {
+    let low = wordAt(at)
+    return wordAt(at + 4) * 4294967296 + if low < 0 { low + 4294967296 } else { low }
+}
+
+fn cleared(n: Int) -> Int uses workspace, console {
+    let p = irSpace(n)
+    for i in p..p + n { workSet(i, 0) }
+    return p
+}
+
+// The call whose address the linker puts here, or -1.
+fn callHere(at: Int) -> Int uses workspace { return -1 - workGet(workGet(MARKS) + at) }
+
+// The simple code of a literal jumps over its bytes and then loads their
+// address. Returns where this load starts, or -1 for any other jump.
+fn literalLoad(at: Int) -> Int uses workspace {
+    let goal = at + 5 + wordAt(at + 1)
+    if goal < at + 5 || goal + 7 > workGet(RAW_SIZE) || byteAt(goal) != 72 || byteAt(goal + 1) != 141 || byteAt(goal + 2) != 5 { return -1 }
+    return if goal + 7 + wordAt(goal + 3) == at + 5 { goal } else { -1 }
+}
+
+fn behindOperand(at: Int) -> Int uses workspace {
+    let form = byteAt(at)
+    let mode = form / 64
+    var end = at + 1
+    if mode == 3 { return end }
+    if form % 8 == 4 {
+        end += 1
+        if mode == 0 && byteAt(at + 1) % 8 == 5 { return end + 4 }
+    }
+    if mode == 0 { return if form % 8 == 5 { end + 4 } else { end } }
+    return if mode == 1 { end + 1 } else { end + 4 }
+}
+
+// Where the instruction at this place ends. JUMP becomes 1 for a jump on a
+// condition, 2 for any other jump and 3 for a return, and GOAL where it goes.
+fn behind(start: Int) -> Int uses workspace {
+    workSet(JUMP, 0)
+    var at = start
+    var c = byteAt(at)
+    while c == 102 || c == 242 || c == 243 || c == 240 {
+        at += 1
+        c = byteAt(at)
+    }
+    var wide = false
+    if c / 16 == 4 {
+        wide = c >= 72
+        at += 1
+        c = byteAt(at)
+    }
+    at += 1
+    if c == 15 {
+        c = byteAt(at)
+        at += 1
+        if c == 31 { return start + 8 + byteAt(start + 4) + 256 * byteAt(start + 5) }
+        if c == 5 { return at }
+        if c == 11 {
+            goes(3, -1)
+            return at
+        }
+        if c / 16 == 8 {
+            if callHere(at) < 0 { goes(1, at + 4 + wordAt(at)) }
+            return at + 4
+        }
+        return if c == 186 { behindOperand(at) + 1 } else { behindOperand(at) }
+    }
+    if c >= 80 && c < 96 || c == 153 || c == 201 { return at }
+    if c == 195 {
+        goes(3, -1)
+        return at
+    }
+    if c / 16 == 7 || c == 235 {
+        goes(if c == 235 { 2 } else { 1 }, at + 1 + shortAt(at))
+        return at + 1
+    }
+    if c == 233 {
+        let load = literalLoad(start)
+        if load >= 0 { return load + 7 }
+        goes(2, at + 4 + wordAt(at))
+        return at + 4
+    }
+    if c / 8 == 23 { return if wide { at + 8 } else { at + 4 } }
+    if c == 232 {
+        // Some functions never come back.
+        if endless(workGet(callCells(callHere(at)) + 1)) { goes(3, -1) }
+        return at + 4
+    }
+    if c == 104 || c == 169 || c < 64 && c % 8 == 5 || c == 7 || c == 14 || c == 22 { return at + 4 }
+    if c == 106 || c == 168 { return at + 1 }
+    if c == 6 { return at }
+    if c == 23 { return at + 1 + 4 * byteAt(at) }
+    if c == 30 { return at + 8 + 5 * (byteAt(at + 6) + 256 * byteAt(at + 7)) }
+    let end = behindOperand(at)
+    if c == 128 || c == 131 || c == 192 || c == 193 || c == 198 || c == 107 { return end + 1 }
+    if c == 129 || c == 199 || c == 105 { return end + 4 }
+    if c / 2 == 123 && byteAt(at) / 8 % 8 == 0 { return if c == 246 { end + 1 } else { end + 4 } }
+    return end
+}
+
+fn hasTrait(f: Int, set: Int) -> Bool uses workspace { return bitAnd(workGet(irTable(f) + 4), set) != 0 }
+
+// Whether a function always ends the program. Its callers are read later.
+fn endless(f: Int) -> Bool uses workspace { return hasTrait(f, ENDLESS) }
+
+// The function that a CALL names, or the one that a check calls when it fails.
+fn calledBy(n: Int) -> Int uses workspace { return workGet(workGet(n + 6) + 1) }
+
+fn goes(kind: Int, goal: Int) uses workspace {
+    workSet(JUMP, kind)
+    workSet(GOAL, goal)
+}
+
+// Cut the function into blocks and tell where each of them leads.
+fn findBlocks() uses workspace, console {
+    let size = workGet(RAW_SIZE)
+    let marks = workGet(MARKS)
+    var jumps = emptyList<Int>()
+    var at = 0
+    workSet(marks, 1)
+    while at < size {
+        // A NOP without a length stands in front of the rare cases.
+        if byteAt(at) == 15 && byteAt(at + 1) == 31 && byteAt(at + 4) == 0 && byteAt(at + 5) == 0 { workSet(RARE_FROM, at) }
+        at = behind(at)
+        if workGet(JUMP) > 0 {
+            jumps = jumps.push(at)
+            jumps = jumps.push(workGet(JUMP))
+            jumps = jumps.push(workGet(GOAL))
+            workSet(marks + at, 1)
+            if workGet(JUMP) < 3 { workSet(marks + workGet(GOAL), 1) }
+        }
+    }
+    assert(at == size)
+    // An empty block stands behind the last one. No way leads there, but the
+    // simple code can contain a jump that never runs.
+    workSet(marks + size, 1)
+    var b = 0
+    var count = 0
+    for i in 0..size + 1 {
+        if workGet(marks + i) > 0 {
+            let next = cleared(20)
+            if b == 0 { workSet(BLOCKS, next) } else {
+                assert(next == b + 20)
+                workSet(b + 1, i)
+            }
+            workSet(next, i)
+            workSet(marks + i, next)
+            b = next
+            count += 1
+        }
+    }
+    workSet(b + 1, size)
+    workSet(BLOCKS_END, b + 20)
+    var j = 0
+    for i in 0..count - 1 {
+        let block = workGet(BLOCKS) + 20 * i
+        if j < jumps.len && jumps[j] == workGet(block + 1) {
+            if jumps[j + 1] < 3 { workSet(block + 4, workGet(marks + jumps[j + 2])) }
+            if jumps[j + 1] == 1 {
+                if workGet(block + 4) != block + 20 { workSet(block + 5, block + 20) }
+            }
+            j += 3
+        } else { workSet(block + 4, block + 20) }
+    }
+}
+
+// Number the blocks so that each stands behind those that lead to it. Blocks
+// without a way to them get no number. Their note 17 is 0 before.
+fn numberBlocks(count: Int) uses workspace, console {
+    let order = irSpace(count)
+    let stack = irSpace(count)
+    workSet(ORDER, order)
+    var used = 1
+    var place = count
+    let first = workGet(BLOCKS)
+    workSet(stack, first)
+    workSet(first + 17, 1)
+    while used > 0 {
+        let b = workGet(stack + used - 1)
+        let step = workGet(b + 17)
+        if step < 3 {
+            workSet(b + 17, step + 1)
+            let next = workGet(b + 6 - step)
+            if next != 0 && workGet(next + 17) == 0 {
+                workSet(next + 17, 1)
+                workSet(stack + used, next)
+                used += 1
+            }
+        } else {
+            used -= 1
+            place -= 1
+            workSet(order + place, b)
+        }
+    }
+    for i in place..count {
+        workSet(order + i - place, workGet(order + i))
+        workSet(workGet(order + i) + 9, i - place)
+    }
+    workSet(ORDERED, count - place)
+}
+
+// The same for all blocks of the chain, when some have come or gone
+fn renumberBlocks() uses workspace, console {
+    var count = 0
+    var b = workGet(BLOCKS)
+    while b != 0 {
+        workSet(b + 17, 0)
+        count += 1
+        b = workGet(b)
+    }
+    numberBlocks(count)
+}
+
+// List where each block comes from.
+fn listOrigins() uses workspace, console {
+    let count = workGet(ORDERED)
+    let order = workGet(ORDER)
+    for i in 0..count { for next in [workGet(workGet(order + i) + 4), workGet(workGet(order + i) + 5)] { if next != 0 { workSet(next + 7, workGet(next + 7) + 1) } } }
+    for i in 0..count {
+        let b = workGet(order + i)
+        workSet(b + 6, irSpace(workGet(b + 7)))
+        workSet(b + 13, workGet(b + 7))
+        workSet(b + 17, 0)
+        workSet(SERIAL, workGet(SERIAL) + 1)
+        workSet(b + 16, workGet(SERIAL))
+    }
+    for i in 0..count {
+        let b = workGet(order + i)
+        for next in [workGet(b + 4), workGet(b + 5)] {
+            if next != 0 {
+                workSet(workGet(next + 6) + workGet(next + 17), b)
+                workSet(next + 17, workGet(next + 17) + 1)
+            }
+        }
+    }
+}
+
+fn newNode(op: Int, a: Int, b: Int) -> Int uses workspace, console {
+    let n = irSpace(20)
+    workSet(n, op)
+    workSet(n + 1, a)
+    workSet(n + 2, b)
+    for i in n + 3..n + 20 { workSet(i, 0) }
+    return n
+}
+
+// A new node at the end of the block that is being read.
+fn make(op: Int, a: Int, b: Int) -> Int uses workspace, console {
+    let n = newNode(op, a, b)
+    let home = workGet(HOME)
+    let last = workGet(home + 3)
+    workSet(n + 8, last)
+    workSet(n + 9, home)
+    if last == 0 { workSet(home + 2, n) } else { workSet(last + 7, n) }
+    workSet(home + 3, n)
+    return n
+}
+
+fn makePhi(b: Int, v: Int) -> Int uses workspace, console {
+    let n = newNode(PHI, 0, workGet(b + 7))
+    let first = workGet(b + 2)
+    workSet(n + 1, cleared(workGet(b + 7)))
+    workSet(n + 5, v)
+    workSet(n + 7, first)
+    workSet(n + 9, b)
+    if first == 0 { workSet(b + 3, n) } else { workSet(first + 8, n) }
+    workSet(b + 2, n)
+    return n
+}
+
+// The node of a constant. There is only one for each number.
+fn known(k: Int) -> Int uses workspace, console {
+    let head = workGet(KNOWN) + bitAnd(bitXor(k, shiftRight(k, 9)), 255)
+    var n = workGet(head)
+    while n != 0 && workGet(n + 5) != k { n = workGet(n + 7) }
+    if n == 0 {
+        n = newNode(CONSTANT, 0, 0)
+        workSet(n + 5, k)
+        workSet(n + 7, workGet(head))
+        workSet(head, n)
+    }
+    return n
+}
+
+fn isConstant(n: Int) -> Bool uses workspace { return workGet(n) == CONSTANT }
+
+// The node that stands for this one now.
+fn standsFor(n: Int) -> Int uses workspace {
+    var last = n
+    while workGet(last + 11) != 0 { last = workGet(last + 11) }
+    return last
+}
+
+// What a variable is at the start or at the end of a block stands in a table
+// of pairs. The number of a block is never used twice, so old pairs do no harm.
+fn definitionKey(b: Int, v: Int, atEnd: Int) -> Int uses workspace { return (2 * workGet(b + 16) + atEnd) * MOST_VARIABLES + v }
+
+fn definitionCell(key: Int) -> Int uses workspace {
+    let mask = workGet(DEFINED_ROOM) - 1
+    var i = bitAnd(key + key / 16384 * 37, mask)
+    while true {
+        let cell = workGet(DEFINED) + 2 * i
+        if workGet(cell) == key || workGet(cell) == 0 { return cell }
+        i = bitAnd(i + 1, mask)
+    }
+    return 0
+}
+
+fn define(b: Int, v: Int, atEnd: Int, value: Int) uses workspace, console {
+    let key = definitionKey(b, v, atEnd)
+    var cell = definitionCell(key)
+    if workGet(cell) == 0 {
+        if 4 * workGet(DEFINED_COUNT) > 3 * workGet(DEFINED_ROOM) {
+            let old = workGet(DEFINED)
+            let room = workGet(DEFINED_ROOM)
+            workSet(DEFINED, cleared(4 * room))
+            workSet(DEFINED_ROOM, 2 * room)
+            for i in 0..room {
+                if workGet(old + 2 * i) != 0 {
+                    let to = definitionCell(workGet(old + 2 * i))
+                    workSet(to, workGet(old + 2 * i))
+                    workSet(to + 1, workGet(old + 2 * i + 1))
+                }
+            }
+            cell = definitionCell(key)
+        }
+        workSet(cell, key)
+        workSet(DEFINED_COUNT, workGet(DEFINED_COUNT) + 1)
+    }
+    workSet(cell + 1, value)
+}
+
+fn definition(b: Int, v: Int, atEnd: Int) -> Int uses workspace {
+    let cell = definitionCell(definitionKey(b, v, atEnd))
+    if workGet(cell) == 0 { return 0 }
+    return standsFor(workGet(cell + 1))
+}
+
+// The value of a variable in the block that is being read.
+fn variableNow(v: Int) -> Int uses workspace, console {
+    assert(v >= 0 && v < MOST_VARIABLES)
+    let b = workGet(HOME)
+    let cell = workGet(NOW) + 2 * v
+    if workGet(cell) / 2 == workGet(b + 16) { return standsFor(workGet(cell + 1)) }
+    let value = arriving(b, v)
+    workSet(cell, 2 * workGet(b + 16))
+    workSet(cell + 1, value)
+    return value
+}
+
+fn setVariable(v: Int, value: Int) uses workspace {
+    assert(v >= 0 && v < MOST_VARIABLES)
+    let cell = workGet(NOW) + 2 * v
+    let mark = 2 * workGet(workGet(HOME) + 16) + 1
+    if workGet(cell) != mark {
+        workSet(cell, mark)
+        workSet(workGet(WRITTEN) + workGet(WRITTEN_COUNT), v)
+        workSet(WRITTEN_COUNT, workGet(WRITTEN_COUNT) + 1)
+    }
+    workSet(cell + 1, value)
+}
+
+// The value of a variable at the end of a block that has been read.
+fn leaving(from: Int, v: Int) -> Int uses workspace, console {
+    var b = from
+    var value = definition(b, v, 1)
+    while value == 0 && workGet(b + 7) == 1 {
+        value = definition(b, v, 0)
+        if value == 0 {
+            b = workGet(workGet(b + 6))
+            value = definition(b, v, 1)
+        }
+    }
+    return if value != 0 { value } else { arriving(b, v) }
+}
+
+// Its value at the start of a block.
+fn arriving(b: Int, v: Int) -> Int uses workspace, console {
+    let noted = definition(b, v, 0)
+    if noted != 0 { return noted }
+    let ways = workGet(b + 7)
+    if ways == 0 { return atStart(v) }
+    var value = 0
+    if ways == 1 { value = leaving(workGet(workGet(b + 6)), v) } else if workGet(b + 13) > 0 {
+        // The end of this loop has not been read yet.
+        value = makePhi(b, v)
+        workSet(value + 12, workGet(b + 14))
+        workSet(b + 14, value)
+    } else if workGet(b + 10) == b {
+        // The loop may bring the variable back as it was, so the PHI comes first.
+        value = makePhi(b, v)
+        define(b, v, 0, value)
+        fillPhi(value)
+        return standsFor(value)
+    } else {
+        var several = false
+        for i in 0..ways {
+            let next = leaving(workGet(workGet(b + 6) + i), v)
+            if value == 0 { value = next } else if next != value { several = true }
+        }
+        if several {
+            value = makePhi(b, v)
+            for i in 0..ways { workSet(workGet(value + 1) + i, leaving(workGet(workGet(b + 6) + i), v)) }
+        }
+    }
+    define(b, v, 0, value)
+    return value
+}
+
+fn atStart(v: Int) -> Int uses workspace {
+    if v >= ARGUMENTS && v < ARGUMENTS + workGet(workGet(BODY) + 3) { return workGet(workGet(PARAMETERS) + v - ARGUMENTS) }
+    if v == 5 { return workGet(FRAME_NODE) }
+    return workGet(UNDEFINED)
+}
+
+fn fillPhi(phi: Int) uses workspace, console {
+    let b = workGet(phi + 9)
+    for i in 0..workGet(phi + 2) { workSet(workGet(phi + 1) + i, leaving(workGet(workGet(b + 6) + i), workGet(phi + 5))) }
+    dropPhi(phi)
+}
+
+// A PHI whose ways all bring the same value is that value.
+fn dropPhi(phi: Int) -> Bool uses workspace {
+    var only = 0
+    for i in 0..workGet(phi + 2) {
+        let value = standsFor(workGet(workGet(phi + 1) + i))
+        if value != phi {
+            if only != 0 && only != value { return false }
+            only = value
+        }
+    }
+    if only == 0 { only = workGet(UNDEFINED) }
+    workSet(phi + 11, only)
+    takeOut(phi)
+    return true
+}
+
+fn takeOut(n: Int) uses workspace {
+    let b = workGet(n + 9)
+    let next = workGet(n + 7)
+    let last = workGet(n + 8)
+    if last == 0 { workSet(b + 2, next) } else { workSet(last + 7, next) }
+    if next == 0 { workSet(b + 3, last) } else { workSet(next + 8, last) }
+}
+
+// The simple code from a place on, with a cell for each byte
+fn unpacked(from: Int, size: Int) -> Int uses workspace, console {
+    let to = irSpace(size)
+    var skipped = (from - workGet(SIMPLE)) % 8
+    var next = workGet(1016) + workGet(SIMPLE) + (from - workGet(SIMPLE)) / 8
+    var word = shiftRight(workGet(next), 8 * skipped)
+    for i in to..to + size {
+        workSet(i, bitAnd(word, 255))
+        skipped += 1
+        if skipped < 8 { word = shiftRight(word, 8) } else {
+            skipped = 0
+            next += 1
+            word = workGet(next)
+        }
+    }
+    return to
+}
+
+// Read a function with its simple code from a place on: the values of all blocks
+// that a way leads to.
+fn readValues(f: Int, start: Int, size: Int) uses workspace, console {
+    workSet(SUBJECT, f)
+    var room = 64
+    while room < size { room *= 2 }
+    workSet(DEFINED, cleared(2 * room))
+    workSet(DEFINED_ROOM, room)
+    workSet(DEFINED_COUNT, 0)
+    workSet(KNOWN, cleared(256))
+    workSet(UNDEFINED, newNode(UNKNOWN, 0, 0))
+    workSet(FRAME_NODE, newNode(FRAME, 0, 0))
+    workSet(PARAMETERS, irSpace(workGet(f + 3)))
+    for i in 0..workGet(f + 3) {
+        let n = newNode(PARAMETER, 0, 0)
+        workSet(n + 5, i)
+        workSet(workGet(PARAMETERS) + i, n)
+    }
+    workSet(AROUND, 0)
+    workSet(MADE, if pairOf(f) > 0 { 1 } else { 0 })
+    readBody(f, start, size)
+}
+
+// The same for the function in question or for one that takes the place of a call,
+// with PARAMETERS for what it gets.
+fn readBody(f: Int, start: Int, size: Int) uses workspace, console {
+    workSet(BODY, f)
+    workSet(RAW, unpacked(start, size))
+    workSet(RAW_SIZE, size)
+    workSet(RARE_FROM, size)
+    workSet(MARKS, cleared(size + 1))
+    for i in workGet(irTable(f) + 1)..workGet(irTable(f) + 2) { workSet(workGet(MARKS) + workGet(callCells(i) + 2) - start, -1 - i) }
+    findBlocks()
+    numberBlocks((workGet(BLOCKS_END) - workGet(BLOCKS)) / 20)
+    listOrigins()
+    for i in 0..workGet(ORDERED) { readBlock(workGet(workGet(ORDER) + i)) }
+    var b = workGet(BLOCKS)
+    while b < workGet(BLOCKS_END) {
+        workSet(b + 1, if workGet(b) >= workGet(RARE_FROM) { 1 } else { 0 })
+        workSet(b, if b + 20 < workGet(BLOCKS_END) { b + 20 } else { 0 })
+        workSet(b + 19, workGet(AROUND))
+        b += 20
+    }
+}
+
+fn readBlock(b: Int) uses workspace, console {
+    assert(workGet(b) < workGet(RAW_SIZE))
+    startBlock(b)
+    workSet(FLAGS, 0)
+    workSet(STACKED, workGet(b + 12))
+    workSet(READ, workGet(b))
+    while workGet(READ) < workGet(b + 1) { readInstruction() }
+    assert(workGet(READ) == workGet(b + 1))
+    if workGet(b + 5) == 0 && workGet(b + 3) != 0 && workGet(workGet(b + 3)) / 2 == BRANCH / 2 { takeOut(workGet(b + 3)) }
+    for next in [workGet(b + 4), workGet(b + 5)] { if next != 0 { workSet(next + 12, workGet(STACKED)) } }
+    endBlock(b)
+}
+
+// The variables have no values of this block yet.
+fn startBlock(b: Int) uses workspace {
+    workSet(HOME, b)
+    workSet(WRITTEN_COUNT, 0)
+    if workGet(b + 13) > 0 { workSet(b + 10, b) }
+}
+
+// Note what the variables are now, and complete the PHI nodes of a loop that ends here.
+fn endBlock(b: Int) uses workspace, console {
+    for i in 0..workGet(WRITTEN_COUNT) {
+        let v = workGet(workGet(WRITTEN) + i)
+        define(b, v, 1, workGet(workGet(NOW) + 2 * v + 1))
+    }
+    for next in [workGet(b + 4), workGet(b + 5)] {
+        if next != 0 {
+            workSet(next + 13, workGet(next + 13) - 1)
+            if workGet(next + 13) == 0 {
+                while workGet(next + 14) != 0 {
+                    let phi = workGet(next + 14)
+                    workSet(next + 14, workGet(phi + 12))
+                    fillPhi(phi)
+                }
+            }
+        }
+    }
+}
+
+fn nextByte() -> Int uses workspace {
+    let at = workGet(READ)
+    workSet(READ, at + 1)
+    return byteAt(at)
+}
+
+fn nextShort() -> Int uses workspace {
+    let at = workGet(READ)
+    workSet(READ, at + 1)
+    return shortAt(at)
+}
+
+fn nextWord() -> Int uses workspace {
+    let at = workGet(READ)
+    workSet(READ, at + 4)
+    return wordAt(at)
+}
+
+// The variable of a word of the frame, by its distance from RBP.
+fn frameWord(distance: Int) -> Int uses workspace {
+    assert(distance % 8 == 0)
+    if distance > 0 { return ARGUMENTS + workGet(workGet(BODY) + 3) - 1 - (distance - 16) / 8 }
+    return FRAME_WORDS - distance / 8 - 1
+}
+
+// The variable of a waiting word, by its distance from the top of the stack.
+fn waitingWord(distance: Int) -> Int uses workspace { return frameWord(distance - 8 * workGet(STACKED)) }
+
+fn putWord(value: Int) uses workspace {
+    workSet(STACKED, workGet(STACKED) + 1)
+    setVariable(waitingWord(0), value)
+}
+
+fn takeWord() -> Int uses workspace, console {
+    let value = variableNow(waitingWord(0))
+    workSet(STACKED, workGet(STACKED) - 1)
+    return value
+}
+
+// Read the operands of an instruction. REGISTER is the one in a register, and
+// OPERAND the variable of the other one, or -1 for memory with its address in
+// the cells behind it.
+fn readOperands(rex: Int) uses workspace, console {
+    let form = nextByte()
+    let mode = form / 64
+    workSet(REGISTER, form / 8 % 8 + rex / 4 % 2 * 8)
+    var base = form % 8 + rex % 2 * 8
+    if mode == 3 {
+        workSet(OPERAND, base)
+        return
+    }
+    var index = 0
+    var offset = 0
+    workSet(FACTOR, 1)
+    if form % 8 == 4 {
+        let more = nextByte()
+        let r = more / 8 % 8 + rex / 2 % 2 * 8
+        base = more % 8 + rex % 2 * 8
+        if r != 4 {
+            index = variableNow(r)
+            workSet(FACTOR, shiftLeft(1, more / 64))
+        }
+        if base == 5 && mode == 0 {
+            base = -1
+            offset = nextWord()
+        }
+    }
+    assert(base != 5 || mode != 0)
+    if mode == 1 { offset = nextShort() } else if mode == 2 { offset = nextWord() }
+    if base == 4 || base == 5 {
+        assert(index == 0)
+        workSet(OPERAND, if base == 4 { waitingWord(offset) } else { frameWord(offset) })
+        return
+    }
+    workSet(OPERAND, -1)
+    workSet(BASE, if base < 0 { 0 } else { variableNow(base) })
+    workSet(INDEX, index)
+    workSet(OFFSET, offset)
+}
+
+// The operand that is not in a register, or not always.
+fn operandValue() -> Int uses workspace, console {
+    if workGet(OPERAND) >= 0 { return variableNow(workGet(OPERAND)) }
+    return memoryNode(LOAD, 0)
+}
+
+fn setOperand(value: Int) uses workspace, console {
+    if workGet(OPERAND) >= 0 { setVariable(workGet(OPERAND), value) } else { let _ = memoryNode(STORE, value) }
+}
+
+fn memoryNode(op: Int, value: Int) -> Int uses workspace, console {
+    if isOfRuntime(workGet(BODY)) { needsNoCheck(workGet(BASE)) }
+    let n = make(op, workGet(BASE), workGet(INDEX))
+    workSet(n + 3, value)
+    workSet(n + 5, workGet(OFFSET))
+    workSet(n + 6, workGet(FACTOR))
+    return n
+}
+
+// The runtime works out its addresses with checked sums and products. They never come
+// near the limit of an Int.
+fn needsNoCheck(n: Int) uses workspace {
+    if n == 0 || workGet(n) < ADD || workGet(n) > MUL || workGet(n + 6) == 0 { return }
+    workSet(n + 6, 0)
+    needsNoCheck(workGet(n + 1))
+    needsNoCheck(workGet(n + 2))
+}
+
+// What the flags of the processor tell from here on: 1 how two values compare,
+// 2 the same for Floats, 3 what a result is, and whether it fits.
+fn setFlags(kind: Int, left: Int, right: Int) uses workspace {
+    workSet(FLAGS, kind)
+    workSet(FLAGS_LEFT, left)
+    workSet(FLAGS_RIGHT, right)
+}
+
+fn resultFlags(n: Int) -> Int uses workspace {
+    setFlags(3, n, 0)
+    return n
+}
+
+// A node for a condition of the processor, from the flags that stand now.
+fn conditionNode(op: Int, code: Int) -> Int uses workspace, console {
+    var condition = code
+    var right = workGet(FLAGS_RIGHT)
+    let kind = workGet(FLAGS)
+    assert(kind > 0)
+    if kind == 3 && condition < 2 {
+        // Whether the result fits, as an answer of its own: 1 when it does not
+        let result = workGet(FLAGS_LEFT)
+        let answer = make(EXCEEDS, workGet(result + 1), workGet(result + 2))
+        workSet(answer + 5, workGet(result))
+        assert(workGet(result) >= ADD && workGet(result) <= MUL && op == BRANCH)
+        let n = make(BRANCH, answer, known(0))
+        workSet(n + 5, 5 - condition)
+        return n
+    }
+    if kind == 3 {
+        assert(condition / 2 == 2 || condition / 2 == 4)
+        right = known(0)
+    }
+    if condition / 2 == 4 {
+        // Below zero, or not
+        assert(isConstant(right) && workGet(right + 5) == 0)
+        condition += 4
+    }
+    var what = op
+    if kind == 2 { if op == SET { what = FLOAT_SET } else { what = FLOAT_BRANCH } }
+    let n = make(what, workGet(FLAGS_LEFT), right)
+    workSet(n + 5, condition)
+    return n
+}
+
+// The operands of a node with a list.
+fn listOf(values: List<Int>) -> Int uses workspace, console {
+    let p = irSpace(values.len)
+    for i in 0..values.len { workSet(p + i, values[i]) }
+    return p
+}
+
+// The last words on the stack as operands, the first one first.
+fn waitingList(count: Int) -> Int uses workspace, console {
+    let p = irSpace(count)
+    for i in 0..count { workSet(p + i, variableNow(waitingWord(8 * (count - 1 - i)))) }
+    return p
+}
+
+// One of the eight basic operations, by its number in the code.
+fn basicNode(number: Int, left: Int, right: Int) -> Int uses workspace, console {
+    if number == 7 {
+        setFlags(1, left, right)
+        return 0
+    }
+    if number == 3 {
+        // SBB of a register with itself spreads the carry of a comparison.
+        assert(left == right && workGet(FLAGS) == 1)
+        return make(NEG, conditionNode(SET, 2), 0)
+    }
+    assert(number != 2)
+    let op = if number == 0 { ADD } else if number == 1 { OR } else if number == 4 { AND } else if number == 5 { SUB } else { XOR }
+    if op == XOR && left == right { return resultFlags(known(0)) }
+    return resultFlags(make(op, left, right))
+}
+
+// The constant of a basic operation. One on half a register is always an AND,
+// which clears the other half as well.
+fn shortNumber(n: Int, number: Int, rex: Int) -> Int uses workspace, console {
+    assert(rex >= 72 || number == 4)
+    return known(if rex < 72 && n < 0 { n + 4294967296 } else { n })
+}
+
+fn strangeCode(start: Int) uses workspace, console {
+    var text = ""
+    for i in start..start + 10 { if i < workGet(RAW_SIZE) { text = text + " " + intText(byteAt(i)) } }
+    failure("The optimizer does not know this code in " + fullName(workGet(workGet(BODY))) + ":" + text)
+}
+
+fn readInstruction() uses workspace, console {
+    let start = workGet(READ)
+    var c = nextByte()
+    var prefix = 0
+    while c == 102 || c == 242 || c == 243 || c == 240 {
+        prefix = c
+        c = nextByte()
+    }
+    var rex = 0
+    if c / 16 == 4 {
+        rex = c
+        c = nextByte()
+    }
+    if c == 15 {
+        readExtended(start, prefix, rex)
+        return
+    }
+    if c < 64 && c % 8 < 4 {
+        // An operation on a register and another operand, in both directions
+        readOperands(rex)
+        let register = workGet(REGISTER)
+        let other = operandValue()
+        // Those on single bytes only join conditions, which are 0 or 1.
+        assert(c % 2 == 1 || workGet(OPERAND) >= 0)
+        if c % 4 < 2 {
+            let result = basicNode(c / 8, other, variableNow(register))
+            if result != 0 { setOperand(result) }
+        } else {
+            let result = basicNode(c / 8, variableNow(register), other)
+            if result != 0 { setVariable(register, result) }
+        }
+        return
+    }
+    if c < 64 && c % 8 == 5 {
+        // The same on RAX and a constant
+        let result = basicNode(c / 8, variableNow(0), shortNumber(nextWord(), c / 8, rex))
+        if result != 0 { setVariable(0, result) }
+        return
+    }
+    if c == 6 || c == 7 || c == 14 || c == 22 || c == 23 {
+        readOwners(c)
+        return
+    }
+    if c == 30 {
+        readRecord()
+        return
+    }
+    if c / 8 == 10 {
+        // The frame of the function itself starts with RBP.
+        if c == 85 && workGet(READ) + 3 <= workGet(RAW_SIZE) && byteAt(start + 1) == 72 && byteAt(start + 2) == 137 && byteAt(start + 3) == 229 {
+            workSet(READ, start + 4)
+            return
+        }
+        putWord(variableNow(c - 80 + rex % 2 * 8))
+        return
+    }
+    if c / 8 == 11 {
+        setVariable(c - 88 + rex % 2 * 8, takeWord())
+        return
+    }
+    if c == 104 || c == 106 {
+        putWord(known(if c == 104 { nextWord() } else { nextShort() }))
+        return
+    }
+    if c == 105 || c == 107 {
+        readOperands(rex)
+        let left = operandValue()
+        setVariable(workGet(REGISTER), resultFlags(make(MUL, left, known(if c == 105 { nextWord() } else { nextShort() }))))
+        return
+    }
+    if c / 16 == 7 {
+        workSet(READ, start + 2)
+        let _ = conditionNode(BRANCH, c % 16)
+        return
+    }
+    if c == 129 || c == 131 {
+        readOperands(rex)
+        if workGet(OPERAND) == 4 {
+            // Room for variables, or words that nobody needs any more
+            let n = if c == 129 { nextWord() } else { nextShort() }
+            assert(n % 8 == 0 && (workGet(REGISTER) == 0 || workGet(REGISTER) == 5))
+            workSet(STACKED, workGet(STACKED) + if workGet(REGISTER) == 5 { n / 8 } else { -n / 8 })
+            return
+        }
+        let left = operandValue()
+        let n = if c == 129 { nextWord() } else { nextShort() }
+        let result = basicNode(workGet(REGISTER) % 8, left, shortNumber(n, workGet(REGISTER) % 8, rex))
+        if result != 0 { setOperand(result) }
+        return
+    }
+    if c == 133 {
+        readOperands(rex)
+        let left = operandValue()
+        let right = variableNow(workGet(REGISTER))
+        setFlags(1, if left == right { left } else { make(AND, left, right) }, known(0))
+        return
+    }
+    if c == 136 || c == 137 {
+        readOperands(rex)
+        let value = variableNow(workGet(REGISTER))
+        if c == 137 { setOperand(value) } else {
+            assert(workGet(OPERAND) == -1)
+            let _ = memoryNode(STORE_BYTE, value)
+        }
+        return
+    }
+    if c == 139 {
+        readOperands(rex)
+        setVariable(workGet(REGISTER), operandValue())
+        return
+    }
+    if c == 141 {
+        if byteAt(workGet(READ)) == 5 {
+            let call = callHere(workGet(READ) + 1)
+            assert(call >= 0 && rex == 72)
+            workSet(READ, workGet(READ) + 5)
+            let n = make(FUNCTION, 0, 0)
+            workSet(n + 6, cellsHere(call))
+            setVariable(0, n)
+            return
+        }
+        if byteAt(workGet(READ)) == 132 && byteAt(workGet(READ) + 1) == 36 {
+            // The place behind the last words, which have to stand in memory
+            workSet(READ, workGet(READ) + 2)
+            let count = nextWord() / 8
+            setVariable(0, make(EXPOSE, waitingList(count), count))
+            return
+        }
+        readOperands(rex)
+        var place = workGet(BASE)
+        if workGet(INDEX) != 0 {
+            let index = if workGet(FACTOR) == 1 { workGet(INDEX) } else { make(MUL, workGet(INDEX), known(workGet(FACTOR))) }
+            place = if place == 0 { index } else { make(ADD, place, index) }
+        }
+        setVariable(workGet(REGISTER), if workGet(OFFSET) == 0 { place } else { make(ADD, place, known(workGet(OFFSET))) })
+        return
+    }
+    if c == 143 {
+        let value = takeWord()
+        readOperands(rex)
+        setOperand(value)
+        return
+    }
+    if c == 153 {
+        setVariable(2, make(SAR, variableNow(0), known(63)))
+        return
+    }
+    if c == 168 || c == 169 {
+        let mask = known(if c == 168 { nextByte() } else { bitAnd(nextWord(), 4294967295) })
+        setFlags(1, make(AND, variableNow(0), mask), known(0))
+        return
+    }
+    if c / 8 == 23 {
+        let register = c - 184 + rex % 2 * 8
+        if rex >= 72 {
+            setVariable(register, known(longAt(workGet(READ))))
+            workSet(READ, workGet(READ) + 8)
+        } else { setVariable(register, known(bitAnd(nextWord(), 4294967295))) }
+        return
+    }
+    if c == 193 || c == 209 || c == 211 {
+        readOperands(rex)
+        let left = operandValue()
+        let amount = if c == 193 { known(nextByte()) } else if c == 209 { known(1) } else { variableNow(1) }
+        let which = workGet(REGISTER) % 8
+        assert(which == 4 || which == 5 || which == 7)
+        setOperand(resultFlags(make(if which == 4 { SHL } else if which == 5 { SHR } else { SAR }, left, amount)))
+        return
+    }
+    if c == 195 {
+        let n = make(RETURN, 0, 0)
+        if workGet(workGet(BODY) + 4) != 0 { workSet(n + 1, variableNow(0)) }
+        return
+    }
+    if c == 198 || c == 199 {
+        readOperands(rex)
+        if c == 199 { setOperand(known(nextWord())) } else {
+            assert(workGet(OPERAND) == -1)
+            let _ = memoryNode(STORE_BYTE, known(nextByte()))
+        }
+        return
+    }
+    if c == 201 { return }
+    if c == 232 {
+        readCall()
+        return
+    }
+    if c == 233 || c == 235 {
+        let load = if c == 233 { literalLoad(start) } else { -1 }
+        if load >= 0 {
+            let n = make(LITERAL, 0, 0)
+            workSet(n + 5, workGet(RAW) + start + 5)
+            workSet(n + 6, load - start - 5)
+            workSet(READ, load + 7)
+            setVariable(0, n)
+        } else if c == 233 { workSet(READ, start + 5) } else { workSet(READ, start + 2) }
+        return
+    }
+    if c == 246 || c == 247 {
+        readOperands(rex)
+        let which = workGet(REGISTER) % 8
+        if which == 0 {
+            let left = operandValue()
+            setFlags(1, make(AND, left, known(if c == 246 { nextByte() } else { bitAnd(nextWord(), 4294967295) })), known(0))
+            return
+        }
+        assert(c == 247 && rex >= 72)
+        let value = operandValue()
+        if which == 3 {
+            setOperand(resultFlags(make(NEG, value, 0)))
+            return
+        }
+        let left = variableNow(0)
+        if which == 5 {
+            let low = make(MUL, left, value)
+            setVariable(2, make(HIGH, left, value))
+            setVariable(0, low)
+            return
+        }
+        assert(which == 7)
+        let quotient = make(DIV, left, value)
+        setVariable(2, make(REM, left, value))
+        setVariable(0, quotient)
+        return
+    }
+    if c == 255 {
+        readOperands(rex)
+        let which = workGet(REGISTER) % 8
+        if which < 2 {
+            setOperand(resultFlags(make(if which == 0 { ADD } else { SUB }, operandValue(), known(1))))
+            return
+        }
+        assert(which == 2)
+        let n = make(CALL_VALUE, waitingList(1), 1)
+        workSet(n + 3, variableNow(workGet(OPERAND)))
+        setVariable(0, n)
+        return
+    }
+    strangeCode(start)
+}
+
+// What happens to the owners of the value in RAX, see native.duo.
+fn readOwners(c: Int) uses workspace, console {
+    let value = variableNow(0)
+    if c == 6 {
+        let _ = make(RETAIN, value, 0)
+        return
+    }
+    let n = make(if c == 7 { RELEASE } else if c == 14 { OWN } else if c == 22 { OWN_AT } else { HAND_OVER }, value, 0)
+    setVariable(0, if c == 7 { workGet(UNDEFINED) } else { n })
+    if c == 23 {
+        let count = nextByte()
+        workSet(n + 5, count)
+        workSet(n + 6, irSpace(count))
+        for i in 0..count { workSet(workGet(n + 6) + i, nextWord()) }
+        return
+    }
+    workSet(n + 6, newCall(workGet(if c == 7 { DROP } else if c == 14 { OWNER } else { OWNER_AT }), nextWord()))
+}
+
+// A record of waiting words and constants, see makeRecord. Cell 5 of its node leads to a
+// row of bits with one for each field that has an owner in every such record, also while
+// nothing stands there.
+fn readRecord() uses workspace, console {
+    let at = nextWord()
+    let count = nextByte() + 256 * nextByte()
+    let slots = nextByte() + 256 * nextByte()
+    let words = waitingList(count)
+    let list = irSpace(2 * slots)
+    let always = cleared(fieldGroups(slots))
+    for i in 0..slots {
+        let from = nextWord()
+        let owner = nextByte()
+        let word = if owner == 3 { known(from) } else { workGet(words + from) }
+        if owner == 1 { setBit(always, i) }
+        workSet(list + 2 * i, word)
+        workSet(list + 2 * i + 1, if owner == 1 { word } else if owner == 2 { ownedWhen(5, workGet(words + from + 1), word, 0) } else { known(NOTHING) })
+    }
+    workSet(STACKED, workGet(STACKED) - count)
+    let n = make(MAKE, list, 2 * slots)
+    workSet(n + 5, always)
+    workSet(n + 6, newCall(workGet(RECORD), at))
+    workSet(MADE, 1)
+    setVariable(0, n)
+}
+
+fn setBit(row: Int, i: Int) uses workspace { workSet(row + i / 64, bitOr(workGet(row + i / 64), shiftLeft(1, i % 64))) }
+
+fn hasBit(row: Int, i: Int) -> Bool uses workspace { return bitAnd(workGet(row + i / 64), shiftLeft(1, i % 64)) != 0 }
+
+// A word as its owner sees it: itself when the flag has this condition to 0, and NOTHING
+// otherwise. It stands in front of a node, or at the end of the block at hand.
+fn ownedWhen(condition: Int, flag: Int, word: Int, next: Int) -> Int uses workspace, console {
+    if isConstant(flag) { return if (workGet(flag + 5) == 0) == (condition == 4) { word } else { known(NOTHING) } }
+    let n = if next == 0 { make(CHOOSE, flag, known(0)) } else { newNode(CHOOSE, flag, known(0)) }
+    if next != 0 { placeBefore(n, next) }
+    workSet(n + 3, word)
+    workSet(n + 4, known(NOTHING))
+    workSet(n + 5, condition)
+    return n
+}
+
+fn readCall() uses workspace, console {
+    let call = callHere(workGet(READ))
+    assert(call >= 0)
+    workSet(READ, workGet(READ) + 4)
+    let f = workGet(callCells(call) + 1)
+    if f == workGet(ADDER) {
+        let value = workGet(waitingList(1))
+        let _ = make(RETAIN, value, 0)
+        setVariable(0, value)
+        return
+    }
+    let n = make(CALL, waitingList(workGet(f + 3)), workGet(f + 3))
+    workSet(n + 6, cellsHere(call))
+    if pairOf(f) > 0 { workSet(MADE, 1) }
+    setVariable(0, if workGet(f + 4) == 0 { workGet(UNDEFINED) } else { n })
+}
+
+// The instructions behind the byte 0F
+fn readExtended(start: Int, prefix: Int, rex: Int) uses workspace, console {
+    let c = nextByte()
+    if c == 31 {
+        readClosed(start)
+        return
+    }
+    if c == 11 { return }
+    if c == 5 {
+        var values = emptyList<Int>()
+        for r in SYSTEM_REGISTERS { values = values.push(variableNow(r)) }
+        setVariable(0, make(SYSTEM, listOf(values), 7))
+        return
+    }
+    if c / 16 == 8 {
+        let call = callHere(workGet(READ))
+        workSet(READ, workGet(READ) + 4)
+        if call < 0 {
+            let _ = conditionNode(BRANCH, c % 16)
+            return
+        }
+        if c % 16 == 0 {
+            // A result that does not fit. A constant does.
+            assert(workGet(FLAGS) == 3)
+            if !isConstant(workGet(FLAGS_LEFT)) { workSet(workGet(FLAGS_LEFT) + 6, cellsHere(call)) }
+            return
+        }
+        // The function sees to its own stack.
+        if workGet(FLAGS_LEFT) == workGet(UNDEFINED) { return }
+        let n = conditionNode(CHECK, c % 16)
+        workSet(n + 6, cellsHere(call))
+        // The index and the list for the message
+        let takes = workGet(workGet(callCells(call) + 1) + 3)
+        if takes > 0 { workSet(n + 3, variableNow(0)) }
+        if takes > 1 { workSet(n + 4, variableNow(1)) }
+        return
+    }
+    readOperands(rex)
+    let register = workGet(REGISTER)
+    if prefix == 102 || prefix == 242 || prefix == 243 {
+        readFloat(start, prefix, rex, c, register)
+        return
+    }
+    if c / 16 == 9 {
+        setVariable(workGet(OPERAND), conditionNode(SET, c % 16))
+    } else if c / 16 == 4 {
+        let choice = conditionNode(CHOOSE, c % 16)
+        workSet(choice + 3, operandValue())
+        workSet(choice + 4, variableNow(register))
+        setVariable(register, choice)
+    } else if c == 175 {
+        setVariable(register, resultFlags(make(MUL, variableNow(register), operandValue())))
+    } else if c == 177 {
+        assert(prefix == 240 && workGet(OPERAND) == -1 && workGet(INDEX) == 0 && workGet(OFFSET) == 0)
+        let n = make(SWAP, workGet(BASE), variableNow(0))
+        workSet(n + 3, variableNow(register))
+        setFlags(1, n, known(0))
+        // The next instructions make 0 or 1 out of the flags, as this value is.
+        assert(nextByte() == 15 && nextByte() == 148 && nextByte() == 192)
+        setVariable(0, n)
+    } else if c == 182 {
+        if workGet(OPERAND) >= 0 {
+            setVariable(register, make(AND, variableNow(workGet(OPERAND)), known(255)))
+        } else { setVariable(register, memoryNode(LOAD_BYTE, 0)) }
+    } else if c == 186 && register % 8 == 7 {
+        setOperand(make(XOR, operandValue(), known(shiftLeft(1, nextByte()))))
+    } else { strangeCode(start) }
+}
+
+fn readFloat(start: Int, prefix: Int, rex: Int, c: Int, register: Int) uses workspace, console {
+    // Only the moves to and from Int registers and the conversions name one.
+    let integer = rex >= 72
+    if workGet(OPERAND) >= 0 && workGet(OPERAND) < 16 && !integer { workSet(OPERAND, VECTORS + workGet(OPERAND)) }
+    let vector = VECTORS + register
+    if c == 110 || c == 40 || c == 16 || c == 126 && prefix == 243 { setVariable(vector, operandValue()) } else if c == 126 && integer || c == 17 { setOperand(variableNow(vector)) } else if c == 46 {
+        let right = operandValue()
+        setFlags(2, variableNow(vector), right)
+    } else if c == 42 && integer { setVariable(vector, make(FLOATED, operandValue(), 0)) } else if c == 44 && integer {
+        if workGet(OPERAND) >= 0 { workSet(OPERAND, VECTORS + workGet(OPERAND)) }
+        setVariable(register, make(TRUNCATED, operandValue(), 0))
+    } else if c == 81 { setVariable(vector, make(ROOT, operandValue(), 0)) } else if c == 88 || c == 89 || c == 92 || c == 94 {
+        let right = operandValue()
+        setVariable(vector, make(if c == 88 { FADD } else if c == 89 { FMUL } else if c == 92 { FSUB } else { FDIV }, variableNow(vector), right))
+    } else { strangeCode(start) }
+}
+
+// A NOP announces hand-written code: its length in two bytes, and then either
+// the registers with its operands or its number among the ciphers and how many
+// words it takes from the stack.
+fn readClosed(start: Int) uses workspace, console {
+    let size = byteAt(start + 4) + 256 * byteAt(start + 5)
+    let first = byteAt(start + 6)
+    let second = byteAt(start + 7)
+    workSet(READ, start + 8 + size)
+    if size == 0 { return }
+    if second < 128 {
+        let n = make(CIPHER, waitingList(second), second)
+        workSet(n + 5, workGet(RAW) + start)
+        workSet(n + 6, size + 8)
+        workSet(STACKED, workGet(STACKED) - second)
+        setVariable(0, n)
+        return
+    }
+    var values = emptyList<Int>()
+    for r in 0..12 { if bitAnd(first + 256 * (second - 128), shiftLeft(1, r)) != 0 { values = values.push(variableNow(r)) } }
+    let n = make(CLOSED, listOf(values), values.len)
+    workSet(n + 3, first + 256 * (second - 128))
+    // The next NOP tells which registers it changes.
+    workSet(n + 4, bitAnd(wordAt(start + 12), 4294967295))
+    workSet(n + 5, workGet(RAW) + start + 16)
+    workSet(n + 6, size - 8)
+    setVariable(0, n)
+}

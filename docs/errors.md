@@ -1,0 +1,245 @@
+# Errors of the compiler
+
+Every error has the form `FILE:LINE:COLUMN  CODE  MESSAGE`. The message says what stands there, what the compiler expects, and mostly also what to write instead. The code never changes its meaning, so tools and people can look it up here. `duoryn guide E204` prints the chapter about one code.
+
+`duoryn check FILE --all` shows all errors of a program at once and leaves out what only follows from another error. With `--json` every error is one line with `code`, `file`, `line`, `column` and `message`.
+
+The codes from E100 to E113 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E306 about permissions and memory, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
+
+## E100 A sign or a word is missing
+
+The message names what has to stand here and what stands there instead. When a line ends too early, the place is the end of that line, and the message names the line of the next word.
+
+| Wrong | Right |
+| --- | --- |
+| `P { x: 1 y: 2 }` | `P { x: 1, y: 2 }` |
+| `if ready print(1)` | `if ready { print(1) }` |
+| `if ready and late { }` | `if ready && late { }` |
+| `for i, item in items { }` | `for i in 0..items.len { }` and `items[i]` |
+| `let pair = (1, 2)` | a record with two fields |
+| `Ok(value) => { }` | `Ok(value) { }` |
+
+## E101 A text is not written correctly
+
+A text stands between double quotes and ends in its line. It has the escapes `\n`, `\t`, `\r`, `\b`, `\f`, `\"`, `\\`, `\/` and `\u00e9` with four hex digits. Tabs and other control characters need an escape. A text of several lines stands between three quotes: it starts in the line behind the first ones, and the last ones have a line of their own that sets the margin.
+
+```duoryn
+fn main() {
+    print("one\ttwo \u00e9")
+    print("""
+        A text of
+        several lines
+        """)
+}
+```
+
+## E102 The last brace of a function is missing
+
+A new declaration starts, or the file ends, while the body of a function is still open. The message names the function. Mostly the brace of an `if` or a loop inside of it is missing.
+
+## E103 Something else stands outside of the functions
+
+Outside of functions a program has only `use`, `const`, `record`, `enum`, `fn` and `test`. A variable cannot stand there. Pass values as parameters, or write a constant with `const LIMIT = 5` or `const SIZES: List<Int> = [1, 2]`.
+
+## E104 A name or a value is missing
+
+A sign or a word of the language stands where a name or a value has to be.
+
+| Wrong | Right |
+| --- | --- |
+| `i++` | `i += 1` |
+| `0..=9` | `0..10` |
+| `'a'` | `"a"` |
+| `a & b`, `a << 2` | `bitAnd(a, b)`, `shiftLeft(a, 2)` |
+| `let match = 4` | another name, `match` is a word of the language |
+| `{"a": 1}` | `emptyMap<Text, Int>()` and `m["a"] = 1` |
+
+## E105 The head of a function or a test is not complete
+
+Behind the parameters stand `-> TYPE` for a result, then `uses` with the permissions and the promises `noalloc`, `retains 2B` and `peak 8MiB`, then the body in braces. A function has at most 16 parameters.
+
+```duoryn
+fn size(path: Text) -> Result<Int> uses files {
+    return Ok(readFile(path)?.len)
+}
+```
+
+## E106 Brackets do not fit
+
+A bracket is never closed, closes another kind, or closes nothing. The place is the bracket itself.
+
+## E107 A character has no meaning here
+
+Names consist of the letters a to z and A to Z, digits and `_`. Other letters stand in texts and comments. Quotes and dashes from word processors are the usual cause, `"` and `-` are right.
+
+## E108 A number is too large
+
+An Int goes from -9223372036854775808 to 9223372036854775807. Larger values need a Float such as `1e20`.
+
+## E109 The file is not UTF-8
+
+Save it as UTF-8. The message names the line.
+
+## E110 A module is missing
+
+`use http` loads a module of the language or `http.duo` beside the file, `use folder/name` a file in a folder, and `use ../name` one in the folder above. The message names the places where the compiler has looked. `duoryn guide reference` lists the modules of the language.
+
+## E112 A file cannot be read
+
+The message has the reason of the system, such as a missing file or a missing right.
+
+## E113 The start of the program is missing
+
+`fn main() { }` starts the program, without parameters and without a result. `arg(i)` reads an argument, and `exitProgram(code)` ends with another code than 0.
+
+## E204 The end of a function without its result, or lines that nothing reaches
+
+Every way through a function with a result ends in `return`, or in an operation that never comes back. A loop such as `while true { }` without `break` needs nothing behind it. Lines behind `return`, `break` or `continue` never run, so they are an error too.
+
+```duoryn
+fn sign(n: Int) -> Int {
+    if n < 0 { return -1 }
+    if n > 0 { return 1 }
+    return 0
+}
+```
+
+## E205 A name is unknown, or stands in the wrong place
+
+The message names the Duoryn word for many names of other languages, such as `println`, and asks `did you mean total?` for a slip. For a known operation with wrong arguments it lists the right forms. A variable of a block ends with its block. Two variables of one function cannot have the same name at the same time. `add use json` at the end of a message means that a module has the name.
+
+## E206 A value has the wrong type
+
+The message names the type that is expected and the one that stands there. No value changes its type by itself.
+
+| Have | Need | Write |
+| --- | --- | --- |
+| `Int` | `Text` | `intText(n)` |
+| `Float` | `Text` | `floatText(x)` or `x.fixed(2)` |
+| `Bytes` | `Text` | `tryText(data)?` |
+| `Int` | `Float` | `n.toFloat()` |
+| `Float` | `Int` | `x.toInt()` |
+| `Text` | `Int` | `parseInt(text)?` |
+| `Result<T>` | `T` | `value?`, `value.getOr(other)` or `match` |
+| `Option<T>` | `T` | `value.getOr(other)` or `match` |
+| any | `Text` for `print` | `toJson(value)` |
+
+`NAME gives no value` means that a function without a result stands where a value is needed. An empty list, an empty map and `None` get their type from the place where they stand, or from a form such as `emptyList<Int>()`.
+
+## E208 This name cannot change
+
+Only a name that is declared with `var` can change. Parameters, the variable of a `for` loop, the names of a `match` arm and constants never change. Copy them into a `var` first.
+
+```duoryn
+fn countdown(from: Int) {
+    var left = from
+    while left > 0 {
+        print(left)
+        left -= 1
+    }
+}
+```
+
+## E209 The function cannot pass this failure on
+
+`value?` ends the function with the failure, so its result has to be a `Result`, or an `Option` for an Option. In `main` and in a test a failure ends the program with its message. Elsewhere use `match` or `getOr`.
+
+## E210 A type, field or variant is unknown
+
+The message lists the fields or variants that the type has, or the fields that a new value still needs. A field with a default value can be left out.
+
+## E211 A name stands twice
+
+A program cannot have two declarations with one name, and none with the name of an operation that has no value in front, such as `print`. The names of two modules can be the same. Write `name.fn()` with the name of the module then, or load one of them with `use path as other`.
+
+## E212 The type of a generic function is not clear
+
+The arguments decide what a type parameter stands for, and all of them have to agree. When no argument tells it, write it down, such as `first<Int>(...)`.
+
+## E213 This line does nothing
+
+An expression stands on a line of its own and nobody uses its value. Often `return` is missing in front, or a changed copy has to go back into a variable. On a `var` the statement `items.push(3)` changes the list itself.
+
+## E214 A match or an enum is not complete
+
+A `match` names every case or has an `else { }`. The message lists the missing ones, so a new variant shows every place that has to know it. An arm gives every value of its variant a name, or `_`.
+
+```duoryn
+enum Shape { Dot Circle(radius: Float) }
+fn area(shape: Shape) -> Float {
+    return match shape {
+        Dot { 0.0 }
+        Circle(radius) { 3.14159 * radius * radius }
+    }
+}
+```
+
+## E215 No value of this type can exist
+
+A record contains itself without a way to end. Put the inner one into an `Option`, a `List` or a `Map`.
+
+## E216 A function calls itself without an end
+
+Nothing in front of the call can end the function, so it would call itself until the stack is full. When the function has the name of an operation, such as `upper`, the call inside means the function and not the operation. Give it another name.
+
+## E301 The result keeps more than promised
+
+`retains 2B` promises that the result keeps at most two bytes of a larger value alive, and the compiler cannot prove it for this `return`. See the [memory guide](memory.md).
+
+## E302 A noalloc function takes memory
+
+`noalloc` promises that a function takes no memory and has no effects. The message names what it uses.
+
+## E303 A permission is missing
+
+A function may do only what stands behind `uses` in its head, for itself and for everything it calls. The message names the permission and the line that needs it, and it ends with the list to write. Without `uses` a function may only print.
+
+```duoryn
+fn load(path: Text) -> Result<Text> uses files {
+    return readText(path)
+}
+```
+
+## E304 A part of a buffer cannot go
+
+`retains packet <= 2B` in a function wants to give back all but two bytes of a variable, and later lines may still need the rest. See the [memory guide](memory.md).
+
+## E305 parallelMap needs a function without permissions
+
+The items run in several processes at the same time, so their function cannot print, read files or use the network. Return a value and do the rest with the results.
+
+## E306 More memory than promised
+
+A buffer is larger than the limit `peak` of its function.
+
+## E402, E403, E404, E405, E406, E407, E408, E409, E410, E411, E412 A program is too large
+
+The compiler has fixed limits, and the message names the number: for the source text (E402), its words and signs (E403), functions (E404), names (E405), machine code (E406), calls (E407), the length of a function (E408), the explanations of `explain --memory` (E409), types, fields and variants (E410), the items of one list in brackets (E411) and the variables of one function (E412). Data belongs into a file, and long functions into several ones.
+
+## E413 Too deep
+
+More than 128 blocks and brackets stand inside each other, an update such as `page.rows[i].name = x` has more than 23 steps, or more than 6,000 values belong to one expression. Move a part into a function of its own or give it a name.
+
+## E414 The formatter has a mistake
+
+`duoryn fmt` compares its result with the file and never writes one that means something else. Please report the line.
+
+## E501 Nothing uses this
+
+A variable is never read, even if other lines change it, or nobody calls a private function. Often a wrong name stands somewhere else. Remove it, or call it `_name` when it has to stay.
+
+## E502 Nobody looks at a failure
+
+A `Result` stands on a line of its own, so nobody would notice a failure. Write `?` behind it to pass the failure on, `match` to handle it, or `let _ = ...` when it does not matter.
+
+## E503 Braces in a text stay as they are
+
+A text has no places for values. Join its parts, such as `"Hello " + name`. Only `duoryn lint` reports this.
+
+## E601 A command has a word too many
+
+`duoryn COMMAND --help` shows the words of a command.
+
+## E602 The file is not formatted
+
+`duoryn fmt FILE --check` names the first place that differs from the standard format, and `duoryn fmt FILE` writes it.

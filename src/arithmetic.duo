@@ -1,0 +1,146 @@
+fn compared(op: Int) uses workspace, console {
+    var code = 157
+    if op == 61 * 257 {
+        code = 148
+    } else if op == 33 * 256 + 61 {
+        code = 149
+    } else if op == 60 {
+        code = 156
+    } else if op == 62 {
+        code = 159
+    } else if op == 60 * 256 + 61 {
+        code = 158
+    }
+    condition(code)
+}
+
+// a + b + c of texts. All parts wait on the stack, so that one new block at
+// most is needed. The first one is in RAX and the cursor behind the first plus.
+// a + b + c with texts or bytes. Bytes among them make the whole Bytes.
+fn joinChain(first: Int, owned: Bool) -> Int uses workspace, console {
+    var t = first
+    var bound = workGet(16)
+    var count = 1
+    var more = true
+    waits(owned)
+    while more {
+        let at = cursor()
+        let next = expression(precedence(43) + 1)
+        if next == 4 { t = 4 }
+        if next != 3 && next != 4 {
+            workSet(2, at)
+            checkType(next, t)
+        }
+        let right = workGet(16)
+        if bound >= 0 && right >= 0 && bound <= 9223372036854775807 - right { bound += right } else { bound = -1 }
+        waits(true)
+        count += 1
+        more = count < 64 && eat(43)
+    }
+    arrived(count)
+    effect(64)
+    if count == 2 { runtime("__join") } else {
+        waitingWords(count)
+        pushValue()
+        immediate(count)
+        pushValue()
+        runtime("__joinAll")
+        emit("48 81 c4")
+        bits(8 * count, 4)
+    }
+    workSet(16, bound)
+    return t
+}
+
+fn combine(op: Int, t: Int) -> Int uses workspace, console {
+    let rank = precedence(op)
+    if t == 5 {
+        return floating(op)
+    }
+    if kind(t) != 0 {
+        if kind(t) == 1 && op == 43 {
+            pushValue()
+            effect(64)
+            runtime("__listJoin")
+            return t
+        }
+        var allowed = "== and !="
+        if kind(t) == 1 { allowed = "==, != and +" }
+        stop("E206 " + describeType(t) + " has only the operators " + allowed)
+    }
+    if t == 3 || t == 4 {
+        pushValue()
+        if op == 43 {
+            effect(64)
+            runtime("__join")
+            return t
+        }
+        if rank == 4 && t == 3 {
+            runtime("__orderText")
+            pushValue()
+            immediate(0)
+            emit("48 89 c1 58 48 39 c8")
+            compared(op)
+            return 2
+        }
+        stop("E206 " + describeType(t) + if t == 3 { " has only the operator + and the comparisons" } else { " has only the operators ==, != and +" })
+    }
+    if enumOf(t) != 0 && rank != 3 { stop("E206 values of an enum are compared with == and !=") }
+    if t != 1 && !(t == 2 && rank == 3) && enumOf(t) == 0 {
+        stop("E206 " + describeType(t) + " has only the operators ==, !=, &&, || and !")
+    }
+    emit("48 89 c1 58")
+    return operate(op)
+}
+
+// The same when the right operand may be a known number, or -1. The quotient of a
+// positive one needs no check, and the optimizer makes products and shifts out of it.
+fn combineKnown(op: Int, t: Int, right: Int) -> Int uses workspace, console {
+    if t != 1 || right < 1 || op != 47 && op != 37 { return combine(op, t) }
+    emit("48 89 c1 58 48 99 48 f7 f9")
+    if op == 37 { emit("48 89 d0") }
+    return 1
+}
+
+// Only fold representable nonnegative results. Other expressions retain
+// their checked instructions and their original trap order.
+fn foldInt(a: Int, op: Int, b: Int) -> Int {
+    if a < 0 || b < 0 { return -1 }
+    if op == 43 && a <= 9223372036854775807 - b { return a + b }
+    if op == 45 && a >= b { return a - b }
+    if op == 42 && (b == 0 || a <= 9223372036854775807 / b) { return a * b }
+    if op == 47 && b > 0 { return a / b }
+    if op == 37 && b > 0 { return a % b }
+    return -1
+}
+
+// An operation on the Int values in RAX and RCX.
+fn operate(op: Int) -> Int uses workspace, console {
+    let rank = precedence(op)
+    if rank == 3 || rank == 4 {
+        emit("48 39 c8")
+        compared(op)
+        return 2
+    }
+    if op == 43 {
+        emit("48 01 c8")
+        overflow()
+    } else if op == 45 {
+        emit("48 29 c8")
+        overflow()
+    } else if op == 42 {
+        emit("48 0f af c1")
+        overflow()
+    } else {
+        // Guard both idiv traps, including INT64_MIN / -1.
+        emit("48 85 c9 0f 84")
+        failsAt("__divisionFailure")
+        emit("48 83 f9 ff 75 0c 48 89 c2 48 f7 da")
+        overflow()
+        emit("48 99 48 f7 f9")
+        if op == 37 {
+            emit("48 89 d0")
+        }
+    }
+    return 1
+}

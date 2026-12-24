@@ -1,0 +1,192 @@
+// Cron expressions and the times at which they come up in a time zone.
+use time
+
+/// A cron expression that parseCron() has read.
+record Cron {
+    // One bit for each value that a field allows.
+    minutes: Int
+    hours: Int
+    days: Int
+    months: Int
+    weekdays: Int
+    // Whether it is enough that one of the two day fields fits.
+    either: Bool
+    // Whether it names times of the day and not a number of minutes or hours.
+    fixed: Bool
+}
+
+/// Read a cron expression: minute, hour, day of the month, month and day of the
+/// week, such as "30 2 * * MON-FRI" or "*/15 8-18 * * *". A field is a star, a
+/// number, a range such as 1-5 or a list of them, and /15 takes every 15th
+/// value. Months and days of the week also have their English names in three
+/// letters, and Sunday is 0 or 7. When both day fields name days, one of them
+/// has to fit. "@hourly", "@daily", "@weekly", "@monthly" and "@yearly" are
+/// short forms for the start of each.
+fn parseCron(text: Text) -> Result<Cron> {
+    let fields = cronForm(text.replace("\t", " ").trim().lower()).split(" ").filter(part => part != "")
+    if fields.len != 5 { return Err("a cron expression has five fields, not " + intText(fields.len) + ": " + text) }
+    let minutes = cronField("minute", fields[0], 0, 59, "")?
+    let hours = cronField("hour", fields[1], 0, 23, "")?
+    let days = cronField("day of the month", fields[2], 1, 31, "")?
+    let months = cronField("month", fields[3], 1, 12, "janfebmaraprmayjunjulaugsepoctnovdec")?
+    let weekdays = cronField("day of the week", fields[4], 0, 7, "sunmontuewedthufrisat")?
+    return Ok(Cron { minutes: minutes, hours: hours, days: days, months: months, weekdays: bitAnd(bitOr(weekdays, shiftRight(weekdays, 7)), 127), either: !fields[2].startsWith("*") && !fields[4].startsWith("*"), fixed: !fields[0].startsWith("*") && !fields[1].startsWith("*") })
+}
+
+/// The next time after a moment at which an expression comes up on the clocks
+/// of a zone, in Unix milliseconds, or None if it never does, as on 30 February.
+///
+/// Two rules hold when the clocks change. An expression for times of the day
+/// comes up once each day: at the moment of the change when its time is left
+/// out, and only the first time when it occurs twice. One whose minute or hour
+/// starts with a star follows the minutes that really pass.
+fn nextRun(cron: Cron, zone: Zone, after: Int) -> Option<Int> {
+    if after >= CRON_NEVER { return None }
+    let from = max(after, CRON_FIRST - 1)
+    if !cron.fixed {
+        var at = from + 1
+        while at < CRON_NEVER {
+            let offset = zoneOffset(zone, at)
+            let wall = cronWall(cron, at + offset)
+            if wall == CRON_NEVER { return None }
+            let change = zoneChange(zone, at).getOr(CRON_NEVER)
+            if wall - offset < change { return Some(wall - offset) }
+            at = change
+        }
+        return None
+    }
+    var wall = from + zoneOffset(zone, from)
+    while true {
+        wall = cronWall(cron, wall + 1)
+        if wall == CRON_NEVER { return None }
+        match localMillis(zone, moment(wall)) {
+            Ok(time) {
+                // How far the clocks have been set forward over this time.
+                let gap = time + zoneOffset(zone, time) - wall
+                let run = if gap > 0 { zoneChange(zone, time - gap).getOr(time) } else { time }
+                if run > after { return Some(run) }
+            }
+            Err(_outside) { return None }
+        }
+    }
+    return None
+}
+
+// All dates lie in the years 1 through 9999: the first moment, and the one after the last.
+private const CRON_FIRST = -62135596800000
+private const CRON_NEVER = 253402300800000
+
+private fn cronForm(text: Text) -> Text {
+    if text == "@hourly" { return "0 * * * *" }
+    if text == "@daily" || text == "@midnight" { return "0 0 * * *" }
+    if text == "@weekly" { return "0 0 * * 0" }
+    if text == "@monthly" { return "0 0 1 * *" }
+    if text == "@yearly" || text == "@annually" { return "0 0 1 1 *" }
+    return text
+}
+
+// The bits of the values that a field allows. The names have three letters each
+// and stand for the values from the first number other than zero, or from zero.
+private fn cronField(field: Text, text: Text, low: Int, high: Int, names: Text) -> Result<Int> {
+    var bits = 0
+    for item in text.split(",") {
+        let parts = item.split("/")
+        let ends = parts[0].split("-")
+        if parts.len > 2 || ends.len > 2 { return Err(field + ": cannot read " + item) }
+        var step = 1
+        if parts.len == 2 {
+            step = cronNumber(parts[1])
+            if step < 1 { return Err(field + ": the step must be a number from 1, not " + parts[1]) }
+        }
+        var first = low
+        var last = high
+        if parts[0] != "*" {
+            let from = cronValue(field, ends[0], low, high, names)?
+            let to = cronValue(field, ends[ends.len - 1], low, high, names)?
+            if to < from { return Err(field + ": " + parts[0] + " runs backwards") }
+            first = from
+            // 5/15 starts at 5 and has no end.
+            if ends.len == 2 || parts.len == 1 { last = to }
+        }
+        while first <= last {
+            bits = bitOr(bits, shiftLeft(1, first))
+            first += step
+        }
+    }
+    return Ok(bits)
+}
+
+private fn cronValue(field: Text, text: Text, low: Int, high: Int, names: Text) -> Result<Int> {
+    if text.len == 3 && names != "" {
+        let at = names.indexOf(text, 0)
+        if at < names.len && at % 3 == 0 { return Ok(low + at / 3) }
+    }
+    let value = cronNumber(text)
+    if value < 0 { return Err(field + ": expected a number, not " + if text == "" { "nothing" } else { text }) }
+    if value < low || value > high { return Err(field + ": " + text + " is not from " + intText(low) + " to " + intText(high)) }
+    return Ok(value)
+}
+
+// A number of one to four digits, or -1.
+private fn cronNumber(text: Text) -> Int {
+    let digits = text.asBytes()
+    if digits.len == 0 || digits.len > 4 { return -1 }
+    var value = 0
+    for c in digits {
+        if c < 48 || c > 57 { return -1 }
+        value = value * 10 + c - 48
+    }
+    return value
+}
+
+private fn cronHas(bits: Int, value: Int) -> Bool { return bitAnd(shiftRight(bits, value), 1) == 1 }
+
+// The first full minute from this local time on that fits, or CRON_NEVER.
+private fn cronWall(cron: Cron, from: Int) -> Int {
+    // Count from the year 1, because a division rounds towards zero.
+    let start = CRON_FIRST + max(from - CRON_FIRST + 59999, 0) / 60000 * 60000
+    if start >= CRON_NEVER { return CRON_NEVER }
+    let m = moment(start)
+    var date = start - 3600000 * m.hour - 60000 * m.minute
+    var minute = 60 * m.hour + m.minute
+    var year = m.year
+    var month = m.month
+    var day = m.day
+    var days = weekday(start)
+    // 29 February falls on the same day of the week after 40 years at the latest.
+    while year <= m.year + 40 && year < 10000 {
+        let size = daysInMonth(year, month)
+        var skip = 1
+        if !cronHas(cron.months, month) { skip = size - day + 1 } else {
+            let one = cronHas(cron.days, day)
+            let two = cronHas(cron.weekdays, days % 7)
+            if one && two || cron.either && (one || two) {
+                let found = cronMinute(cron, minute)
+                if found >= 0 { return date + 60000 * found }
+            }
+        }
+        date += 86400000 * skip
+        minute = 0
+        day += skip
+        days += skip
+        if day > size {
+            day = 1
+            month += 1
+        }
+        if month > 12 {
+            month = 1
+            year += 1
+        }
+    }
+    return CRON_NEVER
+}
+
+// The first minute of a day from this one on that fits, or -1.
+private fn cronMinute(cron: Cron, from: Int) -> Int {
+    var first = from % 60
+    for hour in from / 60..24 {
+        if cronHas(cron.hours, hour) { for minute in first..60 { if cronHas(cron.minutes, minute) { return 60 * hour + minute } } }
+        first = 0
+    }
+    return -1
+}

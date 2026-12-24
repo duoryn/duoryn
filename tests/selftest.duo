@@ -1,0 +1,74 @@
+// Standalone conformance checks for the self-hosted compiler.
+fn prefix(v: Bytes) -> Bytes retains 17B {
+    let n = 17
+    return v.take(n)
+}
+
+fn select(a: Bytes, b: Bytes, left: Bool) -> Bytes {
+    if left {
+        return a
+    }
+    return b
+}
+
+fn factorial(n: Int) -> Int noalloc uses none {
+    if n < 2 {
+        return 1
+    }
+    return n * factorial(n - 1)
+}
+
+fn main() {
+    assert(factorial(12) == 479001600)
+    assert(true || 1 / 0 == 0)
+    assert(!(false && 1 / 0 == 0))
+    assert(-15 / 4 + 3 == 0 && (-15) % 4 + 3 == 0)
+    assert(-15 / 7 + 2 == 0 && (-15) % 7 + 1 == 0)
+    var i = 0
+    var total = 0
+    while i < 5 {
+        total += i
+        i += 1
+    }
+    assert(total == 10)
+    assert(memoryLive() == 0)
+
+    var data = bytes(12291, 97)
+    let saved = data
+    data[4096] = 98
+    assert(data[4096] == 98)
+    assert(saved[4096] == 97)
+    let part = data.slice(4000, 12123)
+    let small = prefix(part)
+    assert(small.len == 17)
+    assert(memoryLive() == 17)
+    assert(small[16] == 97)
+    assert(memoryLive() == 0)
+
+    var shifted = bytes(20000, 12).slice(123, 12500)
+    let snapshot = shifted.slice(0, shifted.len)
+    shifted[0] = 7
+    shifted[5000] = 8
+    shifted[shifted.len - 1] = 9
+    assert(snapshot[0] == 12 && snapshot[5000] == 12 && snapshot[snapshot.len - 1] == 12)
+    assert(shifted[0] == 7 && shifted[5000] == 8 && shifted[shifted.len - 1] == 9)
+    assert(memoryLive() == 0)
+
+    var changing = bytes(4097, 20)
+    for k in 0..12 {
+        let choice = select(changing, bytes(4097, k), k % 2 == 0)
+        changing = choice.slice(1, choice.len)
+    }
+    assert(changing.len == 4096 && changing[0] == 11)
+    assert(memoryLive() == 0)
+    assert(bytes(0).take(5).len == 0)
+    assert(bytes(4096).slice(4096, 4096).len == 0)
+
+    let word = "🌐" + " Duoryn"
+    var chars = word.asBytes()
+    chars[4] = 33
+    assert(word == "🌐 Duoryn")
+    assert(chars.asText() == "🌐!Duoryn")
+    assert(memoryLive() == 0)
+    print("Duoryn self-test passed")
+}

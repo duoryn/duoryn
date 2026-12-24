@@ -1,0 +1,282 @@
+// Small functions stand in the place of their calls. The optimizer reads the simple
+// code of such a function once more, into the values of the one that calls it, with
+// what the call gives for its parameters. The block with the call is cut in two: the
+// first half leads to the start of the body, each return to the second half, and a
+// PHI there collects the results.
+//
+// An error in the body tells its line there, and then the call that the body has
+// taken the place of. So the calls in the body get cells of their own.
+//
+// Other functions often come back at once: one that calls itself, at the end of its
+// recursion, one that only has work for a value with several owners, one that finds
+// enough room. Their callers take in this quick start: the question that the body begins
+// with, and the way that returns behind it. The other way makes the call, which asks
+// once more.
+//
+// Each such call has six cells, and each block of the body knows them:
+//   0 the cells of the call
+//   1 0, or its place in the source and the one around it, for the linker
+//   2 the function
+//   3 the same cells for the block with the call, or 0
+//   4 how many bodies stand around these blocks
+//   5 1 for a quick start
+
+// The bytes of code of a body and of all bodies in one function, how many of them
+// stand in each other, and how often a function stands in itself
+const MOST_BODY = 100
+const MOST_BODIES = 3000
+const MOST_DEPTH = 6
+const MOST_TURNS = 2
+
+fn isOfRuntime(f: Int) -> Bool uses workspace { return workGet(f + 10) == 1 }
+
+// Where the simple code of a function stands, for as long as other functions may
+// take it in: its start and its size in one word, or 0.
+fn bodyCell(f: Int) -> Int uses workspace { return irTable(f) + 5 }
+
+// How much code a body takes, without what falls away when the objects among its
+// arguments and its result open in the caller. The function at work has no code yet.
+fn bodySize(f: Int) -> Int uses workspace {
+    return if f == workGet(SUBJECT) { workGet(bodyCell(f)) % 16777216 / 5 } else { workGet(f + 13) - workGet(f + 5) - workGet(objectBytes(f)) }
+}
+
+fn objectBytes(f: Int) -> Int uses workspace { return irTable(f) + 8 }
+
+// About so many bytes give an object its memory or ask about its owners, together with
+// the registers that wait in the frame meanwhile.
+fn noteObject(n: Int) uses workspace {
+    if workGet(n) != MAKE && (workGet(n) != RELEASE || !releasesArgument(n)) { return }
+    let cell = objectBytes(workGet(SUBJECT))
+    workSet(cell, workGet(cell) + if workGet(n) == MAKE { 48 + 7 * workGet(n + 2) / 2 } else { 40 })
+}
+
+// Whether a RELEASE belongs to an argument that can be an open object in the caller.
+fn releasesArgument(n: Int) -> Bool uses workspace {
+    let value = standsFor(workGet(n + 1))
+    if workGet(value) != PARAMETER { return false }
+    let t = workGet(workGet(SUBJECT) + 17 + 2 * workGet(value + 5))
+    return kind(t) == 2 || kind(t) == 3 && workGet(t + 2) <= MOST_SLOTS || kind(t) == 5 || kind(t) == 8
+}
+
+// Whether the body that has just been read can stand elsewhere. It can not when it
+// hands out places of its own frame or talks to the system, and the makers of
+// constants run only once.
+fn canMove(f: Int) -> Bool uses workspace {
+    if workGet(f + 48) != 0 { return false }
+    for i in 0..workGet(ORDERED) {
+        var n = workGet(workGet(workGet(ORDER) + i) + 2)
+        while n != 0 {
+            let op = workGet(n)
+            if op == EXPOSE || op == SYSTEM || op == CIPHER { return false }
+            for j in 0..operandsOf(n) { if workGet(operandCell(n, j)) == workGet(FRAME_NODE) { return false } }
+            n = workGet(n + 7)
+        }
+    }
+    return true
+}
+
+// The block behind the first question of a body that returns at once, or 0
+fn quickEnd(first: Int) -> Int uses workspace {
+    if workGet(first + 5) == 0 || !onlyWorksOut(first) { return 0 }
+    for end in [workGet(first + 4), workGet(first + 5)] { if workGet(end + 7) == 1 && returns(end) && onlyWorksOut(end) { return end } }
+    return 0
+}
+
+// Whether everything before the last node of a block can happen twice. A calculation
+// that does not fit ends the program the first time.
+fn onlyWorksOut(b: Int) -> Bool uses workspace {
+    var n = workGet(b + 2)
+    while n != workGet(b + 3) {
+        if acts(n) && workGet(n) > NEG && workGet(n) != CHECK { return false }
+        n = workGet(n + 7)
+    }
+    return true
+}
+
+// What the function at work takes in of a called one: 0 nothing, 1 the whole body,
+// 2 its quick start.
+fn takesIn(call: Int, b: Int, room: Int) -> Int uses workspace {
+    let f = calledBy(call)
+    let own = f == workGet(SUBJECT)
+    let quick = if hasTrait(f, QUICK_START) { 2 } else { 0 }
+    var around = workGet(b + 19)
+    if workGet(bodyCell(f)) == 0 || isOfRuntime(f) != isOfRuntime(workGet(SUBJECT)) || hasTrait(f, ENDLESS) || around != 0 && workGet(around + 5) == 1 { return 0 }
+    if hasTrait(f, KEEPS_ALL) { return quick }
+    var turns = 0
+    while around != 0 {
+        if workGet(around + 2) == f { turns += 1 }
+        around = workGet(around + 3)
+    }
+    let fits = bodySize(f) <= min(room, MOST_BODY) && (workGet(b + 19) == 0 || workGet(workGet(b + 19) + 4) < MOST_DEPTH)
+    return if fits && turns < if own { MOST_TURNS } else { 1 } { 1 } else { quick }
+}
+
+// Look at all calls of the function that has just been read, and at those in the
+// bodies that they bring.
+fn takeCalls() uses workspace, console {
+    let f = workGet(SUBJECT)
+    if !canMove(f) { workSet(bodyCell(f), 0) }
+    let first = workGet(BLOCKS)
+    if quickEnd(first) != 0 { workSet(irTable(f) + 4, workGet(irTable(f) + 4) + QUICK_START) }
+    var taken = false
+    let parameters = workGet(PARAMETERS)
+    var room = MOST_BODIES
+    var b = first
+    while b != 0 {
+        var n = if workGet(b + 16) != 0 && workGet(b + 1) == 0 { workGet(b + 2) } else { 0 }
+        while n != 0 {
+            let what = if workGet(n) == CALL { takesIn(n, b, room) } else { 0 }
+            if what == 1 { room -= bodySize(calledBy(n)) }
+            if what > 0 {
+                takeCall(n, b, what == 2)
+                taken = true
+            }
+            n = if what > 0 { 0 } else { workGet(n + 7) }
+        }
+        b = workGet(b)
+    }
+    if !taken { return }
+    workSet(BLOCKS, first)
+    workSet(PARAMETERS, parameters)
+    renumberBlocks()
+}
+
+// Put the body of the called function, or its quick start, in the place of a call.
+fn takeCall(call: Int, b: Int, quick: Bool) uses workspace, console {
+    let f = calledBy(call)
+    let around = workGet(b + 19)
+    let inside = irSpace(6)
+    workSet(inside, workGet(call + 6))
+    workSet(inside + 1, 0)
+    workSet(inside + 2, f)
+    workSet(inside + 3, around)
+    workSet(inside + 4, if around == 0 { 1 } else { workGet(around + 4) + 1 })
+    workSet(inside + 5, if quick { 1 } else { 0 })
+    for i in 0..workGet(call + 2) { workSet(workGet(call + 1) + i, standsFor(workGet(workGet(call + 1) + i))) }
+    let rest = cutBehind(b, call)
+    takeOut(call)
+    workSet(PARAMETERS, workGet(call + 1))
+    workSet(AROUND, inside)
+    readBody(f, workGet(bodyCell(f)) / 16777216, workGet(bodyCell(f)) % 16777216)
+    let first = workGet(BLOCKS)
+    workSet(b, first)
+    workSet(b + 4, first)
+    workSet(first + 6, listOf([b]))
+    workSet(first + 7, 1)
+    let again = if quick { callBehind(first, call) } else { 0 }
+    var ways = if quick { 1 } else { 0 }
+    var last = first
+    while workGet(last) != 0 {
+        if returns(last) { ways += 1 }
+        last = workGet(last)
+    }
+    workSet(last, rest)
+    assert(!returns(last) && ways > 0)
+    workSet(rest + 6, irSpace(ways))
+    workSet(rest + 7, ways)
+    let gives = workGet(f + 4) != 0
+    let phi = if gives && ways > 1 { makePhi(rest, 0) } else { 0 }
+    if phi != 0 { workSet(call + 11, phi) }
+    ways = 0
+    var x = first
+    while x != rest {
+        if returns(x) {
+            let result = workGet(x + 3)
+            workSet(workGet(rest + 6) + ways, x)
+            workSet(x + 4, rest)
+            if phi != 0 { workSet(workGet(phi + 1) + ways, workGet(result + 1)) } else if gives { workSet(call + 11, workGet(result + 1)) }
+            takeOut(result)
+            ways += 1
+        }
+        x = workGet(x)
+    }
+    if quick {
+        workSet(workGet(rest + 6) + ways, again)
+        workSet(again + 4, rest)
+        if phi != 0 { workSet(workGet(phi + 1) + ways, workGet(again + 2)) }
+    }
+}
+
+// Only the question of the first block and its quick end remain of a body. The other
+// way leads to a new block with the call.
+fn callBehind(first: Int, call: Int) -> Int uses workspace, console {
+    let end = quickEnd(first)
+    var last = first
+    while workGet(last) != 0 {
+        last = workGet(last)
+        if last != end { workSet(last + 16, 0) }
+    }
+    let b = cleared(20)
+    let n = newNode(CALL, workGet(call + 1), workGet(call + 2))
+    workSet(n + 6, workGet(call + 6))
+    workSet(n + 9, b)
+    workSet(b + 2, n)
+    workSet(b + 3, n)
+    workSet(b + 6, listOf([first]))
+    workSet(b + 7, 1)
+    workSet(SERIAL, workGet(SERIAL) + 1)
+    workSet(b + 16, workGet(SERIAL))
+    workSet(b + 19, workGet(AROUND))
+    workSet(last, b)
+    workSet(first + if workGet(first + 4) == end { 5 } else { 4 }, b)
+    return b
+}
+
+fn returns(b: Int) -> Bool uses workspace { return workGet(b + 16) != 0 && workGet(b + 3) != 0 && workGet(workGet(b + 3)) == RETURN }
+
+// Cut a block in two behind a node. Returns the second half, a new block.
+fn cutBehind(b: Int, n: Int) -> Int uses workspace, console {
+    let rest = cleared(20)
+    for i in [0, 1, 4, 5, 19] { workSet(rest + i, workGet(b + i)) }
+    workSet(SERIAL, workGet(SERIAL) + 1)
+    workSet(rest + 16, workGet(SERIAL))
+    for next in [workGet(b + 4), workGet(b + 5)] {
+        if next != 0 { for i in workGet(next + 6)..workGet(next + 6) + workGet(next + 7) { if workGet(i) == b { workSet(i, rest) } } }
+    }
+    let first = workGet(n + 7)
+    if first != 0 {
+        workSet(rest + 2, first)
+        workSet(rest + 3, workGet(b + 3))
+        workSet(first + 8, 0)
+        workSet(n + 7, 0)
+        workSet(b + 3, n)
+    }
+    var x = first
+    while x != 0 {
+        workSet(x + 9, rest)
+        x = workGet(x + 7)
+    }
+    workSet(b + 5, 0)
+    return rest
+}
+
+// The cells of a call in the simple code that is being read.
+fn cellsHere(i: Int) -> Int uses workspace, console {
+    let call = callCells(i)
+    let around = callAround()
+    if around == 0 { return call }
+    let own = irSpace(5)
+    for j in 0..4 { workSet(own + j, workGet(call + j)) }
+    workSet(own + 4, around)
+    return own
+}
+
+// The cells of a call that the simple code does not have, for a place in the source
+fn newCall(target: Int, at: Int) -> Int uses workspace, console { return listOf([workGet(SUBJECT), target, 0, at, callAround()]) }
+
+// The call whose place the code at hand has taken, for the linker, or 0
+fn callAround() -> Int uses workspace, console {
+    let inside = workGet(AROUND)
+    if inside == 0 || isOfRuntime(workGet(BODY)) { return 0 }
+    if workGet(inside + 1) == 0 {
+        // The linker needs this place when the optimizer has done its work, so it
+        // stands at the end of the table.
+        let place = workGet(1021) - 2
+        assert(place > workGet(41))
+        workSet(1021, place)
+        workSet(place, workGet(workGet(inside) + 3))
+        workSet(place + 1, workGet(workGet(inside) + 4))
+        workSet(inside + 1, place)
+    }
+    return workGet(inside + 1)
+}

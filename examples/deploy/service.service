@@ -1,0 +1,37 @@
+# A Duoryn service under systemd. Copy it to /etc/systemd/system/shop.service,
+# the executable to /usr/local/bin/shop, and run:
+#   systemctl daemon-reload && systemctl enable --now shop
+# It listens on 127.0.0.1. Put a proxy with TLS in front of it.
+[Unit]
+Description=Shop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/shop 8080
+Restart=always
+RestartSec=1
+# SIGTERM lets running requests finish for up to ten seconds.
+TimeoutStopSec=15
+LimitNOFILE=65536
+MemoryMax=256M
+# When the system ends one process for lack of memory, the others go on.
+OOMPolicy=continue
+
+# The process sees its own folder in /var/lib/shop and nothing else to write.
+DynamicUser=yes
+StateDirectory=shop
+WorkingDirectory=/var/lib/shop
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,98 @@
+// What duoryn --help says, and the answers to a line that no command
+// understands.
+
+const VERSION = "0.5.0"
+
+// Groups, and behind each of them its commands: the form, two blanks and what
+// it does.
+const COMMANDS = """
+    Write and run a program
+      new PATH  Create a project
+      run [FILE] [-- ARGS...]  Build and run
+      test [FILE] [--allow-empty]  Run the tests, each in a process of its own
+      check [FILE] [--all] [--json]  Find errors without building
+      lint [FILE] [--json]  The same, and private functions that nothing calls
+      fmt [FILE | FOLDER] [--check]  Write the standard format
+      build [FILE] [-o PATH] [--symbols]  Make one executable file
+    Learn about the language and a program
+      guide [NAME]  The language on one page, or one operation, module or error code
+      doc [FILE]  Records, enums and functions as Markdown
+      explain [FILE] [--memory] [--json]  What each function needs, keeps and releases
+      diff FILE FILE [--json]  What changed for those who call the functions
+      simulate [FILE] [--json] [-- ARGS...]  Run with memory statistics
+      profile [FILE] [--json] [-- ARGS...]  Run with elapsed time and memory
+    Modules from other folders
+      add NAME PATH  Use the module at this place as NAME
+      remove NAME  Take it out again
+      tree [FILE] [--json]  All files that a program consists of
+      lock [FILE] [--check]  Keep a copy of the imported sources
+    Stores of dbPut
+      db verify STORE  Check a store completely
+      db backup STORE NEW_FILE  Copy its current data into a new store
+      db recover STORE NEW_FILE  Save what is left of a damaged one
+    Tools
+      lsp  Language server for an editor, over standard input and output
+      install ROOT [SLOT]  Install this version below a folder
+      rollback ROOT SLOT  Go back to a version that is installed there
+      verify [--production]  Check a source distribution of Duoryn
+      bootstrap COMPILER CORE -o PATH  Build the compiler from its sources
+    """
+
+const WORDS = """
+    [FILE]  a source file or a project folder, src/main.duo without it
+    FOLDER  every source file below it, src without it
+    --all  every error at once, one line for each
+    --allow-empty  a program without tests passes, too
+    --check  change nothing and fail when something would change
+    --json  the answer and all errors as JSON for other programs
+    --memory  also why a value is kept or copied
+    --symbols  with the names of the functions for perf and gdb
+    --production  also build the compiler twice more and run a long test
+    ARGS  what follows goes to the program, which reads it with arg(i)
+    PATH  the new file, build/NAME without it
+    SLOT  a name for this version, its number without it
+    NEW_FILE  a file that does not exist yet
+    """
+
+fn commandForm(line: Text) -> Text { return line.trim().split("  ")[0] }
+fn commandMeaning(line: Text) -> Text { return line.trim().slice(commandForm(line).len, line.trim().len).trim() }
+
+// All commands, or everything about one of them.
+fn showHelp(name: Text) uses console {
+    if name == "" {
+        print("duoryn " + VERSION + " for Linux x86-64")
+        for line in COMMANDS.lines() {
+            if line.startsWith(" ") { print("  " + commandForm(line).padEnd(38, " ") + commandMeaning(line)) } else if line != "" { print("\n" + line) }
+        }
+        print("\nduoryn COMMAND --help explains the words of one command.")
+        return
+    }
+    let lines = formsOfCommand(name)
+    if lines.len == 0 { failure(unknownCommand(name)) }
+    for line in lines {
+        print("duoryn " + commandForm(line))
+        print("  " + commandMeaning(line))
+    }
+    var first = true
+    for word in WORDS.lines() {
+        if word != "" && !(name == "add" || name == "new") && lines.any(line => commandForm(line).contains(commandForm(word))) {
+            if first { print("") }
+            first = false
+            print("  " + commandForm(word).replace("[", "").replace("]", "").padEnd(15, " ") + commandMeaning(word))
+        }
+    }
+}
+
+fn formsOfCommand(name: Text) -> List<Text> { return COMMANDS.lines().filter(line => line.startsWith("  " + name + " ")) }
+
+fn unknownCommand(name: Text) -> Text {
+    let names = COMMANDS.lines().filter(line => line.startsWith(" ")).map(line => line.trim().split(" ")[0])
+    var help = meant(name, names)
+    if help == "" { help = "," }
+    return "unknown command " + name + help + " duoryn --help shows all of them"
+}
+
+// End with the right form of a command.
+fn wrongUse(name: Text) uses console {
+    failure("write duoryn " + formsOfCommand(name).map(line => commandForm(line)).join(" or duoryn "))
+}

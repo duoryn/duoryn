@@ -1,0 +1,130 @@
+// Division by a constant. The processor needs many steps for a division, but only
+// few for a product and shifts. So x / 10 becomes the high word of x * f, shifted
+// right by 2, with a factor f that is a little more than 2^66 / 10. What the
+// optimizer knows about x makes the steps simpler again: the last one of them adds
+// 1 for negative numbers only.
+//
+// The last step keeps two notes, because a remainder tells more about itself than
+// the steps do: in cell 14 the number that was divided, and in cell 15 the divisor
+// for a remainder, 0 for a quotient.
+
+const SHIFTED = 3700073
+
+// The factor for a divisor that is no power of two, as a word without a sign, and
+// in SHIFTED how far the high word of the product goes to the right. The factor is
+// 2^p / k rounded up. The product is right for every number with a sign as soon as
+// 2^(p - 63) is not less than what the rounding has added, k - 2^p % k. The least
+// p from 64 on is found here, and p = 64 + log2 k is always enough.
+fn factorFor(k: Int) -> Int uses workspace {
+    var factor = 0
+    var rest = 1
+    var p = 0
+    while p < 64 || shiftLeft(1, p - 63) < k - rest {
+        factor = shiftLeft(factor, 1)
+        rest *= 2
+        if rest >= k {
+            rest -= k
+            factor = bitOr(factor, 1)
+        }
+        p += 1
+    }
+    workSet(SHIFTED, p - 64)
+    return factor + 1
+}
+
+// The exponent of a power of two, or -1
+fn exponentOf(k: Int) -> Int {
+    if k < 1 || bitAnd(k, k - 1) != 0 { return -1 }
+    var n = 0
+    while shiftLeft(1, n) != k { n += 1 }
+    return n
+}
+
+// Whether a node divides by a constant for which the steps are known.
+fn dividesByConstant(n: Int) -> Bool uses workspace {
+    if workGet(n) != DIV && workGet(n) != REM || !isConstant(workGet(n + 2)) { return false }
+    let k = workGet(workGet(n + 2) + 5)
+    return k > 1 && k < 4611686018427387904
+}
+
+// One more step in front of the division
+fn step(n: Int, op: Int, left: Int, right: Int) -> Int uses workspace, console {
+    let made = newNode(op, left, right)
+    placeBefore(made, n)
+    return made
+}
+
+// What has to be added to a number so that a shift rounds towards zero: nothing,
+// or 2^power - 1 for a negative one.
+fn missingTo(n: Int, x: Int, power: Int) -> Int uses workspace, console { return if power == 1 { step(n, SHR, x, known(63)) } else { step(n, SHR, step(n, SAR, x, known(63)), known(64 - power)) } }
+
+// The low bits of a number, which are its remainder except for its sign
+fn lowBits(x: Int, k: Int, n: Int) -> Int uses workspace, console {
+    let bits = step(n, AND, x, known(k - 1))
+    let seen = seenBefore(bits, workGet(n + 9))
+    if seen == 0 { return bits }
+    takeOut(bits)
+    return seen
+}
+
+// Whether a number is known to be a multiple of a power of two.
+fn isMultiple(x: Int, k: Int, n: Int) -> Bool uses workspace, console { return verdict(4, lowBits(x, k, n), known(0), workGet(n + 9), 0) == 1 }
+
+// Whether the remainder by a power of two is 0 is a question about the low bits.
+fn askLowBits(n: Int) uses workspace, console {
+    let left = workGet(n + 1)
+    let right = workGet(n + 2)
+    if workGet(n + 5) / 2 != 2 || !isConstant(right) || workGet(right + 5) != 0 || workGet(left) != SUB || exponentOf(remainderBy(left)) < 1 { return }
+    workSet(n + 1, lowBits(dividendOf(left), remainderBy(left), n))
+}
+
+// Put the steps in front of a division. The node itself becomes the last one.
+fn divide(n: Int) uses workspace, console {
+    let x = workGet(n + 1)
+    let k = workGet(workGet(n + 2) + 5)
+    let power = exponentOf(k)
+    var last = SUB
+    if workGet(n) == REM {
+        if power > 0 {
+            let missing = missingTo(n, x, power)
+            workSet(n + 1, step(n, AND, step(n, ADD, x, missing), known(k - 1)))
+            workSet(n + 2, missing)
+        } else { workSet(n + 2, step(n, MUL, step(n, DIV, x, known(k)), known(k))) }
+        workSet(n + 15, k)
+    } else if power > 0 {
+        last = SAR
+        if !isMultiple(x, k, n) { workSet(n + 1, step(n, ADD, x, missingTo(n, x, power))) }
+        workSet(n + 2, known(power))
+    } else {
+        last = ADD
+        let factor = factorFor(k)
+        let shift = workGet(SHIFTED)
+        var high = step(n, HIGH, x, known(factor))
+        if factor < 0 { high = step(n, ADD, high, x) }
+        if shift > 0 { high = step(n, SAR, high, known(shift)) }
+        workSet(n + 1, high)
+        workSet(n + 2, step(n, SHR, x, known(63)))
+    }
+    workSet(n, last)
+    workSet(n + 14, x)
+}
+
+// The number that was divided when a value is a quotient or a remainder. When that
+// number is not negative, the value is between 0 and it.
+fn dividendOf(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op < ADD || op > REM { return 0 }
+    if workGet(n + 14) != 0 { return standsFor(workGet(n + 14)) }
+    if op != DIV && op != REM && op != SHR && op != SAR && op != AND { return 0 }
+    let right = standsFor(workGet(n + 2))
+    return if isConstant(right) && workGet(right + 5) > 0 && (op == DIV || op == REM || op == AND || workGet(right + 5) < 64) { standsFor(workGet(n + 1)) } else { 0 }
+}
+
+// The divisor of a remainder, or 0
+fn remainderBy(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op < ADD || op > REM { return 0 }
+    if workGet(n + 14) != 0 { return workGet(n + 15) }
+    let right = if op == REM { standsFor(workGet(n + 2)) } else { 0 }
+    return if right != 0 && isConstant(right) && workGet(right + 5) > 0 { workGet(right + 5) } else { 0 }
+}

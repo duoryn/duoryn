@@ -1,0 +1,96 @@
+// Bootstrap puts the finished code of the private runtime into the compiler,
+// next to its source. Places are relative to the start of their function.
+// The linker still leaves out the functions that a program does not need.
+fn emitRuntime() uses workspace, console {
+    let header = beginData()
+    bits(workGet(32), 4)
+    bits(workGet(35) - workGet(34), 4)
+    for i in 0..workGet(32) {
+        bits(workGet(func(i) + 13) - workGet(func(i) + 5), 4)
+        bits(workGet(irTable(func(i)) + 4), 8)
+    }
+    for i in workGet(34)..workGet(35) {
+        let edge = callCells(i)
+        bits((workGet(edge) - func(0)) / 64, 4)
+        bits((workGet(edge + 1) - func(0)) / 64, 4)
+        bits(workGet(edge + 2) - workGet(workGet(edge) + 5), 4)
+    }
+    for i in 0..workGet(32) {
+        let size = workGet(func(i) + 13) - workGet(func(i) + 5)
+        for j in 0..size { out(workGet(workGet(1016) + workGet(func(i) + 5) + j)) }
+    }
+    finishData(header)
+}
+
+fn word32(data: Bytes, i: Int) -> Int uses none {
+    return data[i] + data[i + 1] * 256 + data[i + 2] * 65536 + data[i + 3] * 16777216
+}
+
+fn restoreRuntime(data: Bytes) uses workspace, console {
+    let n = word32(data, 0)
+    assert(n == workGet(32))
+    let count = word32(data, 4)
+    var at = 8
+    var start = pc()
+    for i in 0..n {
+        let f = func(i)
+        workSet(irTable(f) + 4, word32(data, at + 4) + 4294967296 * word32(data, at + 8))
+        while start % partFor(f) != 0 { start += 1 }
+        workSet(f + 5, start)
+        start += word32(data, at)
+        workSet(f + 13, start)
+        placeBehind(f)
+        at += 12
+    }
+    let base = workGet(10)
+    assert(callCells(base + count) <= workGet(1015))
+    for i in base..base + count {
+        let edge = callCells(i)
+        let f = func(word32(data, at))
+        workSet(edge, f)
+        workSet(edge + 1, func(word32(data, at + 4)))
+        workSet(edge + 2, word32(data, at + 8) + workGet(f + 5))
+        at += 12
+    }
+    workSet(10, base + count)
+    if workGet(1016) + start > workGet(1017) { tooLarge("E406", "bytes of machine code", 1016, 1) }
+    for i in 0..n {
+        for j in workGet(func(i) + 5)..workGet(func(i) + 13) {
+            workSet(workGet(1016) + j, data[at])
+            at += 1
+        }
+    }
+    assert(at == data.len)
+    workSet(9, start)
+}
+
+fn prepareRuntime() -> Int uses workspace, console {
+    var n = 0
+    while n < workGet(6) && workGet(func(n) + 10) == 1 { n += 1 }
+    workSet(32, n)
+    workSet(CODE_FIRST, 0)
+    workSet(CODE_LAST, 0)
+    workSet(33, pc())
+    workSet(34, workGet(10))
+    if workGet(36) == 1 {
+        // The first pass finds the variables that deserve a register.
+        workSet(41, workGet(1020))
+        workSet(40, 1)
+        for i in 0..n { compileFunction(func(i)) }
+        for i in 0..n { planMoves(func(i)) }
+        rewind(workGet(33))
+        workSet(10, workGet(34))
+        workSet(40, 2)
+        for i in 0..n { compileFunction(func(i)) }
+        workSet(40, 0)
+        optimize(0, workGet(34), true)
+    } else {
+        restoreRuntime(runtimeImage())
+    }
+    workSet(35, workGet(10))
+    return n
+}
+
+fn runtimeImage() -> Bytes {
+    return bundledCode()
+}

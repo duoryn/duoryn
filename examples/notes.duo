@@ -1,0 +1,69 @@
+// A small JSON service with a store.
+// Run: duoryn run examples/notes.duo -- 8080 notes.db
+use http
+
+record Note { id: Text, text: Text }
+record NewNote { text: Text }
+record Problem { error: Text }
+
+fn problem(status: Int, reason: Text) -> Response {
+    return jsonResponse(status, toJson(Problem { error: reason }))
+}
+
+// The question mark returns the error of a failed step to the caller.
+fn noteText(body: Bytes) -> Result<Text> {
+    let note = fromJson<NewNote>(tryText(body)?)?
+    if note.text.len > 1000 { return Err("text is longer than 1000 bytes") }
+    return Ok(note.text)
+}
+
+fn listNotes(store: Text) -> Response uses database {
+    match dbKeys(store, "note/", "", 100) {
+        Ok(keys) { return jsonResponse(200, toJson(keys.map(key => key.slice(5, key.len)))) }
+        Err(reason) { return problem(500, reason) }
+    }
+}
+
+fn readNote(store: Text, id: Text) -> Response uses database {
+    match dbGet(store, "note/" + id) {
+        Ok(found) {
+            match found {
+                Some(text) { return jsonResponse(200, toJson(Note { id: id, text: text })) }
+                None { return problem(404, "there is no note " + id) }
+            }
+        }
+        Err(reason) { return problem(500, reason) }
+    }
+}
+
+fn saveNote(store: Text, id: Text, body: Bytes) -> Response uses database {
+    match noteText(body) {
+        Ok(text) {
+            match dbPut(store, "note/" + id, text) {
+                Ok(saved) { return jsonResponse(200, toJson(Note { id: id, text: text })) }
+                Err(reason) { return problem(500, reason) }
+            }
+        }
+        Err(reason) { return problem(400, reason) }
+    }
+}
+
+fn handle(req: Request) -> Response uses database, args {
+    if req.path == "/health" { return jsonResponse(200, "{\"ok\":true}") }
+    if req.path == "/notes" && req.method == "GET" { return listNotes(arg(1)) }
+    let parts = req.path.split("/")
+    if parts.len != 3 || parts[1] != "notes" || parts[2] == "" { return problem(404, "not found") }
+    if req.method == "GET" { return readNote(arg(1), parts[2]) }
+    if req.method == "PUT" { return saveNote(arg(1), parts[2], req.body) }
+    return problem(405, "use GET or PUT")
+}
+
+fn main() uses net, database, args, console {
+    print("http://127.0.0.1:" + intText(listen(parseInt(arg(0))?)?))
+    serveHttp(handle, 8)
+}
+
+test "the text of a note comes from JSON" {
+    assert(noteText("{\"text\":\"tea\"}")? == "tea")
+    assert(noteText("{\"text\":5}") == Err("expected Text at /text, found another number"))
+}

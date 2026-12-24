@@ -1,0 +1,47 @@
+fn safeDouble(x: Int) -> Result<Int> {
+    if x < 0 { return Err("negative input") }
+    return Ok(x * 2)
+}
+
+fn owned<T>(value: T) -> Result<T> {
+    return Ok(value)
+}
+
+fn main() {
+    var data = emptyList<Int>()
+    for i in 0..100 { data = data.push(i) }
+    let old = data
+    data = data.withItem(3, 55)
+    assert(data[3] == 55 && old[3] == 3 && data.len == old.len)
+    match data.tryGet(100) {
+        Ok(value) { assert(false) }
+        Err(message) { assert(message.len > 0) }
+    }
+    match safeDouble(-2) {
+        Ok(n) { assert(false) }
+        Err(message) { assert(message == "negative input") }
+    }
+    match safeDouble(21) {
+        Ok(n) { assert(n == 42) }
+        Err(message) { assert(false) }
+    }
+    let names = emptyList<Text>().push("a").push("b")
+    let renamed = names.withItem(0, "replaced")
+    assert(renamed[0] == "replaced" && names[0] == "a")
+    let pages = emptyList<Bytes>().push(bytes(8192, 5)).push(bytes(4097, 7))
+    match pages.tryGet(1) {
+        Ok(page) { assert(page[4096] == 7) }
+        Err(message) { assert(false) }
+    }
+    match owned(bytes(6000, 5)) {
+        Ok(page) { assert(page.len == 6000) }
+        Err(message) { assert(false) }
+    }
+    let e = Err<List<Int>>("no values")
+    match e {
+        Ok(values) { assert(false) }
+        Err(msg) { assert(msg == "no values") }
+    }
+    assert(memoryLive() == 0)
+    print("Collections and results passed")
+}

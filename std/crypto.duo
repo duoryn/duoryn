@@ -1,0 +1,467 @@
+/// SHA-256 digest, 32 bytes.
+fn sha256(data: Bytes) -> Bytes { return digest(256, data) }
+
+/// Derive 32 bytes from a password. Each guess costs an attacker as many
+/// rounds. Store the salt and the number of rounds beside the result.
+fn pbkdf2Sha256(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
+    return stretchedKey(password, salt, max(1, rounds))
+}
+
+/// A text to store instead of a password. It holds a random salt and the
+/// result of 600,000 rounds, so an attacker who steals it pays as much for
+/// each guess as this call takes: about 65 milliseconds.
+fn passwordHash(password: Text) -> Result<Text> uses random {
+    let salt = randomBytes(16)?
+    let key = stretchedKey(password, salt, 600000)
+    return Ok("$pbkdf2-sha256$i=600000$" + base64Bare(salt) + "$" + base64Bare(key))
+}
+
+/// Whether a password belongs to a text from passwordHash(). Another number
+/// of rounds is fine. A damaged or empty text never matches, but takes as
+/// long. So pass an empty one for an unknown user, and nobody learns from
+/// the time which users exist.
+fn passwordMatches(password: Text, stored: Text) -> Bool {
+    match pbkdfParts(stored) {
+        Ok(parts) { return sameSecret(stretchedKey(password, parts.salt, parts.rounds), parts.key) }
+        Err(reason) { return stretchedKey(password, bytes(16), 600000).len == 0 }
+    }
+}
+
+private record PbkdfText {
+    rounds: Int
+    salt: Bytes
+    key: Bytes
+}
+
+// "$pbkdf2-sha256$i=600000$SALT$KEY". Other programs add the size of the key
+// as ",l=32".
+private fn pbkdfParts(stored: Text) -> Result<PbkdfText> {
+    let parts = stored.split("$")
+    if parts.len != 5 || parts[0] != "" || parts[1] != "pbkdf2-sha256" || !parts[2].startsWith("i=") { return Err("unknown form") }
+    if (parts[3] + parts[4]).contains("=") || (parts[3] + parts[4]).contains("-") || (parts[3] + parts[4]).contains("_") { return Err("invalid base64") }
+    var number = parts[2].slice(2, parts[2].len)
+    if number.endsWith(",l=32") { number = number.slice(0, number.len - 5) }
+    let rounds = parseInt(number)?
+    if rounds < 1 || rounds > 10000000 || intText(rounds) != number { return Err("invalid number of rounds") }
+    let salt = fromBase64(parts[3])?
+    let key = fromBase64(parts[4])?
+    if salt.len < 8 || salt.len > 64 || key.len != 32 { return Err("invalid size") }
+    return Ok(PbkdfText { rounds: rounds, salt: salt, key: key })
+}
+
+private fn shaTurn(x: Int, n: Int) -> Int {
+    return bitAnd(bitOr(shiftRight(x, n), shiftLeft(x, 32 - n)), 4294967295)
+}
+
+/// SHA-1 digest, 20 bytes. It is no longer secure. Use it only where a
+/// protocol such as WebSocket demands it.
+fn sha1(data: Bytes) -> Bytes {
+    let full = (data.len + 72) / 64 * 64
+    var input = bytes(full)
+    for i in 0..data.len { input[i] = data[i] }
+    input[data.len] = 128
+    var bits = data.len * 8
+    for i in 0..8 {
+        input[full - 1 - i] = bits % 256
+        bits /= 256
+    }
+    var h = [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
+    var at = 0
+    while at < full {
+        var w = emptyList<Int>()
+        for i in 0..16 {
+            let p = at + 4 * i
+            w.push(16777216 * input[p] + 65536 * input[p + 1] + 256 * input[p + 2] + input[p + 3])
+        }
+        for i in 16..80 { w.push(shaTurn(bitXor(bitXor(w[i - 3], w[i - 8]), bitXor(w[i - 14], w[i - 16])), 31)) }
+        var a = h[0]
+        var b = h[1]
+        var c = h[2]
+        var d = h[3]
+        var e = h[4]
+        for i in 0..80 {
+            var mixed = bitXor(bitXor(b, c), d)
+            var constant = 1859775393
+            if i < 20 {
+                mixed = bitXor(d, bitAnd(b, bitXor(c, d)))
+                constant = 1518500249
+            } else if i >= 60 { constant = 3395469782 } else if i >= 40 {
+                mixed = bitOr(bitAnd(b, c), bitAnd(d, bitOr(b, c)))
+                constant = 2400959708
+            }
+            let next = bitAnd(shaTurn(a, 27) + mixed + e + constant + w[i], 4294967295)
+            e = d
+            d = c
+            c = shaTurn(b, 2)
+            b = a
+            a = next
+        }
+        h = [bitAnd(h[0] + a, 4294967295), bitAnd(h[1] + b, 4294967295), bitAnd(h[2] + c, 4294967295), bitAnd(h[3] + d, 4294967295), bitAnd(h[4] + e, 4294967295)]
+        at += 64
+    }
+    var out = bytes(20)
+    for i in 0..20 { out[i] = bitAnd(shiftRight(h[i / 4], 24 - i % 4 * 8), 255) }
+    return out
+}
+
+/// Keyed digest for signed cookies, tokens and webhook signatures.
+fn hmacSha256(key: Bytes, message: Bytes) -> Bytes { return keyedDigest(256, key, message) }
+
+/// Encrypt data with a key of 32 random bytes so that nobody can read or alter
+/// it unnoticed. A random nonce stands in front, then follow ChaCha20 text and
+/// its Poly1305 tag. Use one key for at most four billion messages.
+fn encryptBytes(key: Bytes, data: Bytes) -> Result<Bytes> uses random {
+    if key.len != 32 { return Err("an encryption key has 32 bytes, found " + intText(key.len)) }
+    let nonce = randomBytes(12)?
+    return Ok(nonce + sealBytes(3, key, nonce, bytes(0), data))
+}
+
+/// Read data from encryptBytes. A wrong key and altered data are errors.
+fn decryptBytes(key: Bytes, data: Bytes) -> Result<Bytes> {
+    if key.len != 32 { return Err("an encryption key has 32 bytes, found " + intText(key.len)) }
+    if data.len < 28 { return Err("expected at least 28 bytes from encryptBytes(), found " + intText(data.len)) }
+    return openBytes(3, key, data.take(12), bytes(0), data.slice(12, data.len))
+}
+
+/// Compare secrets without stopping at the first difference.
+fn sameSecret(a: Bytes, b: Bytes) -> Bool {
+    if a.len != b.len { return false }
+    var different = 0
+    for i in 0..a.len { different = bitOr(different, bitXor(a[i], b[i])) }
+    return different == 0
+}
+
+/// Lower-case hexadecimal text.
+fn hexText(data: Bytes) -> Text {
+    let digits = "0123456789abcdef".asBytes()
+    var out = bytes(2 * data.len)
+    for i in 0..data.len {
+        out[2 * i] = digits[data[i] / 16]
+        out[2 * i + 1] = digits[data[i] % 16]
+    }
+    return out.asText()
+}
+
+/// Standard base64 with padding.
+fn base64(data: Bytes) -> Text {
+    return base64With(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", (data.len + 2) / 3 * 4)
+}
+
+private fn base64Bare(data: Bytes) -> Text { return base64(data).replace("=", "") }
+
+/// URL-safe base64 without padding.
+fn base64Url(data: Bytes) -> Text {
+    return base64With(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", (data.len * 4 + 2) / 3)
+}
+
+private fn base64With(data: Bytes, letters: Text, size: Int) -> Text {
+    let alphabet = letters.asBytes()
+    var out = bytes(size, 61)
+    var held = 0
+    var bits = 0
+    var at = 0
+    for i in 0..data.len {
+        held = held * 256 + data[i]
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            out[at] = alphabet[shiftRight(held, bits)]
+            held = bitAnd(held, shiftLeft(1, bits) - 1)
+            at += 1
+        }
+    }
+    if bits > 0 { out[at] = alphabet[shiftLeft(held, 6 - bits)] }
+    return out.asText()
+}
+
+/// Decode either base64 alphabet, with or without padding. Other characters,
+/// impossible lengths and unused nonzero bits are errors.
+fn fromBase64(value: Text) -> Result<Bytes> {
+    let data = value.asBytes()
+    var end = data.len
+    while end > 0 && data.len - end < 2 && data[end - 1] == 61 { end -= 1 }
+    if end < data.len && data.len % 4 != 0 || end % 4 == 1 { return Err("expected base64, found the impossible length of " + intText(data.len) + " characters") }
+    var out = bytes(end * 3 / 4)
+    var held = 0
+    var bits = 0
+    var at = 0
+    for i in 0..end {
+        let c = data[i]
+        var v = -1
+        if c >= 65 && c <= 90 { v = c - 65 }
+        if c >= 97 && c <= 122 { v = c - 71 }
+        if c >= 48 && c <= 57 { v = c + 4 }
+        if c == 43 || c == 45 { v = 62 }
+        if c == 47 || c == 95 { v = 63 }
+        if v < 0 { return Err("expected base64, found another character at position " + intText(i)) }
+        held = held * 64 + v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out[at] = shiftRight(held, bits)
+            held = bitAnd(held, shiftLeft(1, bits) - 1)
+            at += 1
+        }
+    }
+    if held != 0 { return Err("expected base64, found an end in the middle of a byte") }
+    return Ok(out)
+}
+
+/// Decode the URL-safe form without padding.
+fn fromBase64Url(value: Text) -> Result<Bytes> {
+    if value.contains("+") || value.contains("/") || value.contains("=") { return Err("expected base64 with - and _ and without =, found its other form") }
+    return fromBase64(value)
+}
+
+private fn uuidText(data: Bytes, version: Int) -> Text {
+    var id = data
+    id[6] = id[6] % 16 + 16 * version
+    id[8] = id[8] % 64 + 128
+    let hex = hexText(id)
+    return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20, 32)
+}
+
+private fn uuidRandom() -> Bytes uses random {
+    match randomBytes(16) {
+        Ok(data) { return data }
+        Err(reason) {
+            assert(false, reason)
+            return bytes(16)
+        }
+    }
+}
+
+/// A random UUID, version 4.
+fn uuid() -> Text uses random { return uuidText(uuidRandom(), 4) }
+
+/// A UUID that starts with the current time, version 7. Keys of this form
+/// stay close to the order in which they were made.
+fn timeUuid() -> Text uses random, clock {
+    var data = uuidRandom()
+    var rest = unixMillis()
+    for i in 0..6 {
+        data[5 - i] = rest % 256
+        rest /= 256
+    }
+    return uuidText(data, 7)
+}
+
+/// Sign a payload such as {"sub":"7","exp":1798761600} as a JSON web token
+/// with HS256. Use a random key of 32 bytes or more.
+fn signToken(payload: Text, key: Bytes) -> Text {
+    let head = base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") + "." + base64Url(payload)
+    return head + "." + base64Url(hmacSha256(key, head))
+}
+
+/// The payload of a JSON web token. A wrong signature, another algorithm and
+/// a time before `nbf` or after `exp` are errors. Give the current time in
+/// seconds, unixMillis() / 1000. A token without `exp` never ends.
+fn tokenPayload(token: Text, key: Bytes, now: Int) -> Result<Text> {
+    let parts = token.split(".")
+    if parts.len != 3 { return Err("expected a token with three parts between dots, found " + intText(parts.len)) }
+    let given = fromBase64Url(parts[2])?
+    if !sameSecret(given, hmacSha256(key, parts[0] + "." + parts[1])) { return Err("signature is wrong") }
+    let headBytes = fromBase64Url(parts[0])?
+    let head = tryText(headBytes)?
+    let algorithm = jsonGet(head, "/alg")?
+    if algorithm != "HS256" { return Err("expected the algorithm HS256, found " + quoted(algorithm)) }
+    match jsonGet(head, "/crit") {
+        Ok(value) { return Err("token has an unknown extension") }
+        Err(reason) {}
+    }
+    let data = fromBase64Url(parts[1])?
+    let payload = tryText(data)?
+    let end = tokenTime(payload, "/exp", now + 1)?
+    if end <= toFloat(now) { return Err("token has expired" + tokenAgo(toFloat(now) - end, " ago")) }
+    let start = tokenTime(payload, "/nbf", now)?
+    if start > toFloat(now) { return Err("token is not valid yet, only in" + tokenAgo(start - toFloat(now), "")) }
+    return Ok(payload)
+}
+
+private fn tokenAgo(seconds: Float, word: Text) -> Text { return " " + seconds.fixed(0) + " s" + word }
+
+// A time in the payload, or the usual value when it is missing.
+private fn tokenTime(payload: Text, name: Text, usual: Int) -> Result<Float> {
+    match jsonRaw(payload, name) {
+        Ok(value) { return parseFloat(value) }
+        Err(reason) {}
+    }
+    // Tell a missing name from a payload that is not a JSON object.
+    let whole = jsonRaw(payload, "")?
+    if !whole.startsWith("{") { return Err("expected an object as payload") }
+    return Ok(toFloat(usual))
+}
+
+/// What a token has to say besides its signature. `issuer` is the `iss` of the
+/// provider. `audience` has to be among its `aud`, so that a token for another
+/// service counts for nothing here. Only tokens without an audience need
+/// `anyAudience`. `skew` allows for clocks that differ by so many seconds.
+record TokenRules {
+    issuer: Text
+    audience: Text
+    skew: Int = 60
+    anyAudience: Bool = false
+}
+
+/// The payload of a JSON web token that somebody else has signed with RS256 or
+/// ES256, such as the login of an OpenID provider. `keys` is the text of the
+/// JWKS document of the provider. The signature, the issuer and the audience
+/// have to be right, and the time `exp` must not have passed. Give the current
+/// time in seconds, unixMillis() / 1000. The reason starts with "unknown key"
+/// when the document has no key for the token, perhaps because it is too old.
+fn verifyToken(token: Text, keys: Text, rules: TokenRules, now: Int) -> Result<Text> {
+    if rules.issuer == "" || rules.audience == "" && !rules.anyAudience { return Err("name the issuer and the audience of the tokens") }
+    if rules.skew < 0 || rules.skew > 3600 { return Err("the skew must be from 0 to 3600 seconds") }
+    let parts = token.split(".")
+    if parts.len != 3 { return Err("expected a token with three parts between dots, found " + intText(parts.len)) }
+    let seal = fromBase64Url(parts[2])?
+    let headBytes = fromBase64Url(parts[0])?
+    let headText = tryText(headBytes)?
+    let head = fromJson<TokenHead>(headText)?
+    if head.alg != "RS256" && head.alg != "ES256" { return Err("expected the algorithm RS256 or ES256, found " + quoted(head.alg)) }
+    match jsonRaw(headText, "/crit") {
+        Ok(_value) { return Err("token has an unknown extension") }
+        Err(_missing) {}
+    }
+    let known = tokenKeys(keys)?
+    let fitting = known.filter(key => tokenFits(key, head))
+    let name = match head.kid { Some(id) { quoted(id) } None { "the token names none" } }
+    if fitting.len == 0 { return Err("unknown key: " + name) }
+    let sound = fitting.filter(key => tokenSound(key))
+    if sound.len == 0 { return Err("weak or damaged key: " + name) }
+    let hash = digest(256, parts[0] + "." + parts[1])
+    if !sound.any(key => tokenSigned(key, hash, seal)) { return Err("signature is wrong") }
+    let data = fromBase64Url(parts[1])?
+    let payload = tryText(data)?
+    let claims = fromJson<TokenClaims>(payload)?
+    if claims.iss != rules.issuer { return Err("token comes from another issuer: " + quoted(claims.iss)) }
+    if !rules.anyAudience && !tokenAudience(payload).contains(rules.audience) { return Err("token is for another audience: " + quoted(tokenAudience(payload).join(", "))) }
+    if claims.exp + toFloat(rules.skew) <= toFloat(now) { return Err("token has expired" + tokenAgo(toFloat(now) - claims.exp, " ago")) }
+    let start = claims.nbf.getOr(0.0)
+    if start > toFloat(now + rules.skew) { return Err("token is not valid yet, only in" + tokenAgo(start - toFloat(now), "")) }
+    return Ok(payload)
+}
+
+/// Whether an RSA key has signed a digest of 256, 384 or 512 bits, in the form
+/// PKCS #1 version 1.5. The numbers of the key start with their highest byte.
+fn rsaSigned(modulus: Bytes, exponent: Bytes, hash: Bytes, seal: Bytes) -> Bool {
+    if seal.len != modulus.len || hash.len != 32 && hash.len != 48 && hash.len != 64 { return false }
+    match rsaPower(modulus, exponent, seal) {
+        Ok(block) {
+            // Build the only right block and compare, instead of reading this one.
+            let at = block.len - hash.len - 20
+            if at < 10 { return false }
+            var want = bytes(at, 255) + bytes(20) + hash
+            want[0] = 0
+            want[1] = 1
+            for i in 0..19 { want[at + 1 + i] = RSA_DIGEST[i] }
+            want[at + 2] = 17 + hash.len
+            want[at + 15] = hash.len / 16 - 1
+            want[at + 19] = hash.len
+            return block == want
+        }
+        Err(_reason) { return false }
+    }
+}
+
+/// Whether the modulus of an RSA key has 2048 bits or more.
+fn rsaStrong(modulus: Bytes) -> Bool { return modulus.len > 256 || modulus.len == 256 && modulus[0] > 127 }
+
+// What stands before the digest, with the values for SHA-256.
+private const RSA_DIGEST: List<Int> = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+
+private record TokenHead {
+    alg: Text
+    kid: Option<Text> = None
+}
+
+private record TokenClaims {
+    iss: Text
+    exp: Float
+    nbf: Option<Float> = None
+}
+
+private record TokenKey {
+    kty: Text
+    kid: Option<Text> = None
+    purpose: Option<Text> as "use" = None
+    operations: Option<List<Text>> as "key_ops" = None
+    alg: Option<Text> = None
+    crv: Text = ""
+    n: Text = ""
+    e: Text = ""
+    x: Text = ""
+    y: Text = ""
+}
+
+private record TokenKeys { keys: List<TokenKey> }
+
+private record OneAudience { aud: Text }
+
+private record SeveralAudiences { aud: List<Text> }
+
+private fn tokenAudience(payload: Text) -> List<Text> {
+    match fromJson<OneAudience>(payload) {
+        Ok(found) { return [found.aud] }
+        Err(_other) {}
+    }
+    match fromJson<SeveralAudiences>(payload) {
+        Ok(found) { return found.aud }
+        Err(_none) { return [] }
+    }
+}
+
+// The keys of a JWKS document. One that looks unlike all kinds known today
+// must not keep the others from working.
+private fn tokenKeys(text: Text) -> Result<List<TokenKey>> {
+    match fromJson<TokenKeys>(text) {
+        Ok(found) { return Ok(found.keys) }
+        Err(_odd) {}
+    }
+    var keys = emptyList<TokenKey>()
+    match jsonRaw(text, "/keys") {
+        Ok(list) {
+            for i in 0..1000 {
+                match jsonRaw(list, "/" + intText(i)) {
+                    Ok(one) {
+                        match fromJson<TokenKey>(one) {
+                            Ok(key) { keys.push(key) }
+                            Err(_odd) {}
+                        }
+                    }
+                    Err(_end) { return Ok(keys) }
+                }
+            }
+            return Ok(keys)
+        }
+        Err(_missing) { return Err("expected a JWKS document with keys") }
+    }
+}
+
+// Whether a key is the one that a token names, and made for its algorithm.
+private fn tokenFits(key: TokenKey, head: TokenHead) -> Bool {
+    if head.kid != None && key.kid != head.kid { return false }
+    if key.purpose.getOr("sig") != "sig" || key.alg.getOr(head.alg) != head.alg { return false }
+    if key.operations != None && !key.operations.getOr([]).contains("verify") { return false }
+    return if head.alg == "RS256" { key.kty == "RSA" } else { key.kty == "EC" && key.crv == "P-256" }
+}
+
+// Whether the numbers of a key can be read and are large enough.
+private fn tokenSound(key: TokenKey) -> Bool {
+    if key.kty == "RSA" { return rsaStrong(tokenNumber(key.n)) && tokenNumber(key.e).len > 0 }
+    return fromBase64Url(key.x).getOr(bytes(0)).len == 32 && fromBase64Url(key.y).getOr(bytes(0)).len == 32
+}
+
+private fn tokenSigned(key: TokenKey, hash: Bytes, seal: Bytes) -> Bool {
+    if key.kty == "RSA" { return rsaSigned(tokenNumber(key.n), tokenNumber(key.e), hash, seal) }
+    let point = bytes(1, 4) + fromBase64Url(key.x).getOr(bytes(0)) + fromBase64Url(key.y).getOr(bytes(0))
+    return seal.len == 64 && curveVerify(256, point, hash, seal)
+}
+
+// A positive number without the zeros that some programs write before it.
+private fn tokenNumber(value: Text) -> Bytes {
+    let data = fromBase64Url(value).getOr(bytes(0))
+    var from = 0
+    while from < data.len && data[from] == 0 { from += 1 }
+    return data.slice(from, data.len)
+}

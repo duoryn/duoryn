@@ -1,0 +1,528 @@
+// A place is a variable or a part of one, such as bank.accounts[k].log. An
+// update evaluates the indices and the new value first. Then it gives every
+// level on the way to the place a single owner and writes the last level
+// where it is. Only levels that another value still shares are copied, so
+// that value keeps its old contents.
+//
+// Cell 603 has the number of steps to the place of the update being compiled, and
+// from 610 on stand three cells for each of them: its kind, an index local or a
+// field number, and more. Cells 607 and 608 have the receiver of an enclosing
+// withItem and the token of its index.
+// Step kinds: 0 the only field of its record, 1 list item, 2 field, 3 byte,
+// 4 map[key], 5 map.getOr(key, value) with the local of the value, which the map
+// keeps when the key is missing.
+
+// The token after the matching bracket.
+fn closing(open: Int, left: Int, right: Int) -> Int uses workspace {
+    var depth = 1
+    var at = open + 1
+    while depth > 0 && token(at) != 0 {
+        if token(at) == left { depth += 1 }
+        if token(at) == right { depth -= 1 }
+        at += 1
+    }
+    return at
+}
+
+// The token after the fields and indices that follow a variable name. In
+// totals.getOr(key, 0) += 1 the call is a part of the path as well.
+fn pathEnd(start: Int) -> Int uses workspace {
+    var at = start + 1
+    var more = true
+    while more {
+        more = false
+        if token(at) == 91 {
+            at = closing(at, 91, 93)
+            more = true
+        } else if token(at) == 46 && token(at + 1) >= 1120000 && token(at + 2) != 40 {
+            at += 2
+            more = true
+        } else if orElse(start, at) {
+            let after = closing(at + 2, 40, 41)
+            if token(after) == 46 || token(after) == 91 || assignment(token(after)) {
+                at = after
+                more = true
+            }
+        }
+    }
+    return at
+}
+
+// Whether the operation .getOr( stands behind the path from a token on.
+fn orElse(start: Int, at: Int) -> Bool uses workspace {
+    if token(at) != 46 || token(at + 2) != 40 || !named(token(at + 1), "getOr") { return false }
+    return !mayBeOwn(token(at + 1)) || callee(token(at + 1), placeType(start, at)) == 0
+}
+
+// Whether the program has a function with the name of this operation.
+fn mayBeOwn(id: Int) -> Bool uses workspace { return called(id) != 0 || workGet(id + 7) != 0 }
+
+// 1 for an assignment to a part of a variable, 2 for a push on a variable or
+// a part of one, 3 for put, 4 for remove, 5 for dropLast, 6 for insert, 0 for
+// the rest.
+fn placeUpdate(start: Int) -> Int uses workspace {
+    if token(start) < 1120000 { return 0 }
+    let at = pathEnd(start)
+    if at > start + 1 && assignment(token(at)) { return 1 }
+    if token(at) != 46 || token(at + 2) != 40 { return 0 }
+    var form = 0
+    if named(token(at + 1), "push") { form = 2 }
+    if named(token(at + 1), "put") { form = 3 }
+    if named(token(at + 1), "remove") { form = 4 }
+    if named(token(at + 1), "dropLast") { form = 5 }
+    if named(token(at + 1), "insert") { form = 6 }
+    if form == 0 || mayBeOwn(token(at + 1)) && callee(token(at + 1), placeType(start, at)) != 0 { return 0 }
+    let after = token(closing(at + 2, 40, 41))
+    if after == 46 || after == 91 || after == 63 || precedence(after) != 0 { return 0 }
+    return form
+}
+
+// The type of a place such as order.items[0], by its tokens alone. 0 when
+// something in it is unknown.
+fn placeType(start: Int, end: Int) -> Int uses workspace {
+    let p = lookup(token(start))
+    if p == 0 { return 0 }
+    var t = workGet(p + 1)
+    var at = start + 1
+    while at < end && t != 0 {
+        if token(at) == 91 {
+            if t == 4 { t = 1 } else if kind(t) == 1 || isMap(t) { t = workGet(t + 1) } else { t = 0 }
+            at = closing(at, 91, 93)
+        } else if token(at + 2) == 40 {
+            if isMap(t) { t = workGet(t + 1) } else { t = 0 }
+            at = closing(at + 2, 40, 41)
+        } else {
+            t = typeOfField(t, token(at + 1))
+            at += 2
+        }
+    }
+    return t
+}
+
+fn typeOfField(t: Int, field: Int) -> Int uses workspace {
+    if kind(t) == 3 {
+        for i in 0..workGet(t + 2) { if workGet(workGet(t + 3) + 2 * i) == field { return workGet(workGet(t + 3) + 2 * i + 1) } }
+    }
+    return 0
+}
+
+// Evaluate the indices from left to right and note every step up to a token.
+fn placeSteps(variable: Int, end: Int) -> Int uses workspace, console {
+    var t = workGet(variable + 1)
+    var n = 0
+    while cursor() < end {
+        if n >= 23 { stop("E413 an update goes at most 23 steps down, such as the three of page.rows[i].name, so move the inner part into a function of its own") }
+        let step = 610 + 3 * n
+        if isMap(t) && current() == 91 {
+            workSet(step, 4)
+            advance()
+            workSet(step + 1, keyLocal(t))
+            want(93)
+            t = workGet(t + 1)
+        } else if token(cursor() + 2) == 40 && current() == 46 {
+            if !isMap(t) { stop("E206 only the getOr of a Map is a place, got " + describeType(t)) }
+            workSet(2, cursor() + 3)
+            workSet(step, 5)
+            workSet(step + 1, keyLocal(t))
+            want(44)
+            workSet(step + 2, otherLocal(workGet(t + 1), variable, n, workGet(step + 1)))
+            want(41)
+            t = workGet(t + 1)
+        } else if eat(91) {
+            if t != 4 && kind(t) != 1 { noItems(t) }
+            var index = steadyIndex()
+            if index == 0 {
+                typed(1, 1)
+                want(93)
+                index = declare(0, 1, false)
+                save(index)
+            }
+            workSet(step, 1)
+            workSet(step + 1, index)
+            if t == 4 {
+                workSet(step, 3)
+                t = 1
+            } else { t = workGet(t + 1) }
+        } else {
+            advance()
+            let name = identifier()
+            var field = -1
+            if kind(t) == 3 {
+                for i in 0..workGet(t + 2) { if workGet(workGet(t + 3) + 2 * i) == name { field = i } }
+            }
+            if field < 0 { unknownField(t, name) }
+            workSet(step, 2)
+            if transparentRecord(t) { workSet(step, 0) }
+            workSet(step + 1, field)
+            t = workGet(workGet(t + 3) + 1 + 2 * field)
+        }
+        n += 1
+    }
+    workSet(603, n)
+    return t
+}
+
+// An index that is a variable needs no copy when the new value cannot change it.
+fn steadyIndex() -> Int uses workspace {
+    if workGet(54) != 0 || current() < 1120000 || token(cursor() + 1) != 93 { return 0 }
+    let p = lookup(current())
+    if p == 0 || workGet(p + 1) != 1 || workGet(p + 3) != 1 || !steady(p) { return 0 }
+    workSet(2, cursor() + 2)
+    return p
+}
+
+// The key of a map in a local. The end of the update releases it.
+fn keyLocal(t: Int) -> Int uses workspace, console {
+    let next = token(cursor() + 1)
+    let literal = current() == 129 && (next == 93 || next == 44 || next == 41)
+    typedValue(keyType(t))
+    var held = keyType(t)
+    if literal { held = 1 }
+    let key = declare(0, held, false)
+    save(key)
+    return key
+}
+
+// The value for a missing key, which the map takes over. These steps lead from
+// the variable to the map. A plain value is there before the update looks for
+// the key, which nobody can notice. Any other one is worked out only when the
+// key is missing, else the value of the key stands in its place.
+fn otherLocal(t: Int, p: Int, steps: Int, key: Int) -> Int uses workspace, console {
+    var plain = true
+    for i in cursor()..closing(cursor() - 1, 40, 41) - 1 { if !plainPart(i) { plain = false } }
+    if plain { typedValue(t) } else {
+        lookAt(p, steps)
+        pushValue()
+        load(key)
+        pushValue()
+        immediate(0)
+        pushValue()
+        runtime("__mapValue")
+        keyOr(t)
+    }
+    let other = declare(0, t, false)
+    save(other)
+    return other
+}
+
+// The value at these steps in RAX, without a change and still owned by its place.
+fn lookAt(p: Int, steps: Int) uses workspace, console {
+    load(p)
+    for i in 0..steps {
+        let step = 610 + 3 * i
+        let what = workGet(step)
+        if what == 1 {
+            // The list moves to RCX and the index to RAX.
+            emit("48 89 c1")
+            load(workGet(step + 1))
+            emit("48 3b 01 0f 83")
+            failsAt("__indexFailure")
+            emit("48 8b 44 c1 20")
+        } else if what == 2 {
+            fieldLoad(fieldPlace(workGet(step + 1)))
+        } else if what > 3 {
+            pushValue()
+            load(workGet(step + 1))
+            pushValue()
+            if what == 5 { load(workGet(step + 2)) } else { immediate(0) }
+            pushValue()
+            if what == 5 { runtime("__mapEither") } else { runtime("__mapItem") }
+        }
+    }
+}
+
+// Whether a token can stand in a value that costs little and cannot fail.
+fn plainPart(at: Int) -> Bool uses workspace {
+    let c = token(at)
+    let before = token(at - 1)
+    if c == 63 || named(c, "if") || named(c, "match") { return false }
+    if c == 45 { return token(at + 1) == 128 || token(at + 1) == 130 }
+    if c == 91 { return before != 41 && before != 93 && before < 1120000 }
+    if c == 40 {
+        var name = at - 1
+        if before == 62 { while name > 0 && token(name) != 60 { name -= 1 } name -= 1 }
+        return token(name - 1) == 46 && enumNamed(token(name - 2)) != 0 || named(token(name), "emptyList") || named(token(name), "emptyMap") || named(token(name), "None") || named(token(name), "Some")
+    }
+    return precedence(c) == 0 || c == 60 || c == 62
+}
+
+// Leave the address of the place in RAX. False means that the place is the
+// variable itself.
+fn walkPlace(p: Int, steps: Int) -> Bool uses workspace, console {
+    var inside = false
+    for i in 0..steps {
+        let step = 610 + 3 * i
+        let what = workGet(step)
+        if what != 0 {
+            if inside { ownSlot() } else {
+                load(p)
+                ownValue()
+                save(p)
+            }
+            if what > 3 {
+                pushValue()
+                load(workGet(step + 1))
+                pushValue()
+                if what == 5 {
+                    load(workGet(step + 2))
+                    pushValue()
+                    if managed(workGet(workGet(step + 2) + 1)) { workSet(workGet(step + 2) + 1, 1) }
+                    runtime("__mapMade")
+                } else { runtime("__mapAt") }
+            } else if what == 1 {
+                // The list moves to RCX and the index to RAX.
+                emit("48 89 c1")
+                load(workGet(step + 1))
+                emit("48 3b 01 0f 83")
+                failsAt("__indexFailure")
+                emit("48 8d 44 c1 20")
+            } else {
+                emit("48 8d 80")
+                bits(fieldPlace(workGet(step + 1)), 4)
+            }
+            inside = true
+        }
+    }
+    return inside
+}
+
+// The steps to a place are needed again behind its new value, which can have
+// updates of its own.
+fn keepSteps() -> List<Int> uses workspace {
+    var cells = emptyList<Int>()
+    for i in 603..682 { cells.push(workGet(i)) }
+    return cells
+}
+
+fn restoreSteps(cells: List<Int>) uses workspace { for i in 0..cells.len { workSet(603 + i, cells[i]) } }
+
+// The read of a part that gets a new value further down takes the old one out, as
+// in q[k] = grow(q[k]) or in var row = grid[y], row.push(5), grid[y] = row. The
+// cursor goes behind the path, which ends in front of a token.
+fn takesPlace(p: Int, end: Int) -> Int uses workspace, console {
+    let around = keepSteps()
+    let floor = locals()
+    let t = placeSteps(p, end)
+    let inside = walkPlace(p, workGet(603))
+    assert(inside)
+    // NOTHING stands there until then.
+    emit("48 8b 08 48 c7 00")
+    bits(NOTHING, 4)
+    emit("51")
+    releaseKeys(floor)
+    emit("58")
+    workSet(13, floor)
+    workSet(16, -1)
+    restoreSteps(around)
+    return t
+}
+
+fn releaseKeys(floor: Int) uses workspace, console {
+    for i in floor..locals() { if managed(workGet(local(i) + 1)) { dropLocal(local(i)) } }
+}
+
+fn storeAt(address: Int, value: Int) uses workspace, console {
+    load(value)
+    emit("48 89 c1")
+    load(address)
+    emit("48 89 08")
+}
+
+// Why a name cannot change, and what to write instead.
+fn needsVar(id: Int) uses workspace, console {
+    let name = spelling(id)
+    if lookup(id) == 0 { stop("E208 " + name + " is a constant and cannot change, copy it into a var first") }
+    let at = declaredAt(id)
+    if named(token(at - 1), "let") { stop("E208 " + name + " cannot change, declare it with var in line " + intText(line(at))) }
+    stop("E208 " + name + " cannot change here, copy it first: var other = " + name)
+}
+
+// buffer[i] = byte has its own shorter code.
+fn plainByte(start: Int) -> Bool uses workspace {
+    let p = lookup(token(start))
+    if p == 0 || workGet(p + 1) != 4 || token(start + 1) != 91 { return false }
+    let at = closing(start + 1, 91, 93)
+    return at == pathEnd(start) && token(at) == 61
+}
+
+fn updatePlace(form: Int) uses workspace, console {
+    let first = locals()
+    let start = cursor()
+    let end = pathEnd(start)
+    let p = lookup(current())
+    changePlace(form)
+    releaseKeys(first)
+    workSet(13, first)
+    changed(p, CHANGED, start, end, if form == 3 { end + 3 } else { 0 }, form == 3 || form == 1 && token(end) == 61)
+}
+
+fn changePlace(call: Int) uses workspace, console {
+    var form = call
+    let start = cursor()
+    let id = identifier()
+    let p = lookup(id)
+    if p == 0 {
+        workSet(2, start)
+        if constantNamed(id) != 0 { needsVar(id) }
+        stop("E205 unknown variable: " + spelling(id))
+    }
+    if workGet(p + 2) != 1 {
+        workSet(2, start)
+        needsVar(id)
+    }
+    changesHere(p, start)
+    // Every later decision sees a read of the complete value here.
+    if workGet(40) == 1 && managed(workGet(p + 1)) { useIR(p, start, 7, 1, 0) }
+    effect(64)
+    var t = placeSteps(p, pathEnd(start))
+    var steps = workGet(603)
+    let byteStep = steps > 0 && workGet(610 + 3 * (steps - 1)) == 3
+    let op = current()
+    var key = 0
+    if form == 2 {
+        if kind(t) != 1 {
+            workSet(2, cursor() + 1)
+            stop("E206 push requires a List, got " + describeType(t))
+        }
+        advance()
+        advance()
+        want(40)
+        typedValue(workGet(t + 1))
+        want(41)
+        if steps == 0 {
+            loadInto(1, p)
+            pushItem(p, false)
+            return
+        }
+    } else if form == 5 || form == 4 && kind(t) == 1 {
+        advance()
+        if kind(t) != 1 { stop("E206 dropLast requires a List, got " + describeType(t)) }
+        advance()
+        want(40)
+        if form == 4 { typed(1, 1) }
+        want(41)
+    } else if form == 6 {
+        if kind(t) != 1 { stop("E206 insert requires a List, got " + describeType(t)) }
+        advance()
+        advance()
+        want(40)
+        typed(1, 1)
+        key = declare(0, 1, false)
+        save(key)
+        want(44)
+        typedValue(workGet(t + 1))
+        want(41)
+    } else if form > 2 {
+        advance()
+        if !isMap(t) { stop("E206 " + spelling(current()) + " requires a Map, got " + describeType(t)) }
+        advance()
+        want(40)
+        if form == 3 {
+            key = keyLocal(t)
+            want(44)
+            typedValue(workGet(t + 1))
+        } else { typed(1, keyType(t)) }
+        want(41)
+    } else {
+        let last = 610 + 3 * (steps - 1)
+        let what = workGet(last)
+        if steps > 0 && op == 61 && what == 5 { stop("E205 write map[key] = value") }
+        advance()
+        typedValue(t)
+        if op == 61 && steps > 0 && what == 4 {
+            // map[key] = value is map.put(key, value).
+            key = workGet(last + 1)
+            steps -= 1
+            form = 3
+        }
+    }
+    let right = if t == 1 { workGet(16) } else { -1 }
+    let value = declare(0, 1, false)
+    save(value)
+    let address = declare(0, 1, false)
+    if byteStep { steps -= 1 }
+    let inside = walkPlace(p, steps)
+    if !inside { load(p) }
+    if form == 1 && op == 61 && !byteStep {
+        // Storing a whole new value is the only update that drops an old one.
+        if inside {
+            save(address)
+            if managed(t) {
+                emit("48 8b 00")
+                dropValue()
+            }
+            storeAt(address, value)
+        } else {
+            dropValue()
+            load(value)
+            save(p)
+        }
+        return
+    }
+    if inside {
+        // Until the end of the line only this code sees the old value.
+        save(address)
+        emit("48 8b 00")
+    }
+    if form == 2 {
+        emit("48 89 c1")
+        load(value)
+        if inside { pushItem(address, true) } else { pushItem(p, false) }
+        return
+    }
+    if form == 5 {
+        pushValue()
+        runtime("__dropLast")
+    } else if form > 2 {
+        pushValue()
+        if form == 3 || form == 6 {
+            load(key)
+            pushValue()
+            // The map takes the key over.
+            workSet(key + 1, 1)
+        }
+        load(value)
+        pushValue()
+        if form == 3 { runtime("__mapPut") } else if form == 6 { runtime("__listInsert") } else if kind(t) == 1 { runtime("__listRemove") } else { runtime("__mapRemove") }
+    } else if byteStep {
+        let index = workGet(610 + 3 * steps + 1)
+        let data = declare(0, 1, false)
+        save(data)
+        if op != 61 {
+            pushValue()
+            load(index)
+            pushValue()
+            runtime("__peek")
+            pushValue()
+            load(value)
+            checkType(combineKnown(op / 256, 1, right), 1)
+            save(value)
+            load(data)
+        }
+        pushValue()
+        load(index)
+        pushValue()
+        load(value)
+        pushValue()
+        runtime("__put")
+    } else {
+        pushValue()
+        load(value)
+        checkType(combineKnown(op / 256, t, right), t)
+    }
+    if inside {
+        save(value)
+        storeAt(address, value)
+    } else { save(p) }
+}
+
+// withItem(k, f(p[k])) may take the old item out of its own list when this is the
+// last read of the variable. The index has to be the same literal or variable.
+fn replacesItem(p: Int) -> Bool uses workspace {
+    let index = workGet(608)
+    let at = cursor() - 1
+    if workGet(607) != p || p == 0 || current() != 91 || token(at + 3) != 93 { return false }
+    if token(index) != 128 && lookup(token(index)) == 0 { return false }
+    return sameToken(index, at + 2)
+}
+

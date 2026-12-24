@@ -1,0 +1,231 @@
+# The Duoryn compiler
+
+The Duoryn compiler is self-hosted. It reads source, checks types and contracts, generates machine instructions and writes a complete executable. The operating system provides the loader and system calls. A normal build requires no external compiler, assembler, linker, shared library or language VM.
+
+## Source map
+
+| Source | Responsibility |
+| --- | --- |
+| [compiler.duo](../src/compiler.duo) | Command line and compilation passes |
+| [packages.duo](../src/packages.duo) and [standard.duo](../src/standard.duo) | Local manifest operations and embedded library source |
+| [modules.duo](../src/modules.duo) and [scanner.duo](../src/scanner.duo) | Source files, spans, identifiers and tokens |
+| [names.duo](../src/names.duo) | Module paths, and the declaration that each name means in its file |
+| [headers.duo](../src/headers.duo) | Declarations, forward references, types and permissions |
+| [demand.duo](../src/demand.duo) | Typed memory operations, argument ownership and local retention limits |
+| [moves.duo](../src/moves.duo) | Which read of a variable is its last one on every way through a function, so that the value moves on without a copy |
+| [reads.duo](../src/reads.duo) | Reads of a part of a variable, comparisons of texts and stores of single bytes, without counting owners |
+| [inline.duo](../src/inline.duo) | Small functions in the place of their calls |
+| [cache.duo](../src/cache.duo) | Embedding and restoring relocatable runtime code |
+| [parser.duo](../src/parser.duo) and [locals.duo](../src/locals.duo) | Typed expressions, control flow, retention checks and consumer lifetimes |
+| [constants.duo](../src/constants.duo) | Constants at the top level and patterns that a program prepares once |
+| [unused.duo](../src/unused.duo) | Lines and names that nothing uses |
+| [usage.duo](../src/usage.duo) | The version, all commands with their words, and the help |
+| [places.duo](../src/places.duo) | Updates of variables, fields and elements in place |
+| [maps.duo](../src/maps.duo) | Types and calls of maps, list and text operations |
+| [enums.duo](../src/enums.duo) | Enums, and `match` for enums, Int and Text |
+| [json.duo](../src/json.duo) | Descriptions of types for `toJson` and `fromJson` |
+| [machine.s](../src/machine.s) and [machine.duo](../src/machine.duo) | Hand-written routines for copying, comparing, hashing, sorting, decimal conversion and the allocator |
+| [hints.duo](../src/hints.duo) | Advice in error messages for names and forms of other languages |
+| [guide.duo](../src/guide.duo) and [manual.duo](../src/manual.duo) | `duoryn guide`, with the page for AI assistants and the [reference](reference.md) as embedded texts |
+| [numbers.duo](../src/numbers.duo) | Operations of Int and Float such as `min`, `sqrt` and rounding |
+| [aggregates.duo](../src/aggregates.duo) | Records, lists, specialization and float lowering |
+| [choices.duo](../src/choices.duo) | `if` and `match` as statements and as values, and parts that leave |
+| [assertions.duo](../src/assertions.duo) | `assert`, and the values in its message |
+| [builtins.duo](../src/builtins.duo) | Checked runtime calls and their required effects |
+| [arithmetic.duo](../src/arithmetic.duo) | Checked operators |
+| [equality.duo](../src/equality.duo) | Comparison of lists, maps, records, options and other values with parts |
+| [native.duo](../src/native.duo) and [linker.duo](../src/linker.duo) | Instruction encoding, ELF headers, call resolution, effect propagation and removal of unreachable code |
+| [optimizer.duo](../src/optimizer.duo) | The stages of the optimizer, for each function that a program needs |
+| [owners.duo](../src/owners.duo) | What happens to the owners of a value, as questions about their number |
+| [objects.duo](../src/objects.duo) | Records, Options and Results that need no memory: their words become variables |
+| [lending.duo](../src/lending.duo) | Arguments that a function only looks at: their callers release them, and mostly nobody counts anything |
+| [values.duo](../src/values.duo) | The simple code of a function as values and blocks, and what they mean |
+| [reuse.duo](../src/reuse.duo) | Values that are known already, reads of memory that has not changed, checks that can not fail |
+| [ways.duo](../src/ways.duo) | Questions whose answer is known on a way, and small choices without a jump |
+| [divide.duo](../src/divide.duo) | Division by constants with products and shifts |
+| [improve.duo](../src/improve.duo) | Values that nobody needs, loops, addresses and operands in memory |
+| [assign.duo](../src/assign.duo) | Which register or word of the frame each value lives in |
+| [encode.duo](../src/encode.duo) | The finished machine code of a function |
+| [waiting.duo](../src/waiting.duo) | `?`, and values that wait on the stack while a part of their expression can leave the function or the loop |
+| [check.duo](../src/check.duo) | All errors of a program at once, for `check --all` and the language server |
+| [editor.duo](../src/editor.duo) and [answers.duo](../src/answers.duo) | The language server, and what the compiler knows about one place of a program |
+| [maintenance.duo](../src/maintenance.duo) | Commands for stores, local installation, rollback and dependency snapshots |
+| [disk.duo](../src/disk.duo) | The source files of a project, and replacing a file without a moment in which it is missing |
+| [core.duo](../src/core.duo) | Private runtime for memory, text, aggregates, parallel work, system calls and services |
+| [commands.duo](../src/commands.duo) | Formatting, documentation, diagnostics, project scaffolding and contract comparison |
+| [verify.duo](../src/verify.duo) | Reproducibility and end-to-end release checks |
+
+## Bootstrap
+
+A source distribution includes the native compiler executable as its seed. A machine with no Duoryn executable needs one compatible seed to begin.
+
+```sh
+./duoryn bootstrap src/compiler.duo src/core.duo -o duoryn.next
+./duoryn.next build src/compiler.duo -o duoryn.check
+cmp duoryn.next duoryn.check
+```
+
+Use output paths in an existing directory. Rebuilding a marked executable stages an atomic replacement. The `bootstrap` command reads trusted core source explicitly. The following build uses the core embedded in the new compiler. On a release build the resulting files match byte for byte, including the installed `duoryn`. If a change affects the emitted machine code, iterate the build with the latest compiler and compare consecutive outputs.
+
+For the full verification, run `./duoryn verify` from the distribution root. It compares a rebuilt image with `./duoryn`, executes examples in separate processes and runs the standard library and runtime tests. For three rebuilds and an additional 100,000 deterministic checks of slices, snapshots, mutations, list access and release counters, run `./duoryn verify --production`. Long-running tests and measurements run independently. Reproducibility demonstrates consistency for these inputs. Correctness also depends on independent tests and review of the compiler and runtime.
+
+## Compilation passes
+
+1. The scanner interns names and preserves file locations. The header pass resolves declarations and parameter types before bodies are checked.
+2. The first pass over the functions resolves types and versions of generic functions. For each variable it notes where it is read and changed, and the blocks around these places: the parts of an `if` or a `match`, the bodies of loops, and how each of them ends. Then a walk from the last use of every variable to its first one finds out for each read whether any way from there needs the value again.
+3. The second pass writes simple machine code with these answers. The last read of a variable hands its value on, any other one adds an owner. Every expression leaves its value in RAX, every variable has a word in the frame, and every operation is checked. This code never runs.
+4. The linker finds the functions that a program can reach, propagates permissions through their calls and rejects those that are missing.
+5. The optimizer reads the simple code of each reachable function back into values and blocks and writes its finished code.
+6. The linker places the functions, their constants and texts, and fills in the calls. The same image can be written as a file or launched from memory.
+
+The private runtime goes through the same passes when the compiler builds itself with `bootstrap`. The compiler contains the finished code of the runtime, and what the optimizer has found out about each of its functions. A normal build takes this image instead of compiling the runtime again.
+
+### The optimizer
+
+A value is what one instruction computes, and it never changes. A variable that changes is another value after each change. The stages run in this order, once for each function, and called functions come first where that is possible:
+
+| Stage | What it does |
+| --- | --- |
+| Values | Reads the simple code. A function whose finished code has at most about 100 bytes stands in the place of its calls, also inside other such bodies and up to twice in itself. Functions of the runtime only stand in others of the runtime. Of longer functions the callers take in the first question when one of its answers returns at once. |
+| Objects | Records, Options, Results and values of enums that never leave the function become variables. They need no memory, and no owners are counted. |
+| Owners | An argument that a function only looks at is lent: its caller releases it. Counting up and down again between two places falls away when another owner holds the value all the time. What remains becomes ordinary questions about the number of owners. |
+| Reuse | Leaves out what is known: a value worked out before, a word of memory that has not changed since, a check that cannot fail because of an earlier question or a loop, an overflow that the operands exclude. Divisions by constants become products and shifts. |
+| Ways | A question whose answer depends only on the way that leads to it is passed by. Small choices need no jump. |
+| Places | Sums and products become part of addresses and operands. Work that only a rare way needs moves there. Then every value gets a register or a word of the frame, by the ranges in which it lives. |
+| Code | Writes the instructions with the shortest jumps. Failures and other rare ways stand behind the rest of the function. |
+
+The optimizer reports nothing and refuses nothing. A failure inside a body that stands in the place of its call still names its own line and each line that called it. Three special builds of the compiler test the optimizer itself: one checks each of its conclusions while the program runs, one has hardly any registers, and one runs with memory full of junk, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+See [the memory guide](memory.md) for the cases in which a value moves on without a copy.
+
+## Native execution
+
+The first six arguments travel in RDI, RSI, RDX, RCX, R8 and R9, Floats in XMM0 to XMM7, and all others on the stack. A result comes back in RAX, a Float in XMM0, an Option or a Result in RAX and RDX without memory for it. A function gives back RBX, RBP and R12 to R15 as they were. For every other register the caller knows whether the called function changes it, so a value can stay there across the call. Functions that others call by their address take one value in RDI and answer in RAX. A function without calls has no frame. Functions with calls ask first whether there is room on the stack.
+
+Arithmetic keeps the rounding and the order of the source. A sum, a difference or a product of Ints that needs more than 64 bits ends the program, as does a division by zero or an index outside of its range. Such a check goes only when the optimizer proves that it cannot fail.
+
+The routines in `src/machine.s` stand directly in the functions that use them. Each takes its parameters from the stack in the simple code and from registers in the finished one. After a change run `python3 scripts/machine.py`, which needs the GNU assembler, writes `src/machine.duo` with the registers that each routine changes, and refuses a routine that changes one it must keep. `python3 scripts/machine.py --check` tells whether both files belong together. A build of Duoryn itself needs no assembler.
+
+Each fixed-address ELF has a read-only executable segment, a zero-initialized writable segment and a non-executable stack. The emitted program includes only functions reachable from its entry point. The compiler embeds the runtime source and its relocatable machine code. The compiler embeds standard modules from `src/standard.duo`. Regenerate this file with `python3 scripts/embed_std.py` after editing `std/`. The verifier checks that the sources match. Native executables need no Duoryn installation.
+
+`run` and `test` use a temporary anonymous executable file and replace the compiler process with the application. Environments that prohibit executable anonymous files can use `build` and launch the named program. `simulate` runs instrumented native code and writes payload statistics to standard error. It executes real I/O and uses the same parallel worker implementation as `run`.
+
+## The portable edition
+
+Windows, macOS and ARM64 run the same compiler in WebAssembly, and so does the playground on the website. `portable/translate.ts` translates the finished machine code of a program, function by function. It follows all ways through a function from its start, finds out which registers go in and come out of each function, and turns the registers into local variables. Conditions are worked out from the operands where a jump asks for them, so no flags are kept. The addresses stay the same, moved into one linear memory. `portable/host.ts` answers the system calls for memory, texts on the terminal, the clock and random numbers. It names every other one as something that needs Linux.
+
+The translator refuses any instruction that the compiler does not use. Both editions make the same executable from the same source, byte for byte. [Its page](../portable/README.md) tells how this is tested.
+
+## Offline deployment and rollback
+
+Run `./duoryn install ROOT [SLOT]` from a distribution containing the executable named `duoryn`. Pick a new directory for the first installation. Later installs require the marker written by the first install. Each slot contains the compiler and the standard library modules. The default slot is the release number. A fresh slot name is required on every install. Use only a trusted installation directory owned by you.
+
+After writing the files the installer checks the compiler bytes and marks the slot complete. A relative `current` link selects the compiler. Updates atomically replace that link. Use `./duoryn rollback ROOT SLOT` to point back to a completed slot. Programs already running keep their existing image. This operation leaves application files and databases alone. If installation stops, inspect the incomplete slot before choosing a new name. A leftover `.duoryn-new` staging link blocks replacement until reviewed.
+
+## Limits and deployment
+
+- Target Linux x86-64 with 4 KiB pages. The compiler uses fixed workspace regions with bounds checks, listed in [tables.duo](../src/tables.duo). They take memory only as far as a program fills them. The source of a program and all its modules can have 16 MiB. Further limits are 8,000,000 tokens, 100,000 functions, 20,000 versions of generic functions, 100,000 composite types, 1,700,000 record fields across a compilation, 64 MB of native output, 16 parameters and 1,024 simultaneous locals per function. On a system without overcommitted memory and in the portable edition the compiler has 128 MiB for everything. The source then can have 2 MB, with 525,000 tokens, 18,000 different names, 4,600 functions, 8,000 composite types, 24,000 record fields and 2.5 MB of native output.
+- A buffer request can allocate at most 1 GiB. Range reads require seekable inputs. Regular reads support bounded streams. Compiled functions check stack headroom. Iterative aggregate cleanup avoids recursive destruction. The compiler and runtime are experimental and have no formal safety proof.
+- The listener defaults to loopback. An explicit `listenOn` accepts numeric IPv4 for private container networks. The server speaks HTTP/1.1 and HTTP/1.0 with connections that stay open, pipelining, streams and WebSocket. It accepts up to 16 KiB of headers and 1 MiB of fixed-length or chunked body. `bodyLimit(bytes)` sets another limit for bodies. Use origin-form requests. Trailers and TLS for incoming connections remain unsupported. See [the server](#the-server).
+- Each pool worker handles one request at a time. Waiting clients occupy no worker. Workers have separate heaps. Shared application state needs a store, shared counters or another service. The example uses four workers.
+- Treat data and request bytes as untrusted input. Use recoverable operations for conversions, validate list indexes and cap file reads. The release assumes trusted program and runtime sources. It has no general sandbox for executing arbitrary user code.
+
+### The server
+
+`serveHttp(handler, workers[, seconds[, messageHandler]])` starts 1–512 worker processes. They share one descriptor table and one readiness queue, so any free worker can continue with any connection. A connection waits in the queue while its client is slow. Its unfinished input or output then lies in an anonymous memory file. All of them together hold at most 64 MiB, or four times the body limit when that is more, or what `bufferLimit(bytes)` says. Above that the client with the most bytes loses its connection. A request that has not arrived completely gets a 503 first. When descriptors run short, the idle connection that has waited longest is closed.
+
+A body from `fileBytes` or `staticFile` needs no space at all. The kernel sends it from the file with `sendfile`, 2 MiB in one turn, so one large download does not keep a worker from the others.
+
+The server tells what it has done. Its own answers with 400, 408, 413, 500, 503 and 504 are counted, and so are clients that were cut off because they took nothing or because too much waited. `poolState()` returns these numbers and `metricsText()` publishes them. When clients are cut off or refused for lack of space, a line on standard error names the reason and the limit, at most every five seconds.
+
+A supervisor process runs no application code. It counts time in half-second ticks, ends overdue connections, answers 504 for a handler past its deadline and 500 for a worker that died, starts replacements and closes what they had open. A process can end at any step, also between two changes that belong together. It therefore writes down in the shared table what it is about to do, and the supervisor completes that step or finds out that nothing has happened. No total is guessed or corrected later. A handler has 30 seconds unless `seconds` says otherwise, from 1 through 3,600.
+
+`runEvery` adds a process for each job. The supervisor starts it again after a failure and keeps the time of its next run, so a job that always fails runs once a second at most. A job has no deadline while the server runs, unless it sets one with `timeLimit`, a timer of the system that ends the process with SIGALRM.
+
+A function that waits for a name sleeps on a number in the memory that all processes of the pool share. `wake` marks one that sleeps, raises its number and wakes it with a futex. When all are busy, it raises the numbers of all that wait for the name, and each of them runs once more. The number that a run has seen first decides whether its process may sleep, so a call in the last moment of a run is not lost. A process that takes over from a dead one keeps its names.
+
+| Limit | Value |
+| --- | --- |
+| First byte and complete headers | 10 seconds |
+| Complete request | 60 seconds, and one more for each 64 KiB |
+| Idle connection | 75 seconds |
+| Response or message of which the client takes less than 4 KiB | 10 seconds |
+| Headers that the handler adds to an answer | 8 KiB |
+| WebSocket message, incoming and outgoing | 1 MiB and 16 MiB |
+| Waiting messages of a WebSocket client, above which nothing more is read from it | 1 MiB |
+| WebSocket ping, and answer to it | after 30 seconds, within 10 seconds |
+| Shutdown after SIGTERM or SIGINT | 10 seconds |
+| Open descriptors | the hard limit of the process, at most 65,536 |
+
+The pool answers 413 to a body above 1 MiB, or above the number of bytes in `bodyLimit(bytes)`. After `bodyLimit(bytes, true)` the handler answers instead: it gets such a request without the body, `bodyTooLarge()` is true, and the connection ends after the answer.
+
+A handler that calls `startStream(status, type)` sends its response in parts with `sendPart`. The returned response supplies the last part. `clientGone()` tells a long handler that nobody waits any more. `openSocket(request, tag)` turns a request into a WebSocket. Its messages go to `messageHandler`, and any worker can send to it.
+
+`sendSocket` never waits for a slow client. What the kernel does not take at once goes into an outbox, a memory file of this client, and the queue reports when there is room again. Whichever worker is free then sends the next part. Messages of several senders keep whole and in the order in which they were sent. Only a function that answers a message waits, and only for the client of this message, once it has sent it more than 1 MiB. `socketBacklog(id)` tells how much waits, so a program can leave out what is out of date. A close message goes out behind all that waits. When a worker dies in the middle of a message, the client gets the code 1011.
+
+Outgoing connections use the same table. A kept connection waits under its name, and the next handler in any worker can borrow it. The limit counts all workers together, and a handler that finds every connection in use sleeps until one comes back. The supervisor closes what a dead worker held and what nobody has borrowed for a minute.
+
+`fetchAll` serves all its requests from one process. Each is a small state that a step brings forward without waiting: ask the name server, open the connection, greet, send, receive. One `poll` then waits for all of them. `fetch` takes the same steps for one request. A sealed record that the network takes only in part stays in memory until the rest of it can leave.
+
+The module `tls` performs the handshake and checks certificates. The runtime then encrypts and decrypts the records, and `sendData` and `receiveData` keep working with plain data. Suite, keys and record numbers lie in shared memory beside the table, so a kept connection can move to another worker. A sender stores the next record number before the bytes leave, and nobody continues a connection whose worker died. No number is therefore used twice with one key. The client replaces its key after four million records and follows when the server changes its own. The kernel could take over this work, but its module `tls` is often missing and an unprivileged program cannot load it.
+
+The machine code for digests, ciphers and big numbers comes from `scripts/ciphers.s`. `python3 scripts/ciphers.py` assembles it into `src/ciphers.duo`, and `--check` compares both. A program looks for the instructions for AES, carry-less products, SHA and wide products when it first needs them. Without them it takes a slower way, and ChaCha20-Poly1305 instead of AES. Operations on secret keys run the same instructions on the same addresses for every value. Used secrets are not wiped from the heap of a worker, apart from the record keys.
+
+A worker killed by a signal inside `open()` can leave one descriptor behind until the pool restarts.
+
+### Jobs in a store
+
+The module `jobs` keeps each job as one entry with its JSON text. The key says all that is needed to find the next one:
+
+| Key | Entry |
+| --- | --- |
+| `jobs/due/"mail"/TIME/ID` | A waiting job, under the time from which it may run |
+| `jobs/due/"mail"/TIME/ID/ATTEMPT` | A running job, under the end of its lease |
+| `jobs/key/"mail"/KEY` | The id of the waiting or running job with this key |
+| `jobs/failed/"mail"/9999999999999 - TIME/ID` | A dead letter |
+| `jobs/slot/"mail"/["CRON","ZONE","KEY"]` | The last time of a schedule that has become a job |
+
+A time has 13 digits of milliseconds, so the first key of the list is the next job, and the entry of a job whose process has died becomes due by itself. Every step replaces one entry by another with `dbChange`, under the condition that nobody has changed it since it was read. Of several processes one succeeds, and the others look again. A lease ends five seconds after the time limit of the process that holds it, so two attempts never run side by side on one machine. The entry also holds this end on the clock that nobody can set. When somebody sets the clock of the computer forward, the process that finds the entry moves it to the rest of its lease instead of starting the job again.
+
+`scheduleJob` looks for the last time of the schedule after the stored one. It writes this time and the new job in one commit, under the condition that the stored time has not changed and that no other job has the key, so one of several processes adds the job. While an earlier job of the schedule holds the key, the stored time stays, and the next call after its end finds what has come up meanwhile.
+
+### Jobs in PostgreSQL
+
+The module `pgjobs` keeps a job in one row. One statement takes the next one: it looks for the first row of the queue that is due, locks it with `for update skip locked`, so that several processes pass each other without waiting, and writes the end of the lease and the number of the attempt. Every report names the job and its attempt in its condition, so it changes nothing after somebody else has taken over. The index over name, state and time leads to the next job however many wait. All times are those of the database. A process counts its own time limit from the moment before it sends the statement, so it always ends before its lease. The last time of a schedule is a row with the state `slot`, and one statement moves it on and inserts the job.
+
+## Stores
+
+`dbPut`, `dbGet` and the other operations of a [store](reference.md#the-store) keep texts by their keys in one file. Each process keeps an index of the file in memory, so finding a key takes well under a microsecond, whatever the size.
+
+### The file
+
+| Place | Content |
+| --- | --- |
+| 0 and 4096 | Two commit pages, each with the tag `DUORYNDB`, a commit number, the size of the committed data, a random name of the store and a checksum |
+| From 8192 | The tag again, then one entry after the other: the lengths of the key and the value, a word that repeats both lengths, the key, the value and a checksum of everything in front of it |
+
+A write takes an exclusive lock on the file, appends its entries, syncs the file, writes the next commit number and the new size into the older of the two pages and syncs again. Only then does the operation return. Whatever stands behind the committed size counts for nothing, so a process that dies in the middle of a write leaves the old state. `dbBatch` and `dbChange` append all their entries before the one commit, so either all of them count or none. A deletion is an entry as well.
+
+Readers take a shared lock. They need both pages to be whole and to have consecutive numbers. Everybody who waits for the lock stands in a queue, so readers cannot keep a writer waiting. A process gives up after two seconds in which nobody has changed the store, or after 30 seconds in all.
+
+A sync that fails can leave either state on the disk. The error says so. Read the key again before you repeat a change that must not happen twice.
+
+### Cleaning
+
+An overwritten value stays in the file until the store is cleaned. A write cleans it first when old values take more space than current ones and the file has reached 1 MiB, or when it would not fit into the 256 MiB of a file otherwise. It copies the current entries unchanged to `.duoryn-tidy-NAME` in the same folder, syncs the copy and renames it over the store. An interruption at any point leaves either the old or the new file, both complete.
+
+- Everybody else waits meanwhile. The cleaning process syncs every 8 MiB and renews the change time of the store, so the others see that work goes on. With 180 MiB of current data it took between one and two seconds in memory and about nine seconds on a disk limited to 30 MB/s.
+- The old file stays, and writes go on, when the store has a second hard link, is a mount point, or when the folder accepts no new file. The same holds when the file would change its owner. Extended attributes and access lists are not copied.
+- Current data may take 240 MiB. The rest of the file serves changes and deletions, so a full store can still be worked with and emptied.
+
+### Checking, copying and saving
+
+| Command | Effect |
+| --- | --- |
+| `duoryn db verify STORE` | Reads every committed entry with its checksum |
+| `duoryn db backup STORE NEW_FILE` | Writes the current data into a new store. The program can go on meanwhile. `dbBackup(path)` does the same inside a program. |
+| `duoryn db recover STORE NEW_FILE` | Saves what is left of a damaged store in a new one and lists what is missing. `dbRecover(path)` does the same inside a program. |
+
+A program checks the entries that it reads. Only `verify` and `backup` look at all of them, so a damaged entry that nobody reads can stay unnoticed. After an error `the store is damaged` stop the program, keep the damaged file and use the newest backup. `recover` serves for the changes since then: it leaves out what has a wrong checksum. A key there may have an older value than before, and a deleted one may be back. Changes that belong together may be saved only in part.
+
+Use stores on a local file system, and never change the file by other means while a program uses it. The tests interrupt writes, cleaning and system calls at every point. Power failures and disks that lose confirmed data are [not tested yet](../PENDING.md).

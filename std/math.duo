@@ -1,0 +1,466 @@
+/// Inner product of equal-length vectors.
+fn dot(a: List<Float>, b: List<Float>) -> Float noalloc uses none {
+    return packedDot(a, b)
+}
+
+/// The number itself, or zero for a negative one.
+fn relu(x: Float) -> Float noalloc uses none {
+    if x > 0.0 {
+        return x
+    }
+    return 0.0
+}
+
+/// Restrict x to the closed interval from low to high.
+fn clamp(x: Float, low: Float, high: Float) -> Float noalloc uses none {
+    assert(low <= high, "clamp takes the lower limit first")
+    if x < low { return low }
+    if x > high { return high }
+    return x
+}
+
+/// Arithmetic mean of a nonempty vector.
+fn mean(values: List<Float>) -> Float noalloc uses none {
+    assert(values.len > 0, "mean needs a value")
+    var total = 0.0
+    var count = 0.0
+    for x in values {
+        total += x
+        count += 1.0
+    }
+    return total / count
+}
+
+/// First index of the largest element of a nonempty vector.
+fn argmax(values: List<Float>) -> Int noalloc uses none {
+    assert(values.len > 0, "argmax needs a value")
+    var best = 0
+    for i in 1..values.len {
+        if values[i] > values[best] { best = i }
+    }
+    return best
+}
+
+/// The ratio of a circle to its diameter.
+fn pi() -> Float noalloc uses none { return 3.141592653589793 }
+
+// The functions below use the methods of Sun's fdlibm. Their results differ
+// from the exact value by less than one unit in the last place, those of tan,
+// asin, acos and atan2 by less than three. tests/math_fuzz.py measures this.
+
+private fn mathInfinite() -> Float noalloc uses none { return floatFromBits(9218868437227405312) }
+
+// x times 2 to the power n. A last step from far above the smallest numbers
+// keeps them from being rounded twice.
+private fn mathScale(x: Float, n: Int) -> Float noalloc uses none {
+    var y = x
+    var k = n
+    for i in 0..2 {
+        if k > 1023 {
+            y = y * floatFromBits(9214364837600034816)
+            k -= 1023
+        } else if k < -1022 {
+            y = y * floatFromBits(243194379878006784)
+            k += 969
+        }
+    }
+    return y * floatFromBits((k.max(-1022).min(1023) + 1023) * 4503599627370496)
+}
+
+// The upper half of the 64 bits, or a number with the lower half cleared.
+private fn mathHigh(x: Float) -> Int noalloc uses none { return shiftRight(floatBits(x), 32) }
+private fn mathCut(x: Float) -> Float noalloc uses none { return floatFromBits(shiftLeft(mathHigh(x), 32)) }
+
+/// e to the power x.
+fn exp(x: Float) -> Float noalloc uses none {
+    if x != x { return x }
+    if x > 709.782712893384 { return mathInfinite() }
+    if x < -745.1332191019411 { return 0.0 }
+    let size = x.abs()
+    if size < 3.725290298461914e-9 { return 1.0 + x }
+    var k = 0
+    if size >= 1.0397207708399179 { k = (1.4426950408889634 * x).round().toInt() } else if size > 0.34657359027997264 {
+        k = 1
+        if x < 0.0 { k = -1 }
+    }
+    let high = x - toFloat(k) * 0.6931471803691238
+    let low = toFloat(k) * 1.9082149292705877e-10
+    let r = high - low
+    let t = r * r
+    let c = r - ((((4.1381367970572385e-8 * t - 1.6533902205465252e-6) * t + 6.613756321437934e-5) * t - 0.0027777777777015593) * t + 0.16666666666666602) * t
+    let y = 1.0 + (r * c / (2.0 - c) - low + high)
+    if k == 0 { return y }
+    return mathScale(y, k)
+}
+
+// Split x > 0 into f and k with x = (1 + f) * 2^k and 1 + f near 1.
+private fn mathExponent(x: Float) -> Int noalloc uses none {
+    let high = mathHigh(x)
+    if high < 1048576 { return mathExponent(x * 18014398509481984.0) - 54 }
+    return (high + 614242) / 1048576 - 1023
+}
+private fn mathFraction(x: Float) -> Float noalloc uses none {
+    if mathHigh(x) < 1048576 { return mathFraction(x * 18014398509481984.0) }
+    return floatFromBits(floatBits(x) - mathExponent(x) * 4503599627370496) - 1.0
+}
+
+// (f/(2+f)) * (f*f/2 + R), the part of ln(1 + f) beyond f - f*f/2.
+private fn mathLogTail(f: Float) -> Float noalloc uses none {
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let a = ((0.15313837699209373 * w + 0.22222198432149784) * w + 0.3999999999940942) * w
+    let b = (((0.14798198605116586 * w + 0.1818357216161805) * w + 0.2857142874366239) * w + 0.6666666666666735) * z
+    return s * (0.5 * f * f + (a + b))
+}
+
+// Logarithms outside of the normal case: 0, negative numbers, infinity, NaN.
+private fn mathLogEdge(x: Float) -> Float noalloc uses none {
+    if x == 0.0 { return 0.0 - mathInfinite() }
+    if x < 0.0 { return 0.0 / 0.0 }
+    return x
+}
+
+/// The natural logarithm. It is minus infinity for 0 and NaN below.
+fn ln(x: Float) -> Float noalloc uses none {
+    if !(x > 0.0) || x == mathInfinite() { return mathLogEdge(x) }
+    let k = toFloat(mathExponent(x))
+    let f = mathFraction(x)
+    return mathLogTail(f) + k * 1.9082149292705877e-10 - 0.5 * f * f + f + k * 0.6931471803691238
+}
+
+/// The logarithm to base 2.
+fn log2(x: Float) -> Float noalloc uses none {
+    if !(x > 0.0) || x == mathInfinite() { return mathLogEdge(x) }
+    let k = toFloat(mathExponent(x))
+    let f = mathFraction(x)
+    let half = 0.5 * f * f
+    let high = mathCut(f - half)
+    let low = f - high - half + mathLogTail(f)
+    let a = high * 1.4426950407214463
+    let w = k + a
+    return (low + high) * 1.6751713164886512e-10 + low * 1.4426950407214463 + ((k - w) + a) + w
+}
+
+/// The logarithm to base 10.
+fn log10(x: Float) -> Float noalloc uses none {
+    if !(x > 0.0) || x == mathInfinite() { return mathLogEdge(x) }
+    let k = toFloat(mathExponent(x))
+    let f = mathFraction(x)
+    let half = 0.5 * f * f
+    let high = mathCut(f - half)
+    let low = f - high - half + mathLogTail(f)
+    let a = high * 0.4342944818781689
+    let b = k * 0.30102999566361177
+    let w = b + a
+    return k * 3.694239077158931e-13 + (low + high) * 2.5082946711645275e-11 + low * 0.4342944818781689 + ((b - w) + a) + w
+}
+
+/// x to the power y. A negative x needs a whole number as y, or gives NaN.
+fn pow(x: Float, y: Float) -> Float noalloc uses none {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if x != x || y != y { return 0.0 / 0.0 }
+    // 0 for a y that is not whole, 1 for an odd and 2 for an even one.
+    var whole = 0
+    if y.abs() >= 9007199254740992.0 { whole = 2 } else if y.floor() == y {
+        whole = 2
+        if y.toInt() % 2 != 0 { whole = 1 }
+    }
+    let size = x.abs()
+    var sign = 1.0
+    if floatBits(x) < 0 && whole == 1 { sign = -1.0 }
+    if y.abs() == mathInfinite() {
+        if size == 1.0 { return 1.0 }
+        if size > 1.0 == y > 0.0 { return mathInfinite() }
+        return 0.0
+    }
+    if size == 0.0 || size == mathInfinite() {
+        if size == 0.0 == y > 0.0 { return sign * 0.0 }
+        return sign * mathInfinite()
+    }
+    if x < 0.0 && whole == 0 { return 0.0 / 0.0 }
+    if y == 1.0 { return x }
+    if y == 2.0 { return x * x }
+    if y == 0.5 { return x.sqrt() }
+    if y == -1.0 { return 1.0 / x }
+    if y.abs() > 2147483648.0 && (size < 0.9999990463256836 || size > 1.0000009536743164) {
+        if size > 1.0 == y > 0.0 { return sign * mathInfinite() }
+        return sign * 0.0
+    }
+    return sign * mathPower(size, y)
+}
+
+// The logarithm of x to base 2 in two parts, times y in two parts, and then
+// 2 to that power.
+private fn mathPower(x: Float, y: Float) -> Float noalloc uses none {
+    var high = 0.0
+    var low = 0.0
+    if y.abs() > 2147483648.0 {
+        // x is very close to 1. The product for u is exact.
+        let t = x - 1.0
+        let top = mathCut(t)
+        let w = t * t * (0.5 - t * (0.3333333333333333 - t * 0.25))
+        let u = 1.4426950216293335 * top
+        let v = 1.4426950216293335 * (t - top) + (t * 1.9259629911266175e-8 - w * 1.4426950408889634)
+        high = mathCut(u + v)
+        low = v - (high - u)
+    } else {
+        var n = 0
+        var ax = x
+        if mathHigh(ax) < 1048576 {
+            ax = ax * 9007199254740992.0
+            n = -53
+        }
+        var top = mathHigh(ax)
+        n += top / 1048576 - 1023
+        let part = top % 1048576
+        top = part + 1072693248
+        // Compare with 1 or 1.5, whichever is closer.
+        var near = 1.0
+        var second = 0
+        if part > 235662 && part < 767610 {
+            near = 1.5
+            second = 1
+        } else if part >= 767610 {
+            n += 1
+            top -= 1048576
+        }
+        ax = floatFromBits(shiftLeft(top, 32) + floatBits(ax) % 4294967296)
+        let u = ax - near
+        let v = 1.0 / (ax + near)
+        let ss = u * v
+        let sh = mathCut(ss)
+        let th = floatFromBits(shiftLeft(top / 2 + 536870912 - top / 2 % 1073741824 / 536870912 * 536870912 + 524288 + second * 262144, 32))
+        let tl = ax - (th - near)
+        let sl = v * (u - sh * th - sh * tl)
+        let s2 = ss * ss
+        let r = s2 * s2 * (((((0.20697501780033842 * s2 + 0.23066074577556175) * s2 + 0.272728123808534) * s2 + 0.33333332981837743) * s2 + 0.4285714285785502) * s2 + 0.5999999999999946) + sl * (sh + ss)
+        let sq = sh * sh
+        let ph = mathCut(3.0 + sq + r)
+        let pl = r - (ph - 3.0 - sq)
+        let a = sh * ph
+        let b = sl * ph + pl * ss
+        let qh = mathCut(a + b)
+        let ql = b - (qh - a)
+        let zh = 0.9617967009544373 * qh
+        var zl = -7.028461650952758e-9 * qh + ql * 0.9617966939259756
+        var dh = 0.0
+        if second == 1 {
+            dh = 0.5849624872207642
+            zl += 1.350039202129749e-8
+        }
+        let t = toFloat(n)
+        high = mathCut(zh + zl + dh + t)
+        low = zl - (high - t - dh - zh)
+    }
+    let first = mathCut(y)
+    let pl = (y - first) * high + y * low
+    var ph = first * high
+    let z = pl + ph
+    if z > 1024.0 || z == 1024.0 && pl + 8.008566259537294e-17 > z - ph { return mathInfinite() }
+    if z < -1075.0 || z == -1075.0 && pl <= z - ph { return 0.0 }
+    var n = 0
+    if z.abs() > 0.5 {
+        n = z.round().toInt()
+        ph -= toFloat(n)
+    }
+    let t = mathCut(pl + ph)
+    let u = t * 0.6931471824645996
+    let v = (pl - (t - ph)) * 0.6931471805599453 + t * -1.904654299957768e-9
+    let e = u + v
+    let w = v - (e - u)
+    let q = e * e
+    let c = e - ((((4.1381367970572385e-8 * q - 1.6533902205465252e-6) * q + 6.613756321437934e-5) * q - 0.0027777777777015593) * q + 0.16666666666666602) * q
+    return mathScale(1.0 - (e * c / (c - 2.0) - (w + e * w) - e), n)
+}
+
+/// The sine of an angle in radians. NaN for an infinite one.
+fn sin(x: Float) -> Float noalloc uses none { return mathWave(x, 0) }
+
+/// The cosine of an angle in radians. NaN for an infinite one.
+fn cos(x: Float) -> Float noalloc uses none { return mathWave(x, 1) }
+
+/// The tangent of an angle in radians. NaN for an infinite one.
+fn tan(x: Float) -> Float noalloc uses none { return mathWave(x, 0) / mathWave(x, 1) }
+
+// Take away whole quarter turns, in three steps with ever smaller parts of
+// pi / 2, and use the sine or cosine of the rest. What the first two steps have
+// rounded away counts at the end.
+private fn mathWave(x: Float, quarter: Int) -> Float noalloc uses none {
+    let size = x.abs()
+    if x != x || size == mathInfinite() { return 0.0 / 0.0 }
+    if size <= 0.7853981633974483 {
+        if quarter == 0 { return mathSine(x, 0.0) }
+        return mathCosine(x, 0.0)
+    }
+    if size > 1000000.0 { return mathFarWave(x, quarter) }
+    let turns = (x * 0.6366197723675814).round()
+    let first = x - turns * 1.5707963267341256
+    let a = turns * 6.077100506303966e-11
+    let second = first - a
+    let b = turns * 2.0222662487111665e-21
+    let third = second - b
+    let w = turns * 8.4784276603689e-32 - (second - third - b) - (first - second - a)
+    let y = third - w
+    return mathTurned(turns.toInt() % 4 + 4 + quarter, y, third - y - w)
+}
+
+private fn mathTurned(turns: Int, y: Float, rest: Float) -> Float noalloc uses none {
+    let n = turns % 4
+    if n == 0 { return mathSine(y, rest) }
+    if n == 1 { return mathCosine(y, rest) }
+    if n == 2 { return mathSine(y, rest) * -1.0 }
+    return mathCosine(y, rest) * -1.0
+}
+
+// Between large numbers lie many turns, so all digits of pi matter that meet
+// the last bit of x. These are the hexadecimal digits of 2 / pi for every Float.
+private const MATH_QUARTERS = "A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A424DD2E006492EEA09D1921CFE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E413991D639835339F49C845F8BBDF9283B1FF897FFDE05980FEF2F118B5A0A6D1F6D367ECF27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D0856033046"
+
+// 24 bits of 2 / pi. The first one behind the point has the number 1.
+private fn mathQuarterBits(from: Int) -> Int noalloc uses none {
+    let first = (from + 3999) / 4 - 1000
+    var bits = 0
+    for i in first..first + 7 {
+        var digit = 0
+        if i >= 0 {
+            digit = MATH_QUARTERS.asBytes()[i] - 48
+            if digit > 9 { digit -= 7 }
+        }
+        bits = bits * 16 + digit
+    }
+    return shiftRight(bits, 4 - (from + 3999) % 4) % 16777216
+}
+
+// x is a whole number m times a power of 2. Bits of 2 / pi that only add
+// multiples of four quarter turns are left out, and the next 192 are multiplied
+// with m. The product has the quarters in its first two bits, then their fraction.
+private fn mathFarWave(x: Float, quarter: Int) -> Float noalloc uses none {
+    let bits = floatBits(x.abs())
+    let m = bits % 4503599627370496 + 4503599627370496
+    let start = bits / 4503599627370496 - 1076
+    var carry = 0
+    var last = 0
+    var other = 0
+    var a = 0
+    var b = 0
+    var c = 0
+    for step in 0..8 {
+        let part = mathQuarterBits(start + 24 * (7 - step))
+        let sum = carry + m % 16777216 * part + m / 16777216 % 16777216 * last + m / 281474976710656 * other
+        carry = sum / 16777216
+        other = last
+        last = part
+        // The last digits come first. Each number keeps two of them.
+        c = c / 16777216 + b % 16777216 * 16777216
+        b = b / 16777216 + a % 16777216 * 16777216
+        a = a / 16777216 + sum % 16777216 * 16777216
+    }
+    var turns = a / 70368744177664
+    a = a % 70368744177664
+    if a >= 35184372088832 {
+        turns += 1
+        a -= 70368744177664
+    }
+    // The fraction in two parts, times pi / 2 in two parts.
+    let first = toFloat(a) * 1.4210854715202004e-14
+    let second = toFloat(b) * 5.048709793414476e-29
+    let near = first + second
+    let left = second - (near - first) + toFloat(c) * 1.793662034335766e-43
+    let part = near + left
+    let top = mathCut(part)
+    let bottom = part - top
+    let y = part * 1.5707963267948966
+    let high = 1.570796012878418
+    let low = 1.5707963267948966 - high
+    let rest = top * high - y + top * low + bottom * high + bottom * low + part * 6.123233995736766e-17 + (left - (part - near)) * 1.5707963267948966
+    let angle = y + rest
+    let more = rest - (angle - y)
+    if x < 0.0 { return mathTurned(8 - turns + quarter, angle * -1.0, more * -1.0) }
+    return mathTurned(turns + quarter, angle, more)
+}
+
+private fn mathSine(x: Float, rest: Float) -> Float noalloc uses none {
+    if x.abs() < 1.4901161193847656e-8 { return x }
+    let z = x * x
+    let r = 0.00833333333332249 + (((1.58969099521155e-10 * z - 2.5050760253406863e-8) * z + 2.7557313707070068e-6) * z - 0.00019841269829857949) * z
+    let v = z * x
+    return x - (z * (0.5 * rest - v * r) - rest + v * 0.16666666666666632)
+}
+
+private fn mathCosine(x: Float, rest: Float) -> Float noalloc uses none {
+    let z = x * x
+    let r = (((((-1.1359647557788195e-11 * z + 2.087572321298175e-9) * z - 2.7557314351390663e-7) * z + 2.480158728947673e-5) * z - 0.001388888888887411) * z + 0.0416666666666666) * z
+    let half = 0.5 * z
+    let w = 1.0 - half
+    return w + (1.0 - w - half + (z * r - x * rest))
+}
+
+/// The angle between -pi/2 and pi/2 with this tangent.
+fn atan(x: Float) -> Float noalloc uses none {
+    if x != x { return x }
+    let size = x.abs()
+    var t = size
+    var high = 0.0
+    var low = 0.0
+    if size >= 73786976294838206464.0 { t = 0.0 high = 1.5707963267948966 low = 6.123233995736766e-17 } else if size >= 2.4375 {
+        t = -1.0 / size
+        high = 1.5707963267948966
+        low = 6.123233995736766e-17
+    } else if size >= 1.1875 {
+        t = (size - 1.5) / (1.0 + 1.5 * size)
+        high = 0.982793723247329
+        low = 1.3903311031230998e-17
+    } else if size >= 0.6875 {
+        t = (size - 1.0) / (size + 1.0)
+        high = 0.7853981633974483
+        low = 3.061616997868383e-17
+    } else if size >= 0.4375 {
+        t = (2.0 * size - 1.0) / (2.0 + size)
+        high = 0.4636476090008061
+        low = 2.2698777452961687e-17
+    } else if size < 7.450580596923828e-9 { return x }
+    let z = t * t
+    let w = z * z
+    let a = (((((0.016285820115365782 * w + 0.049768779946159324) * w + 0.06661073137387531) * w + 0.09090887133436507) * w + 0.14285714272503466) * w + 0.3333333333333293) * z
+    let b = ((((-0.036531572744216916 * w - 0.058335701337905735) * w - 0.0769187620504483) * w - 0.11111110405462356) * w - 0.19999999999876483) * w
+    var angle = high - (t * (a + b) - low - t)
+    if high == 0.0 { angle = t - t * (a + b) }
+    if x < 0.0 { return angle * -1.0 }
+    return angle
+}
+
+/// The angle of the point (x, y) between -pi and pi.
+fn atan2(y: Float, x: Float) -> Float noalloc uses none {
+    if x != x || y != y { return 0.0 / 0.0 }
+    var angle = 0.0
+    if x.abs() == mathInfinite() && y.abs() == mathInfinite() { angle = 0.7853981633974483 } else if y == 0.0 { angle = 0.0 } else if x == 0.0 || y.abs() / x.abs() > 18446744073709551616.0 { angle = 1.5707963267948966 } else { angle = atan(y.abs() / x.abs()) }
+    if floatBits(x) < 0 { angle = 3.141592653589793 - (angle - 1.2246467991473532e-16) }
+    if floatBits(y) < 0 { return angle * -1.0 }
+    return angle
+}
+
+/// The angle between -pi/2 and pi/2 with this sine. NaN outside of -1 to 1.
+fn asin(x: Float) -> Float noalloc uses none { return atan2(x, ((1.0 - x) * (1.0 + x)).sqrt()) }
+
+/// The angle between 0 and pi with this cosine. NaN outside of -1 to 1.
+fn acos(x: Float) -> Float noalloc uses none { return atan2(((1.0 - x) * (1.0 + x)).sqrt(), x) }
+
+/// A random whole number from low to high, both included.
+fn randomInt(low: Int, high: Int) -> Int uses random {
+    assert(low <= high, "randomInt takes the lower limit first")
+    let span = high - low + 1
+    // Take away the numbers that would make some results more likely.
+    let most = 9223372036854775807 - 9223372036854775807 % span
+    var n = most
+    while n >= most {
+        match randomBytes(8) {
+            Ok(data) {
+                n = data[7] % 128
+                for i in 0..7 { n = n * 256 + data[i] }
+            }
+            Err(reason) { assert(false, reason) }
+        }
+    }
+    return low + n % span
+}

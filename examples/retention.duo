@@ -1,0 +1,14 @@
+// The entire packet becomes dead after requestId returns.
+fn requestId(packet: Bytes) -> Bytes retains 16B {
+    return packet.take(16)
+}
+
+fn main() {
+    let packet = bytes(64 * 1024 * 1024, 65)
+    let id = requestId(packet)
+    assert(memoryLive() == 16)
+    assert(memoryCopied() == 16)
+    print(memoryLive())
+    print(id.asText())
+    assert(memoryLive() == 0)
+}

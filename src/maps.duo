@@ -1,0 +1,700 @@
+// Map<Text, V> has kind 6 and Map<Int, V> has kind 7. Like a list, a map
+// type names only the type of its values.
+fn isMap(t: Int) -> Bool uses workspace { return kind(t) == 6 || kind(t) == 7 }
+
+fn compound(t: Int) -> Bool uses workspace { return kind(t) == 1 || kind(t) == 3 || kind(t) == 8 || isMap(t) }
+
+fn keyType(t: Int) -> Int uses workspace {
+    if kind(t) == 6 { return 3 }
+    return 1
+}
+
+// The part of a type after the word Map.
+fn mapType() -> Int uses workspace, console {
+    let at = cursor()
+    want(60)
+    enter()
+    let key = parseType()
+    if key != 1 && key != 3 {
+        workSet(2, at + 1)
+        stop("E206 the keys of a Map are Text or Int, got " + describeType(key))
+    }
+    want(44)
+    let value = parseType()
+    exitLevel()
+    want(62)
+    if key == 3 { return typeOf(6, value) }
+    return typeOf(7, value)
+}
+
+fn newMap(t: Int) -> Int uses workspace, console {
+    var flags = 0
+    if keyType(t) == 3 { flags = 1 }
+    if managed(workGet(t + 1)) { flags += 2 }
+    effect(64)
+    emit("6a")
+    out(flags)
+    runtime("__emptyMap")
+    workSet(16, -1)
+    return t
+}
+
+// The expression that starts here must have this type. None, [], emptyList()
+// and emptyMap() right at its start need no type of their own then.
+fn expect(t: Int) uses workspace {
+    workSet(94, t)
+    workSet(95, cursor())
+}
+
+fn typedValue(t: Int) uses workspace, console {
+    expect(t)
+    typed(1, t)
+}
+
+// The type an argument must have, as far as the call settles it before. For
+// a generic function the arguments before it and the place of the call count.
+fn argumentType(id: Int, args: Int, count: Int, wanted: Int) -> Int uses workspace, console {
+    let f = called(id)
+    if f != 0 {
+        if count >= workGet(f + 3) { return 0 }
+        let formal = workGet(f + 17 + 2 * count)
+        if workGet(f + 50) == 0 { return formal }
+        for i in 0..count {
+            if !infer(workGet(f + 17 + 2 * i), workGet(args + i), args + 16) { return 0 }
+        }
+        return settledType(formal, args + 16, workGet(f + 4), wanted)
+    }
+    if count == 0 && (named(id, "Some") && kind(wanted) == 5 || named(id, "Ok") && kind(wanted) == 2) || count == 1 && named(id, "filledList") && kind(wanted) == 1 { return workGet(wanted + 1) }
+    if count > 0 {
+        let t = workGet(args)
+        if isMap(t) && count == 2 || kind(t) == 1 && (count == 1 && (named(id, "push") || named(id, "contains") || named(id, "indexOf")) || count == 2 && named(id, "withItem")) { return workGet(t + 1) }
+    }
+    // Only these need a type from outside.
+    if current() == 91 || named(current(), "None") || named(current(), "Some") || named(current(), "emptyList") || named(current(), "emptyMap") { return listedType(id, args, count) }
+    return 0
+}
+
+// The type of an argument in the reference, or 0 where it depends on others.
+// The arguments in front of it and its first word choose between several forms.
+fn listedType(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    let shape = if current() == 91 || named(current(), "emptyList") { 1 } else if named(current(), "emptyMap") { 0 } else { 5 }
+    var first = 0
+    for line in referenceLines(spelling(id)) {
+        let form = partOfLine(line, 2)
+        // The first argument can stand in front of the name.
+        var at = if beforeSign(form, 40).contains(".") { 1 } else { 0 }
+        var fits = true
+        for part in behindSign(form, 40).split(", ") {
+            let t = typeWritten(behindSign(part, 58))
+            if fits && at == count && t != 0 {
+                if kind(t) == shape { return t }
+                if first == 0 { first = t }
+            }
+            if at < count && t != 0 && !suits(workGet(args + at), t) { fits = false }
+            at += 1
+        }
+    }
+    return first
+}
+
+// The type that a text such as List<Text> names, whatever stands behind it.
+fn typeWritten(text: Text) -> Int uses workspace, console {
+    if text.startsWith("List<") || text.startsWith("Option<") {
+        let inner = typeWritten(behindSign(text, 60))
+        if inner == 0 { return 0 }
+        if text.startsWith("List<") { return typeOf(1, inner) }
+        return typeOf(5, inner)
+    }
+    if text.startsWith("Int") { return 1 }
+    if text.startsWith("Bool") { return 2 }
+    if text.startsWith("Text") { return 3 }
+    if text.startsWith("Bytes") { return 4 }
+    if text.startsWith("Float") { return 5 }
+    return 0
+}
+
+// The empty value of an Option, a list or a map.
+fn emptyOf(t: Int) -> Int uses workspace, console {
+    if isMap(t) { return newMap(t) }
+    effect(64)
+    immediate(if kind(t) == 5 { NONE } else if managed(workGet(t + 1)) { NO_ITEMS } else { NO_NUMBERS })
+    if kind(t) == 1 { workSet(16, 0) }
+    return t
+}
+
+// The same without a type of its own, read from a token on.
+fn emptyValue(k: Int, at: Int) -> Int uses workspace, console {
+    var t = 0
+    if workGet(95) == at { t = workGet(94) }
+    if kind(t) == k || k == 6 && isMap(t) { return emptyOf(t) }
+    var what = "an empty list"
+    if k == 5 { what = "None" }
+    if k == 6 { what = "an empty map" }
+    let alone = current() != 46 && current() != 91
+    if t == 0 { blameCallee(at) }
+    workSet(2, at)
+    if t != 0 && alone { stop("E206 type mismatch: expected " + describeType(t) + ", got " + what) }
+    if k == 5 { stop("E206 None needs its type here, such as None<Int>()") }
+    if k == 6 { stop("E206 an empty map needs its types here, such as emptyMap<Text, Int>()") }
+    stop("E206 an empty list needs its type here, such as emptyList<Int>()")
+    return 0
+}
+
+// The key of a map in brackets or parentheses. The answer is 2 when the call
+// has to release it, and 0 for a number, a literal or the value of a variable.
+fn mapKey(t: Int) -> Int uses workspace, console {
+    let next = token(cursor() + 1)
+    let literal = current() == 129 && (next == 41 || next == 44 || next == 93)
+    typedValue(keyType(t))
+    if keyType(t) == 1 || literal || lent() { return 0 }
+    return 2
+}
+
+// map[key] with the map in RAX and the cursor behind the bracket. A map that
+// belongs to a variable stays there, and its value is not counted.
+fn mapItem(t: Int, owned: Int) -> Int uses workspace, console {
+    let outer = workGet(53)
+    waits(owned == 1)
+    if owned == 0 { workSet(53, outer + 1) }
+    let key = mapKey(t)
+    arrived(1)
+    want(93)
+    workSet(53, outer)
+    pushValue()
+    emit("6a")
+    out(owned + key)
+    runtime("__mapItem")
+    workSet(16, -1)
+    return workGet(t + 1)
+}
+
+// The operations of a map are found by the type of the receiver, so their
+// short names stay free for functions of the program. -1 means none fits.
+// map.get(key), map.getOr(key, value) and map.has(key) with the map in RAX and
+// the cursor behind the parenthesis. A map or a key that belongs to a variable
+// is not counted for that, so no variable may move before the call. A map that
+// ends here gives its value away, which then has no second owner.
+fn mapLookup(id: Int, t: Int) -> Int uses workspace, console {
+    let outer = workGet(53)
+    var owned = 3
+    let gives = managed(workGet(t + 1)) && !named(id, "has")
+    if gives && lentAgain() || !gives && lent() { owned = 2 }
+    waits(owned == 3)
+    if owned == 2 { workSet(53, outer + 1) }
+    if current() == 41 { stop("E205 " + spelling(id) + " of a map needs a key") }
+    if mapKey(t) == 0 { owned -= 2 }
+    arrived(1)
+    workSet(53, outer)
+    pushValue()
+    immediate(owned)
+    pushValue()
+    workSet(16, -1)
+    if named(id, "getOr") {
+        // Only a missing key works out the other value.
+        if !eat(44) { stop("E205 getOr of a map needs a key and the value for a missing one") }
+        effect(64)
+        runtime("__mapValue")
+        keyOr(workGet(t + 1))
+        want(41)
+        return workGet(t + 1)
+    }
+    want(41)
+    if named(id, "has") {
+        runtime("__mapHas")
+        return 2
+    }
+    effect(64)
+    runtime("__mapGet")
+    return typeOf(5, workGet(t + 1))
+}
+
+// The value whose place __mapValue has left in RAX. For a missing key the
+// cursor stands on the other value, which only this path works out.
+fn keyOr(t: Int) uses workspace, console {
+    emit("48 85 c0 0f 84")
+    let missing = reserve()
+    emit("48 8b 00")
+    let done = jump()
+    bind(missing)
+    openBlock(MAYBE_BLOCK, 0, false)
+    typedValue(t)
+    closeBlock()
+    bind(done)
+    workSet(16, -1)
+}
+
+fn mapCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    let here = cursor()
+    let t = workGet(args)
+    let value = workGet(t + 1)
+    if count == 1 && named(id, "len") {
+        runtime("__mapSize")
+        return 1
+    }
+    if count == 1 && (named(id, "keys") || named(id, "values")) {
+        effect(64)
+        if named(id, "keys") { emit("6a 00") } else { emit("6a 01") }
+        runtime("__mapList")
+        if named(id, "keys") { return typeOf(1, keyType(t)) }
+        return typeOf(1, value)
+    }
+    if count > 1 && (named(id, "remove") || named(id, "put")) {
+        workSet(2, workGet(81))
+        checkType(workGet(args + 1), keyType(t))
+        if count > 2 { checkType(workGet(args + 2), value) }
+        workSet(2, here)
+        effect(64)
+        if count == 2 && named(id, "remove") {
+            runtime("__mapRemove")
+            return t
+        }
+        if count == 3 && named(id, "put") {
+            runtime("__mapPut")
+            return t
+        }
+    }
+    return -1
+}
+
+// Operations of a text, found like those of a map.
+fn textCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if sig == 33 && named(id, "contains") {
+        runtime("__contains")
+        return 2
+    }
+    if sig == 33 && (named(id, "startsWith") || named(id, "endsWith")) {
+        if named(id, "startsWith") { emit("6a 00") } else { emit("6a 01") }
+        runtime("__hasEdge")
+        return 2
+    }
+    if sig == 3 && named(id, "trim") {
+        effect(64)
+        runtime("__trim")
+        return 3
+    }
+    if sig == 3 && (named(id, "lower") || named(id, "upper")) {
+        effect(64)
+        if named(id, "lower") { emit("6a 41") } else { emit("6a 61") }
+        runtime("__otherCase")
+        return 3
+    }
+    if sig == 3 && named(id, "lines") {
+        effect(64)
+        runtime("__lines")
+        return typeOf(1, 3)
+    }
+    if sig == 3 && named(id, "chars") {
+        effect(64)
+        runtime("__chars")
+        return typeOf(1, 3)
+    }
+    if sig == 33 && named(id, "split") {
+        effect(64)
+        runtime("__split")
+        return typeOf(1, 3)
+    }
+    if sig == 333 && named(id, "replace") {
+        effect(64)
+        runtime("__replaceAll")
+        return 3
+    }
+    if sig == 31 && named(id, "repeat") {
+        effect(64)
+        runtime("__repeat")
+        return 3
+    }
+    if sig == 313 && (named(id, "padStart") || named(id, "padEnd")) {
+        effect(64)
+        if named(id, "padStart") { emit("6a 00") } else { emit("6a 01") }
+        runtime("__pad")
+        return 3
+    }
+    return -1
+}
+
+// Some operations do without their last argument. Its usual value goes onto the
+// stack here. The answer is its type, or 0 when nothing is missing.
+fn lastArgument(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    let t = workGet(args)
+    if count != 2 || t != 3 && t != 4 && kind(t) != 1 { return 0 }
+    let next = workGet(args + 1)
+    if next == 1 && (named(id, "slice") || named(id, "trySlice")) {
+        // The length of the value, which waits below the start.
+        emit("48 8b 44 24 08 48 8b 00 50")
+        return 1
+    }
+    if kind(t) != 1 && named(id, "indexOf") {
+        emit("6a 00")
+        return 1
+    }
+    if t == 3 && next == 1 && (named(id, "padStart") || named(id, "padEnd")) {
+        let header = beginData()
+        out(32)
+        finishData(header)
+        pushValue()
+        return 3
+    }
+    return 0
+}
+
+// Operations of a list whose names a program may also give to its functions.
+fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    let t = workGet(args)
+    let item = workGet(t + 1)
+    if count == 1 && named(id, "sorted") {
+        if item != 1 && item != 3 && item != 5 {
+            workSet(2, workGet(81))
+            stop("E206 sorted() needs a list of Int, Float or Text, write sortedBy(" + eachExample(8, item) + ") for the order of a list of " + describeType(item))
+        }
+        effect(64)
+        emit("6a")
+        out(item)
+        runtime("__sorted")
+        return t
+    }
+    if count == 1 && named(id, "reversed") {
+        effect(64)
+        runtime("__reversed")
+        return t
+    }
+    if count == 2 && item == 3 && named(id, "join") && workGet(args + 1) == 3 {
+        effect(64)
+        runtime("__joinList")
+        return 3
+    }
+    if count == 3 && named(id, "slice") && workGet(args + 1) == 1 && workGet(args + 2) == 1 {
+        effect(64)
+        runtime("__listSlice")
+        return t
+    }
+    if count == 3 && named(id, "trySlice") && workGet(args + 1) == 1 && workGet(args + 2) == 1 {
+        effect(64)
+        runtime("__tryListSlice")
+        return typeOf(2, t)
+    }
+    if count == 3 && named(id, "insert") && workGet(args + 1) == 1 && suits(workGet(args + 2), item) {
+        effect(64)
+        runtime("__listInsert")
+        return t
+    }
+    if count == 2 && (named(id, "contains") || named(id, "indexOf")) {
+        if !suits(workGet(args + 1), item) {
+            workSet(2, workGet(81))
+            stop("E206 " + spelling(id) + " needs a value of type " + describeType(item) + ", got " + describeType(workGet(args + 1)))
+        }
+        if item == 5 || managed(item) && item != 3 {
+            if describeShape(item) { effect(64) }
+            pushValue()
+            var answer = 1
+            if named(id, "contains") { answer = 2 }
+            emit("6a")
+            out(answer)
+            runtime("__listSeek")
+            return answer
+        }
+        var mode = 0
+        if item == 3 { mode = 1 }
+        if named(id, "contains") { mode += 2 }
+        emit("6a")
+        out(mode)
+        runtime("__listFind")
+        if mode < 2 { return 1 }
+        return 2
+    }
+    if count == 1 && named(id, "dropLast") {
+        effect(64)
+        runtime("__dropLast")
+        return t
+    }
+    if count == 2 && named(id, "remove") && workGet(args + 1) == 1 {
+        effect(64)
+        runtime("__listRemove")
+        return t
+    }
+    return -1
+}
+
+fn hasField(t: Int, name: Int) -> Bool uses workspace {
+    for i in 0..workGet(t + 2) { if workGet(workGet(t + 3) + 2 * i) == name { return true } }
+    return false
+}
+
+// Operations of a list that hold a loop of their own: 1 map, 2 filter, 3 any,
+// 4 all, 5 find, 6 count, 7 sum and 8 sortedBy, or 0 for another name.
+fn eachKind(id: Int) -> Int uses workspace {
+    if named(id, "map") { return 1 }
+    if named(id, "filter") { return 2 }
+    if named(id, "any") { return 3 }
+    if named(id, "all") { return 4 }
+    if named(id, "find") { return 5 }
+    if named(id, "count") { return 6 }
+    if named(id, "sum") { return 7 }
+    if named(id, "sortedBy") { return 8 }
+    return 0
+}
+
+// Whether the first parameter of a function can have this type.
+fn takes(f: Int, t: Int) -> Bool uses workspace {
+    if f == 0 || workGet(f + 3) == 0 { return false }
+    let formal = workGet(f + 17)
+    return suits(t, formal) || workGet(f + 50) != 0 && (kind(formal) == 4 || kind(formal) == kind(t))
+}
+
+// The function of the program that a call with a first value of type t means, or
+// 0 for an operation of the language. A function that cannot take the value
+// leaves its name to an operation that can.
+fn callee(id: Int, t: Int) -> Int uses workspace {
+    if called(id) == 0 { return called(farEntry(id, t)) }
+    if !takes(called(id), t) && operationTakes(id, t) { return 0 }
+    return called(id)
+}
+
+// The entry for the call of a name at a token with a first value of type t: the
+// one of the function, or one with the same spelling that means the operation.
+// Cell 692 keeps where the second has happened last.
+fn callEntry(id: Int, t: Int, at: Int) -> Int uses workspace, console {
+    if called(id) == 0 { return farEntry(id, t) }
+    if callee(id, t) != 0 { return id }
+    workSet(692, at)
+    if workGet(690) != id {
+        workSet(691, sameSpelling(id))
+        workSet(690, id)
+    }
+    return workGet(691)
+}
+
+// What to write between the parentheses, for a message.
+fn eachExample(what: Int, item: Int) -> Text uses workspace {
+    var part = "item"
+    if kind(item) == 3 && workGet(item + 2) > 0 { part = "item." + spelling(workGet(workGet(item + 3))) }
+    if what > 1 && what < 7 { part += " == ..." }
+    return "item => " + part
+}
+
+fn needsEach(id: Int, what: Int, item: Int) uses workspace, console {
+    let at = cursor()
+    let example = spelling(id) + "(" + eachExample(what, item) + ")"
+    if current() == 40 && (arrow(at + 3) || token(at + 2) == 44) { stop("E206 one name without parentheses stands in front of =>, such as " + example) }
+    if current() >= 1120000 && token(at + 1) == 41 && kind(item) == 3 && hasField(item, current()) {
+        stop("E205 " + nameAt(at) + " is a field, write " + spelling(id) + "(item => item." + nameAt(at) + ")")
+    }
+    stop("E206 " + spelling(id) + " needs an expression such as " + example + " or the name of a function")
+}
+
+// items.map(item => item.name) and its relatives, with an expression or the
+// name of a function. The loop stands in the code. The list is in RAX, the
+// cursor behind the parenthesis.
+fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
+    let item = workGet(t + 1)
+    let floor = locals()
+    let list = declare(0, t, false)
+    save(list)
+    // The first pass finds the type of the results.
+    let note = noteIR()
+    let collects = what == 1 || what == 8
+    let tests = !collects && what != 7
+    var result = 0
+    if collects || what == 2 || what == 5 { effect(64) }
+    if collects {
+        pushValue()
+        if managed(workGet(note)) { emit("6a 01") } else { emit("6a 00") }
+        runtime("__roomLike")
+        result = declare(0, t, false)
+        save(result)
+    } else if what == 2 {
+        immediate(if managed(item) { NO_ITEMS } else { NO_NUMBERS })
+        result = declare(0, t, false)
+        save(result)
+    } else if what > 5 {
+        var total = 1
+        if what == 7 && workGet(note) == 5 { total = 5 }
+        immediate(0)
+        result = declare(0, total, false)
+        save(result)
+    }
+    load(list)
+    emit("48 8b 00")
+    let limit = declare(0, 1, false)
+    save(limit)
+    immediate(0)
+    let index = declare(0, 1, false)
+    save(index)
+    let outer = workGet(56)
+    workSet(56, locals())
+    openLoop()
+    load(index)
+    compareLimit(limit)
+    emit("0f 8d")
+    let done = reserve()
+    let again = label()
+    load(index)
+    loadInto(1, list)
+    elementRead(t, true)
+    openBlock(LOOP_BLOCK, 0, true)
+    let at = cursor()
+    var got = item
+    var element = 0
+    var sites = emptyList<Int>()
+    // The jump that follows a test leaves when it holds, or when it fails.
+    let leaves = what == 3 || what == 5
+    if arrow(at + 1) {
+        element = declare(identifier(), item, false)
+        // The list keeps the item.
+        if managed(item) { workSet(element + 2, 2) }
+        save(element)
+        advance()
+        let around = workGet(BEHIND_ARROW)
+        workSet(BEHIND_ARROW, 1)
+        if current() == 123 {
+            got = part(locals(), 0, false)
+            if tests {
+                if got != 2 {
+                    workSet(2, at)
+                    stop("E206 " + spelling(id) + " needs a Bool behind =>, got " + describeType(got))
+                }
+                sites = [branch(leaves)]
+            }
+        } else if tests {
+            sites = decide(leaves)
+        } else {
+            got = expression(1)
+            if got == 0 { givesNothing() }
+        }
+        workSet(BEHIND_ARROW, around)
+        if current() == 44 { stop("E205 " + spelling(id) + " takes one expression") }
+        want(41)
+    } else if what == 7 && current() == 41 {
+        advance()
+        element = declare(0, item, false)
+        if managed(item) { workSet(element + 2, 2) }
+        save(element)
+        load(element)
+    } else {
+        // Variables hold no functions, so a function comes before a variable of
+        // the same name.
+        if current() < 1120000 || token(at + 1) != 41 || lookup(current()) != 0 && called(current()) == 0 && !builtin(current()) { needsEach(id, what, item) }
+        let f = identifier()
+        if called(f) == 0 && kind(item) == 3 && hasField(item, f) {
+            workSet(2, at)
+            needsEach(id, what, item)
+        }
+        element = declare(0, item, false)
+        if managed(item) { workSet(element + 2, 2) }
+        save(element)
+        load(element)
+        if managed(item) {
+            keepValue()
+            lends(element)
+        }
+        enter()
+        workSet(52, at)
+        got = callArgs(f, item, 0)
+        exitLevel()
+        if tests && got != 2 || got == 0 {
+            workSet(2, at)
+            if got == 0 { stop("E206 " + spelling(id) + " needs a function with a result, " + spelling(f) + " has none") }
+            stop("E206 " + spelling(id) + " needs a function from " + describeType(item) + " to Bool, " + spelling(f) + " gives " + describeType(got))
+        }
+        if tests { sites = [branch(leaves)] }
+    }
+    closeBlock()
+    workSet(note, got)
+    if collects {
+        loadInto(1, result)
+        loadInto(2, index)
+        emit("48 89 44 d1 20 48 ff 01")
+    } else if what == 2 {
+        load(element)
+        if managed(item) { keepValue() }
+        loadInto(1, result)
+        pushItem(result, false)
+    } else if what == 6 { incrementIndex(result) } else if what == 7 {
+        if got != 1 && got != 5 {
+            workSet(2, at)
+            stop("E206 sum adds Int or Float values, got " + describeType(got))
+        }
+        workSet(result + 1, got)
+        pushValue()
+        load(result)
+        combine(43, got)
+        save(result)
+    }
+    if what == 2 || what == 6 { for site in sites { bind(site) } }
+    incrementIndex(index)
+    load(index)
+    compareLimit(limit)
+    backLess(again)
+    bind(done)
+    workSet(60, workGet(60) - 1)
+    workSet(56, outer)
+    if what > 2 && what < 6 {
+        // any is false and all is true for an empty list, and find gives None.
+        if what == 3 { immediate(0) }
+        if what == 4 { immediate(1) }
+        if what == 5 { immediate(NONE) }
+        let end = jump()
+        for site in sites { bind(site) }
+        if what == 3 { immediate(1) }
+        if what == 4 { immediate(0) }
+        if what == 5 {
+            load(element)
+            if managed(item) { keepValue() }
+            pushValue()
+            makeChoice(1, managed(item))
+        }
+        bind(end)
+        pushValue()
+        dropLocal(list)
+        emit("58")
+    } else if what == 8 {
+        var key = got
+        if got == 2 || enumOf(got) != 0 && !managed(got) { key = 1 }
+        if key != 1 && key != 3 && key != 5 {
+            workSet(2, at)
+            stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got))
+        }
+        load(list)
+        pushValue()
+        load(result)
+        pushValue()
+        emit("6a")
+        out(key)
+        runtime("__sortedBy")
+    } else {
+        dropLocal(list)
+        load(result)
+    }
+    label()
+    workSet(13, floor)
+    workSet(16, -1)
+    if what == 1 { return typeOf(1, got) }
+    if what == 3 || what == 4 { return 2 }
+    if what == 5 { return typeOf(5, item) }
+    if what == 6 { return 1 }
+    if what == 7 { return got }
+    return t
+}
+
+// option.getOr(value) and result.getOr(value) with the receiver in RAX. Only a
+// missing value works out the other one.
+fn valueOr(t: Int) -> Int uses workspace, console {
+    let item = workGet(t + 1)
+    emit("48 83 78 20 00 0f 85")
+    let found = reserve()
+    dropValue()
+    openBlock(MAYBE_BLOCK, 0, false)
+    typedValue(item)
+    closeBlock()
+    want(41)
+    let done = jump()
+    bind(found)
+    onlyPart(fieldPlace(1), managed(item))
+    bind(done)
+    workSet(16, -1)
+    return item
+}
+
+fn noMapCall(id: Int, args: Int, count: Int) uses workspace, console {
+    workSet(2, workGet(81))
+    stop("E205 " + spelling(id) + typeList(args, count) + " does not fit a map, it has get(key), getOr(key, value), has(key), keys(), values(), len, put(key, value) and remove(key)")
+}

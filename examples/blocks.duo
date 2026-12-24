@@ -1,0 +1,15 @@
+fn main() {
+    var input = bytes(64 * 1024 * 1024, 65)
+    let aligned = input.slice(0, 32 * 1024 * 1024)
+    assert(memoryCopied() == 0)
+    let shifted = input.slice(1, 32 * 1024 * 1024 + 1)
+    assert(memoryCopied() == 4096)
+    input[4097] = 66
+    assert(memoryCopied() == 8192)
+    assert(input[4097] == 66)
+    assert(aligned[4097] == 65)
+    assert(memoryLive() == 32 * 1024 * 1024)
+    assert(shifted[4096] == 65)
+    assert(memoryLive() == 0)
+    print("Snapshots intact. All payloads released.")
+}

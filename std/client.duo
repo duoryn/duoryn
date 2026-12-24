@@ -1,0 +1,1201 @@
+use crypto
+use tls
+
+/// One outgoing HTTP request. Only the URL is needed. The time limit covers
+/// everything up to the end of the response, which may have `maxBytes`. Each
+/// header is one "Name: value" line. Host and User-Agent have a usual value that
+/// a line of yours replaces. Content-Length, Transfer-Encoding and Connection
+/// are written by fetch() alone. For an https URL the server needs
+/// TLS 1.3 and a certificate of an authority that the system trusts, or of one
+/// in the PEM file `roots`. A `gateway` is the address of a local proxy that
+/// adds TLS instead, such as "127.0.0.1:8443" or "unix:/run/egress.sock".
+record FetchRequest {
+    method: Text = "GET"
+    url: Text
+    headers: List<Text> = []
+    body: Bytes = bytes(0)
+    timeoutMillis: Int = 10000
+    maxBytes: Int = 8388608
+    gateway: Text = ""
+    roots: Text = ""
+}
+
+/// The answer of a server. fetchedHeader(response, name) finds one of the
+/// headers, which stand here as they came, such as "Content-Type: text/plain".
+record FetchResponse {
+    status: Int = 200
+    headers: List<Text> = []
+    body: Bytes = bytes(0)
+}
+
+private record ClientUrl {
+    secure: Bool
+    authority: Text
+    host: Text
+    port: Int
+    target: Text
+}
+
+/// A request with ten seconds for everything and up to 8 MiB of response.
+fn fetchRequest(method: Text, url: Text, body: Bytes) -> FetchRequest {
+    return FetchRequest { method: method, url: url, body: body }
+}
+
+/// Send a request and read the whole response. Any status is a success here, also
+/// 301: the header Location then names the other place, and nobody goes there by
+/// itself. Connections are kept for later requests to the same server. An error
+/// says at which step the request failed and ends with the name of the server,
+/// such as "connection refused: 127.0.0.1:8080".
+fn fetch(r: FetchRequest) -> Result<FetchResponse> uses connect, files, clock, random {
+    var e = errandBegins(r, 0)
+    while e.stage != Stage.Over {
+        var receiving = emptyList<Int>()
+        var sending = emptyList<Int>()
+        if errandSends(e) { sending.push(e.id) }
+        if errandReceives(e) { receiving.push(e.id) }
+        let ready = waitConnections(receiving, sending, clientTime(e.until))
+        e = errandTurns(e, ready.len > 0)
+    }
+    return e.result
+}
+
+/// Send several requests at the same time and read all responses. The results
+/// come in the order of the requests, and a failure of one does not touch the
+/// others. The time limit of each request counts from its own start. Up to 32
+/// are under way at once. The next one starts as soon as another is done.
+fn fetchAll(requests: List<FetchRequest>) -> List<Result<FetchResponse>> uses connect, files, clock, random {
+    var results = filledList(requests.len, Err<FetchResponse>("timed out"))
+    var open = emptyList<Errand>()
+    var next = 0
+    while true {
+        while next < requests.len && open.len < 32 {
+            let e = errandBegins(requests[next], next)
+            if e.stage == Stage.Over { results[next] = e.result } else { open.push(e) }
+            next += 1
+        }
+        if open.len == 0 { return results }
+        var receiving = emptyList<Int>()
+        var sending = emptyList<Int>()
+        var until = open[0].until
+        for e in open {
+            if errandSends(e) { sending.push(e.id) }
+            if errandReceives(e) { receiving.push(e.id) }
+            until = min(until, e.until)
+        }
+        let ready = waitConnections(receiving, sending, clientTime(until))
+        var i = 0
+        while i < open.len {
+            let can = ready.contains(open[i].id)
+            if can || monotonicNanos() >= open[i].until {
+                // Whoever holds an errand alone can change it in place.
+                let e = open[i]
+                open[i] = NO_ERRAND
+                open[i] = errandTurns(e, can)
+            }
+            if open[i].stage == Stage.Over {
+                results[open[i].place] = open[i].result
+                open.remove(i)
+            } else { i += 1 }
+        }
+    }
+}
+
+private enum Stage { Looking Opening Greeting Talking Over }
+
+// One request on its way: it looks up the name, opens a connection, greets a
+// TLS server and exchanges the messages. No step waits. Each one leaves the
+// connection that it needs next in `id` and how long that may take in `until`.
+private record Errand {
+    place: Int
+    r: FetchRequest
+    way: Way
+    message: Bytes
+    end: Int
+    stage: Stage
+    reused: Bool
+    id: Int
+    until: Int
+    // What is being sent and how much of it has left. A negative number means
+    // that the server takes no more, but it may have answered already.
+    out: Bytes
+    sent: Int
+    answer: Answer
+    result: Result<FetchResponse>
+}
+
+// The way to the server, and how far a new connection is. `place` is how
+// messages call the server.
+private record Way {
+    place: Text
+    host: Text
+    port: Int
+    secure: Bool
+    name: Text
+    lookup: Lookup
+    hosts: List<Bytes>
+    tls: TlsTask
+}
+
+private const NO_ERRAND: Errand = Errand { place: 0, r: fetchRequest("", "", bytes(0)), way: Way { place: "", host: "", port: 0, secure: false, name: "", lookup: NO_LOOKUP, hosts: [], tls: TLS_NOTHING }, message: bytes(0), end: 0, stage: Stage.Over, reused: false, id: 0, until: 0, out: bytes(0), sent: 0, answer: NO_ANSWER, result: Err<FetchResponse>("timed out") }
+
+private fn errandSends(e: Errand) -> Bool {
+    if e.stage == Stage.Looking { return e.way.lookup.sent < e.way.lookup.out.len }
+    return e.id != 0 && e.sent >= 0 && e.sent < e.out.len
+}
+
+private fn errandReceives(e: Errand) -> Bool {
+    if e.stage == Stage.Looking { return e.way.lookup.sent == e.way.lookup.out.len }
+    return e.stage == Stage.Greeting || e.stage == Stage.Talking
+}
+
+private fn errandBegins(r: FetchRequest, place: Int) -> Errand uses connect, files, clock, random {
+    match errandFor(r, place) {
+        Ok(e) { return errandStarts(e, false) }
+        Err(reason) { return errandFails(NO_ERRAND, reason) }
+    }
+}
+
+private fn errandFor(r: FetchRequest, place: Int) -> Result<Errand> uses clock {
+    let url = clientUrl(r.url)?
+    let end = clientEnd(r.timeoutMillis)?
+    if !clientToken(r.method) { return Err("expected a method in capital letters such as GET, found " + quoted(r.method)) }
+    var own = ""
+    var named = false
+    var agent = "User-Agent: Duoryn\r\n"
+    var lines = ""
+    for line in r.headers {
+        let fault = clientFault(line)
+        if fault != "" { return Err(fault) }
+        let name = line.slice(0, line.indexOf(":"))
+        match clientLower(name) {
+            "host" {
+                if named { return Err("a request has only one header Host") }
+                own = line + "\r\n"
+                named = true
+            }
+            "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer" { return Err("fetch() takes care of the header " + name + ", leave it out") }
+            "user-agent" {
+                agent = ""
+                lines += line + "\r\n"
+            }
+            else { lines += line + "\r\n" }
+        }
+    }
+    // The host comes first, since servers choose by it.
+    var head = r.method + " " + url.target + " HTTP/1.1\r\n" + if named { own } else { "Host: " + url.authority + "\r\n" } + agent + lines
+    if r.body.len > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
+        head = head + "Content-Length: " + intText(r.body.len) + "\r\n"
+    }
+    var message = (head + "\r\n").asBytes()
+    if r.body.len > 0 { message = message + r.body }
+    var host = url.host
+    var port = url.port
+    var shown = url.authority
+    if r.gateway != "" {
+        let gate = hostAndPort(r.gateway, 80)?
+        host = gate.host
+        port = gate.port
+        shown = "the gateway " + r.gateway
+    }
+    let secure = url.secure && r.gateway == ""
+    var name = "http " + host + " " + intText(port)
+    if secure { name = "https " + certHost(host).asText() + " " + intText(port) + " " + r.roots }
+    if name.len > 112 { name = "http " + hexText(sha256(name)) }
+    let way = Way { place: shown, host: host, port: port, secure: secure, name: name, lookup: NO_LOOKUP, hosts: [], tls: TLS_NOTHING }
+    return Ok(Errand { place: place, r: r, way: way, message: message, end: end, stage: Stage.Looking, reused: false, id: 0, until: end, out: message, sent: 0, answer: NO_ANSWER, result: Err("timed out") })
+}
+
+// Take a kept connection, or look for the way to a new one.
+private fn errandStarts(errand: Errand, fresh: Bool) -> Errand uses connect, files, clock, random {
+    var e = errand
+    if !fresh {
+        match keptConnection(e.way.name, 1024, 0) {
+            Ok(id) {
+                if id != 0 {
+                    e.id = id
+                    e.reused = true
+                    e.stage = Stage.Talking
+                    return errandSays(e)
+                }
+            }
+            Err(reason) { return errandFails(e, reason) }
+        }
+    }
+    match lookupStarts(e.way.host, e.way.port, e.end) {
+        Ok(lookup) {
+            e.stage = Stage.Looking
+            e.way.lookup = lookup
+            return errandLooks(e)
+        }
+        Err(reason) { return errandFails(e, reason) }
+    }
+}
+
+// See how far the lookup is.
+private fn errandLooks(errand: Errand) -> Errand uses connect, files, clock, random {
+    var e = errand
+    e.id = e.way.lookup.id
+    if e.id != 0 {
+        e.until = e.way.lookup.until
+        return e
+    }
+    e.way.hosts = e.way.lookup.found
+    if e.way.hosts.len == 0 { return errandFails(e, e.way.lookup.problem) }
+    return errandOpens(e, "no address for this host")
+}
+
+// Open a connection to the next address. Each one gets its share of the time.
+private fn errandOpens(errand: Errand, reason: Text) -> Errand uses connect, files, clock, random {
+    var e = errand
+    var problem = reason
+    e.stage = Stage.Opening
+    while e.way.hosts.len > 0 {
+        let address = e.way.hosts[0]
+        let left = e.end - monotonicNanos()
+        e.way.hosts = e.way.hosts.slice(1, e.way.hosts.len)
+        e.until = e.end
+        if e.way.hosts.len > 0 { e.until = e.end - left / 2 }
+        match openConnection(address, false, e.way.name, 0) {
+            Ok(id) {
+                e.id = id
+                e.out = e.message
+                e.sent = 0
+                if e.way.secure {
+                    match tlsOpen(id, e.way.host, "http/1.1", e.r.roots, true) {
+                        Ok(task) {
+                            e.out = task.reply
+                            e.way.tls = task
+                        }
+                        Err(failure) { return errandFails(e, failure) }
+                    }
+                }
+                return errandSays(e)
+            }
+            Err(failure) { problem = failure }
+        }
+        // The queue of a local listener is full, so try again in a moment.
+        if address[0] == 1 && problem == "connection timed out" && left > 0 {
+            e.way.hosts = [address]
+            e.until = monotonicNanos() + 1000000
+            return e
+        }
+    }
+    if problem == "connection timed out" && monotonicNanos() >= e.end { problem = "timed out after " + intText(e.r.timeoutMillis) + " ms while connecting" }
+    return errandFails(e, problem)
+}
+
+// Send what the connection takes. The first bytes that leave show that the
+// connection stands.
+private fn errandSays(errand: Errand) -> Errand uses connect, files, clock, random {
+    var e = errand
+    match sendSome(e.id, e.out, e.sent) {
+        Ok(at) { e.sent = at }
+        Err(reason) {
+            if e.stage == Stage.Opening {
+                closeConnection(e.id)
+                e.id = 0
+                return errandOpens(e, reason)
+            }
+            if e.stage == Stage.Greeting { return errandFails(e, tlsFailure(e.id, e.way.tls, reason)) }
+            e.sent = -1
+        }
+    }
+    if e.stage == Stage.Opening && e.sent > 0 {
+        e.until = e.end
+        e.stage = Stage.Talking
+        if e.way.secure { e.stage = Stage.Greeting }
+    }
+    if e.stage != Stage.Greeting || e.way.tls.stage != 8 || e.sent < e.out.len { return e }
+    // The handshake is over.
+    if !tlsSettled(e.id, e.way.tls) { return errandFails(e, "connection lost") }
+    e.way.tls = TLS_NOTHING
+    e.stage = Stage.Talking
+    e.out = e.message
+    e.sent = 0
+    return errandSays(e)
+}
+
+// The connection is ready, or the time for this step may be over.
+private fn errandTurns(errand: Errand, ready: Bool) -> Errand uses connect, files, clock, random {
+    var e = errand
+    if ready { e = errandGoesOn(e) }
+    if e.stage == Stage.Over || monotonicNanos() < e.until { return e }
+    return errandIsLate(e)
+}
+
+private fn errandGoesOn(errand: Errand) -> Errand uses connect, files, clock, random {
+    var e = errand
+    if e.stage == Stage.Looking {
+        match lookupGoesOn(e.way.lookup, e.end) {
+            Ok(lookup) { e.way.lookup = lookup }
+            Err(reason) { return errandFails(e, reason) }
+        }
+        return errandLooks(e)
+    }
+    if errandSends(e) { e = errandSays(e) }
+    if !errandReceives(e) { return e }
+    match receiveData(e.id, 1048576, 0) {
+        Ok(data) {
+            if e.stage == Stage.Talking { return errandReads(e, data) }
+            match tlsTake(e.id, e.way.tls, data) {
+                Ok(task) {
+                    e.out = task.reply
+                    e.sent = 0
+                    e.way.tls = task
+                    return errandSays(e)
+                }
+                Err(reason) { return errandFails(e, tlsFailure(e.id, e.way.tls, reason)) }
+            }
+        }
+        Err(reason) {
+            if reason == "timed out" { return e }
+            if e.stage == Stage.Greeting { return errandFails(e, tlsFailure(e.id, e.way.tls, reason)) }
+            if reason == "connection lost" && e.answer.status == 0 && e.answer.raw.len == 0 { return errandLoses(e, "connection closed before the response") }
+            return errandFails(e, reason)
+        }
+    }
+}
+
+private fn errandReads(errand: Errand, data: Bytes) -> Errand uses connect, files, clock, random {
+    var e = errand
+    var answer = e.answer
+    e.answer = NO_ANSWER
+    answer = answerReads(answer, data, e.r, e.reused)
+    if answer.state < 6 {
+        e.answer = answer
+        return e
+    }
+    if answer.state == 7 { return errandLoses(e, answer.problem) }
+    if answer.keep && answer.raw.len == 0 && e.sent == e.out.len { keepConnection(e.id) } else { closeConnection(e.id) }
+    var body = answer.last
+    if answer.parts.len > 0 { body = clientJoined(answer.parts.push(body), 0, answer.parts.len + 1) }
+    e.id = 0
+    e.stage = Stage.Over
+    e.result = Ok(FetchResponse { status: answer.status, headers: answer.headers, body: body })
+    return e
+}
+
+// A server may close an idle connection just as it is used again. Only repeat
+// what is safe to repeat.
+private fn errandLoses(errand: Errand, reason: Text) -> Errand uses connect, files, clock, random {
+    var e = errand
+    let method = e.r.method
+    let safe = method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" || method == "OPTIONS"
+    if !e.reused || !safe || reason != "connection closed before the response" { return errandFails(e, reason) }
+    closeConnection(e.id)
+    e.id = 0
+    e.reused = false
+    e.answer = NO_ANSWER
+    return errandStarts(e, true)
+}
+
+private fn errandIsLate(errand: Errand) -> Errand uses connect, files, clock, random {
+    var e = errand
+    if e.stage == Stage.Looking { return errandGoesOn(e) }
+    if e.stage == Stage.Opening {
+        if e.id != 0 { closeConnection(e.id) }
+        e.id = 0
+        return errandOpens(e, "connection timed out")
+    }
+    // The time is over. Say what took so long.
+    var step = "without a response"
+    if e.stage == Stage.Greeting {
+        tlsFailure(e.id, e.way.tls, "timed out")
+        step = "in the TLS handshake"
+    } else if e.answer.status != 0 || e.answer.raw.len > 0 { step = "within the response" } else if e.sent >= 0 && e.sent < e.out.len { step = "while sending the request" }
+    return errandFails(e, "timed out after " + intText(e.r.timeoutMillis) + " ms " + step)
+}
+
+private fn errandFails(errand: Errand, reason: Text) -> Errand uses connect {
+    var e = errand
+    if e.id != 0 { closeConnection(e.id) }
+    e.id = 0
+    e.stage = Stage.Over
+    e.result = Err(if e.way.place == "" { reason } else { reason + ": " + e.way.place })
+    return e
+}
+
+/// The first response header with this name, or an empty text.
+fn fetchedHeader(r: FetchResponse, name: Text) -> Text {
+    for line in r.headers {
+        let value = clientField(line, name)
+        match value { Some(found) { return found } None {} }
+    }
+    return ""
+}
+
+private fn clientJoined(parts: List<Bytes>, from: Int, to: Int) -> Bytes {
+    if to == from + 1 { return parts[from] }
+    let middle = (from + to) / 2
+    return clientJoined(parts, from, middle) + clientJoined(parts, middle, to)
+}
+
+// An answer of which a part has arrived. The state is 0 in the head, 1 in a
+// counted body, 2 at the size of a chunk, 3 in a chunk, 4 in the trailers, 5
+// in a body that ends with the connection, 6 at the end and 7 after a problem.
+private record Answer {
+    state: Int
+    // What has arrived and is not used yet, from the position `at` on.
+    raw: Bytes
+    at: Int
+    left: Int
+    status: Int
+    headers: List<Text>
+    keep: Bool
+    // A long body is collected in parts of at least 4 KiB, since adding to one
+    // buffer copies all of it each time.
+    parts: List<Bytes>
+    last: Bytes
+    size: Int
+    problem: Text
+}
+
+private const NO_ANSWER: Answer = Answer { state: 0, raw: bytes(0), at: 0, left: 0, status: 0, headers: [], keep: false, parts: [], last: bytes(0), size: 0, problem: "" }
+
+private fn answerFails(before: Answer, reason: Text) -> Answer {
+    var a = before
+    a.state = 7
+    a.problem = reason
+    return a
+}
+
+// Go on with the next data. Empty data is the end of the connection.
+private fn answerReads(before: Answer, data: Bytes, r: FetchRequest, reused: Bool) -> Answer {
+    var a = before
+    if data.len == 0 {
+        if a.state != 5 && a.status == 0 && a.raw.len == 0 { return answerFails(a, "connection closed before the response") }
+        if a.state != 5 { return answerFails(a, "connection closed within the response") }
+        a.keep = false
+        a.state = 6
+        return a
+    }
+    if a.raw.len == 0 { a.raw = data } else { a.raw = a.raw + data }
+    while a.state < 6 {
+        var more = true
+        var found = bytes(0)
+        if a.state == 0 {
+            let stop = clientHeadEnd(a.raw, a.at)
+            if stop > 65536 || stop == 0 && a.raw.len > 65536 { return answerFails(a, "the headers of the response are larger than 64 KiB") }
+            if stop == 0 { a.at = max(0, a.raw.len - 3) } else {
+                more = false
+                a = answerHead(a, stop, r, reused)
+            }
+        } else if a.state == 1 || a.state == 5 {
+            if a.state == 5 || a.raw.len <= a.left {
+                found = a.raw
+                a.raw = bytes(0)
+            } else {
+                found = a.raw.take(a.left)
+                a.raw = a.raw.slice(a.left, a.raw.len)
+            }
+            if a.state == 1 {
+                a.left -= found.len
+                if a.left == 0 { a.state = 6 }
+            }
+        } else if a.state == 3 {
+            if a.left > 0 {
+                let some = min(a.raw.len - a.at, a.left)
+                found = a.raw.slice(a.at, a.at + some)
+                a.at += some
+                a.left -= some
+            }
+            // A chunk ends with its own line break.
+            if a.left == 0 && a.raw.len - a.at > 1 {
+                if a.raw[a.at] != 13 || a.raw[a.at + 1] != 10 { return answerFails(a, "invalid response chunk") }
+                a.at += 2
+                a.state = 2
+                more = false
+            }
+        } else {
+            let stop = a.raw.indexOf(10, a.at)
+            if stop < a.raw.len {
+                more = false
+                if stop == a.at || a.raw[stop - 1] != 13 { return answerFails(a, "invalid response chunk") }
+                if a.state == 4 { if stop == a.at + 1 { a.state = 6 } } else {
+                    a.left = clientHex(a.raw.slice(a.at, stop - 1))
+                    if a.left < 0 { return answerFails(a, "invalid response chunk") }
+                    if a.left > r.maxBytes - a.size { return answerFails(a, clientLarge(r)) }
+                    a.state = 3
+                    if a.left == 0 { a.state = 4 }
+                }
+                a.at = stop + 1
+            } else if a.raw.len - a.at > 8192 { return answerFails(a, "invalid response chunk") }
+            if a.state == 6 { a.raw = a.raw.slice(a.at, a.raw.len) }
+        }
+        if found.len > 0 {
+            a.size += found.len
+            if a.size > r.maxBytes { return answerFails(a, clientLarge(r)) }
+            if a.last.len == 0 { a.last = found } else { a.last = a.last + found }
+            if a.last.len > 4095 && a.state < 6 {
+                a.parts.push(a.last)
+                a.last = bytes(0)
+            }
+        }
+        if more && a.state < 6 {
+            if a.at > 65536 && a.state > 1 {
+                a.raw = a.raw.slice(a.at, a.raw.len)
+                a.at = 0
+            }
+            return a
+        }
+    }
+    return a
+}
+
+private fn clientLarge(r: FetchRequest) -> Text { return "the response is larger than " + intText(r.maxBytes) + " bytes, which maxBytes allows" }
+
+// Read the head, which ends at a position, and see what kind of body follows.
+private fn answerHead(before: Answer, stop: Int, r: FetchRequest, reused: Bool) -> Answer {
+    var a = before
+    let lines = clientLines(a.raw.slice(0, stop - 4))
+    if stop == a.raw.len { a.raw = bytes(0) } else { a.raw = a.raw.slice(stop, a.raw.len) }
+    a.at = 0
+    let first = split(lines[0], " ")
+    a.status = if first.len < 2 || first[0] != "HTTP/1.1" && first[0] != "HTTP/1.0" || first[1].len != 3 { -1 } else { clientCount(first[1]) }
+    if a.status < 100 { return answerFails(a, "expected a response such as \"HTTP/1.1 200 OK\", found " + quoted(lines[0])) }
+    // The server gave up on an idle connection while it was used again.
+    if reused && a.status == 408 { return answerFails(a, "connection closed before the response") }
+    if a.status == 101 { return answerFails(a, "the server changed to another protocol, which nobody asked for") }
+    for i in 1..lines.len {
+        let fault = clientFault(lines[i])
+        if fault != "" { return answerFails(a, "invalid response: " + fault) }
+    }
+    // Another head follows after one of these.
+    if a.status < 200 { return a }
+    a.headers = lines.slice(1)
+    a.keep = first[0] == "HTTP/1.1"
+    var length = -1
+    var chunked = false
+    for line in a.headers {
+        let size = line.indexOf(":", 0)
+        if size == 14 {
+            match clientField(line, "content-length") {
+                Some(value) {
+                    let n = clientCount(value)
+                    if n < 0 { return answerFails(a, "invalid response: expected a number of bytes in Content-Length, found " + quoted(value)) }
+                    if length >= 0 && n != length { return answerFails(a, "invalid response: two lines with Content-Length differ") }
+                    length = n
+                }
+                None {}
+            }
+        } else if size == 17 {
+            match clientField(line, "transfer-encoding") {
+                Some(value) {
+                    if clientLower(value) != "chunked" { return answerFails(a, "invalid response: only chunked is supported in Transfer-Encoding, found " + quoted(value)) }
+                    chunked = true
+                }
+                None {}
+            }
+        } else if size == 10 {
+            match clientField(line, "connection") {
+                Some(value) { if clientLower(value) != "keep-alive" { a.keep = false } }
+                None {}
+            }
+        }
+    }
+    if chunked && length >= 0 { return answerFails(a, "invalid response: Content-Length and Transfer-Encoding exclude each other") }
+    if length > r.maxBytes { return answerFails(a, clientLarge(r)) }
+    a.state = 5
+    if length >= 0 {
+        a.state = 1
+        a.left = length
+    }
+    if chunked { a.state = 2 }
+    if r.method == "HEAD" || a.status == 204 || a.status == 304 || length == 0 { a.state = 6 }
+    return a
+}
+
+// A number of up to 18 digits, or -1 for anything else.
+private fn clientCount(value: Text) -> Int {
+    let data = value.asBytes()
+    if data.len == 0 || data.len > 18 { return -1 }
+    var n = 0
+    for c in data {
+        if c < 48 || c > 57 { return -1 }
+        n = 10 * n + c - 48
+    }
+    return n
+}
+
+// The lines of a head as texts. Some servers still write Latin-1, or go on with
+// a value in another line that starts with a blank.
+private fn clientLines(head: Bytes) -> List<Text> {
+    var lines = emptyList<Text>()
+    match tryText(head) {
+        Ok(text) { lines = text.split("\r\n") }
+        Err(_other) {
+            var at = 0
+            while at <= head.len {
+                let stop = head.indexOf("\r\n", at)
+                lines.push(clientLatin(head.slice(at, stop)))
+                at = stop + 2
+            }
+        }
+    }
+    var i = 2
+    while i < lines.len {
+        if lines[i].startsWith(" ") || lines[i].startsWith("\t") {
+            lines[i - 1] = lines[i - 1] + " " + lines[i].trim()
+            lines.remove(i)
+        } else { i += 1 }
+    }
+    return lines
+}
+
+private fn clientLatin(line: Bytes) -> Text {
+    match tryText(line) {
+        Ok(text) { return text }
+        Err(_other) {}
+    }
+    var out = bytes(2 * line.len)
+    var n = 0
+    for c in line {
+        if c > 127 {
+            out[n] = 192 + c / 64
+            out[n + 1] = 128 + c % 64
+            n += 2
+        } else {
+            out[n] = c
+            n += 1
+        }
+    }
+    return out.take(n).asText()
+}
+
+/// For other modules that speak HTTP: the position after the empty line that
+/// ends a header, or zero.
+fn clientHeadEnd(raw: Bytes, from: Int) -> Int {
+    var i = raw.indexOf(13, from)
+    while i + 3 < raw.len {
+        if raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 { return i + 4 }
+        i = raw.indexOf(13, i + 1)
+    }
+    return 0
+}
+
+/// For other modules: the number that hexadecimal digits stand for, up to the
+/// first semicolon or space, or -1.
+fn clientHex(line: Bytes) -> Int {
+    var size = 0
+    var i = 0
+    while i < line.len && line[i] != 59 && line[i] != 32 {
+        let c = line[i]
+        var digit = -1
+        if c >= 48 && c <= 57 { digit = c - 48 }
+        if c >= 65 && c <= 70 { digit = c - 55 }
+        if c >= 97 && c <= 102 { digit = c - 87 }
+        if digit < 0 || i > 7 { return -1 }
+        size = 16 * size + digit
+        i += 1
+    }
+    if i == 0 { return -1 }
+    return size
+}
+
+private fn clientLower(value: Text) -> Text {
+    var out = value.asBytes()
+    for i in 0..out.len { if out[i] >= 65 && out[i] <= 90 { out[i] = out[i] + 32 } }
+    return out.asText()
+}
+
+// The value of a header line when it has this lower-case or mixed-case name.
+private fn clientField(line: Text, name: Text) -> Option<Text> {
+    let n = name.len
+    let data = line.asBytes()
+    if data.len <= n || data[n] != 58 { return None<Text>() }
+    if clientLower(data.take(n).asText()) != clientLower(name) { return None<Text>() }
+    return Some(trim(data.slice(n + 1, data.len).asText()))
+}
+
+private fn clientToken(value: Text) -> Bool {
+    let data = value.asBytes()
+    for c in data { if c < 65 || c > 90 { return false } }
+    return data.len > 0 && data.len < 25
+}
+
+// What is wrong with a header line, or an empty text. A line break would start
+// another header. The value may be a secret, so the message leaves it out.
+private fn clientFault(line: Text) -> Text {
+    let data = line.asBytes()
+    let colon = data.indexOf(58)
+    if colon == 0 || colon == data.len { return "expected a header such as \"Accept: text/plain\", found a line without a name and a colon" }
+    for i in 0..data.len {
+        let c = data[i]
+        if i < colon && (c < 33 || c > 126) { return "the name of a header has no blanks and only ASCII characters, found " + quoted(line.slice(0, colon)) }
+        if c < 32 && c != 9 || c == 127 { return "the header " + line.slice(0, colon) + " has a line break or another control character at position " + intText(i) }
+    }
+    return ""
+}
+
+/// For other modules: the end of a time limit in milliseconds on the clock of
+/// monotonicNanos().
+fn clientEnd(timeoutMillis: Int) -> Result<Int> uses clock {
+    if timeoutMillis < 1 || timeoutMillis > 3600000 { return Err("expected timeoutMillis from 1 to 3600000, found " + intText(timeoutMillis)) }
+    return Ok(monotonicNanos() + timeoutMillis * 1000000)
+}
+
+/// For other modules: how a URL starts, for a message. The rest may hold a
+/// password.
+fn urlStart(url: Text) -> Text {
+    let data = url.asBytes()
+    let colon = data.take(20).indexOf(58)
+    if colon < data.len && colon < 20 { return quoted(url.slice(0, colon + 1)) }
+    return "something else"
+}
+
+private fn clientUrl(url: Text) -> Result<ClientUrl> {
+    let data = url.asBytes()
+    for i in 0..data.len { if data[i] < 33 || data[i] > 126 { return Err("a URL has only ASCII characters and no blanks, write the one at position " + intText(i) + " with urlEncode() of the module web") } }
+    var from = 0
+    if data.take(7) == "http://" { from = 7 }
+    if data.take(8) == "https://" { from = 8 }
+    if from == 0 { return Err("expected a URL that starts with http:// or https://, found " + urlStart(url)) }
+    var to = from
+    while to < data.len && data[to] != 47 && data[to] != 63 && data[to] != 35 { to += 1 }
+    let authority = data.slice(from, to).asText()
+    if authority == "" { return Err("the URL names no host") }
+    if authority.contains("@") { return Err("a URL for fetch() has no user and no password in front of the host, send the header Authorization instead") }
+    var port = 80
+    if from == 8 { port = 443 }
+    let place = hostAndPort(authority, port)?
+    var target = data.slice(to, data.indexOf(35, to)).asText()
+    if target == "" || data[to] == 63 { target = "/" + target }
+    return Ok(ClientUrl { secure: from == 8, authority: authority, host: place.host, port: place.port, target: target })
+}
+
+/// Split "host:port", "[::1]:port", a host alone or "unix:/path".
+fn hostAndPort(value: Text, usual: Int) -> Result<ClientUrl> {
+    let data = value.asBytes()
+    var stop = data.len
+    var port = usual
+    if data.take(5) != "unix:" {
+        var i = 0
+        if data.len > 0 && data[0] == 91 { i = data.indexOf(93, 0) }
+        let colon = data.indexOf(58, i)
+        if colon < data.len {
+            stop = colon
+            port = clientCount(value.slice(colon + 1))
+        }
+    }
+    if stop == 0 || port < 1 || port > 65535 { return Err("expected a host, or a host with a port from 1 to 65535 such as \"127.0.0.1:8080\", found " + quoted(value)) }
+    return Ok(ClientUrl { secure: false, authority: value, host: data.take(stop).asText(), port: port, target: "" })
+}
+
+/// For other modules: the milliseconds from now to a moment of
+/// monotonicNanos(), but at least one.
+fn clientTime(end: Int) -> Int uses clock {
+    let left = (end - monotonicNanos()) / 1000000
+    if left < 1 { return 1 }
+    return left
+}
+
+/// Open a connection to a host by name. Each address gets its share of the
+/// time until `end` on the monotonic clock. An error ends with the host and the
+/// port.
+fn dial(host: Text, port: Int, name: Text, end: Int) -> Result<Int> uses connect, files, clock, random {
+    let found = addresses(host, port, end)?
+    var problem = "no address for this host"
+    for i in 0..found.len {
+        var wait = clientTime(end)
+        if i + 1 < found.len { wait = wait / 2 + 1 }
+        match openConnection(found[i], false, name, wait) {
+            Ok(id) { return Ok(id) }
+            Err(reason) { problem = reason }
+        }
+    }
+    return Err(problem + ": " + placeText(host, port))
+}
+
+/// How messages call a server: "host:port", or the path of a local socket.
+fn placeText(host: Text, port: Int) -> Text { return if host.startsWith("unix:") { host.slice(5) } else { host + ":" + intText(port) } }
+
+/// Socket addresses of a host with IPv4 first. Numeric addresses, local
+/// sockets such as "unix:/run/db.sock" and /etc/hosts need no name server.
+fn addresses(host: Text, port: Int, end: Int) -> Result<List<Bytes>> uses connect, files, clock, random {
+    if host == "" { return Err("expected the name or the address of a host, found an empty text") }
+    match lookupEnds(host, port, end) {
+        Ok(found) { return Ok(found) }
+        Err(reason) { return Err(reason + ": " + host) }
+    }
+}
+
+private fn lookupEnds(host: Text, port: Int, end: Int) -> Result<List<Bytes>> uses connect, files, clock, random {
+    let started = lookupStarts(host, port, end)?
+    var lookup = started
+    while lookup.id != 0 {
+        let none = emptyList<Int>()
+        if lookup.sent < lookup.out.len { waitConnections(none, [lookup.id], clientTime(lookup.until)) } else { waitConnections([lookup.id], none, clientTime(lookup.until)) }
+        let next = lookupGoesOn(lookup, end)?
+        lookup = next
+    }
+    if lookup.found.len == 0 { return Err(lookup.problem) }
+    return Ok(lookup.found)
+}
+
+private fn clientAddress(ip: Bytes, port: Int) -> Bytes {
+    var out = bytes(16)
+    var at = 4
+    out[0] = 2
+    if ip.len == 16 {
+        out = bytes(28)
+        out[0] = 10
+        at = 8
+    }
+    out[2] = port / 256
+    out[3] = port % 256
+    for i in 0..ip.len { out[at + i] = ip[i] }
+    return out
+}
+
+/// The socket address of a numeric IPv4 or IPv6 address, or empty bytes.
+fn numericAddress(host: Text, port: Int) -> Bytes {
+    let parts = split(host, ".")
+    if parts.len == 4 && host.asBytes().indexOf(58, 0) == host.len {
+        var ip = bytes(4)
+        for i in 0..4 {
+            match parseInt(parts[i]) {
+                Ok(n) {
+                    if n < 0 || n > 255 || intText(n) != parts[i] { return bytes(0) }
+                    ip[i] = n
+                }
+                Err(reason) { return bytes(0) }
+            }
+        }
+        return clientAddress(ip, port)
+    }
+    let groups = split(host, ":")
+    if groups.len < 3 || groups.len > 9 { return bytes(0) }
+    var ip = bytes(16)
+    var gap = -1
+    var count = 0
+    for i in 0..groups.len {
+        if groups[i] == "" {
+            // Only "::" leaves an empty group, at an end two of them.
+            if i == 0 { if groups[1] != "" { return bytes(0) } } else if i == groups.len - 1 { if groups[i - 1] != "" { return bytes(0) } } else {
+                if gap >= 0 { return bytes(0) }
+                gap = count
+            }
+        } else {
+            let value = clientHex(groups[i])
+            if value < 0 || groups[i].len > 4 || count == 8 { return bytes(0) }
+            ip[2 * count] = value / 256
+            ip[2 * count + 1] = value % 256
+            count += 1
+        }
+    }
+    if gap < 0 && count != 8 || gap >= 0 && count > 7 { return bytes(0) }
+    if gap >= 0 {
+        let moved = 2 * (count - gap)
+        for i in 0..moved {
+            let from = 2 * count - 1 - i
+            let value = ip[from]
+            ip[from] = 0
+            ip[15 - i] = value
+        }
+    }
+    return clientAddress(ip, port)
+}
+
+private fn dnsName(data: Bytes) -> Bool {
+    var label = 0
+    for i in 0..data.len {
+        let c = data[i]
+        if c == 46 {
+            if label == 0 { return false }
+            label = 0
+        } else {
+            if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95) { return false }
+            label += 1
+            if label > 63 { return false }
+        }
+    }
+    return data.len > 0 && data.len < 254
+}
+
+// Words of a configuration line without its comment.
+private fn clientWords(line: Text) -> List<Text> {
+    var data = line.asBytes()
+    let hash = data.indexOf(35, 0)
+    data = data.take(hash)
+    for i in 0..data.len { if data[i] == 9 || data[i] == 13 { data[i] = 32 } }
+    var words = emptyList<Text>()
+    for word in split(data.asText(), " ") { if word != "" { words = words.push(word) } }
+    return words
+}
+
+private fn dnsLines(path: Text) -> List<Text> uses files {
+    match readFile(path, 1048576) {
+        Ok(data) { match tryText(data) { Ok(text) { return split(text, "\n") } Err(reason) {} } }
+        Err(reason) {}
+    }
+    return emptyList<Text>()
+}
+
+private fn dnsHosts(host: Text, port: Int) -> List<Bytes> uses files {
+    var four = emptyList<Bytes>()
+    var six = emptyList<Bytes>()
+    let wanted = clientLower(host)
+    for line in dnsLines("/etc/hosts") {
+        let words = clientWords(line)
+        for i in 1..words.len {
+            if clientLower(words[i]) == wanted {
+                let address = numericAddress(words[0], port)
+                if address.len == 16 { four = four.push(address) }
+                if address.len == 28 { six = six.push(address) }
+            }
+        }
+    }
+    for address in six { four = four.push(address) }
+    return four
+}
+
+// A question to the name servers that is under way. It asks for both kinds of
+// address at once. A cut answer comes complete over TCP afterwards. Without a
+// connection in `id` the lookup is over and has found addresses or a problem.
+private record Lookup {
+    port: Int
+    names: List<Text>
+    servers: List<Bytes>
+    seconds: Int
+    turn: Int
+    id: Int
+    until: Int
+    asked: List<Bytes>
+    replies: List<Bytes>
+    // Replies before this one are complete.
+    whole: Int
+    // A question over TCP, how much of it has left, and what has come back.
+    out: Bytes
+    sent: Int
+    raw: Bytes
+    // How a message starts that has to do with the server just asked.
+    asks: Text
+    problem: Text
+    found: List<Bytes>
+}
+
+private const NO_LOOKUP: Lookup = Lookup { port: 0, names: [], servers: [], seconds: 5, turn: 0, id: 0, until: 0, asked: [], replies: [], whole: 0, out: bytes(0), sent: 0, raw: bytes(0), asks: "", problem: "host name not found", found: [] }
+
+// The numeric form of a socket address.
+private fn serverText(address: Bytes) -> Text {
+    if address.len == 16 { return [address[4], address[5], address[6], address[7]].map(n => intText(n)).join(".") }
+    var groups = emptyList<Text>()
+    for i in 0..8 { groups.push(hexText(address.slice(8 + 2 * i, 10 + 2 * i))) }
+    return groups.join(":")
+}
+
+private fn lookupStarts(host: Text, port: Int, end: Int) -> Result<Lookup> uses connect, files, clock, random {
+    var l = NO_LOOKUP
+    l.port = port
+    let data = host.asBytes()
+    if data.take(5) == "unix:" {
+        var local = bytes(2) + data.slice(5, data.len) + bytes(1)
+        local[0] = 1
+        l.found = [local]
+        return Ok(l)
+    }
+    var literal = data
+    if data.len > 1 && data[0] == 91 && data[data.len - 1] == 93 { literal = data.slice(1, data.len - 1) }
+    let numeric = numericAddress(literal.asText(), port)
+    if numeric.len > 0 {
+        l.found = [numeric]
+        return Ok(l)
+    }
+    if !dnsName(data) { return Err("neither a host name nor a numeric address") }
+    l.found = dnsHosts(host, port)
+    if l.found.len > 0 { return Ok(l) }
+    // The names to try come from the search list of resolv.conf.
+    var search = emptyList<Text>()
+    var dots = 1
+    for line in dnsLines("/etc/resolv.conf") {
+        let words = clientWords(line)
+        if words.len > 1 && words[0] == "nameserver" && l.servers.len < 3 {
+            let server = numericAddress(words[1], 53)
+            if server.len > 0 { l.servers.push(server) }
+        }
+        if words.len > 0 && (words[0] == "search" || words[0] == "domain") { search = words.slice(1, words.len) }
+        if words.len > 0 && words[0] == "options" {
+            for word in words {
+                let part = split(word, ":")
+                if part.len == 2 {
+                    match parseInt(part[1]) {
+                        Ok(n) {
+                            if part[0] == "ndots" && n >= 0 && n < 16 { dots = n }
+                            if part[0] == "timeout" && n > 0 && n < 31 { l.seconds = n }
+                        }
+                        Err(_reason) {}
+                    }
+                }
+            }
+        }
+    }
+    if l.servers.len == 0 { l.servers.push(numericAddress("127.0.0.1", 53)) }
+    if data[data.len - 1] == 46 { l.names.push(data.take(data.len - 1).asText()) } else {
+        let many = split(host, ".").len > dots
+        if many { l.names.push(host) }
+        for suffix in search { if suffix != "." && dnsName(host + "." + suffix) { l.names.push(host + "." + suffix) } }
+        if !many { l.names.push(host) }
+    }
+    return lookupAsks(l, end)
+}
+
+// Ask the next server. For each name every server gets two turns.
+private fn lookupAsks(lookup: Lookup, end: Int) -> Result<Lookup> uses connect, clock, random {
+    var l = lookup
+    let turns = 2 * l.servers.len
+    l.whole = 0
+    l.out = bytes(0)
+    l.sent = 0
+    while l.turn < turns * l.names.len && monotonicNanos() < end {
+        let name = l.names[l.turn / turns]
+        let salt = randomBytes(4)?
+        l.asked = [dnsQuestion(name, 256 * salt[0] + salt[1], 1), dnsQuestion(name, 256 * salt[2] + salt[3], 28)]
+        l.replies = [bytes(0), bytes(0)]
+        l.until = min(end, monotonicNanos() + l.seconds * 1000000000)
+        l.turn += 1
+        l.asks = "name server " + serverText(l.servers[(l.turn - 1) % l.servers.len]) + ": "
+        match openConnection(l.servers[(l.turn - 1) % l.servers.len], true, "", 0) {
+            Ok(id) {
+                var problem = ""
+                for question in l.asked { match sendData(id, question, 1) { Ok(_sent) {} Err(reason) { problem = reason } } }
+                if problem == "" {
+                    l.id = id
+                    return Ok(l)
+                }
+                closeConnection(id)
+                l.problem = l.asks + problem
+            }
+            Err(reason) { l.problem = l.asks + reason }
+        }
+    }
+    l.id = 0
+    return Ok(l)
+}
+
+// Go on when the connection is ready or the time for this question is over.
+private fn lookupGoesOn(lookup: Lookup, end: Int) -> Result<Lookup> uses connect, clock, random {
+    var l = lookup
+    var problem = ""
+    if l.out.len > 0 {
+        if l.sent < l.out.len { match sendSome(l.id, l.out, l.sent) { Ok(at) { l.sent = at } Err(reason) { problem = reason } } }
+        while problem == "" && (l.raw.len < 2 || l.raw.len < 2 + 256 * l.raw[0] + l.raw[1]) {
+            match receiveData(l.id, 65537, 0) {
+                Ok(part) { if part.len == 0 { problem = "connection closed" } else { l.raw = l.raw + part } }
+                Err(reason) { problem = reason }
+            }
+        }
+        if problem == "" {
+            let reply = l.raw.slice(2, l.raw.len)
+            if dnsMatches(reply, l.asked[l.whole]) { l.replies[l.whole] = reply } else { problem = "invalid answer" }
+        }
+    } else {
+        while problem == "" && (l.replies[0].len == 0 || l.replies[1].len == 0) {
+            match receiveData(l.id, 65535, 0) {
+                Ok(reply) { for i in 0..2 { if l.replies[i].len == 0 && dnsMatches(reply, l.asked[i]) { l.replies[i] = reply } } }
+                Err(reason) { problem = reason }
+            }
+        }
+    }
+    if problem == "timed out" {
+        // IPv4 comes first anyway, so do not wait long for the other addresses.
+        if l.out.len == 0 && l.replies[0].len > 0 && dnsAddresses(l.replies[0]).len > 0 { l.until = min(l.until, monotonicNanos() + 50000000) }
+        if monotonicNanos() < l.until { return Ok(l) }
+    }
+    closeConnection(l.id)
+    l.id = 0
+    // One kind of address is enough when the other gets no answer.
+    if problem != "" && (l.out.len > 0 || l.replies[0].len == 0 && l.replies[1].len == 0) {
+        l.problem = l.asks + problem
+        return lookupAsks(l, end)
+    }
+    if l.out.len > 0 { l.whole += 1 }
+    while l.whole < 2 && (l.replies[l.whole].len == 0 || l.replies[l.whole][2] / 2 % 2 == 0) { l.whole += 1 }
+    if l.whole < 2 {
+        let question = l.asked[l.whole]
+        l.out = bytes(1, question.len / 256) + bytes(1, question.len % 256) + question
+        l.sent = 0
+        l.raw = bytes(0)
+        match openConnection(l.servers[(l.turn - 1) % l.servers.len], false, "", 0) {
+            Ok(id) {
+                l.id = id
+                return Ok(l)
+            }
+            Err(reason) {
+                l.problem = l.asks + reason
+                return lookupAsks(l, end)
+            }
+        }
+    }
+    var failed = 0
+    for reply in l.replies {
+        if reply.len > 0 {
+            let code = reply[3] % 16
+            if code != 0 && code != 3 { failed = code }
+            for ip in dnsAddresses(reply) { l.found.push(clientAddress(ip, l.port)) }
+        }
+    }
+    if l.found.len > 0 { return Ok(l) }
+    if failed != 0 { l.problem = l.asks + "it answered with the code " + intText(failed) } else if l.replies[0].len == 0 || l.replies[1].len == 0 { l.problem = l.asks + "timed out" } else {
+        // This name has no address, so go on with the next one.
+        let turns = 2 * l.servers.len
+        l.turn = (l.turn + turns - 1) / turns * turns
+    }
+    return lookupAsks(l, end)
+}
+
+private fn dnsQuestion(name: Text, id: Int, kind: Int) -> Bytes {
+    var out = bytes(12)
+    out[0] = id / 256
+    out[1] = id % 256
+    out[2] = 1
+    out[5] = 1
+    for label in split(name, ".") {
+        out = out + bytes(1, label.len) + label
+    }
+    var tail = bytes(5)
+    tail[2] = kind
+    tail[4] = 1
+    return out + tail
+}
+
+// Whether a reply repeats the identifier and the question of a query.
+private fn dnsMatches(reply: Bytes, question: Bytes) -> Bool {
+    if reply.len < question.len || reply[2] < 128 || reply[0] != question[0] || reply[1] != question[1] { return false }
+    for i in 12..question.len {
+        var c = reply[i]
+        var d = question[i]
+        if c >= 65 && c <= 90 { c += 32 }
+        if d >= 65 && d <= 90 { d += 32 }
+        if c != d { return false }
+    }
+    return true
+}
+
+private fn dnsSkip(p: Bytes, from: Int) -> Int {
+    var i = from
+    while i < p.len {
+        let n = p[i]
+        if n == 0 { return i + 1 }
+        if n >= 192 { return i + 2 }
+        i += n + 1
+    }
+    return p.len + 1
+}
+
+// The raw addresses in the answer section.
+private fn dnsAddresses(p: Bytes) -> List<Bytes> {
+    var found = emptyList<Bytes>()
+    var i = dnsSkip(p, 12) + 4
+    let count = 256 * p[6] + p[7]
+    for record in 0..count {
+        i = dnsSkip(p, i)
+        if i + 10 > p.len { return found }
+        let kind = 256 * p[i] + p[i + 1]
+        let size = 256 * p[i + 8] + p[i + 9]
+        i += 10
+        if i + size > p.len { return found }
+        if kind == 1 && size == 4 || kind == 28 && size == 16 { found = found.push(p.slice(i, i + size)) }
+        i += size
+    }
+    return found
+}

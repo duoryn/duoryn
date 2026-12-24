@@ -1,0 +1,283 @@
+// The owners of values. Each value counts them in its second word, and 0 stands there for
+// those that belong to the program itself, which nobody counts or releases. The simple
+// code has five instructions of its own for what happens to them:
+//   RETAIN     one owner more
+//   RELEASE    one owner less, and the last one releases the value
+//   OWN        the same value with a single owner, which is a copy when others have it too
+//   OWN_AT     the same for the value in a slot
+//   HAND_OVER  a part of a record goes to somebody else: it leaves the record, or it gets
+//              one owner more when the record has other owners. The places that lead to
+//              it stand in a list, with their number in 5 and their address in 6. One
+//              below 0 may hold a value that nobody owns, as its bit tells
+// For the stages in front of this one each of them is one step in the middle of a block.
+// Here they become questions about the number of owners. A sixth instruction, MAKE, makes
+// a record, and here it gets its memory.
+fn expandOwners() uses workspace, console {
+    var b = workGet(BLOCKS)
+    var some = false
+    while b != 0 {
+        let next = workGet(b)
+        // From the last node to the first one, so that each moves to a new block once
+        var n = if workGet(b + 16) != 0 { workGet(b + 3) } else { 0 }
+        while n != 0 {
+            let before = workGet(n + 8)
+            noteObject(n)
+            if workGet(n) == MAKE { placeRecord(n) } else if isTrim(n) { trimRecord(n) } else if workGet(n) >= RETAIN && workGet(n) <= HAND_OVER { if expandOwner(n, b) { some = true } }
+            // What belongs together goes together.
+            n = if before != 0 && workGet(before + 11) != 0 { workGet(b + 3) } else { before }
+        }
+        b = next
+    }
+    if some { renumberBlocks() }
+}
+
+// A record that lets fields go stays where it is.
+fn trimRecord(n: Int) uses workspace, console {
+    let call = newNode(CALL, workGet(n + 1), workGet(n + 2))
+    workSet(call + 6, workGet(n + 6))
+    placeBefore(call, n)
+    workSet(n + 11, standsFor(workGet(workGet(n + 1))))
+    takeOut(n)
+}
+
+// A block of memory for a record, its fields, and the bits for their owners
+fn placeRecord(n: Int) uses workspace, console {
+    let slots = workGet(n + 2) / 2
+    let record = newNode(CALL, listOf([known(slots)]), 1)
+    workSet(record + 6, workGet(n + 6))
+    placeBefore(record, n)
+    for i in 0..fieldGroups(slots) { placeWord(record, ownersPlace(fieldPlace(64 * i)), ownersOf(n, 64 * i, min(slots, 64 * i + 64)), n) }
+    for i in 0..slots { placeWord(record, fieldPlace(i), standsFor(workGet(workGet(n + 1) + 2 * i)), n) }
+    workSet(n + 11, record)
+    takeOut(n)
+}
+
+// The word in front of the group with the field at a place, and the bit for this field
+fn ownersPlace(place: Int) -> Int { return 24 + (place - 24) / 520 * 520 }
+fn ownersBit(place: Int) -> Int { return shiftLeft(1, (place - 24) % 520 / 8 - 1) }
+
+fn placeWord(record: Int, offset: Int, word: Int, next: Int) uses workspace, console {
+    let n = newNode(STORE, record, 0)
+    workSet(n + 3, word)
+    workSet(n + 5, offset)
+    workSet(n + 6, 1)
+    placeBefore(n, next)
+}
+
+// The bits for some fields of a new record. Most of them are known, the others tell
+// whether the field has an owner this time.
+fn ownersOf(n: Int, first: Int, end: Int) -> Int uses workspace, console {
+    var always = 0
+    var others = 0
+    for i in first..end {
+        let word = standsFor(workGet(workGet(n + 1) + 2 * i))
+        let owned = standsFor(workGet(workGet(n + 1) + 2 * i + 1))
+        if hasBit(workGet(n + 5), i) || owned == word && !isNobody(owned) { always = bitOr(always, shiftLeft(1, i - first)) } else if !isNobody(owned) {
+            let flag = newNode(SET, owned, known(NOTHING))
+            workSet(flag + 5, 5)
+            placeBefore(flag, n)
+            let bit = newNode(SHL, flag, known(i - first))
+            placeBefore(bit, n)
+            others = if others == 0 { bit } else { eitherBit(others, bit, n) }
+        }
+    }
+    return if others == 0 { known(always) } else if always == 0 { others } else { eitherBit(others, known(always), n) }
+}
+
+fn eitherBit(a: Int, b: Int, next: Int) -> Int uses workspace, console {
+    let n = newNode(OR, a, b)
+    placeBefore(n, next)
+    return n
+}
+
+// A value of the program itself: a text in the code, the name of a variant or an empty
+// value
+fn isImmortal(value: Int) -> Bool uses workspace { return workGet(value) == LITERAL || isConstant(value) || isNameOfVariant(value) }
+
+// Returns whether there are new blocks.
+fn expandOwner(n: Int, b: Int) -> Bool uses workspace, console {
+    let op = workGet(n)
+    let value = standsFor(workGet(n + 1))
+    if (op == RETAIN || op == RELEASE) && isImmortal(value) {
+        takeOut(n)
+        return false
+    }
+    var parts = emptyList<Int>()
+    var object = value
+    if op == RELEASE {
+        // The record goes after parts of it have gone to somebody else.
+        var part = workGet(n + 8)
+        while part != 0 && part == object && workGet(part) == HAND_OVER && workGet(part + 5) == 1 {
+            parts.push(workGet(workGet(part + 6)))
+            object = standsFor(workGet(part + 1))
+            part = workGet(part + 8)
+        }
+    }
+    let rest = cutBehind(b, n)
+    workSet(rest + 6, irSpace(4))
+    workSet(b, rest)
+    takeOut(n)
+    for _ in parts {
+        let part = workGet(b + 3)
+        workSet(part + 11, object)
+        takeOut(part)
+    }
+    if op == RETAIN { retainThen(b, value, rest) } else if op == HAND_OVER {
+        workSet(n + 11, value)
+        handOverThen(b, value, n, rest)
+    } else if parts.len > 0 { releaseRest(b, object, parts, n, rest) } else if op == RELEASE { releaseThen(b, value, n, rest) } else {
+        let from = if op == OWN_AT { wordIn(b, value, 0) } else { value }
+        let copy = blockBehind(b, b)
+        askIn(b, wordIn(b, from, 8), 1, rest, copy)
+        let made = callIn(copy, n, value)
+        goOnTo(copy, rest)
+        let phi = makePhi(rest, 0)
+        workSet(workGet(phi + 1), from)
+        workSet(workGet(phi + 1) + 1, made)
+        workSet(n + 11, phi)
+    }
+    return true
+}
+
+// One owner more at the end of a block, which goes on to another one.
+fn retainThen(b: Int, value: Int, to: Int) uses workspace, console {
+    let owners = wordIn(b, value, 8)
+    let more = blockBehind(b, b)
+    askIn(b, owners, 0, to, more)
+    storeIn(more, value, 8, nodeIn(more, ADD, owners, known(1)))
+    goOnTo(more, to)
+}
+
+// One owner less, for a RELEASE.
+fn releaseThen(b: Int, value: Int, n: Int, to: Int) uses workspace, console {
+    let owners = wordIn(b, value, 8)
+    let other = blockBehind(b, b)
+    let less = blockBehind(other, b)
+    let last = blockBehind(less, b)
+    askIn(b, owners, 1, last, other)
+    askIn(other, owners, 0, to, less)
+    storeIn(less, value, 8, nodeIn(less, SUB, owners, known(1)))
+    goOnTo(less, to)
+    callIn(last, n, value)
+    goOnTo(last, to)
+}
+
+// The same behind HAND_OVER for some parts of the record: the last owner takes them out
+// and releases the rest, all others count one more owner for each.
+fn releaseRest(b: Int, record: Int, parts: List<Int>, n: Int, to: Int) uses workspace, console {
+    let owners = wordIn(b, record, 8)
+    let last = blockBehind(b, b)
+    var shared = blockBehind(last, b)
+    askIn(b, owners, 1, last, shared)
+    var places = emptyList<Int>()
+    for part in parts {
+        let place = ownersPlace(abs(part))
+        if !places.contains(place) {
+            places.push(place)
+            storeIn(last, record, place, nodeIn(last, AND, wordIn(last, record, place), known(-1 - bitsBehind(place, parts))))
+        }
+    }
+    callIn(last, n, record)
+    goOnTo(last, to)
+    for part in parts {
+        let next = blockBehind(shared, b)
+        retainThen(shared, partIn(shared, record, part), next)
+        shared = next
+    }
+    let less = blockBehind(shared, b)
+    askIn(shared, owners, 0, to, less)
+    storeIn(less, record, 8, nodeIn(less, SUB, owners, known(1)))
+    goOnTo(less, to)
+}
+
+// The bits of those parts whose group has this word in front
+fn bitsBehind(place: Int, parts: List<Int>) -> Int {
+    var bits = 0
+    for part in parts { if ownersPlace(abs(part)) == place { bits = bitOr(bits, ownersBit(abs(part))) } }
+    return bits
+}
+
+fn handOverThen(b: Int, value: Int, n: Int, to: Int) uses workspace, console {
+    let last = workGet(n + 5) - 1
+    let shared = blockBehind(b, b)
+    var at = b
+    var record = value
+    for i in 0..last + 1 {
+        let single = blockBehind(at, b)
+        askIn(at, wordIn(at, record, 8), 1, single, shared)
+        if i < last { record = wordIn(single, record, workGet(workGet(n + 6) + i)) }
+        at = single
+    }
+    storeIn(at, record, abs(workGet(workGet(n + 6) + last)), known(NOTHING))
+    goOnTo(at, to)
+    var part = value
+    for i in 0..last + 1 { part = partIn(shared, part, workGet(workGet(n + 6) + i)) }
+    retainThen(shared, part, to)
+}
+
+// The part of a record at the place of a HAND_OVER, or NOTHING for one without an owner
+fn partIn(b: Int, record: Int, place: Int) -> Int uses workspace, console {
+    let part = wordIn(b, record, abs(place))
+    return if place > 0 { part } else { ownedWhen(5, nodeIn(b, AND, wordIn(b, record, ownersPlace(-place)), known(ownersBit(-place))), part, 0) }
+}
+
+// A new block behind another one in the chain. It belongs to the same body as b.
+fn blockBehind(at: Int, b: Int) -> Int uses workspace, console {
+    let new = cleared(20)
+    workSet(new, workGet(at))
+    workSet(at, new)
+    workSet(new + 1, workGet(b + 1))
+    workSet(new + 19, workGet(b + 19))
+    workSet(new + 6, irSpace(4))
+    workSet(SERIAL, workGet(SERIAL) + 1)
+    workSet(new + 16, workGet(SERIAL))
+    return new
+}
+
+// A block goes on to another one, which has room for four ways.
+fn goOnTo(b: Int, to: Int) uses workspace {
+    workSet(b + 4, to)
+    comesFrom(to, b)
+}
+
+fn comesFrom(to: Int, b: Int) uses workspace {
+    let ways = workGet(to + 7)
+    assert(ways < 4)
+    workSet(workGet(to + 6) + ways, b)
+    workSet(to + 7, ways + 1)
+}
+
+// A block ends with the question whether a value is this number.
+fn askIn(b: Int, value: Int, k: Int, yes: Int, no: Int) uses workspace, console {
+    workSet(nodeIn(b, BRANCH, value, known(k)) + 5, 4)
+    workSet(b + 4, yes)
+    workSet(b + 5, no)
+    comesFrom(yes, b)
+    comesFrom(no, b)
+}
+
+fn nodeIn(b: Int, op: Int, left: Int, right: Int) -> Int uses workspace, console {
+    workSet(HOME, b)
+    return make(op, left, right)
+}
+
+fn wordIn(b: Int, base: Int, offset: Int) -> Int uses workspace, console {
+    let n = nodeIn(b, LOAD, base, 0)
+    workSet(n + 5, offset)
+    workSet(n + 6, 1)
+    return n
+}
+
+fn storeIn(b: Int, base: Int, offset: Int, value: Int) uses workspace, console {
+    let n = nodeIn(b, STORE, base, 0)
+    workSet(n + 3, value)
+    workSet(n + 5, offset)
+    workSet(n + 6, 1)
+}
+
+// The call that belongs to one of these steps, with its value as the argument
+fn callIn(b: Int, n: Int, value: Int) -> Int uses workspace, console {
+    let call = nodeIn(b, CALL, listOf([value]), 1)
+    workSet(call + 6, workGet(n + 6))
+    return call
+}

@@ -1,0 +1,30 @@
+// Every state of an order has a name, and a match has to handle all of them.
+enum State {
+    Open
+    Paid(cents: Int)
+    Sent(parcel: Text)
+}
+
+record Order { id: Int, state: State = State.Open }
+
+fn describe(state: State) -> Text {
+    return match state {
+        Open { "waits for the payment" }
+        Paid(cents) { "paid " + (toFloat(cents) / 100.0).fixed(2) }
+        Sent(parcel) { "on its way as " + parcel }
+    }
+}
+
+fn main() {
+    var orders = [Order { id: 1 }, Order { id: 2 }, Order { id: 3 }]
+    let morning = orders
+    orders[1].state = State.Paid(1250)
+    orders[2].state = State.Sent("DU-7")
+    for order in orders { print(intText(order.id) + " " + describe(order.state)) }
+    // The first list still holds what it held before the changes.
+    print(morning.count(order => order.state == State.Open))
+}
+
+test "a new order is open" {
+    assert(Order { id: 5 }.state == State.Open)
+}

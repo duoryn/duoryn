@@ -1,0 +1,126 @@
+// Where the tables of the compiler stand. A program with the permissions
+// workspace and executable has 268,435,456 cells, and the system provides
+// memory only for those in use. Only 16,777,216 remain where the system refuses
+// such a range, and in the portable edition. Every table then has its small
+// place. Cell 8,388,607 starts with the number of cells.
+//
+// The last 131,072 cells before the end of the explanations or, in the small
+// layout, behind the code belong to checks in several processes, see check.duo.
+//
+//   0..1000                  cursors and limits, among them
+//       100..484, 500..600   open loops, the uses of one variable
+//       610..682, 699..950   steps of an update in place, open brackets
+//       950..970             the cells with names below
+//   1000..1024               first cell and end of each table below
+//   1050000..1116542         first name for each hash, first type for each hash
+//   3700000..3780000         locals, releases and nested calls of one function
+
+// 1 while the code stands behind the => of a list.
+const BEHIND_ARROW = 950
+
+// 1 while the last line of the block that is being compiled is a value.
+const IN_PART = 951
+
+// The function whose type parameters describeType names.
+const NAMING = 952
+
+// 0, or the place of the next error in the source + 1 when it does not stand at
+// the start of a token, and in the cell behind it the token in or before it.
+const SPOT = 953
+
+// The innermost open block of the first pass, see moves.duo.
+const OPEN_BLOCK = 955
+
+// The first token of the statement that is being compiled.
+const STATEMENT = 956
+
+// The variables that this function changes inside of values, see steady.
+const CHANGES = 957
+
+// The variable whose value the code has just read, see lends. Behind it stands
+// how the variable has given the value away: 0 not at all, 1 on the only way, 2
+// on one of several ways, and then where the code for that starts.
+const LENDER = 958
+const GIVEN = 959
+const GIVEN_AT = 960
+
+// The variables that the open return has given away, see startReturn.
+const GONE = 961
+
+// A walk over the uses of a variable: its number, the block where it is, what it
+// knows there, the innermost loop around, and this block again as long as the
+// walk has met no other one since the place from which on nobody needs the value.
+// It is negative when this place is a return.
+const WALK = 962
+const WHERE = 963
+const LATER = 964
+const NEAREST_LOOP = 965
+const UNTIL = 966
+
+// How many more uses the walks for parts of the variables of a function look at.
+const PATIENCE = 967
+
+// The functions with finished code in the order in which it stands: the first
+// and the last one. Each knows the next one, see optimizer.duo.
+const CODE_FIRST = 968
+const CODE_LAST = 969
+
+// Put every table where this compiler has room for it.
+fn placeTables() uses workspace {
+    let roomy = workGet(8388607) > 16777216
+    // UTF-8 source, first the private runtime, then the program
+    placeTable(1000, roomy, [3800000, 5800000, 8400000, 25200000])
+    // Names, 10 cells each
+    placeTable(1002, roomy, [1120000, 1300000, 26000000, 34000000])
+    // Tokens with source span and line, 4 cells each
+    placeTable(1004, roomy, [1300000, 3400000, 34000000, 66000000])
+    // Functions, 64 cells each
+    placeTable(1006, roomy, [3400000, 3700000, 66000000, 72400000])
+    // Types, 5 cells each
+    placeTable(1008, roomy, [3710000, 3750000, 73000000, 73500000])
+    // Fields of records and variants of enums
+    placeTable(1010, roomy, [1000000, 1050000, 73500000, 77000000])
+    // Paths of the modules
+    placeTable(1012, roomy, [3780000, 3800000, 77000000, 78000000])
+    // Calls that need an address, 5 cells each, see fixup
+    placeTable(1014, roomy, [1024, 601024, 78000000, 90000000])
+    // Machine code and the finished program, one byte in each cell
+    placeTable(1016, roomy, [5800000, 8257024, 90000000, 154000000])
+    // Bindings of each function, 20 cells each
+    placeTable(1018, roomy, [602000, 702000, 154000000, 156000000])
+    // Declarations and loaded modules, then typed bindings and future accesses
+    placeTable(1020, roomy, [8388608, 16777216, 156000000, 236000000])
+    // Explanations
+    placeTable(1022, roomy, [702000, 1000000, 236000000, 268304384])
+}
+
+// The first of the cells that a compiler shares with its child processes.
+fn sharedCells() -> Int uses workspace {
+    if workGet(1023) > 16777216 { return 268304384 }
+    return 8257024
+}
+
+fn placeTable(cell: Int, roomy: Bool, places: List<Int>) uses workspace {
+    var at = 0
+    if roomy { at = 2 }
+    workSet(cell, places[at])
+    workSet(cell + 1, places[at + 1])
+}
+
+// Forget one program before the next one. Tables that grow by their own
+// counters are written before they are read.
+fn resetCompiler() uses workspace {
+    clearCells(1050000, 1116542)
+    clearCells(workGet(1002), workGet(1002) + 10 * workGet(5))
+    clearCells(workGet(1006), func(workGet(6)))
+    clearCells(workGet(1008), typeAt(workGet(19)))
+    clearCells(workGet(1010), workGet(1010) + workGet(68) + 2)
+    clearCells(3700000, 3710000)
+    clearCells(3750000, 3780000)
+    clearCells(0, 1000)
+    placeTables()
+}
+
+fn clearCells(first: Int, end: Int) uses workspace {
+    for i in first..end { workSet(i, 0) }
+}

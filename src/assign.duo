@@ -1,0 +1,718 @@
+// The third part of the optimizer: where every value lives. A value has one place
+// for its whole life, a register or a word of the frame.
+//
+// Each node has a position, an even number. It reads its operands there and
+// writes its result one position later, or two when it needs registers of its own
+// in between. A range of a value goes from one position up to another one that no
+// longer belongs to it. For every register there is a set with one bit for each
+// position, so two values can share a register when no bit is in both.
+
+const LAYOUT = 3700040
+const LAID_OUT = 3700041
+const LENGTH = 3700042
+const BUSY = 3700043
+const BUSY_WORDS = 3700044
+const CHANGED_BEFORE = 3700045
+const CHANGED_HEAT = 3700046
+const CHANGED_BY = 3700065
+const KEPT = 3700047
+const FRAME_SETS = 3700048
+const FRAME_SIZE = 3700049
+const EXPOSED = 3700050
+const SCORES = 3700052
+const LEAF = 3700053
+
+// Registers that a call may change, in the order in which values get them, and
+// those that a function gives back as it found them. R11, XMM14 and XMM15 stay
+// free for single steps.
+const PASSING: List<Int> = [0, 1, 2, 6, 7, 8, 9, 10]
+const KEPT_ALWAYS: List<Int> = [3, 14, 15, 12, 13]
+
+// Sets of registers have a bit for each, from 16 on for the vector registers.
+const ALL_PASSING = 1073678279
+const ALL_KEPT = 61448
+
+fn inSet(set: Int, r: Int) -> Bool { return bitAnd(set, shiftLeft(1, r)) != 0 }
+
+// The registers that a call of a function changes, with those of its arguments.
+fn changedByCall(f: Int) -> Int uses workspace {
+    var set = if hasTrait(f, KNOWN_CHANGES) { workGet(irTable(f) + 4) % KNOWN_CHANGES } else { ALL_PASSING }
+    for i in 0..workGet(f + 3) { if arrival(f, i) >= 0 { set = bitOr(set, shiftLeft(1, arrival(f, i))) } }
+    return bitOr(set, resultRegisters(f))
+}
+
+// The registers in which a function gives its result back
+fn resultRegisters(f: Int) -> Int uses workspace { return if workGet(f + 4) == 0 { 0 } else if returnsVector(f) { 65536 } else if pairOf(f) > 0 { 5 } else { 1 } }
+
+// The registers that a node changes, besides the one of its result.
+fn changedBy(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op == CALL { return changedByCall(calledBy(n)) }
+    if op == CLOSED { return bitOr(bitOr(workGet(n + 3), workGet(n + 4)), 1) }
+    if op == SYSTEM { return ALL_PASSING % 65536 }
+    return if changesRegisters(op) { ALL_PASSING } else { 0 }
+}
+
+// The registers with the number of a system call and its arguments
+const SYSTEM_REGISTERS: List<Int> = [0, 7, 6, 2, 10, 8, 9]
+
+// The registers of the first six Int arguments
+fn argumentRegister(i: Int) -> Int { return [7, 6, 2, 1, 8, 9][i] }
+
+// Where argument i of a function arrives: 0..15 a register, 16..31 a vector
+// register, below 0 the word -1 - k on the stack, counted from the last one.
+fn arrival(f: Int, i: Int) -> Int uses workspace {
+    var integers = 0
+    var floats = 0
+    var words = 0
+    var place = 0
+    for j in 0..workGet(f + 3) {
+        var here = 0
+        if inVector(f, j) && floats < 8 {
+            here = VECTORS + floats
+            floats += 1
+        } else if !inVector(f, j) && integers < 6 {
+            here = argumentRegister(integers)
+            integers += 1
+        } else {
+            words += 1
+            here = -words
+        }
+        if j == i { place = here }
+    }
+    // Those on the stack are pushed from the first to the last one.
+    return if place < 0 { -1 - words - place } else { place }
+}
+
+// The runtime handles a Float as the Int with the same bits, and so does every
+// function whose address is a value, because its callers know no types.
+fn plainFunction(f: Int) -> Bool uses workspace { return workGet(f + 10) == 1 || workGet(irTable(f) + 3) == 1 }
+
+fn inVector(f: Int, i: Int) -> Bool uses workspace { return workGet(f + 17 + 2 * i) == 5 && !plainFunction(f) }
+
+fn returnsVector(f: Int) -> Bool uses workspace { return workGet(f + 4) == 5 && !plainFunction(f) }
+
+// Whether a value has a place of its own. Constants and addresses in the code
+// are part of the instructions that use them.
+fn hasPlace(n: Int) -> Bool uses workspace {
+    let op = workGet(n)
+    if op == PARAMETER { return true }
+    return op >= PHI && workGet(n + 13) == 0 && workGet(n + 10) > 0 && op != STORE && op != STORE_BYTE && op != CHECK && op < BRANCH
+}
+
+// Whether the node takes registers of its own between its operands and its
+// result, so that nothing else can live there.
+fn takesRegisters(op: Int) -> Bool { return op == DIV || op == REM || op == HIGH || op == SWAP || changesRegisters(op) }
+
+fn changesRegisters(op: Int) -> Bool { return op >= CALL && op <= SYSTEM }
+
+// Whether a block belongs to a loop, or to another one inside of it.
+fn isInLoop(b: Int, header: Int) -> Bool uses workspace {
+    var loop = workGet(b + 10)
+    while loop != 0 && loop != header { loop = workGet(loop + 17) }
+    return loop == header
+}
+
+// A loop that asks its question at the start and jumps back at its end needs two
+// jumps for each round. Behind the last block the question needs only one. Only the
+// first block of a function has to stay where it is. A loop without another one
+// inside gets a good place, see placeLoop: its first block notes the last one.
+fn turnLoop(layout: Int, used: Int, at: Int) uses workspace {
+    let header = workGet(layout + at)
+    if workGet(header + 10) != header || workGet(header + 15) == 1 { return }
+    var end = at
+    var inner = false
+    while end + 1 < used && workGet(workGet(layout + end + 1) + 15) == 0 && isInLoop(workGet(layout + end + 1), header) {
+        end += 1
+        if workGet(workGet(layout + end) + 10) == workGet(layout + end) { inner = true }
+    }
+    let last = workGet(layout + end)
+    let yes = workGet(header + 4)
+    let no = workGet(header + 5)
+    if at > 0 && workGet(last + 5) == 0 && workGet(last + 4) == header && no != 0 && isInLoop(yes, header) != isInLoop(no, header) {
+        for i in at..end { workSet(layout + i, workGet(layout + i + 1)) }
+        workSet(layout + end, header)
+    }
+    if !inner { workSet(workGet(layout + at) + 13, -workGet(layout + end)) }
+}
+
+// The blocks in the order of the finished code: as in the simple code, with the
+// rare cases behind all others.
+fn layOut() uses workspace, console {
+    let layout = irSpace(workGet(ORDERED))
+    let first = workGet(workGet(ORDER))
+    workSet(layout, first)
+    var used = 1
+    for rare in 0..2 {
+        var b = workGet(BLOCKS)
+        while b != 0 {
+            if workGet(b + 16) != 0 && workGet(b + 15) == rare && b != first {
+                workSet(layout + used, b)
+                used += 1
+            }
+            workSet(b + 13, 0)
+            b = workGet(b)
+        }
+    }
+    // Loops inside of others come first.
+    for i in 0..used { turnLoop(layout, used, used - 1 - i) }
+    workSet(LAYOUT, layout)
+    workSet(LAID_OUT, used)
+    var position = 0
+    for i in 0..used {
+        let b = workGet(layout + i)
+        workSet(b + 17, position)
+        workSet(b + 19, 0)
+        position += 2
+        var n = workGet(b + 2)
+        while n != 0 {
+            workSet(n + 12, 0)
+            workSet(n + 17, n)
+            workSet(n + 18, 0)
+            workSet(n + 19, 0)
+            if workGet(n) == PHI { workSet(n + 16, workGet(b + 17)) } else if workGet(n + 13) == 0 {
+                workSet(n + 16, position)
+                position += 2
+            }
+            n = workGet(n + 7)
+        }
+        // The values for the next block move behind the last node, whose result
+        // is there by then.
+        position += 2
+        workSet(b + 18, position)
+    }
+    workSet(LENGTH, position)
+}
+
+// The first position of a value.
+fn bornAt(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    // The second result of a call is there together with the first one.
+    if op == PHI || op == PARAMETER || op == SECOND { return workGet(n + 16) }
+    return if takesRegisters(op) { workGet(n + 16) + 2 } else { workGet(n + 16) + 1 }
+}
+
+fn noteUse(value: Int, b: Int, to: Int) uses workspace, console {
+    if !hasPlace(value) { return }
+    let u = irSpace(3)
+    workSet(u, workGet(value + 12))
+    workSet(u + 1, b)
+    workSet(u + 2, to)
+    workSet(value + 12, u)
+    workSet(value + 19, workGet(value + 19) + heat(b))
+}
+
+// Whether the node still reads this operand after it has begun to write its
+// result.
+fn readsLate(op: Int, i: Int) -> Bool {
+    if i == 1 && op != SWAP { return op == SUB || op == DIV || op == REM || op == HIGH || op == FSUB || op == FDIV }
+    if op == SWAP { return i != 1 }
+    return op == CHOOSE && i == 2
+}
+
+// The operands of a node, and those of the nodes that stand inside of it.
+fn noteOperands(n: Int, b: Int, position: Int, late: Bool) uses workspace, console {
+    let op = workGet(n)
+    for i in 0..operandsOf(n) {
+        let value = workGet(operandCell(n, i))
+        if value != 0 {
+            if workGet(value + 13) == 1 {
+                // The result may already stand in its register before the memory
+                // of the second operand is read.
+                noteOperands(value, b, position, late || i == 1 && op < SET || readsLate(op, i))
+            } else { noteUse(value, b, if late || readsLate(op, i) { position + 2 } else { position + 1 }) }
+        }
+    }
+}
+
+fn noteUses() uses workspace, console {
+    let first = workGet(workGet(ORDER))
+    let f = workGet(SUBJECT)
+    for i in 0..workGet(f + 3) {
+        let n = workGet(workGet(PARAMETERS) + i)
+        workSet(n + 9, first)
+        workSet(n + 12, 0)
+        workSet(n + 16, 0)
+        workSet(n + 17, n)
+        workSet(n + 18, 0)
+        workSet(n + 19, 0)
+    }
+    for i in 0..workGet(LAID_OUT) {
+        let b = workGet(workGet(LAYOUT) + i)
+        var n = workGet(b + 2)
+        while n != 0 {
+            if workGet(n) == PHI {
+                for j in 0..workGet(n + 2) {
+                    let from = workGet(workGet(b + 6) + j)
+                    noteUse(workGet(workGet(n + 1) + j), from, workGet(from + 18))
+                }
+            } else if workGet(n + 13) == 0 { noteOperands(n, b, workGet(n + 16), false) }
+            n = workGet(n + 7)
+        }
+    }
+}
+
+// One more range of a value. It joins the one before when they touch.
+fn addRange(value: Int, from: Int, to: Int) -> Int uses workspace, console {
+    let last = workGet(value + 12)
+    if last != 0 {
+        if workGet(last + 1) == to {
+            workSet(last + 1, from)
+            return last
+        }
+        if workGet(last + 2) == from {
+            workSet(last + 2, to)
+            return last
+        }
+        if workGet(last + 1) <= from && workGet(last + 2) >= to { return last }
+    }
+    let range = irSpace(3)
+    workSet(range, last)
+    workSet(range + 1, from)
+    workSet(range + 2, to)
+    workSet(value + 12, range)
+    return range
+}
+
+// From its uses, a value lives back to where it was made, on every way.
+fn findRanges(value: Int, waiting: Int) uses workspace, console {
+    let home = workGet(value + 9)
+    let from = bornAt(value)
+    var u = workGet(value + 12)
+    workSet(value + 12, 0)
+    var inside = 0
+    while u != 0 {
+        let to = workGet(u + 2)
+        var used = 0
+        if workGet(u + 1) == home { if to > inside { inside = to } } else {
+            let b = workGet(u + 1)
+            if workGet(b + 19) == value {
+                if workGet(workGet(b + 14) + 2) < to { workSet(workGet(b + 14) + 2, to) }
+            } else {
+                workSet(b + 19, value)
+                workSet(b + 14, addRange(value, workGet(b + 17), to))
+                workSet(waiting, b)
+                used = 1
+            }
+        }
+        while used > 0 {
+            used -= 1
+            let b = workGet(waiting + used)
+            for j in 0..workGet(b + 7) {
+                let p = workGet(workGet(b + 6) + j)
+                if p == home { inside = workGet(p + 18) } else if workGet(p + 19) != value {
+                    workSet(p + 19, value)
+                    workSet(p + 14, addRange(value, workGet(p + 17), workGet(p + 18)))
+                    workSet(waiting + used, p)
+                    used += 1
+                } else if workGet(workGet(p + 14) + 2) < workGet(p + 18) && workGet(workGet(p + 14) + 1) <= workGet(p + 17) { workSet(workGet(p + 14) + 2, workGet(p + 18)) }
+            }
+        }
+        u = workGet(u)
+    }
+    if inside > from { let _ = addRange(value, from, inside) }
+    workSet(value + 19, workGet(value + 19) + heat(home))
+}
+
+// Bits first to last of a word
+fn bitsBetween(first: Int, last: Int) -> Int { return bitAnd(shiftLeft(-1, first), shiftRight(-1, 63 - last)) }
+
+fn overlaps(set: Int, from: Int, to: Int) -> Bool uses workspace {
+    let last = shiftRight(to - 1, 6)
+    var w = shiftRight(from, 6)
+    var first = bitAnd(from, 63)
+    while w < last {
+        if bitAnd(workGet(set + w), shiftLeft(-1, first)) != 0 { return true }
+        first = 0
+        w += 1
+    }
+    return bitAnd(workGet(set + w), bitsBetween(first, bitAnd(to - 1, 63))) != 0
+}
+
+fn setBits(set: Int, from: Int, to: Int, busy: Bool) uses workspace {
+    let last = shiftRight(to - 1, 6)
+    var w = shiftRight(from, 6)
+    var first = bitAnd(from, 63)
+    while w <= last {
+        let mask = bitsBetween(first, if w == last { bitAnd(to - 1, 63) } else { 63 })
+        workSet(set + w, if busy { bitOr(workGet(set + w), mask) } else { bitAnd(workGet(set + w), bitXor(mask, -1)) })
+        first = 0
+        w += 1
+    }
+}
+
+fn groupOverlaps(set: Int, group: Int) -> Bool uses workspace {
+    var n = group
+    while n != 0 {
+        var range = workGet(n + 12)
+        while range != 0 {
+            if overlaps(set, workGet(range + 1), workGet(range + 2)) { return true }
+            range = workGet(range)
+        }
+        n = workGet(n + 18)
+    }
+    return false
+}
+
+fn setGroup(set: Int, group: Int, busy: Bool) uses workspace {
+    var n = group
+    while n != 0 {
+        var range = workGet(n + 12)
+        while range != 0 {
+            setBits(set, workGet(range + 1), workGet(range + 2), busy)
+            range = workGet(range)
+        }
+        n = workGet(n + 18)
+    }
+}
+
+// A PHI and the values that arrive in it share one place when they never live at
+// the same time. Those in the innermost loops come first.
+fn joinGroups() uses workspace, console {
+    let set = cleared(workGet(BUSY_WORDS))
+    var deepest = 0
+    for i in 0..workGet(LAID_OUT) { if workGet(workGet(workGet(LAYOUT) + i) + 11) > deepest { deepest = workGet(workGet(workGet(LAYOUT) + i) + 11) } }
+    for k in 0..deepest + 1 {
+        for i in 0..workGet(LAID_OUT) {
+            let b = workGet(workGet(LAYOUT) + i)
+            if workGet(b + 11) == deepest - k {
+                var phi = workGet(b + 2)
+                while phi != 0 && workGet(phi) == PHI {
+                    if hasPlace(phi) { joinPhi(phi, set) }
+                    phi = workGet(phi + 7)
+                }
+            }
+        }
+    }
+}
+
+fn joinPhi(phi: Int, set: Int) uses workspace {
+    let group = workGet(phi + 17)
+    setGroup(set, group, true)
+    for i in 0..workGet(phi + 2) {
+        let value = workGet(workGet(phi + 1) + i)
+        if hasPlace(value) && workGet(value + 17) != group && (workGet(value + 14) == 2) == (workGet(phi + 14) == 2) {
+            let other = workGet(value + 17)
+            if !groupOverlaps(set, other) {
+                setGroup(set, other, true)
+                var last = group
+                while workGet(last + 18) != 0 { last = workGet(last + 18) }
+                workSet(last + 18, other)
+                var n = other
+                while n != 0 {
+                    workSet(n + 17, group)
+                    n = workGet(n + 18)
+                }
+                workSet(group + 19, workGet(group + 19) + workGet(other + 19))
+            }
+        }
+    }
+    setGroup(set, group, false)
+}
+
+fn registerSet(r: Int) -> Int uses workspace { return workGet(BUSY) + r * workGet(BUSY_WORDS) }
+
+// Registers that single instructions change, and what it costs a value to live
+// across calls. CHANGED_BEFORE counts the calls before each position. For each of
+// them stand in CHANGED_BY its registers and the values that it has to save, and in
+// CHANGED_HEAT for every register how much all calls before cost that change it.
+fn blockRegisters() uses workspace, console {
+    workSet(CHANGED_BEFORE, irSpace(workGet(LENGTH) / 2 + 2))
+    workSet(LEAF, 1)
+    var calls = 0
+    for i in 0..workGet(LAID_OUT) {
+        var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
+        while n != 0 {
+            if changesRegisters(workGet(n)) { calls += 1 }
+            n = workGet(n + 7)
+        }
+    }
+    let by = irSpace(2 * calls)
+    let sums = cleared(32 * (calls + 1))
+    workSet(CHANGED_BY, by)
+    workSet(CHANGED_HEAT, sums)
+    calls = 0
+    var at = 0
+    for i in 0..workGet(LAID_OUT) {
+        let b = workGet(workGet(LAYOUT) + i)
+        var n = workGet(b + 2)
+        while n != 0 {
+            let op = workGet(n)
+            if op != PHI && workGet(n + 13) == 0 {
+                let position = workGet(n + 16)
+                if changesRegisters(op) {
+                    while at <= position / 2 {
+                        workSet(workGet(CHANGED_BEFORE) + at, calls)
+                        at += 1
+                    }
+                    let set = changedBy(n)
+                    let cost = heat(b)
+                    workSet(by + 2 * calls, set)
+                    workSet(by + 2 * calls + 1, 0)
+                    for r in 0..32 { workSet(sums + 32 * calls + 32 + r, workGet(sums + 32 * calls + r) + if inSet(set, r) { cost } else { 0 }) }
+                    calls += 1
+                    if op == CALL || op == CALL_VALUE { workSet(LEAF, 0) }
+                } else if op == DIV || op == REM || op == HIGH || op == SWAP {
+                    setBits(registerSet(0), position + 1, position + 2, true)
+                    setBits(registerSet(2), position + 1, position + 2, true)
+                } else if op >= SHL && op <= SAR && !isConstant(workGet(n + 2)) { setBits(registerSet(1), position + 1, position + 2, true) }
+            }
+            n = workGet(n + 7)
+        }
+    }
+    while at < workGet(LENGTH) / 2 + 2 {
+        workSet(workGet(CHANGED_BEFORE) + at, calls)
+        at += 1
+    }
+}
+
+// A value would like to live in this register, or where another one lives.
+fn hint(value: Int, where: Int, b: Int) uses workspace, console {
+    if !hasPlace(value) { return }
+    let group = workGet(value + 17)
+    let h = irSpace(3)
+    workSet(h, workGet(group + 15))
+    workSet(h + 1, where)
+    workSet(h + 2, heat(b))
+    workSet(group + 15, h)
+}
+
+fn hintPair(a: Int, b: Int, block: Int) uses workspace, console {
+    if hasPlace(a) && hasPlace(b) && workGet(a + 17) != workGet(b + 17) {
+        hint(a, workGet(b + 17), block)
+        hint(b, workGet(a + 17), block)
+    }
+}
+
+fn hintAll() uses workspace, console {
+    let f = workGet(SUBJECT)
+    let first = workGet(workGet(ORDER))
+    for i in 0..workGet(f + 3) { if arrival(f, i) >= 0 { hint(workGet(workGet(PARAMETERS) + i), arrival(f, i), first) } }
+    for i in 0..workGet(LAID_OUT) {
+        let b = workGet(workGet(LAYOUT) + i)
+        var n = workGet(b + 2)
+        while n != 0 {
+            let op = workGet(n)
+            if workGet(n + 13) == 0 {
+                if op == PHI { for j in 0..workGet(n + 2) { hintPair(n, workGet(workGet(n + 1) + j), workGet(workGet(b + 6) + j)) } } else if op == CALL {
+                    let g = calledBy(n)
+                    for j in 0..workGet(n + 2) { if arrival(g, j) >= 0 { hint(workGet(workGet(n + 1) + j), arrival(g, j), b) } }
+                    hint(n, if workGet(n + 14) == 2 { VECTORS } else { 0 }, b)
+                } else if op == CALL_VALUE || op == CLOSED || op == CIPHER || op == SYSTEM || op == DIV || op == SWAP { hint(n, 0, b) } else if op == REM || op == HIGH || op == SECOND { hint(n, 2, b) } else if op == RETURN && workGet(n + 1) != 0 {
+                    hint(workGet(n + 1), if workGet(workGet(n + 1) + 14) == 2 { VECTORS } else { 0 }, b)
+                    if workGet(n + 2) != 0 { hint(workGet(n + 2), 2, b) }
+                } else if op >= ADD && op <= NEG && op != HIGH || op >= FADD && op <= FDIV {
+                    hintPair(n, workGet(n + 1), b)
+                    if (op == ADD || op == MUL || op == AND || op == OR || op == XOR || op == FADD || op == FMUL) { hintPair(n, workGet(n + 2), b) }
+                } else if op == CHOOSE { hintPair(n, workGet(n + 4), b) }
+                if op == CLOSED {
+                    var j = 0
+                    for r in 0..12 {
+                        if inSet(workGet(n + 3), r) {
+                            hint(workGet(workGet(n + 1) + j), r, b)
+                            j += 1
+                        }
+                    }
+                }
+                if op == SYSTEM { for j in 0..workGet(n + 2) { hint(workGet(workGet(n + 1) + j), SYSTEM_REGISTERS[j], b) } }
+                if op >= SHL && op <= SAR && !isConstant(workGet(n + 2)) { hint(workGet(n + 2), 1, b) }
+                if op == DIV || op == REM { hint(workGet(n + 1), 0, b) }
+            }
+            n = workGet(n + 7)
+        }
+    }
+}
+
+// Give every group a place, first to those that are used most for the time that
+// they live. Of equal ones the last comes first: a result likes the place of its
+// first operand, and so whole chains stay in one register.
+fn choosePlaces() uses workspace, console {
+    var keys = emptyList<Int>()
+    var leaders = emptyList<Int>()
+    let f = workGet(SUBJECT)
+    for i in 0..workGet(f + 3) {
+        let n = workGet(workGet(PARAMETERS) + i)
+        if workGet(n + 12) != 0 && workGet(n + 17) == n { leaders = leaders.push(n) }
+    }
+    for i in 0..workGet(LAID_OUT) {
+        var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
+        while n != 0 {
+            if workGet(n + 17) == n && hasPlace(n) { leaders = leaders.push(n) }
+            n = workGet(n + 7)
+        }
+    }
+    for i in 0..leaders.len {
+        var length = 8
+        var n = leaders[i]
+        while n != 0 {
+            var range = workGet(n + 12)
+            while range != 0 {
+                length += workGet(range + 2) - workGet(range + 1)
+                range = workGet(range)
+            }
+            n = workGet(n + 18)
+        }
+        var rank = workGet(leaders[i] + 19) * 256 / length
+        if rank > 1000000000 { rank = 1000000000 }
+        keys = keys.push(rank * 1048576 + i)
+    }
+    let ordered = keys.sorted()
+    for i in 0..ordered.len { choosePlace(leaders[ordered[ordered.len - 1 - i] % 1048576]) }
+}
+
+// What the calls cost inside of the life of a group that lives in this register.
+fn costOfCalls(group: Int, r: Int) -> Int uses workspace {
+    let before = workGet(CHANGED_BEFORE)
+    let sums = workGet(CHANGED_HEAT) + r
+    var sum = 0
+    var n = group
+    while n != 0 {
+        var range = workGet(n + 12)
+        while range != 0 {
+            sum += workGet(sums + 32 * workGet(before + workGet(range + 2) / 2)) - workGet(sums + 32 * workGet(before + workGet(range + 1) / 2))
+            range = workGet(range)
+        }
+        n = workGet(n + 18)
+    }
+    return 2 * sum
+}
+
+fn choosePlace(group: Int) uses workspace, console {
+    let scores = workGet(SCORES)
+    for r in 0..32 { workSet(scores + r, 0) }
+    var h = workGet(group + 15)
+    while h != 0 {
+        var r = workGet(h + 1)
+        if r >= 32 { r = if workGet(r + 17) == r && workGet(r + 11) == -1 { workGet(r + 15) } else { -1 } }
+        if r >= 0 && r < 32 { workSet(scores + r, workGet(scores + r) + workGet(h + 2)) }
+        h = workGet(h)
+    }
+    // What it costs to live in memory
+    var least = workGet(group + 19)
+    var best = -1
+    let all = hasTrait(workGet(SUBJECT), KEEPS_ALL)
+    for i in 0..if workGet(group + 14) == 2 { 14 } else { 13 } {
+        let r = if workGet(group + 14) == 2 { VECTORS + i } else if i < 8 { PASSING[i] } else { KEPT_ALWAYS[i - 8] }
+        var cost = -workGet(scores + r)
+        // A register that the function gives back costs a save and a load.
+        if (all || inSet(ALL_KEPT, r)) && !inSet(workGet(KEPT), r) { cost += 128 }
+        if cost < least {
+            if !inSet(ALL_KEPT, r) { cost += costOfCalls(group, r) }
+            if cost < least && !groupOverlaps(registerSet(r), group) {
+                least = cost
+                best = r
+            }
+        }
+    }
+    if best < 0 {
+        best = VECTORS + 48 + frameWordFor(group)
+        if workGet(group) == PARAMETER && workGet(group + 18) == 0 && arrival(workGet(SUBJECT), workGet(group + 5)) < 0 { best = arrival(workGet(SUBJECT), workGet(group + 5)) }
+    } else {
+        setGroup(registerSet(best), group, true)
+        workSet(KEPT, bitOr(workGet(KEPT), shiftLeft(1, best)))
+        if !inSet(ALL_KEPT, best) && costOfCalls(group, best) > 0 { saveAroundCalls(group, best) }
+    }
+    var n = group
+    while n != 0 {
+        workSet(n + 15, best)
+        workSet(n + 11, -1)
+        n = workGet(n + 18)
+    }
+}
+
+// A word of the frame that nobody uses while this group lives
+fn frameWordFor(group: Int) -> Int uses workspace, console {
+    let size = workGet(FRAME_SIZE)
+    var slot = 0
+    while slot < size && groupOverlaps(workGet(workGet(FRAME_SETS) + slot), group) { slot += 1 }
+    if slot == size {
+        assert(size < MOST_VARIABLES)
+        workSet(workGet(FRAME_SETS) + size, cleared(workGet(BUSY_WORDS)))
+        workSet(FRAME_SIZE, size + 1)
+    }
+    setGroup(workGet(workGet(FRAME_SETS) + slot), group, true)
+    return slot
+}
+
+// A value in a register that calls change waits in the frame during each of
+// them. The calls inside of its life are mostly rare cases.
+fn saveAroundCalls(group: Int, r: Int) uses workspace, console {
+    let slot = frameWordFor(group)
+    let before = workGet(CHANGED_BEFORE)
+    var n = group
+    while n != 0 {
+        var range = workGet(n + 12)
+        while range != 0 {
+            for call in workGet(before + workGet(range + 1) / 2)..workGet(before + workGet(range + 2) / 2) {
+                let by = workGet(CHANGED_BY) + 2 * call
+                if inSet(workGet(by), r) {
+                    let save = irSpace(3)
+                    workSet(save, workGet(by + 1))
+                    workSet(save + 1, r)
+                    workSet(save + 2, slot)
+                    workSet(by + 1, save)
+                }
+            }
+            range = workGet(range)
+        }
+        n = workGet(n + 18)
+    }
+}
+
+// Which registers the function gives back at its end, and which ones a call of it
+// changes.
+fn noteChanges() uses workspace {
+    let f = workGet(SUBJECT)
+    var changed = workGet(KEPT)
+    var ends = true
+    for i in 0..workGet(LAID_OUT) {
+        var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
+        while n != 0 {
+            let op = workGet(n)
+            if workGet(n + 13) == 0 {
+                if op == RETURN { ends = false }
+                if changesRegisters(op) { changed = bitOr(changed, changedBy(n)) }
+                if op == DIV || op == REM || op == HIGH || op == SWAP { changed = bitOr(changed, 5) }
+                if op >= SHL && op <= SAR && !isConstant(workGet(n + 2)) { changed = bitOr(changed, 2) }
+            }
+            n = workGet(n + 7)
+        }
+    }
+    let result = resultRegisters(f)
+    var kept = if hasTrait(f, KEEPS_ALL) { bitAnd(changed, bitXor(ALL_PASSING + ALL_KEPT, result)) } else { bitAnd(changed, ALL_KEPT) }
+    if ends { kept = 0 }
+    workSet(KEPT, kept)
+    let told = workGet(irTable(f) + 4) / KEEPS_ALL * KEEPS_ALL
+    workSet(irTable(f) + 4, told + KNOWN_CHANGES + bitOr(bitAnd(changed, bitXor(kept, -1)), result) + if ends { ENDLESS } else { 0 })
+}
+
+fn assignPlaces() uses workspace, console {
+    layOut()
+    noteUses()
+    let waiting = irSpace(workGet(ORDERED) + 1)
+    let f = workGet(SUBJECT)
+    for i in 0..workGet(f + 3) {
+        let n = workGet(workGet(PARAMETERS) + i)
+        if workGet(n + 12) != 0 { findRanges(n, waiting) }
+        workSet(n + 15, 0)
+    }
+    for i in 0..workGet(LAID_OUT) {
+        var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
+        while n != 0 {
+            if hasPlace(n) { findRanges(n, waiting) }
+            workSet(n + 15, 0)
+            n = workGet(n + 7)
+        }
+    }
+    workSet(BUSY_WORDS, workGet(LENGTH) / 64 + 1)
+    workSet(BUSY, cleared(32 * workGet(BUSY_WORDS)))
+    workSet(KEPT, 0)
+    workSet(FRAME_SIZE, 0)
+    workSet(FRAME_SETS, irSpace(MOST_VARIABLES))
+    workSet(SCORES, irSpace(32))
+    joinGroups()
+    blockRegisters()
+    hintAll()
+    choosePlaces()
+    noteChanges()
+}

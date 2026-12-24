@@ -1,0 +1,1398 @@
+// The last part of the optimizer: the finished code of a function.
+//
+// Arguments arrive in registers, see arrival. A function that calls others keeps
+// the frame pointer of its caller, so a failure can list the callers. Below it
+// stand the registers that the function gives back, the words of the frame and
+// the words whose address it passes on. Code that rarely runs, the calls for
+// failures and the texts stand behind the rest.
+//
+// The code is written with long jumps first. Then it moves together, and each
+// jump that reaches its goal with one byte gets the short form.
+
+const DRAFT = 3700054
+const FIXES = 3700055
+const FIXED = 3700056
+const FAILURES = 3700057
+const POOL = 3700058
+const TEXTS = 3700059
+const MOVES = 3700060
+const MOVE_COUNT = 3700061
+const SAVED = 3700062
+const FRAMED = 3700063
+const LAST_FIX = 3700064
+
+// Registers for single steps, which no value lives in
+const SPARE = 11
+const SPARE_VECTOR = 31
+const CYCLE_VECTOR = 30
+
+// A place for a value from which nothing can be read
+const NOWHERE = 1000000
+
+// How many registers this function gives back.
+fn keptCount() -> Int uses workspace {
+    var n = 0
+    for r in 0..32 { if inSet(workGet(KEPT), r) { n += 1 } }
+    return n
+}
+
+// The distance of a place in memory from RBP: a word of the frame, or one that
+// the caller has pushed.
+fn fromFrame(place: Int) -> Int uses workspace {
+    if place < 0 { return 8 - 8 * place }
+    return -8 * (workGet(SAVED) + place - 63)
+}
+
+fn atRegister(r: Int) uses workspace { workSet(OPERAND, r % 16) }
+
+fn atAddress(base: Int, index: Int, factor: Int, offset: Int) uses workspace {
+    workSet(OPERAND, -1)
+    workSet(BASE, base)
+    workSet(INDEX, index)
+    workSet(FACTOR, factor)
+    workSet(OFFSET, offset)
+}
+
+fn atPlace(place: Int) uses workspace { if place >= 0 && place < 32 { atRegister(place) } else { atAddress(5, -1, 1, fromFrame(place)) } }
+
+// Data behind the code, by the cell that will hold its place
+fn atData(cell: Int) uses workspace { atAddress(-2, -1, 1, cell) }
+
+// Note a place that moves when the jumps get shorter: 1 a jump, 2 the distance
+// to some data, 3 a call, 4 room in front of a loop. The goal is a cell that will
+// hold a place.
+fn noteFix(kind: Int, what: Int, goal: Int) uses workspace, console {
+    let entry = irSpace(5)
+    if workGet(FIXED) == 0 { workSet(FIXES, entry) } else { workSet(workGet(LAST_FIX) + 4, entry) }
+    workSet(LAST_FIX, entry)
+    workSet(entry, pc())
+    workSet(entry + 1, kind)
+    workSet(entry + 2, what)
+    workSet(entry + 3, goal)
+    workSet(FIXED, workGet(FIXED) + 1)
+}
+
+// One instruction on a register and the operand that is set: its prefix or 0,
+// its size, its code and the register. A code from 256 on stands behind the byte
+// 0F. The size is 8 for words, 4 for half words and 1 for bytes.
+fn instruct(prefix: Int, size: Int, code: Int, register: Int) uses workspace, console {
+    if prefix != 0 { out(prefix) }
+    let r = register % 16
+    let operand = workGet(OPERAND)
+    var rex = if size == 8 { 72 } else { 64 }
+    if r >= 8 { rex += 4 }
+    if operand >= 0 { if operand >= 8 { rex += 1 } } else {
+        if workGet(INDEX) >= 8 { rex += 2 }
+        if workGet(BASE) >= 8 { rex += 1 }
+    }
+    if rex != 64 || size == 1 { out(rex) }
+    if code >= 256 { out(15) }
+    out(code % 256)
+    let field = r % 8 * 8
+    if operand >= 0 {
+        out(192 + field + operand % 8)
+        return
+    }
+    let base = workGet(BASE)
+    let index = workGet(INDEX)
+    let offset = workGet(OFFSET)
+    if base == -2 {
+        out(field + 5)
+        noteFix(2, 0, offset)
+        bits(0, 4)
+        return
+    }
+    var scale = 0
+    if index >= 0 {
+        let factor = workGet(FACTOR)
+        assert(index != 4)
+        scale = if factor == 1 { 0 } else if factor == 2 { 64 } else if factor == 4 { 128 } else { 192 }
+    }
+    if base < 0 {
+        out(field + 4)
+        out(scale + 5 + if index >= 0 { index % 8 * 8 } else { 32 })
+        bits(offset, 4)
+        return
+    }
+    let mode = if offset == 0 && base % 8 != 5 { 0 } else if offset >= -128 && offset < 128 { 64 } else { 128 }
+    if index < 0 && base % 8 != 4 { out(mode + field + base % 8) } else {
+        out(mode + field + 4)
+        out(scale + base % 8 + if index >= 0 { index % 8 * 8 } else { 32 })
+    }
+    if mode == 64 { bits(offset, 1) } else if mode == 128 { bits(offset, 4) }
+}
+
+// The register of a value, or -1 when it stands elsewhere or nowhere.
+fn registerOf(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op == FRAME { return 5 }
+    if op == UNKNOWN { return 0 }
+    if op < PHI && op != PARAMETER || workGet(n + 13) == 1 { return -1 }
+    let place = workGet(n + 15)
+    return if place >= 0 && place < 16 { place } else { -1 }
+}
+
+// Where a value stands, or its node when it stands nowhere.
+fn placeOf(n: Int) -> Int uses workspace {
+    let op = workGet(n)
+    if op == FRAME { return 5 }
+    if op < PHI && op != PARAMETER || workGet(n + 13) == 1 { return n }
+    return workGet(n + 15)
+}
+
+fn inMemory(place: Int) -> Bool { return place < 0 || place >= 32 && place < NOWHERE }
+
+// Whether the address of an access takes only registers.
+fn reachable(n: Int) -> Bool uses workspace {
+    for i in n + 1..n + 3 { if workGet(i) != 0 && registerOf(workGet(i)) < 0 { return false } }
+    return true
+}
+
+// Set the operand to the memory that a node reads or writes. The parts of the
+// address that stand in the frame pass through the spare register.
+fn atMemory(n: Int) uses workspace, console {
+    var base = -1
+    var index = -1
+    var factor = 1
+    if workGet(n + 1) != 0 { base = registerOf(workGet(n + 1)) }
+    if workGet(n + 2) != 0 {
+        index = registerOf(workGet(n + 2))
+        factor = workGet(n + 6)
+        if index < 0 && workGet(n + 1) != 0 && base < 0 {
+            // Both parts need a register for a moment. They only wait in the frame.
+            assert(workGet(workGet(n + 1) + 13) + workGet(workGet(n + 2) + 13) == 0)
+            loadTo(SPARE, workGet(n + 1))
+            out(80)
+            loadTo(0, workGet(n + 2))
+            atAddress(SPARE, 0, factor, 0)
+            instruct(0, 8, 141, SPARE)
+            out(88)
+            atAddress(SPARE, -1, 1, workGet(n + 5))
+            return
+        }
+        if index < 0 {
+            loadTo(SPARE, workGet(n + 2))
+            index = SPARE
+        }
+    }
+    if workGet(n + 1) != 0 && base < 0 {
+        loadTo(SPARE, workGet(n + 1))
+        base = SPARE
+    }
+    atAddress(base, index, factor, workGet(n + 5))
+}
+
+// Bring any value into an Int register.
+fn loadTo(r: Int, n: Int) uses workspace, console {
+    let op = workGet(n)
+    if op == CONSTANT {
+        loadNumber(r, workGet(n + 5))
+        return
+    }
+    if op == UNKNOWN { return }
+    if op == LITERAL {
+        atData(textCell(n))
+        instruct(0, 8, 141, r)
+        return
+    }
+    if op == FUNCTION {
+        // A prefix without effect marks an address of code for the portable edition.
+        out(46)
+        out(if r >= 8 { 76 } else { 72 })
+        out(141)
+        out(5 + r % 8 * 8)
+        placeCall(workGet(n + 6))
+        return
+    }
+    if op == LOAD && workGet(n + 13) == 1 {
+        atMemory(n)
+        instruct(0, 8, 139, r)
+        return
+    }
+    copyTo(r, placeOf(n))
+}
+
+// A number in an Int register. The flags stay as they are.
+fn loadNumber(r: Int, k: Int) uses workspace, console {
+    atRegister(r)
+    if k >= 0 && k < 4294967296 {
+        if r >= 8 { out(65) }
+        out(184 + r % 8)
+        bits(k, 4)
+    } else if fitsWord(k) {
+        instruct(0, 8, 199, 0)
+        bits(k, 4)
+    } else {
+        out(if r >= 8 { 73 } else { 72 })
+        out(184 + r % 8)
+        bits(k, 8)
+    }
+}
+
+// The cell of a number that stands behind the code.
+fn poolCell(k: Int) -> Int uses workspace, console {
+    var entry = workGet(POOL)
+    while entry != 0 && workGet(entry + 1) != k { entry = workGet(entry) }
+    if entry == 0 {
+        entry = irSpace(3)
+        workSet(entry, workGet(POOL))
+        workSet(entry + 1, k)
+        workSet(POOL, entry)
+    }
+    return entry + 2
+}
+
+// The cell of a text behind the code. The same bytes stand there only once.
+fn textCell(n: Int) -> Int uses workspace, console {
+    var entry = workGet(TEXTS)
+    while entry != 0 && !(workGet(entry + 2) == workGet(n + 6) && sameCells(workGet(entry + 1), workGet(n + 5), workGet(n + 6))) { entry = workGet(entry) }
+    if entry == 0 {
+        entry = irSpace(4)
+        workSet(entry, workGet(TEXTS))
+        workSet(entry + 1, workGet(n + 5))
+        workSet(entry + 2, workGet(n + 6))
+        workSet(TEXTS, entry)
+        return entry + 3
+    }
+    return entry + 3
+}
+
+fn sameCells(a: Int, b: Int, count: Int) -> Bool uses workspace {
+    if a == b { return true }
+    for i in 0..count { if workGet(a + i) != workGet(b + i) { return false } }
+    return true
+}
+
+// Copy what stands at one place to another one. The source can also be the node
+// of a value without a place.
+fn copyTo(to: Int, from: Int) uses workspace, console {
+    if to == from { return }
+    if from >= NOWHERE {
+        let op = workGet(from)
+        if op == UNKNOWN { return }
+        if to >= 0 && to < 16 { loadTo(to, from) } else if op == CONSTANT && !inMemory(to) {
+            atRegister(to)
+            if workGet(from + 5) == 0 { instruct(0, 4, 256 + 87, to) } else {
+                atData(poolCell(workGet(from + 5)))
+                instruct(242, 4, 256 + 16, to)
+            }
+        } else if op == CONSTANT && fitsWord(workGet(from + 5)) {
+            atPlace(to)
+            instruct(0, 8, 199, 0)
+            bits(workGet(from + 5), 4)
+        } else if op == CONSTANT {
+            atData(poolCell(workGet(from + 5)))
+            instruct(242, 4, 256 + 16, SPARE_VECTOR)
+            copyTo(to, SPARE_VECTOR)
+        } else {
+            // Any register will do, since the frame does not depend on it.
+            out(80)
+            loadTo(0, from)
+            copyTo(to, 0)
+            out(88)
+        }
+        return
+    }
+    if to >= 0 && to < 16 {
+        atPlace(from)
+        if from >= 16 && from < 32 {
+            // MOVQ names the vector register first.
+            atRegister(to)
+            instruct(102, 8, 256 + 126, from)
+        } else { instruct(0, 8, 139, to) }
+    } else if to >= 16 && to < 32 {
+        atPlace(from)
+        if from >= 0 && from < 16 { instruct(102, 8, 256 + 110, to) } else if from >= 16 && from < 32 { instruct(0, 4, 256 + 40, to) } else { instruct(242, 4, 256 + 16, to) }
+    } else if from >= 0 && from < 16 {
+        atPlace(to)
+        instruct(0, 8, 137, from)
+    } else if from >= 16 && from < 32 {
+        atPlace(to)
+        instruct(242, 4, 256 + 17, from)
+    } else {
+        copyTo(SPARE_VECTOR, from)
+        copyTo(to, SPARE_VECTOR)
+    }
+}
+
+// Several copies that happen at the same time.
+fn addMove(to: Int, from: Int) uses workspace {
+    if to == from { return }
+    let m = workGet(MOVES) + 2 * workGet(MOVE_COUNT)
+    workSet(m, to)
+    workSet(m + 1, from)
+    workSet(MOVE_COUNT, workGet(MOVE_COUNT) + 1)
+}
+
+fn readByMoves(place: Int, except: Int) -> Bool uses workspace {
+    for i in 0..workGet(MOVE_COUNT) { if i != except && workGet(workGet(MOVES) + 2 * i + 1) == place { return true } }
+    return false
+}
+
+fn doMoves() uses workspace, console {
+    while workGet(MOVE_COUNT) > 0 {
+        var done = false
+        var i = 0
+        while i < workGet(MOVE_COUNT) {
+            let m = workGet(MOVES) + 2 * i
+            if readByMoves(workGet(m), i) { i += 1 } else {
+                copyTo(workGet(m), workGet(m + 1))
+                let last = workGet(MOVES) + 2 * workGet(MOVE_COUNT) - 2
+                workSet(m, workGet(last))
+                workSet(m + 1, workGet(last + 1))
+                workSet(MOVE_COUNT, workGet(MOVE_COUNT) - 1)
+                done = true
+            }
+        }
+        if !done {
+            // A circle: what the first one overwrites waits elsewhere.
+            let place = workGet(workGet(MOVES))
+            let spare = if place >= 16 && place < 32 { CYCLE_VECTOR } else { SPARE }
+            copyTo(spare, place)
+            for j in 0..workGet(MOVE_COUNT) { if workGet(workGet(MOVES) + 2 * j + 1) == place { workSet(workGet(MOVES) + 2 * j + 1, spare) } }
+        }
+    }
+}
+
+// Set the operand to a value that is no Int register: its memory, or the spare
+// register after a load.
+fn atValue(n: Int) uses workspace, console {
+    let r = registerOf(n)
+    if r >= 0 {
+        atRegister(r)
+        return
+    }
+    if workGet(n + 13) == 1 {
+        atMemory(n)
+        return
+    }
+    let place = placeOf(n)
+    if place < NOWHERE {
+        assert(inMemory(place))
+        atPlace(place)
+        return
+    }
+    loadTo(SPARE, n)
+    atRegister(SPARE)
+}
+
+// The place of a result, or the register that holds it until deliver.
+fn resultRegister(n: Int) -> Int uses workspace {
+    let place = if workGet(n + 10) > 0 { workGet(n + 15) } else { NOWHERE }
+    if workGet(n + 14) == 2 { return if place >= 16 && place < 32 { place } else { SPARE_VECTOR } }
+    return if place >= 0 && place < 16 { place } else { SPARE }
+}
+
+fn deliver(n: Int, r: Int) uses workspace, console { if workGet(n + 10) > 0 { copyTo(workGet(n + 15), r) } }
+
+// A jump on a condition of the processor, or always with -1.
+fn jumpTo(condition: Int, cell: Int) uses workspace, console {
+    noteFix(1, condition, cell)
+    if condition >= 0 {
+        out(15)
+        out(128 + condition)
+    } else { out(233) }
+    bits(0, 4)
+}
+
+// Write the distance to the function that a call names. The linker fills it in.
+fn placeCall(call: Int) uses workspace, console { placeTarget(workGet(call + 1), workGet(call + 3), workGet(call + 4)) }
+
+fn placeTarget(target: Int, at: Int, blame: Int) uses workspace, console {
+    let count = workGet(10)
+    let p = callCells(count)
+    if p + 5 > workGet(1015) { tooLarge("E407", "calls", 1014, 5) }
+    workSet(p, workGet(SUBJECT))
+    workSet(p + 1, target)
+    workSet(p + 3, at)
+    workSet(p + 4, blame)
+    workSet(10, count + 1)
+    noteFix(3, count, 0)
+    bits(0, 4)
+}
+
+// The cell of the code behind the function that calls a failure. Failures of
+// the same kind in the same line share it, except when they pass values.
+fn failureCell(call: Int, left: Int, right: Int) -> Int uses workspace, console {
+    let target = workGet(call + 1)
+    let at = workGet(call + 3)
+    let blame = workGet(call + 4)
+    let anywhere = workGet(workGet(SUBJECT) + 10) == 1
+    var entry = workGet(FAILURES)
+    while entry != 0 {
+        if left == 0 && workGet(workGet(entry + 1) + 1) == target && (anywhere || line(workGet(workGet(entry + 1) + 3)) == line(at) && workGet(workGet(entry + 1) + 4) == blame) { return entry + 4 }
+        entry = workGet(entry)
+    }
+    entry = irSpace(5)
+    workSet(entry, workGet(FAILURES))
+    workSet(entry + 1, call)
+    workSet(entry + 2, if left == 0 { 0 } else { placeOf(left) })
+    workSet(entry + 3, if right == 0 { 0 } else { placeOf(right) })
+    workSet(FAILURES, entry)
+    return entry + 4
+}
+
+// The jump for a result that does not fit
+fn checkFit(n: Int) uses workspace, console { if workGet(n + 6) != 0 { jumpTo(0, failureCell(workGet(n + 6), 0, 0)) } }
+
+// Whether an instruction can hold this operand.
+fn immediateOf(n: Int) -> Bool uses workspace { return smallConstant(n) }
+
+// One of the eight basic operations on the operand that is set and a constant.
+fn withNumber(number: Int, k: Int) uses workspace, console {
+    if k >= -128 && k < 128 {
+        instruct(0, 8, 131, number)
+        bits(k, 1)
+    } else {
+        instruct(0, 8, 129, number)
+        bits(k, 4)
+    }
+}
+
+fn basicNumber(op: Int) -> Int { return if op == ADD { 0 } else if op == OR { 1 } else if op == AND { 4 } else if op == SUB { 5 } else { 6 } }
+
+// The operation of a node on its result, which already holds the left operand.
+fn applyBasic(op: Int, place: Int, right: Int) uses workspace, console {
+    let number = basicNumber(op)
+    if immediateOf(right) {
+        atPlace(place)
+        let k = workGet(right + 5)
+        if op == AND && k == 255 && place >= 0 && place < 16 {
+            instruct(0, if place >= 4 { 1 } else { 4 }, 256 + 182, place)
+        } else if op == AND && k >= 0 && place >= 0 && place < 16 {
+            instruct(0, 4, 129, 4)
+            bits(k, 4)
+        } else { withNumber(number, k) }
+        return
+    }
+    let r = registerOf(right)
+    if r >= 0 {
+        atPlace(place)
+        instruct(0, 8, 8 * number + 1, r)
+        return
+    }
+    if place >= 0 && place < 16 {
+        atValue(right)
+        instruct(0, 8, 8 * number + 3, place)
+        return
+    }
+    loadTo(SPARE, right)
+    atPlace(place)
+    instruct(0, 8, 8 * number + 1, SPARE)
+}
+
+// Only the flags of a sum, a difference or a product, whose result nobody needs. A value
+// that is read from memory comes first, since its address may need the spare register.
+fn tryBasic(op: Int, n: Int) uses workspace, console {
+    if op == SUB {
+        // CMP sets the same flags.
+        compare(n)
+        return
+    }
+    if op == MUL {
+        multiply(n, SPARE, true)
+        return
+    }
+    let swapped = placeOf(workGet(n + 2)) >= NOWHERE && !immediateOf(workGet(n + 2))
+    let right = workGet(n + if swapped { 1 } else { 2 })
+    loadTo(SPARE, workGet(n + if swapped { 2 } else { 1 }))
+    if immediateOf(right) {
+        atRegister(SPARE)
+        withNumber(0, workGet(right + 5))
+    } else {
+        atOperand(right)
+        instruct(0, 8, 3, SPARE)
+    }
+}
+
+// Set the operand to a value that has a place, or to a number, which then stands behind
+// the code. No other register is needed.
+fn atOperand(n: Int) uses workspace, console {
+    if placeOf(n) < NOWHERE { atPlace(placeOf(n)) } else {
+        assert(isConstant(n) || workGet(n) == UNKNOWN)
+        atData(poolCell(workGet(n + 5)))
+    }
+}
+
+fn writeBasic(n: Int) uses workspace, console {
+    let op = workGet(n)
+    var left = workGet(n + 1)
+    var right = workGet(n + 2)
+    let place = workGet(n + 15)
+    let used = workGet(n + 10) > 0
+    if !used {
+        // Only the check of the result is left.
+        tryBasic(op, n)
+        checkFit(n)
+        return
+    }
+    if op != SUB && placeOf(right) == place && placeOf(left) != place {
+        left = workGet(n + 2)
+        right = workGet(n + 1)
+    }
+    let inside = place >= 0 && place < 16
+    if inside && workGet(n + 6) == 0 && (op == ADD || op == SUB) && placeOf(left) != place && registerOf(left) >= 0 {
+        // Three places without a copy
+        if immediateOf(right) && (op == ADD || workGet(right + 5) != -2147483648) {
+            atAddress(registerOf(left), -1, 1, if op == ADD { workGet(right + 5) } else { -workGet(right + 5) })
+            instruct(0, 8, 141, place)
+            return
+        }
+        if op == ADD && registerOf(right) >= 0 {
+            atAddress(registerOf(left), registerOf(right), 1, 0)
+            instruct(0, 8, 141, place)
+            return
+        }
+    }
+    if !inside && placeOf(left) != place && (immediateOf(right) || registerOf(right) >= 0 || workGet(right + 13) == 0 && inMemory(placeOf(right))) {
+        loadTo(SPARE, left)
+        applyBasic(op, SPARE, right)
+        copyTo(place, SPARE)
+        checkFit(n)
+        return
+    }
+    if inside { loadTo(place, left) } else if placeOf(left) != place {
+        loadTo(SPARE, left)
+        copyTo(place, SPARE)
+    }
+    applyBasic(op, place, right)
+    checkFit(n)
+}
+
+// The factor 3, 5 or 9 of an address that multiplies, or 0.
+fn addressFactor(k: Int) -> Int { return if k == 3 || k == 5 || k == 9 { k - 1 } else { 0 } }
+
+fn writeProduct(n: Int) uses workspace, console {
+    let r = resultRegister(n)
+    multiply(n, r, workGet(n + 6) != 0)
+    deliver(n, r)
+    checkFit(n)
+}
+
+// Bring the product of the operands into a register. With a check the flags have to tell
+// whether it fits.
+fn multiply(n: Int, r: Int, checked: Bool) uses workspace, console {
+    var left = workGet(n + 1)
+    var right = workGet(n + 2)
+    if immediateOf(right) {
+        let k = workGet(right + 5)
+        if !checked && registerOf(left) >= 0 && addressFactor(k) > 0 {
+            atAddress(registerOf(left), registerOf(left), addressFactor(k), 0)
+            instruct(0, 8, 141, r)
+        } else if !checked && exponentOf(k) > 0 {
+            loadTo(r, left)
+            atRegister(r)
+            instruct(0, 8, 193, 4)
+            bits(exponentOf(k), 1)
+        } else {
+            atValue(left)
+            if k >= -128 && k < 128 {
+                instruct(0, 8, 107, r)
+                bits(k, 1)
+            } else {
+                instruct(0, 8, 105, r)
+                bits(k, 4)
+            }
+        }
+        return
+    }
+    if placeOf(right) == r || r == SPARE && placeOf(left) < NOWHERE {
+        left = workGet(n + 2)
+        right = workGet(n + 1)
+    }
+    loadTo(r, left)
+    if r == SPARE { atOperand(right) } else { atValue(right) }
+    instruct(0, 8, 256 + 175, r)
+}
+
+// Shifts by a constant, or by the low bits of RCX.
+fn writeShift(n: Int) uses workspace, console {
+    let op = workGet(n)
+    let which = if op == SHL { 4 } else if op == SHR { 5 } else { 7 }
+    let amount = workGet(n + 2)
+    let r = resultRegister(n)
+    if isConstant(amount) {
+        loadTo(r, workGet(n + 1))
+        atRegister(r)
+        if op == SHL && workGet(amount + 5) == 1 { instruct(0, 8, 1, r) } else {
+            instruct(0, 8, 193, which)
+            bits(bitAnd(workGet(amount + 5), 63), 1)
+        }
+    } else {
+        addMove(r, placeOf(workGet(n + 1)))
+        addMove(1, placeOf(amount))
+        doMoves()
+        atRegister(r)
+        instruct(0, 8, 211, which)
+    }
+    deliver(n, r)
+}
+
+// DIV and REM need the left operand in RAX and its sign in RDX.
+fn writeDivision(n: Int) uses workspace, console {
+    let right = workGet(n + 2)
+    loadTo(0, workGet(n + 1))
+    if workGet(n) == HIGH {
+        atValue(right)
+        instruct(0, 8, 247, 5)
+        deliver(n, 2)
+        return
+    }
+    out(72)
+    out(153)
+    atValue(right)
+    instruct(0, 8, 247, 7)
+    deliver(n, if workGet(n) == DIV { 0 } else { 2 })
+}
+
+// Set the flags for the condition of a node.
+fn compare(n: Int) uses workspace, console {
+    let left = workGet(n + 1)
+    let right = workGet(n + 2)
+    if workGet(left + 13) == 1 && workGet(left) == AND {
+        testBits(left)
+        return
+    }
+    if immediateOf(right) {
+        let k = workGet(right + 5)
+        atValue(left)
+        if k == 0 && workGet(OPERAND) >= 0 { instruct(0, 8, 133, workGet(OPERAND)) } else { withNumber(7, k) }
+        return
+    }
+    if registerOf(right) >= 0 {
+        let r = registerOf(right)
+        atValue(left)
+        instruct(0, 8, 57, r)
+        return
+    }
+    if registerOf(left) >= 0 {
+        atValue(right)
+        instruct(0, 8, 59, registerOf(left))
+        return
+    }
+    // Both stand in memory or nowhere. The one with the longer way comes first.
+    if placeOf(right) < NOWHERE || isConstant(right) {
+        loadTo(SPARE, left)
+        atOperand(right)
+        instruct(0, 8, 59, SPARE)
+    } else {
+        loadTo(SPARE, right)
+        atOperand(left)
+        instruct(0, 8, 57, SPARE)
+    }
+}
+
+// Whether any bit of two values is set in both.
+fn testBits(n: Int) uses workspace, console {
+    let left = workGet(n + 1)
+    let right = workGet(n + 2)
+    if isConstant(right) && workGet(right + 5) >= 0 && workGet(right + 5) < 4294967296 {
+        let k = workGet(right + 5)
+        atValue(left)
+        if k < 256 {
+            if workGet(OPERAND) == 0 { out(168) } else { instruct(0, if workGet(OPERAND) >= 4 { 1 } else { 4 }, 246, 0) }
+            out(k)
+        } else {
+            if workGet(OPERAND) == 0 { out(169) } else { instruct(0, 4, 247, 0) }
+            bits(k, 4)
+        }
+        return
+    }
+    if immediateOf(right) {
+        atValue(left)
+        instruct(0, 8, 247, 0)
+        bits(workGet(right + 5), 4)
+        return
+    }
+    if registerOf(left) >= 0 {
+        atValue(right)
+        instruct(0, 8, 133, registerOf(left))
+        return
+    }
+    if registerOf(right) >= 0 {
+        atValue(left)
+        instruct(0, 8, 133, registerOf(right))
+        return
+    }
+    let swapped = placeOf(left) < NOWHERE
+    loadTo(SPARE, if swapped { right } else { left })
+    atOperand(if swapped { left } else { right })
+    instruct(0, 8, 133, SPARE)
+}
+
+fn compareFloats(n: Int) uses workspace, console {
+    let left = workGet(n + 1)
+    let right = workGet(n + 2)
+    var x = placeOf(left)
+    if x < 16 || x >= 32 {
+        copyTo(CYCLE_VECTOR, x)
+        x = CYCLE_VECTOR
+    }
+    atVector(right)
+    instruct(102, 4, 256 + 46, x)
+}
+
+// Set the operand to a Float: its register, its memory or a constant.
+fn atVector(n: Int) uses workspace, console {
+    if workGet(n + 13) == 1 {
+        atMemory(n)
+        return
+    }
+    let place = placeOf(n)
+    if place >= NOWHERE {
+        assert(isConstant(n) || workGet(n) == UNKNOWN)
+        atData(poolCell(workGet(n + 5)))
+        return
+    }
+    assert(place < 0 || place >= 16)
+    atPlace(place)
+}
+
+fn writeFloat(n: Int) uses workspace, console {
+    let op = workGet(n)
+    var left = workGet(n + 1)
+    var right = workGet(n + 2)
+    let x = resultRegister(n)
+    if (op == FADD || op == FMUL) && placeOf(right) == x && placeOf(left) != x {
+        left = workGet(n + 2)
+        right = workGet(n + 1)
+    }
+    copyTo(x, placeOf(left))
+    atVector(right)
+    instruct(242, 4, 256 + if op == FADD { 88 } else if op == FSUB { 92 } else if op == FMUL { 89 } else { 94 }, x)
+    deliver(n, x)
+}
+
+// 1 or 0 for a condition
+fn writeSet(n: Int) uses workspace, console {
+    let r = resultRegister(n)
+    if workGet(n) == SET { compare(n) } else if workGet(n) == FLOAT_SET { compareFloats(n) } else { tryBasic(workGet(n + 5), n) }
+    atRegister(r)
+    instruct(0, if r >= 4 { 1 } else { 4 }, 256 + 144 + if workGet(n) == EXCEEDS { 0 } else { workGet(n + 5) }, 0)
+    atRegister(r)
+    instruct(0, if r >= 4 { 1 } else { 4 }, 256 + 182, r)
+    deliver(n, r)
+}
+
+// The second value goes into the register first, and the first one takes its place when the
+// condition holds.
+fn writeChoice(n: Int) uses workspace, console {
+    let r = resultRegister(n)
+    compare(n)
+    loadTo(r, workGet(n + 4))
+    atOperand(workGet(n + 3))
+    instruct(0, 8, 256 + 64 + workGet(n + 5), r)
+    deliver(n, r)
+}
+
+// A register that the address of an access does not use. The caller puts it
+// aside.
+fn freeRegister(n: Int) -> Int uses workspace {
+    for r in [0, 1, 2] { if (workGet(n + 1) == 0 || registerOf(workGet(n + 1)) != r) && (workGet(n + 2) == 0 || registerOf(workGet(n + 2)) != r) { return r } }
+    return 0
+}
+
+fn writeStore(n: Int) uses workspace, console {
+    let value = workGet(n + 3)
+    let short = workGet(n) == STORE_BYTE
+    if workGet(value + 13) == 1 {
+        writeUpdate(n, value)
+        return
+    }
+    if isConstant(value) && (short || immediateOf(value)) {
+        atMemory(n)
+        if short {
+            instruct(0, 4, 198, 0)
+            out(bitAnd(workGet(value + 5), 255))
+        } else {
+            instruct(0, 8, 199, 0)
+            bits(workGet(value + 5), 4)
+        }
+        return
+    }
+    let place = placeOf(value)
+    if place >= 16 && place < 32 {
+        assert(!short)
+        atMemory(n)
+        instruct(242, 4, 256 + 17, place)
+        return
+    }
+    storeRegister(n, value, if short { 136 } else { 137 }, short)
+}
+
+// An instruction that needs a value in a register besides the address.
+fn storeRegister(n: Int, value: Int, code: Int, short: Bool) uses workspace, console {
+    var r = registerOf(value)
+    var aside = false
+    if r < 0 {
+        r = SPARE
+        if !reachable(n) {
+            r = freeRegister(n)
+            out(80 + r)
+            aside = true
+        }
+        loadTo(r, value)
+    }
+    atMemory(n)
+    instruct(0, if !short { 8 } else if r >= 4 { 1 } else { 4 }, code, r)
+    if aside { out(88 + r) }
+}
+
+// Change a word where it stands.
+fn writeUpdate(n: Int, value: Int) uses workspace, console {
+    let number = basicNumber(workGet(value))
+    let other = workGet(value + 2)
+    if immediateOf(other) {
+        atMemory(n)
+        withNumber(number, workGet(other + 5))
+    } else { storeRegister(n, other, 8 * number + 1, false) }
+    checkFit(value)
+}
+
+// Registers that a call changes stand in the frame meanwhile.
+fn saveAcross(position: Int, back: Bool) uses workspace, console {
+    var save = workGet(workGet(CHANGED_BY) + 2 * workGet(workGet(CHANGED_BEFORE) + position / 2) + 1)
+    while save != 0 {
+        if back { copyTo(workGet(save + 1), workGet(save + 2) + 64) } else { copyTo(workGet(save + 2) + 64, workGet(save + 1)) }
+        save = workGet(save)
+    }
+}
+
+fn pushOperand(n: Int) uses workspace, console {
+    if immediateOf(n) {
+        let k = workGet(n + 5)
+        out(if k >= -128 && k < 128 { 106 } else { 104 })
+        bits(k, if k >= -128 && k < 128 { 1 } else { 4 })
+        return
+    }
+    var r = registerOf(n)
+    if r < 0 {
+        loadTo(SPARE, n)
+        r = SPARE
+    }
+    if r >= 8 { out(65) }
+    out(80 + r % 8)
+}
+
+fn dropWords(count: Int) uses workspace, console {
+    if count > 0 {
+        atRegister(4)
+        withNumber(0, 8 * count)
+    }
+}
+
+fn writeCall(n: Int) uses workspace, console {
+    let target = calledBy(n)
+    let count = workGet(n + 2)
+    saveAcross(workGet(n + 16), false)
+    var words = 0
+    for i in 0..count {
+        let to = arrival(target, i)
+        if to < 0 {
+            pushOperand(workGet(workGet(n + 1) + i))
+            words += 1
+        }
+    }
+    for i in 0..count {
+        let to = arrival(target, i)
+        if to >= 0 { addMove(to, placeOf(workGet(workGet(n + 1) + i))) }
+    }
+    doMoves()
+    out(232)
+    placeCall(workGet(n + 6))
+    dropWords(words)
+    let second = workGet(n + 7)
+    if second != 0 && workGet(second) == SECOND {
+        if workGet(n + 10) > 0 { addMove(workGet(n + 15), 0) }
+        if workGet(second + 10) > 0 { addMove(workGet(second + 15), 2) }
+        doMoves()
+    } else { deliver(n, if returnsVector(target) { VECTORS } else { 0 }) }
+    saveAcross(workGet(n + 16), true)
+}
+
+// A call of a function whose address is a value. It takes one Int.
+fn writeIndirect(n: Int) uses workspace, console {
+    saveAcross(workGet(n + 16), false)
+    addMove(SPARE, placeOf(workGet(n + 3)))
+    addMove(7, placeOf(workGet(workGet(n + 1))))
+    doMoves()
+    out(65)
+    out(255)
+    out(208 + SPARE - 8)
+    deliver(n, 0)
+    saveAcross(workGet(n + 16), true)
+}
+
+fn copyRaw(from: Int, count: Int) uses workspace, console { for i in from..from + count { out(workGet(i)) } }
+
+fn writeClosed(n: Int) uses workspace, console {
+    saveAcross(workGet(n + 16), false)
+    if workGet(n) == CIPHER { for i in 0..workGet(n + 2) { pushOperand(workGet(workGet(n + 1) + i)) } } else {
+        var next = workGet(n + 1)
+        if workGet(n) == SYSTEM { for i in 0..workGet(n + 2) { addMove(SYSTEM_REGISTERS[i], placeOf(workGet(next + i))) } } else {
+            for r in 0..12 {
+                if inSet(workGet(n + 3), r) {
+                    addMove(r, placeOf(workGet(next)))
+                    next += 1
+                }
+            }
+        }
+        doMoves()
+    }
+    if workGet(n) == SYSTEM {
+        out(15)
+        out(5)
+    } else { copyRaw(workGet(n + 5), workGet(n + 6)) }
+    deliver(n, 0)
+    saveAcross(workGet(n + 16), true)
+}
+
+// Store a word only when the old one is still there. The answer is 1 or 0.
+fn writeSwap(n: Int) uses workspace, console {
+    loadTo(0, workGet(n + 2))
+    var r = registerOf(workGet(n + 3))
+    let base = registerOf(workGet(n + 1))
+    if r < 0 || base < 0 {
+        // RDX is free as well, see blockRegisters.
+        r = 2
+        loadTo(2, workGet(n + 3))
+        loadTo(SPARE, workGet(n + 1))
+        atAddress(SPARE, -1, 1, 0)
+    } else { atAddress(base, -1, 1, 0) }
+    out(240)
+    instruct(0, 8, 256 + 177, r)
+    atRegister(0)
+    instruct(0, 4, 256 + 148, 0)
+    atRegister(0)
+    instruct(0, 4, 256 + 182, 0)
+    deliver(n, 0)
+}
+
+// Words that another function reads through their address
+fn writeExposed(n: Int) uses workspace, console {
+    let first = 64 + workGet(FRAME_SIZE)
+    for i in 0..workGet(n + 2) { copyTo(first + i, placeOf(workGet(workGet(n + 1) + i))) }
+    let r = resultRegister(n)
+    atAddress(5, -1, 1, fromFrame(first - 1))
+    instruct(0, 8, 141, r)
+    deliver(n, r)
+}
+
+fn writeNode(n: Int) uses workspace, console {
+    let op = workGet(n)
+    if op == ADD || op == SUB || op == AND || op == OR || op == XOR { writeBasic(n) } else if op == MUL { writeProduct(n) } else if op >= SHL && op <= SAR { writeShift(n) } else if op == HIGH || op == DIV || op == REM { writeDivision(n) } else if op == SET || op == FLOAT_SET || op == EXCEEDS { writeSet(n) } else if op == CHOOSE { writeChoice(n) } else if op == NEG {
+        let r = resultRegister(n)
+        loadTo(r, workGet(n + 1))
+        atRegister(r)
+        instruct(0, 8, 247, 3)
+        deliver(n, r)
+        checkFit(n)
+    } else if op == COPY { copyTo(workGet(n + 15), placeOf(workGet(n + 1))) } else if op >= FADD && op <= FDIV { writeFloat(n) } else if op == ROOT || op == FLOATED {
+        let x = resultRegister(n)
+        if op == FLOATED {
+            // The other half of the register would keep an old result alive.
+            atRegister(x)
+            instruct(0, 4, 256 + 87, x)
+            atValue(workGet(n + 1))
+            instruct(242, 8, 256 + 42, x)
+        } else {
+            atVector(workGet(n + 1))
+            instruct(242, 4, 256 + 81, x)
+        }
+        deliver(n, x)
+    } else if op == TRUNCATED {
+        let r = resultRegister(n)
+        atVector(workGet(n + 1))
+        instruct(242, 8, 256 + 44, r)
+        deliver(n, r)
+    } else if op == LOAD || op == LOAD_BYTE {
+        let r = resultRegister(n)
+        atMemory(n)
+        if op == LOAD_BYTE { instruct(0, 4, 256 + 182, r) } else if r >= 16 { instruct(242, 4, 256 + 16, r) } else { instruct(0, 8, 139, r) }
+        deliver(n, r)
+    } else if op == STORE || op == STORE_BYTE { writeStore(n) } else if op == CALL { writeCall(n) } else if op == CALL_VALUE { writeIndirect(n) } else if op == CLOSED || op == CIPHER || op == SYSTEM { writeClosed(n) } else if op == SWAP { writeSwap(n) } else if op == EXPOSE { writeExposed(n) } else if op == CHECK {
+        compare(n)
+        jumpTo(workGet(n + 5), failureCell(workGet(n + 6), workGet(n + 3), workGet(n + 4)))
+    } else if op == RETURN { writeReturn(n) } else { assert(op == SECOND && workGet(workGet(n + 8)) == CALL) }
+}
+
+fn writeReturn(n: Int) uses workspace, console {
+    let f = workGet(SUBJECT)
+    if workGet(n + 1) != 0 { addMove(if returnsVector(f) { VECTORS } else { 0 }, placeOf(workGet(n + 1))) }
+    if workGet(n + 2) != 0 && workGet(workGet(n + 2)) != UNKNOWN { addMove(2, placeOf(workGet(n + 2))) }
+    doMoves()
+    if workGet(FRAMED) == 1 {
+        restoreKept(false)
+        out(201)
+    }
+    out(195)
+}
+
+fn restoreKept(store: Bool) uses workspace, console {
+    var at = 0
+    for r in 0..32 {
+        if inSet(workGet(KEPT), r) {
+            at += 8
+            atAddress(5, -1, 1, -at)
+            if r >= 16 { instruct(242, 4, 256 + if store { 17 } else { 16 }, r) } else { instruct(0, 8, if store { 137 } else { 139 }, r) }
+        }
+    }
+}
+
+// Whether the values that arrive in the PHI nodes of a block need a move.
+fn addArrivals(from: Int, to: Int) uses workspace {
+    var way = 0
+    while workGet(workGet(to + 6) + way) != from { way += 1 }
+    var phi = workGet(to + 2)
+    while phi != 0 && workGet(phi) == PHI {
+        if workGet(phi + 10) > 0 && workGet(workGet(workGet(phi + 1) + way)) != UNKNOWN { addMove(workGet(phi + 15), placeOf(workGet(workGet(phi + 1) + way))) }
+        phi = workGet(phi + 7)
+    }
+}
+
+fn needsMoves(from: Int, to: Int) -> Bool uses workspace {
+    addArrivals(from, to)
+    let some = workGet(MOVE_COUNT) > 0
+    workSet(MOVE_COUNT, 0)
+    return some
+}
+
+fn goOn(from: Int, to: Int, next: Int) uses workspace, console {
+    addArrivals(from, to)
+    doMoves()
+    if goalOf(to) != next { jumpTo(-1, goalOf(to) + 13) }
+}
+
+// A block without code only leads to another one, its note 12. Jumps to it go there
+// at once.
+fn noteEmpty(b: Int) uses workspace {
+    let to = workGet(b + 4)
+    let skipped = to != 0 && workGet(b + 5) == 0 && workGet(b + 13) == 0 && isEmpty(b) && (workGet(to + 9) > workGet(b + 9) || !isEmpty(to)) && !needsMoves(b, to)
+    workSet(b + 12, if skipped { to } else { 0 })
+}
+
+fn isEmpty(b: Int) -> Bool uses workspace { return workGet(b + 3) == 0 || workGet(workGet(b + 3)) == PHI }
+
+fn goalOf(b: Int) -> Int uses workspace {
+    var goal = b
+    while workGet(goal + 12) != 0 { goal = workGet(goal + 12) }
+    return goal
+}
+
+// The end of a block: its condition, the moves for the way that is taken, and
+// the jump there.
+fn writeEnd(b: Int, next: Int) uses workspace, console {
+    let last = workGet(b + 3)
+    let yes = workGet(b + 4)
+    let no = workGet(b + 5)
+    if yes == 0 {
+        // Nothing comes back from the system call that ends the program.
+        if last != 0 && workGet(last) == SYSTEM { emit("0f 0b") }
+        return
+    }
+    if no == 0 {
+        goOn(b, yes, next)
+        return
+    }
+    let condition = workGet(last + 5)
+    if workGet(last) == BRANCH { compare(last) } else { compareFloats(last) }
+    if needsMoves(b, yes) {
+        if needsMoves(b, no) || goalOf(no) == next && goalOf(yes) != next {
+            let cell = irSpace(1)
+            jumpTo(bitXor(condition, 1), cell)
+            goOn(b, yes, 0)
+            workSet(cell, pc())
+            goOn(b, no, next)
+        } else {
+            jumpTo(bitXor(condition, 1), goalOf(no) + 13)
+            goOn(b, yes, next)
+        }
+    } else if needsMoves(b, no) {
+        jumpTo(condition, goalOf(yes) + 13)
+        goOn(b, no, next)
+    } else if goalOf(yes) == next { jumpTo(bitXor(condition, 1), goalOf(no) + 13) } else {
+        jumpTo(condition, goalOf(yes) + 13)
+        if goalOf(no) != next { jumpTo(-1, goalOf(no) + 13) }
+    }
+}
+
+// The start of a function: room on the stack, the registers that it gives back
+// and the arguments at their places.
+fn writeStart() uses workspace, console {
+    let f = workGet(SUBJECT)
+    if workGet(FRAMED) == 1 {
+        if workGet(LEAF) == 0 && workGet(f + 10) != 1 {
+            // Compare RSP with the soft limit, which leaves room for a report.
+            emit("48 3b 24 25")
+            bits(268438224, 4)
+            emit("0f 82")
+            placeTarget(workGet(symbol("__stackOverflow") + 4), workGet(f + 15), 0)
+        }
+        emit("55 48 89 e5")
+        let words = workGet(SAVED) + workGet(FRAME_SIZE) + workGet(EXPOSED)
+        if words > 0 {
+            atRegister(4)
+            withNumber(5, 8 * words)
+        }
+        restoreKept(true)
+    }
+    for i in 0..workGet(f + 3) {
+        let n = workGet(workGet(PARAMETERS) + i)
+        if workGet(n + 12) != 0 { addMove(workGet(n + 15), arrival(f, i)) }
+    }
+    doMoves()
+}
+
+// The most words that the function has to expose at the same time, and whether
+// it needs a frame at all.
+fn planFrame() uses workspace {
+    var most = 0
+    var framed = workGet(LEAF) == 0 || workGet(FRAME_SIZE) > 0 || workGet(KEPT) != 0
+    let f = workGet(SUBJECT)
+    for i in 0..workGet(f + 3) { if arrival(f, i) < 0 && workGet(workGet(workGet(PARAMETERS) + i) + 12) != 0 { framed = true } }
+    for i in 0..workGet(LAID_OUT) {
+        var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
+        while n != 0 {
+            if workGet(n) == EXPOSE && workGet(n + 2) > most { most = workGet(n + 2) }
+            n = workGet(n + 7)
+        }
+    }
+    if most > 0 || workGet(workGet(FRAME_NODE) + 10) > 0 { framed = true }
+    workSet(EXPOSED, most)
+    workSet(FRAMED, if framed { 1 } else { 0 })
+    workSet(SAVED, keptCount())
+}
+
+// The calls for failures. They need a frame for the list of the callers.
+fn writeFailures() uses workspace, console {
+    var entry = workGet(FAILURES)
+    while entry != 0 {
+        let call = workGet(entry + 1)
+        workSet(entry + 4, pc())
+        if workGet(FRAMED) == 0 { emit("55 48 89 e5") }
+        let target = workGet(call + 1)
+        if workGet(target + 3) > 0 { addMove(7, workGet(entry + 2)) }
+        if workGet(target + 3) > 1 { addMove(6, workGet(entry + 3)) }
+        doMoves()
+        out(232)
+        placeTarget(target, workGet(call + 3), workGet(call + 4))
+        entry = workGet(entry)
+    }
+}
+
+// Texts and numbers behind the code
+fn writeData() uses workspace, console {
+    var entry = workGet(POOL)
+    while entry != 0 {
+        workSet(entry + 2, pc())
+        bits(workGet(entry + 1), 8)
+        entry = workGet(entry)
+    }
+    entry = workGet(TEXTS)
+    while entry != 0 {
+        workSet(entry + 3, pc())
+        copyRaw(workGet(entry + 1), workGet(entry + 2))
+        entry = workGet(entry)
+    }
+}
+
+// The first note at a place or behind it.
+fn noteBehind(place: Int) -> Int uses workspace {
+    var low = 0
+    var high = workGet(FIXED)
+    while low < high {
+        let middle = (low + high) / 2
+        if workGet(workGet(FIXES) + 5 * middle) < place { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+// The processor reads code in lines of 64 bytes and pieces of 32. A function with
+// loops starts a line, and any other one a piece. A small loop stands in one line,
+// and no loop starts near the end of a piece.
+const LINE = 64
+const PIECE = 32
+const NEAR_END = 20
+
+fn partFor(f: Int) -> Int uses workspace { return if hasTrait(f, HAS_LOOPS) { LINE } else { PIECE } }
+
+fn placeFunction(f: Int) uses workspace, console { while pc() % partFor(f) != 0 { out(204) } }
+
+// Leave room in front of a loop that ends with this block.
+fn placeLoop(last: Int) uses workspace, console {
+    noteFix(4, 0, last + 14)
+    for i in 0..7 { bits(0, 8) }
+    bits(0, 7)
+}
+
+fn roomFor(place: Int, size: Int) -> Int {
+    let at = place % LINE
+    if at + size <= LINE { return 0 }
+    if size <= LINE { return LINE - at }
+    return if at % PIECE < NEAR_END { 0 } else { PIECE - at % PIECE }
+}
+
+// Instructions of up to 9 bytes that do nothing
+fn writeRoom(size: Int) uses workspace, console {
+    var rest = size
+    while rest > 0 {
+        let n = min(rest, 9)
+        if n == 6 || n == 9 { out(102) }
+        match n {
+            1 { out(144) }
+            2 { emit("66 90") }
+            3 { emit("0f 1f 00") }
+            4 { emit("0f 1f 40 00") }
+            5, 6 { emit("0f 1f 44 00 00") }
+            7 { emit("0f 1f 80 00 00 00 00") }
+            else { emit("0f 1f 84 00 00 00 00 00") }
+        }
+        rest -= n
+    }
+}
+
+// Move the code together. A jump gets longer as soon as its goal is too far for
+// one byte, until none is.
+fn tighten() uses workspace, console {
+    let count = workGet(FIXED)
+    let fixes = irSpace(5 * count)
+    var old = workGet(FIXES)
+    for i in 0..count {
+        for j in 0..4 { workSet(fixes + 5 * i + j, workGet(old + j)) }
+        old = workGet(old + 4)
+    }
+    workSet(FIXES, fixes)
+    // How many bytes the jumps before each note have saved
+    let less = cleared(count + 1)
+    for i in 0..count {
+        let entry = fixes + 5 * i
+        workSet(entry + 4, 0)
+        if workGet(entry + 1) == 1 { workSet(entry + 4, if workGet(entry + 2) < 0 { 3 } else { 4 }) }
+        if workGet(entry + 1) != 3 {
+            let goal = workGet(workGet(entry + 3))
+            workSet(entry + 3, goal)
+            // The goal's own note, packed behind it
+            workSet(entry + 1, workGet(entry + 1) + 8 * noteBehind(goal))
+        }
+    }
+    // The first rounds find out how large the loops become.
+    var changed = true
+    var rounds = 0
+    while changed || rounds < 3 {
+        changed = false
+        rounds += 1
+        var sum = 0
+        for i in 0..count {
+            let entry = fixes + 5 * i
+            if workGet(entry + 1) % 8 == 4 {
+                let size = workGet(entry + 3) - workGet(entry) - (LINE - 1) - (workGet(less + workGet(entry + 1) / 8) - workGet(less + i) - workGet(entry + 4))
+                workSet(entry + 4, LINE - 1 - roomFor(workGet(entry) - sum - workGet(DRAFT), size))
+            }
+            workSet(less + i, sum)
+            sum += workGet(entry + 4)
+        }
+        workSet(less + count, sum)
+        for i in 0..count {
+            let entry = fixes + 5 * i
+            if workGet(entry + 1) % 8 == 1 && workGet(entry + 4) > 0 {
+                let goal = workGet(entry + 3) - workGet(less + workGet(entry + 1) / 8)
+                let distance = goal - (workGet(entry) - workGet(less + i) + 2)
+                if distance < -128 || distance > 127 {
+                    workSet(entry + 4, 0)
+                    changed = true
+                }
+            }
+        }
+    }
+    let code = workGet(1016)
+    let end = pc()
+    var from = workGet(DRAFT)
+    workSet(9, from)
+    for i in 0..count {
+        let entry = fixes + 5 * i
+        let kind = workGet(entry + 1) % 8
+        while from < workGet(entry) {
+            workSet(code + workGet(9), workGet(code + from))
+            workSet(9, workGet(9) + 1)
+            from += 1
+        }
+        if kind == 3 {
+            workSet(callCells(workGet(entry + 2)) + 2, pc())
+            bits(0, 4)
+            from += 4
+        } else if kind == 4 {
+            writeRoom(LINE - 1 - workGet(entry + 4))
+            from += LINE - 1
+        } else {
+            let goal = workGet(entry + 3) - workGet(less + workGet(entry + 1) / 8)
+            if kind == 2 {
+                bits(goal - pc() - 4, 4)
+                from += 4
+            } else if workGet(entry + 4) > 0 {
+                out(if workGet(entry + 2) < 0 { 235 } else { 112 + workGet(entry + 2) })
+                bits(goal - pc() - 1, 1)
+                from += if workGet(entry + 2) < 0 { 5 } else { 6 }
+            } else {
+                if workGet(entry + 2) < 0 { out(233) } else {
+                    out(15)
+                    out(128 + workGet(entry + 2))
+                }
+                bits(goal - pc() - 4, 4)
+                from += if workGet(entry + 2) < 0 { 5 } else { 6 }
+            }
+        }
+    }
+    while from < end {
+        workSet(code + workGet(9), workGet(code + from))
+        workSet(9, workGet(9) + 1)
+        from += 1
+    }
+}
+
+// Write the function whose values have their places.
+fn writeFunction() uses workspace, console {
+    let f = workGet(SUBJECT)
+    var loops = 0
+    for i in 0..workGet(LAID_OUT) { if workGet(workGet(workGet(LAYOUT) + i) + 13) != 0 { loops = HAS_LOOPS } }
+    workSet(irTable(f) + 4, bitOr(workGet(irTable(f) + 4), loops))
+    placeFunction(f)
+    let start = pc()
+    workSet(DRAFT, start)
+    for cell in [FIXED, FAILURES, POOL, TEXTS, MOVE_COUNT] { workSet(cell, 0) }
+    planFrame()
+    var room = 32
+    for i in 0..workGet(LAID_OUT) {
+        let b = workGet(workGet(LAYOUT) + i)
+        var count = 2
+        var n = workGet(b + 2)
+        while n != 0 && workGet(n) == PHI {
+            count += 1
+            n = workGet(n + 7)
+        }
+        if count > room { room = count }
+    }
+    workSet(MOVES, irSpace(2 * room))
+    for i in 0..workGet(LAID_OUT) { if i == 0 { workSet(workGet(workGet(LAYOUT)) + 12, 0) } else { noteEmpty(workGet(workGet(LAYOUT) + i)) } }
+    writeStart()
+    for i in 0..workGet(LAID_OUT) {
+        let b = workGet(workGet(LAYOUT) + i)
+        if workGet(b + 12) == 0 {
+            if workGet(b + 13) != 0 { placeLoop(-workGet(b + 13)) }
+            workSet(b + 13, pc())
+            var n = workGet(b + 2)
+            while n != 0 {
+                if workGet(n) != PHI && workGet(n + 13) == 0 && workGet(n) != BRANCH && workGet(n) != FLOAT_BRANCH { writeNode(n) }
+                n = workGet(n + 7)
+            }
+            var next = i + 1
+            while next < workGet(LAID_OUT) && workGet(workGet(workGet(LAYOUT) + next) + 12) != 0 { next += 1 }
+            writeEnd(b, if next < workGet(LAID_OUT) { workGet(workGet(LAYOUT) + next) } else { 0 })
+        }
+        workSet(b + 14, pc())
+    }
+    writeFailures()
+    writeData()
+    tighten()
+    workSet(f + 5, start)
+    workSet(f + 13, pc())
+}

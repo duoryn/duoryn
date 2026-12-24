@@ -1,0 +1,18 @@
+use http
+
+fn route(req: Request) -> Response uses none {
+    if req.method == "GET" || req.method == "HEAD" {
+        if req.path == "/health" { return jsonResponse(200, "{\"ok\":true}") }
+        if req.path == "/download" { return Response { contentType: "application/octet-stream", body: bytes(4194304, 255) } }
+    }
+    if req.method == "POST" && req.path == "/echo" { return Response { contentType: "application/octet-stream", body: req.body } }
+    return Response { status: 404 }
+}
+
+fn main() uses env, net, console {
+    let host = environment("HOST").getOr("127.0.0.1")
+    let port = parseInt(environment("PORT").getOr("8080"))?
+    let workers = parseInt(environment("WORKERS").getOr("4"))?
+    print(listenOn(host, port)?)
+    serveHttp(route, workers, 10)
+}

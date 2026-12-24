@@ -1,0 +1,631 @@
+use http
+use compress
+use crypto
+use time
+
+/// IMF-fixdate text for an HTTP header, such as Sun, 06 Nov 1994 08:49:37 GMT.
+fn httpDate(seconds: Int) -> Text {
+    assert(seconds >= 0 && seconds < 253402300800, "httpDate takes seconds since 1970, up to the year 9999, found " + intText(seconds))
+    let m = moment(1000 * seconds)
+    let clock = webPadded(m.hour, 2) + ":" + webPadded(m.minute, 2) + ":" + webPadded(m.second, 2)
+    return WEB_DAYS[weekday(1000 * seconds)] + ", " + webPadded(m.day, 2) + " " + WEB_MONTHS[m.month - 1] + " " + webPadded(m.year, 4) + " " + clock + " GMT"
+}
+
+private const WEB_DAYS: List<Text> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+private const WEB_MONTHS: List<Text> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+private fn webPadded(n: Int, width: Int) -> Text { return intText(n).padStart(width, "0") }
+
+private fn webHex(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+/// Decode a request path to a relative file name. Refuse traversal, hidden
+/// names, backslashes, control characters, bad escapes and invalid UTF-8.
+fn publicPath(path: Text) -> Option<Text> {
+    let raw = path.asBytes()
+    if raw.len == 0 || raw[0] != 47 { return None<Text>() }
+    var out = bytes(raw.len - 1)
+    var n = 0
+    var i = 1
+    var fresh = true
+    while i < raw.len {
+        var c = raw[i]
+        i += 1
+        if c == 37 {
+            if i + 2 > raw.len { return None<Text>() }
+            let high = webHex(raw[i])
+            let low = webHex(raw[i + 1])
+            if high < 0 || low < 0 { return None<Text>() }
+            c = high * 16 + low
+            i += 2
+        }
+        if c < 32 || c == 92 || c == 127 || fresh && (c == 46 || c == 47) { return None<Text>() }
+        fresh = c == 47
+        out[n] = c
+        n += 1
+    }
+    match tryText(out.take(n)) {
+        Ok(name) { return Some(name) }
+        Err(reason) { return None }
+    }
+}
+
+/// Content type by file extension.
+fn mimeType(name: Text) -> Text {
+    let lower = name.lower()
+    let types = ["html", "text/html; charset=utf-8", "js", "text/javascript; charset=utf-8", "mjs", "text/javascript; charset=utf-8", "css", "text/css; charset=utf-8", "json", "application/json; charset=utf-8", "txt", "text/plain; charset=utf-8", "xml", "application/xml; charset=utf-8", "svg", "image/svg+xml", "png", "image/png", "jpg", "image/jpeg", "jpeg", "image/jpeg", "gif", "image/gif", "webp", "image/webp", "avif", "image/avif", "ico", "image/x-icon", "woff2", "font/woff2", "woff", "font/woff", "wasm", "application/wasm", "pdf", "application/pdf", "mp4", "video/mp4", "webm", "video/webm", "mp3", "audio/mpeg", "webmanifest", "application/manifest+json", "htm", "text/html; charset=utf-8", "csv", "text/csv; charset=utf-8", "md", "text/markdown; charset=utf-8", "ics", "text/calendar; charset=utf-8", "map", "application/json; charset=utf-8", "zip", "application/zip", "gz", "application/gzip", "tar", "application/x-tar", "ttf", "font/ttf", "otf", "font/otf", "bmp", "image/bmp", "wav", "audio/wav", "ogg", "audio/ogg", "m4a", "audio/mp4", "mov", "video/quicktime", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"]
+    for i in 0..types.len / 2 {
+        if lower.endsWith("." + types[2 * i]) { return types[2 * i + 1] }
+    }
+    return "application/octet-stream"
+}
+
+// First and last position of one byte range. An empty list means the header
+// does not apply, and [-1, -1] means that no byte satisfies it.
+private fn webRange(header: Text, size: Int) -> List<Int> {
+    let data = header.asBytes()
+    let none = emptyList<Int>()
+    if data.len < 8 || data.take(6) != "bytes=" { return none }
+    let dash = data.indexOf(45, 6)
+    if dash == data.len || data.indexOf(44, 6) != data.len { return none }
+    let left = webDigits(data.slice(6, dash))
+    let right = webDigits(data.slice(dash + 1, data.len))
+    if left == -2 || right == -2 || left == -1 && right == -1 { return none }
+    if left == -1 {
+        if right == 0 || size == 0 { return [-1, -1] }
+        if right > size { return [0, size - 1] }
+        return [size - right, size - 1]
+    }
+    if right != -1 && right < left { return none }
+    if left >= size { return [-1, -1] }
+    if right == -1 || right >= size { return [left, size - 1] }
+    return [left, right]
+}
+
+// -1 for no digits and -2 for anything that is not a number.
+private fn webDigits(data: Bytes) -> Int {
+    if data.len == 0 { return -1 }
+    if data.len > 15 { return -2 }
+    var n = 0
+    for i in 0..data.len {
+        if data[i] < 48 || data[i] > 57 { return -2 }
+        n = n * 10 + data[i] - 48
+    }
+    return n
+}
+
+// Weak comparison against a list of entity tags or a single star.
+private fn webTagListed(header: Text, tag: Text) -> Bool {
+    if header == "*" { return true }
+    let data = header.asBytes()
+    let wanted = tag.asBytes()
+    var at = 0
+    while at + wanted.len - 2 <= data.len {
+        // Tags here have the form W/"...". Match from the opening quote.
+        if data.slice(at, at + wanted.len - 2) == wanted.slice(2, wanted.len) { return true }
+        at += 1
+    }
+    return false
+}
+
+/// All values of a repeated request header, joined with commas.
+fn headerList(name: Text) -> Text uses net {
+    var values = emptyList<Text>()
+    for value in requestHeaders(name) { match tryText(value) { Ok(text) { values.push(text) } Err(_reason) {} } }
+    return values.join(", ")
+}
+
+/// Whether a comma-separated header contains this word in any letter case.
+fn headerHas(name: Text, word: Text) -> Bool uses net {
+    let wanted = word.lower()
+    return headerList(name).lower().split(",").any(item => item.trim() == wanted)
+}
+
+/// Whether the request comes from a page of this host or from a client that
+/// is not a browser. Check this before openSocket, because browsers let any
+/// page connect and send cookies along.
+fn sameOrigin() -> Bool uses net {
+    let origin = requestHeader("Origin").lower()
+    let host = requestHeader("Host").lower()
+    return origin == "" || origin == "https://" + host || origin == "http://" + host
+}
+
+/// Turn this request into a WebSocket. The tag names what it belongs to, such
+/// as a user or a room, in up to 112 bytes. Every message then goes to the
+/// message handler given to serveHttp, and `sockets(tag)` finds the open
+/// connections. The body of the returned response is an optional first
+/// message. False means that the request asks for no valid upgrade.
+fn openSocket(req: Request, tag: Text) -> Bool uses net {
+    if req.method != "GET" || !headerHas("Connection", "upgrade") || !headerHas("Upgrade", "websocket") || requestHeader("Sec-WebSocket-Version") != "13" { return false }
+    let key = requestHeader("Sec-WebSocket-Key")
+    match fromBase64(key) {
+        Ok(raw) { if raw.len != 16 || key.len != 24 { return false } }
+        Err(reason) { return false }
+    }
+    return startSocket(base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), tag)
+}
+
+/// Value of one cookie.
+fn cookie(name: Text) -> Option<Text> uses net {
+    for part in headerList("Cookie").split(";") {
+        let pair = part.trim()
+        if pair.startsWith(name + "=") { return Some(pair.slice(name.len + 1, pair.len)) }
+    }
+    return None
+}
+
+/// A cookie for sendCookie(). As it stands, it belongs to the whole site and
+/// ends with the browser session. Scripts cannot read it, and browsers send it
+/// over TLS only and not with forms of other sites. `seconds` is how long it
+/// lasts, a negative number deletes it. `sameSite` is "Strict", "Lax" or
+/// "None", and `domain` extends the cookie to all names below it.
+record Cookie {
+    name: Text
+    value: Text = ""
+    seconds: Int = 0
+    path: Text = "/"
+    domain: Text = ""
+    sameSite: Text = "Lax"
+    secure: Bool = true
+    httpOnly: Bool = true
+}
+
+/// Send a cookie with this response. A name, a value or another field that
+/// cookies cannot hold stops the request with the reason. Pass a value that
+/// comes from outside through urlEncode.
+fn sendCookie(c: Cookie) uses net {
+    let problem = webCookieProblem(c)
+    if problem != "" { assert(false, problem) }
+    var line = c.name + "=" + c.value + "; Path=" + c.path
+    if c.domain != "" { line += "; Domain=" + c.domain }
+    if c.httpOnly { line += "; HttpOnly" }
+    if c.secure { line += "; Secure" }
+    line += "; SameSite=" + c.sameSite
+    if c.seconds != 0 { line += "; Max-Age=" + intText(max(0, c.seconds)) }
+    responseHeader("Set-Cookie", line)
+}
+
+/// Send a cookie for the whole site that lasts for `seconds`, with the careful
+/// settings of Cookie.
+fn setCookie(name: Text, value: Text, seconds: Int) uses net { sendCookie(Cookie { name: name, value: value, seconds: seconds }) }
+
+// Why a browser would not take this cookie, or an empty text.
+private fn webCookieProblem(c: Cookie) -> Text {
+    if c.name == "" { return "a cookie needs a name" }
+    if !["Strict", "Lax", "None"].contains(c.sameSite) { return "sameSite of the cookie " + c.name + " is Strict, Lax or None, found " + quoted(c.sameSite) }
+    if c.name.contains("=") { return "the name of a cookie has no equals sign: " + c.name }
+    let signs = " \",;\\"
+    var at = webOutside(c.name, signs)
+    if at < c.name.len { return webForbidden("the name of a cookie", c.name, at) }
+    at = webOutside(c.value, signs)
+    if at < c.value.len { return webForbidden("the value of the cookie " + c.name, c.value, at) + ", pass it through urlEncode" }
+    at = webOutside(c.path, ";")
+    if at < c.path.len { return webForbidden("the path of the cookie " + c.name, c.path, at) }
+    at = webOutside(c.domain, ";")
+    if at < c.domain.len { return webForbidden("the domain of the cookie " + c.name, c.domain, at) }
+    return ""
+}
+
+// The first byte of a text that is one of these signs or no visible character
+// of ASCII, or the length of the text.
+private fn webOutside(text: Text, signs: Text) -> Int {
+    let data = text.asBytes()
+    for i in 0..data.len { if data[i] < 32 || data[i] > 126 || signs.asBytes().indexOf(data[i], 0) < signs.len { return i } }
+    return data.len
+}
+
+// The value may be a secret, so the message only tells the place.
+private fn webForbidden(what: Text, text: Text, at: Int) -> Text {
+    return what + " cannot hold the byte " + intText(text.asBytes()[at]) + " at position " + intText(at)
+}
+
+/// Encode a text as one value in a URL. A space becomes %20.
+fn urlEncode(value: Text) -> Text {
+    let data = value.asBytes()
+    let digits = "0123456789ABCDEF".asBytes()
+    var out = bytes(3 * data.len)
+    var n = 0
+    for i in 0..data.len {
+        let c = data[i]
+        if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 46 || c == 95 || c == 126 {
+            out[n] = c
+            n += 1
+        } else {
+            out[n] = 37
+            out[n + 1] = digits[c / 16]
+            out[n + 2] = digits[c % 16]
+            n += 3
+        }
+    }
+    return out.take(n).asText()
+}
+
+/// Text that can stand in the content of an HTML element or in an attribute
+/// between quotes. It replaces the characters & < > " and '. This does not make
+/// a text safe within a script or a style, or as the address of a link.
+fn escapeHtml(text: Text) -> Text {
+    let data = text.asBytes()
+    var more = 0
+    for c in data {
+        if c < 63 && c > 33 {
+            if c == 34 { more += 5 } else if c == 38 || c == 39 { more += 4 } else if c == 60 || c == 62 { more += 3 }
+        }
+    }
+    if more == 0 { return text }
+    var out = bytes(data.len + more)
+    var n = 0
+    for c in data {
+        out[n] = c
+        n += 1
+        if c < 63 && c > 33 {
+            if c == 60 || c == 62 {
+                out[n - 1] = 38
+                out[n] = if c == 60 { 108 } else { 103 }
+                out[n + 1] = 116
+                out[n + 2] = 59
+                n += 3
+            } else if c == 38 {
+                out[n] = 97
+                out[n + 1] = 109
+                out[n + 2] = 112
+                out[n + 3] = 59
+                n += 4
+            } else if c == 39 {
+                out[n - 1] = 38
+                out[n] = 35
+                out[n + 1] = 51
+                out[n + 2] = 57
+                out[n + 3] = 59
+                n += 4
+            } else if c == 34 {
+                out[n - 1] = 38
+                out[n] = 113
+                out[n + 1] = 117
+                out[n + 2] = 111
+                out[n + 3] = 116
+                out[n + 4] = 59
+                n += 5
+            }
+        }
+    }
+    return out.asText()
+}
+
+/// Undo the escapes of one value in a URL path. An escape without two
+/// hexadecimal digits stays as it is.
+fn urlDecode(value: Text) -> Text { return webUnescaped(value, false) }
+
+private fn webUnescaped(data: Bytes, form: Bool) -> Text {
+    var out = data
+    var n = 0
+    var i = 0
+    while i < data.len {
+        var c = data[i]
+        i += 1
+        if c == 43 && form { c = 32 } else if c == 37 && i + 2 <= data.len && webHex(data[i]) >= 0 && webHex(data[i + 1]) >= 0 {
+            c = webHex(data[i]) * 16 + webHex(data[i + 1])
+            i += 2
+        }
+        if c != data[n] { out[n] = c }
+        n += 1
+    }
+    return lossyText(out.take(n))
+}
+
+/// Text from bytes that should be UTF-8. Every part that is not becomes the
+/// replacement character U+FFFD, as in a browser.
+fn lossyText(data: Bytes) -> Text {
+    match tryText(data) {
+        Ok(value) { return value }
+        Err(reason) {}
+    }
+    var out = bytes(3 * data.len)
+    var n = 0
+    var i = 0
+    while i < data.len {
+        let size = webSequence(data, i)
+        if size > 0 {
+            for j in 0..size { out[n + j] = data[i + j] }
+            n += size
+            i += size
+        } else {
+            out[n] = 239
+            out[n + 1] = 191
+            out[n + 2] = 189
+            n += 3
+            i -= size
+        }
+    }
+    return out.take(n).asText()
+}
+
+// The length of the character at this place, or minus the length of what a
+// decoder replaces at once.
+private fn webSequence(data: Bytes, at: Int) -> Int {
+    let c = data[at]
+    if c < 128 { return 1 }
+    if c < 194 || c > 244 { return -1 }
+    let more = if c >= 240 { 3 } else if c >= 224 { 2 } else { 1 }
+    // The second byte excludes overlong forms, surrogates and large numbers.
+    var low = if c == 224 { 160 } else if c == 240 { 144 } else { 128 }
+    var high = if c == 237 { 159 } else if c == 244 { 143 } else { 191 }
+    for k in 1..more + 1 {
+        if at + k >= data.len || data[at + k] < low || data[at + k] > high { return -k }
+        low = 128
+        high = 191
+    }
+    return more + 1
+}
+
+/// The fields of a query or a form, such as a=1&b=two+words. A name that
+/// occurs several times keeps its first value.
+fn formFields(source: Text) -> Map<Text, Text> {
+    var fields = emptyMap<Text, Text>()
+    for part in source.split("&") {
+        let pair = webField(part)
+        if part != "" && !fields.has(pair[0]) { fields.put(pair[0], pair[1]) }
+    }
+    return fields
+}
+
+/// All values of one name in a query or a form.
+fn formValues(source: Text, name: Text) -> List<Text> {
+    var values = emptyList<Text>()
+    for part in source.split("&") {
+        let pair = webField(part)
+        if part != "" && pair[0] == name { values.push(pair[1]) }
+    }
+    return values
+}
+
+private fn webField(part: Text) -> List<Text> {
+    let data = part.asBytes()
+    let at = data.indexOf(61, 0)
+    if at == data.len { return [webUnescaped(data, true), ""] }
+    return [webUnescaped(data.take(at), true), webUnescaped(data.slice(at + 1, data.len), true)]
+}
+
+/// One value from the query of this request.
+fn queryValue(name: Text) -> Option<Text> uses net { return formFields(requestQuery()).get(name) }
+
+/// One part of a form with files. `fileName` is None for an ordinary field.
+/// It comes from the client without its folders. Do not use it as a path.
+record FormPart {
+    name: Text
+    fileName: Option<Text> = None
+    contentType: Text = "text/plain"
+    data: Bytes
+}
+
+/// The parts of a request with the content type multipart/form-data, which
+/// browsers send for forms with files. See bodyLimit for large files.
+fn formParts(req: Request) -> Result<List<FormPart>> uses net {
+    let kind = requestHeader("Content-Type")
+    if !kind.lower().startsWith("multipart/form-data") { return Err("expected the content type multipart/form-data, found " + quoted(kind)) }
+    let boundary = webParameter(kind, "boundary").getOr("")
+    if boundary == "" || boundary.len > 200 { return Err("expected a boundary of up to 200 bytes in the content type, found " + quoted(kind)) }
+    let data = req.body
+    let next = "\r\n--" + boundary
+    let first = "--" + boundary
+    let blank = "\r\n\r\n"
+    // Other text may stand before the first boundary line.
+    var at = if data.take(first.len) == first { first.len } else { data.indexOf(next, 0) + next.len }
+    var parts = emptyList<FormPart>()
+    while at + 2 <= data.len {
+        if data[at] == 45 && data[at + 1] == 45 { return Ok(parts) }
+        if data[at] != 13 || data[at + 1] != 10 { return Err("expected a line end behind the boundary at position " + intText(at)) }
+        if parts.len == 1000 { return Err("form has more than 1000 parts") }
+        let head = data.indexOf(blank, at)
+        if head == data.len { return Err("the form ends within the headers of part " + intText(parts.len + 1)) }
+        let end = data.indexOf(next, head + 4)
+        if end == data.len { return Err("the form ends within part " + intText(parts.len + 1)) }
+        let part = webPart(lossyText(data.slice(at, head)), data.slice(head + 4, end))?
+        parts.push(part)
+        at = end + next.len
+    }
+    return Err("the form ends without its last boundary")
+}
+
+private fn webPart(head: Text, data: Bytes) -> Result<FormPart> {
+    var part = FormPart { name: "", data: data }
+    var named = false
+    for line in head.split("\r\n") {
+        let colon = line.indexOf(":", 0)
+        let field = line.slice(0, colon).lower()
+        if field == "content-type" { part.contentType = line.slice(colon + 1, line.len).trim() }
+        if field == "content-disposition" {
+            match webParameter(line, "name") {
+                Some(name) {
+                    part.name = name
+                    named = true
+                }
+                None {}
+            }
+            match webParameter(line, "filename") {
+                Some(name) { part.fileName = Some(webLastName(name)) }
+                None {}
+            }
+        }
+    }
+    if !named { return Err("a part of the form has no name: " + quoted(head.trim())) }
+    return Ok(part)
+}
+
+// A parameter such as name="value" of a header line. Browsers write a quote
+// inside of a value as %22 and a line end as %0D%0A.
+private fn webParameter(line: Text, name: Text) -> Option<Text> {
+    let data = line.asBytes()
+    var i = data.indexOf(59, 0)
+    while i < data.len {
+        i += 1
+        while i < data.len && data[i] == 32 { i += 1 }
+        let equals = data.indexOf(61, i)
+        if equals == data.len { return None }
+        let key = line.slice(i, equals).trim().lower()
+        i = equals + 1
+        var value = bytes(0)
+        if i < data.len && data[i] == 34 {
+            i += 1
+            while i < data.len && data[i] != 34 {
+                if data[i] == 92 && i + 1 < data.len && data[i + 1] == 34 { i += 1 }
+                value = value + data.slice(i, i + 1)
+                i += 1
+            }
+            i = data.indexOf(59, min(i, data.len))
+        } else {
+            let end = data.indexOf(59, i)
+            value = line.slice(i, end).trim()
+            i = end
+        }
+        if key == name { return Some(value.asText().replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n")) }
+    }
+    return None
+}
+
+private fn webLastName(path: Text) -> Text {
+    let data = path.asBytes()
+    var from = data.len
+    while from > 0 && data[from - 1] != 47 && data[from - 1] != 92 { from -= 1 }
+    return path.slice(from, path.len)
+}
+
+/// Whether compression usually helps this content type.
+private fn webCompressible(kind: Text) -> Bool {
+    let name = kind.split(";")[0].trim().lower()
+    if name.len > 5 && name.startsWith("text/") || name.endsWith("+json") || name.endsWith("+xml") { return true }
+    return ["application/json", "application/javascript", "application/xml", "application/wasm", "application/x-ndjson"].contains(name)
+}
+
+/// Choose the encoding of this response and add Vary and Content-Encoding.
+/// The result is "br", "gzip" or "" for no compression.
+fn negotiated(kind: Text) -> Text uses net {
+    let encoding = webOffered(kind)
+    if encoding != "" { responseHeader("Content-Encoding", encoding) }
+    return encoding
+}
+
+private fn webOffered(kind: Text) -> Text uses net {
+    if !webCompressible(kind) { return "" }
+    if headerHas("Cache-Control", "no-transform") { return "" }
+    responseHeader("Vary", "accept-encoding")
+    return encodingFor(headerList("Accept-Encoding"))
+}
+
+/// Compress a response body when the client accepts it and it helps. Use this
+/// for generated content. Static files already do it.
+fn compressed(r: Response) -> Response uses net {
+    if r.status < 200 || r.status == 204 || r.status == 206 || r.status == 304 { return r }
+    let encoding = webOffered(r.contentType)
+    if encoding == "" || r.body.len < 512 { return r }
+    responseHeader("Content-Encoding", encoding)
+    return Response { status: r.status, contentType: r.contentType, body: compress(encoding, r.body) }
+}
+
+/// Answer GET or HEAD from the files below root, with validators, single byte
+/// ranges and compression. A path without a file tries name.html, and a folder
+/// tries index.html. A file name.br or name.gz beside the original is sent in
+/// its place, so a build can compress once. Without one, a text of up to 1 MiB
+/// is compressed each time. None leaves the request to the application. The
+/// server sends the files from the disk without holding them in memory.
+fn staticFile(root: Text, req: Request) -> Option<Response> uses files, net {
+    if req.method != "GET" && req.method != "HEAD" { return None }
+    match publicPath(req.path) {
+        Some(name) {
+            for file in if name == "" || name.endsWith("/") { [name + "index.html"] } else { [name, name + ".html"] } {
+                match webFile(root + "/" + file) {
+                    Some(found) { return Some(webSendFile(found, req.method == "HEAD")) }
+                    None {}
+                }
+            }
+        }
+        None {}
+    }
+    return None
+}
+
+// A file with its path, the time of its last change and its bytes, which stay on
+// the disk. The time is -1 when nobody can tell to which state the bytes belong.
+private record WebFile {
+    path: Text
+    changed: Int
+    data: Bytes
+}
+
+// The size and the time belong to the open file. When somebody puts another one
+// in its place at this moment, it is opened again. One that changes at every look
+// goes out as it is, without a time.
+private fn webFile(path: Text) -> Option<WebFile> uses files {
+    var info = webInfo(path)
+    var looks = 0
+    while info.len > 0 {
+        match fileBytes(path) {
+            Ok(data) {
+                let again = webInfo(path)
+                if again == info && data.len == info[0] { return Some(WebFile { path: path, changed: info[1], data: data }) }
+                looks += 1
+                if looks == 8 { return Some(WebFile { path: path, changed: -1, data: data }) }
+                info = again
+            }
+            Err(_reason) { return None }
+        }
+    }
+    return None
+}
+
+private fn webInfo(path: Text) -> List<Int> uses files {
+    let info = fileInfo(path).getOr([0, 0, 1])
+    return if info[2] == 0 { info } else { [] }
+}
+
+private fn webSendFile(file: WebFile, head: Bool) -> Response uses files, net {
+    let size = file.data.len
+    let kind = mimeType(file.path)
+    // Without a time there is nothing that a later request could refer to.
+    if file.changed < 0 { return Response { contentType: kind, body: file.data } }
+    let modified = httpDate(file.changed / 1000)
+    let tag = "W/\"" + intText(size) + "-" + intText(file.changed) + "\""
+    responseHeader("ETag", tag)
+    responseHeader("Last-Modified", modified)
+    responseHeader("Accept-Ranges", "bytes")
+    let encoding = webOffered(kind)
+    let known = headerList("If-None-Match")
+    if known != "" {
+        if webTagListed(known, tag) { return Response { status: 304, contentType: "" } }
+    } else if requestHeader("If-Modified-Since") == modified {
+        return Response { status: 304, contentType: "" }
+    }
+    let range = requestHeader("Range")
+    let condition = requestHeader("If-Range")
+    // A weak tag cannot prove that two parts belong together.
+    if range != "" && !head && (condition == "" || condition == modified) {
+        let part = webRange(range, size)
+        if part.len > 0 {
+            if part[0] < 0 {
+                responseHeader("Content-Range", "bytes */" + intText(size))
+                return Response { status: 416, contentType: "" }
+            }
+            responseHeader("Content-Range", "bytes " + intText(part[0]) + "-" + intText(part[1]) + "/" + intText(size))
+            return Response { status: 206, contentType: kind, body: file.data.slice(part[0], part[1] + 1) }
+        }
+    }
+    if encoding != "" && size >= 512 {
+        match webFile(file.path + if encoding == "gzip" { ".gz" } else { ".br" }) {
+            Some(ready) {
+                if ready.changed >= file.changed {
+                    responseHeader("Content-Encoding", encoding)
+                    return Response { contentType: kind, body: ready.data }
+                }
+            }
+            None {}
+        }
+        if size <= 1048576 {
+            responseHeader("Content-Encoding", encoding)
+            return Response { contentType: kind, body: compress(encoding, file.data) }
+        }
+    }
+    return Response { contentType: kind, body: file.data }
+}

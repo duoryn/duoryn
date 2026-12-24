@@ -1,0 +1,126 @@
+// A line of the section [dependencies] in duoryn.toml: the name of a module, its
+// place and where the line starts and ends.
+record Package {
+    name: Text
+    path: Text
+    from: Int
+    to: Int
+}
+
+// All of them. When the file has another line in this section, `fault` names it.
+record Packages {
+    items: List<Package> = []
+    fault: Text = ""
+    // Where the section starts and where a new line goes, or -1 without one.
+    section: Int = -1
+}
+
+fn readPackages(manifest: Bytes) -> Packages {
+    var all = Packages {}
+    var inside = false
+    var row = 0
+    var next = 0
+    while next < manifest.len {
+        let from = next
+        next = min(manifest.indexOf("\n", from) + 1, manifest.len)
+        row += 1
+        let place = "duoryn.toml:" + intText(row) + ": "
+        let text = tryText(manifest.slice(from, next))
+        if text.isErr() { all.fault = place + "invalid UTF-8, save the file as UTF-8" return all }
+        let line = text.getOr("").trim()
+        if line.startsWith("[") {
+            inside = line.split("#")[0].trim() == "[dependencies]"
+            if !inside && line.startsWith("[dependencies") { all.fault = place + "expected [dependencies], found " + quoted(line) return all }
+            if inside && all.section >= 0 { all.fault = place + "[dependencies] stands twice" return all }
+            if inside { all.section = next }
+        } else if inside && line != "" && !line.startsWith("#") {
+            let parts = line.split("\"")
+            let head = parts[0].trim()
+            let rest = if parts.len == 3 { parts[2].trim() } else { "?" }
+            if !head.endsWith("=") || rest != "" && !rest.startsWith("#") || parts[1] == "" {
+                all.fault = place + "expected a line such as prices = \"../prices\", found " + quoted(line)
+                return all
+            }
+            let name = head.slice(0, head.len - 1).trim()
+            if packageProblem(name) != "" { all.fault = place + packageProblem(name) return all }
+            for item in all.items { if item.name == name { all.fault = place + name + " stands twice in [dependencies]" return all } }
+            all.items.push(Package { name: name, path: parts[1], from: from, to: next })
+        }
+    }
+    return all
+}
+
+// Why a module cannot have this name, or an empty text.
+fn packageProblem(name: Text) -> Text {
+    if packageName(name) { return "" }
+    return if standardModule(name).len > 0 { name + " is a module of the library, choose another name" } else { "a module has a name of letters, digits and underscores, found " + quoted(name) }
+}
+
+// Local package operations only edit the current project's manifest.
+// Keep other sections, comments and their ordering intact.
+fn packageName(name: Text) -> Bool {
+    let raw = name.asBytes()
+    if raw.len == 0 || !letter(raw[0]) || raw.take(2) == "__".asBytes() { return false }
+    for ch in raw {
+        if !letter(ch) && !digit(ch) { return false }
+    }
+    return standardModule(name).len == 0
+}
+
+fn hasModule(path: Text) -> Bool uses files {
+    return readText(path, 1048576).isOk()
+}
+
+fn changePackage(remove: Bool) uses files, console, args {
+    if remove && argCount() != 2 || !remove && argCount() != 3 {
+        wrongUse(arg(0))
+    }
+    let name = arg(1)
+    if packageProblem(name) != "" { failure(packageProblem(name)) }
+    var addition = ""
+    if !remove {
+        let path = arg(2)
+        let raw = path.asBytes()
+        if raw.len == 0 || raw[0] == 47 { failure("write the place relative to this folder, such as ../shop: " + path) }
+        for ch in raw {
+            if ch < 32 || ch == 34 || ch == 92 || ch == 127 { failure("this path contains a quote, a backslash or a control character: " + path) }
+        }
+        if !hasModule(path + "/src/lib.duo") && !hasModule(path) { failure("there is no module at " + path + ", neither a file of this name nor src/lib.duo in such a folder") }
+        addition = name + " = \"" + path + "\"\n"
+    }
+    let manifest = "duoryn.toml"
+    var data = bytes(0)
+    match readFile(manifest, 1048576) {
+        Ok(contents) { data = contents }
+        Err(reason) { if reason != "no such file or folder: " + manifest { failure(reason) } }
+    }
+    let known = readPackages(data)
+    if known.fault != "" { failure(known.fault) }
+    var start = if known.section < 0 { data.len } else { known.section }
+    var end = start
+    var found = false
+    for item in known.items {
+        if item.name == name {
+            found = true
+            start = item.from
+            end = item.to
+        }
+    }
+    if remove && !found { failure("there is no " + name + " in " + manifest + meant(name, known.items.map(item => item.name))) }
+    if !remove && found { failure(name + " stands in " + manifest + " already") }
+    if !remove && known.section < 0 { addition = "[dependencies]\n" + addition }
+    if !remove && start > 0 && data[start - 1] != 10 { addition = "\n" + addition }
+    done(writeFile(manifest, data.take(start) + addition + data.slice(end)))
+    print("Updated " + manifest + ", duoryn lock keeps a copy of the sources")
+}
+
+fn printModules(json: Bool) uses workspace, console {
+    var p = workGet(1012)
+    var names = ""
+    while p < workGet(22) {
+        let path = pathOf(p)
+        if json { names = listEntry(names, jsonQuote(path)) } else { print(path) }
+        p = nextFile(p)
+    }
+    if json { print("{\"modules\":[" + names + "]}") }
+}

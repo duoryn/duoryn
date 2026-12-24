@@ -1,0 +1,40 @@
+// A small HTTP service.
+// Run: duoryn run examples/server.duo -- 8080
+// Then: curl -d '{"name": "Ada"}' localhost:8080/hello
+use http
+
+record Person { name: Text }
+record Greeting { message: Text }
+record Problem { error: Text }
+
+/// The handler can be tested without starting the server.
+fn handle(req: Request) -> Response uses none {
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/health" { return jsonResponse(200, "{\"ok\":true}") }
+    if req.method == "POST" && req.path == "/hello" {
+        match greet(req.body) {
+            Ok(message) { return jsonResponse(200, toJson(Greeting { message: message })) }
+            Err(reason) { return jsonResponse(400, toJson(Problem { error: reason })) }
+        }
+    }
+    return jsonResponse(404, toJson(Problem { error: "not found" }))
+}
+
+fn greet(body: Bytes) -> Result<Text> {
+    let person = fromJson<Person>(tryText(body)?)?
+    return Ok("Hello, " + person.name)
+}
+
+fn main() uses net, console, args {
+    print(listen(parseInt(arg(0))?)?)
+    serveHttp(handle, 4)
+}
+
+test "health check" {
+    assert(handle(Request { path: "/health" }).status == 200)
+}
+
+test "a greeting needs a name" {
+    let answer = handle(Request { method: "POST", path: "/hello", body: "{}" })
+    assert(answer.status == 400)
+    assert(answer.body == """{"error":"missing value at /name"}""")
+}

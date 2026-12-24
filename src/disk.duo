@@ -1,0 +1,69 @@
+// What the commands do with files. A failure ends the command with its reason.
+
+fn failure(message: Text) uses console {
+    eprint(message)
+    exitProgram(1)
+}
+
+fn done(result: Result<Bool>) uses console {
+    match result { Ok(_) {} Err(reason) { failure(reason) } }
+}
+
+// Create a folder. False means that it was there already.
+fn newFolder(path: Text) -> Bool uses files, console {
+    let made = createDir(path)
+    done(made)
+    return made.getOr(false)
+}
+
+// Put a finished program in the place of the old one. A build that was killed
+// can have left a file behind, and nobody knows whether it is still at work.
+fn replaceProgram(dest: Text, data: Bytes) uses files, console, executable {
+    for i in 0..100 {
+        let staged = dest + ".duoryn-tmp." + intText(i)
+        if fileInfo(staged).isErr() {
+            done(writeExecutable(staged, data))
+            match renameFile(staged, dest) {
+                Ok(_) { return }
+                Err(reason) {
+                    let _ = deleteFile(staged)
+                    failure(reason)
+                }
+            }
+        }
+    }
+    failure("delete the unfinished programs " + dest + ".duoryn-tmp.0 and so on, a build has no free name")
+}
+
+// Without a name every file below src, for a folder every file below it.
+fn sourceFiles(name: Text) -> List<Text> uses files, workspace, console {
+    let folder = if name == "" { "src" } else { name }
+    match fileInfo(folder) {
+        Ok(info) {
+            if info[2] != 1 { return [folder] }
+            let all = sourcesBelow(folder)
+            if all.len == 0 { failure("no file of Duoryn below " + folder) }
+            return all
+        }
+        Err(reason) { reportAt(folder, 1, 0, 0, cannotOpen(folder, reason)) }
+    }
+    return []
+}
+
+// Names with a dot in front and the folder build stay out, and nobody follows
+// a link to a folder that contains it.
+fn sourcesBelow(folder: Text) -> List<Text> uses files, console {
+    var all = emptyList<Text>()
+    match listDir(folder) {
+        Ok(names) {
+            for name in names.sorted() {
+                let path = if folder.endsWith("/") { folder + name } else { folder + "/" + name }
+                let what = match fileInfo(path) { Ok(info) { info[2] } Err(_) { 2 } }
+                if what == 0 && name.endsWith(".duo") { all = all.push(path) }
+                if what == 1 && !name.startsWith(".") && name != "build" && path.len < 1000 { all = all + sourcesBelow(path) }
+            }
+        }
+        Err(reason) { failure(reason) }
+    }
+    return all
+}

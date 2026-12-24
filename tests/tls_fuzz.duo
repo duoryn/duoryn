@@ -1,0 +1,92 @@
+use ./tls
+use client
+
+// The program beneath tests/tls_fuzz.py, which puts an opened copy of the module
+// tls beside it. The first argument selects its part:
+//   hands PORT ROOTS WAIT COUNT      handshakes one after the other
+//   echo PORT ROOTS WAIT SIZES...    one connection that sends everything back
+//   chains                           certificate chains from standard input
+fn number(b: Bytes) -> Int {
+    var n = 0
+    for i in 0..b.len { n = n * 256 + b[i] }
+    return n
+}
+
+fn connected(wait: Int) -> Result<Int> uses args, connect, files, clock, random {
+    let end = monotonicNanos() + wait * 1000000
+    let id = dial("127.0.0.1", parseInt(arg(1))?, "", end)?
+    match tlsStart(id, "localhost", "http/1.1", arg(2), end) {
+        Ok(binding) { return Ok(id) }
+        Err(reason) {
+            closeConnection(id)
+            return Err<Int>(reason)
+        }
+    }
+}
+
+fn hand() -> Result<Int> uses args, connect, files, clock, random {
+    let id = connected(parseInt(arg(3))?)?
+    sendData(id, "ping", 1000)?
+    let part = receiveData(id, 65536, 1000)?
+    closeConnection(id)
+    return Ok(part.len)
+}
+
+fn echo(id: Int) uses args, connect, clock, console {
+    let wait = parseInt(arg(3)).getOr(0)
+    var turn = 0
+    var total = 0
+    while true {
+        match receiveData(id, parseInt(arg(4 + turn % (argCount() - 4))).getOr(0), wait) {
+            Ok(part) {
+                if part.len == 0 {
+                    closeConnection(id)
+                    print("end " + intText(total))
+                    return
+                }
+                total += part.len
+                match sendData(id, part, 5000) {
+                    Ok(done) {}
+                    Err(reason) {
+                        print("send: " + reason)
+                        return
+                    }
+                }
+            }
+            Err(reason) {
+                print("after " + intText(total) + ": " + reason)
+                closeConnection(id)
+                return
+            }
+        }
+        turn += 1
+    }
+}
+
+// Each case holds the time, the host, the file of authorities and the chain,
+// all with their size in front, behind the size of the whole case.
+fn chains(data: Bytes) uses console, files {
+    var at = 0
+    while at < data.len {
+        let end = at + 4 + number(data.slice(at, at + 4))
+        at += 4
+        var parts = emptyList<Bytes>()
+        while at < end {
+            let next = at + 4 + number(data.slice(at, at + 4))
+            parts.push(data.slice(at + 4, next))
+            at = next
+        }
+        var chain = emptyList<Bytes>()
+        for i in 3..parts.len { chain.push(parts[i]) }
+        match certTrusted(chain, parts[1].asText(), true, parts[2].asText(), number(parts[0])) {
+            Ok(leaf) { print("ok") }
+            Err(reason) { print(reason) }
+        }
+    }
+}
+
+fn main() uses args, input, console, connect, files, clock, random {
+    if arg(0) == "chains" { match readUpTo(16777216) { Ok(data) { chains(data) } Err(reason) { print(reason) } } }
+    if arg(0) == "echo" { match connected(5000) { Ok(id) { echo(id) } Err(reason) { print("start: " + reason) } } }
+    if arg(0) == "hands" { for i in 0..parseInt(arg(4))? { match hand() { Ok(n) { print("ok") } Err(reason) { print(reason) } } } }
+}

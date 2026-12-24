@@ -1,0 +1,513 @@
+// Written by scripts/machine.py from src/machine.s. Do not edit.
+
+// Returns whether the routine has a result, or -1 for another name.
+fn machineCode(id: Int, signature: Int) -> Int uses workspace, console {
+    // __moveCode: to, from, count
+    if named(id, "__moveCode") {
+        checkType(signature, 111)
+        emit("59 5e 5f 0f 1f 84 00 14 03 c2 80 0f 1f 84 00 c7 03 ff 01 48 83 f9 10 77 5a 83 f9 08 72 15 48 8b")
+        emit("06 48 8b 54 0e f8 48 89 07 48 89 54 0f f8 e9 ec 02 00 00 83 f9 04 72 11 8b 06 8b 54 0e fc 89 07")
+        emit("89 54 0f fc e9 d6 02 00 00 85 c9 0f 84 ce 02 00 00 89 ca d1 ea 0f b6 06 44 0f b6 04 16 44 0f b6")
+        emit("4c 0e ff 88 07 44 88 04 17 44 88 4c 0f ff e9 ac 02 00 00 f3 0f 6f 06 f3 0f 6f 4c 0e f0 48 83 f9")
+        emit("20 77 0f f3 0f 7f 07 f3 0f 7f 4c 0f f0 e9 8d 02 00 00 f3 0f 6f 56 10 f3 0f 6f 5c 0e e0 4c 8d 04")
+        emit("0f 48 83 f9 40 77 1a f3 0f 7f 07 f3 0f 7f 57 10 f3 41 0f 7f 58 e0 f3 41 0f 7f 48 f0 e9 5e 02 00")
+        emit("00 48 89 f8 48 29 f0 48 29 fe 48 81 f9 00 02 00 00 0f 83 f2 00 00 00 48 39 c8 72 7b 66 0f 6f e0")
+        emit("f3 41 0f 6f 54 30 d0 f3 41 0f 6f 44 30 c0 48 89 fa 48 83 e2 f0 48 83 c2 10 49 83 e8 40 4c 39 c2")
+        emit("73 35 f3 0f 6f 2c 32 f3 0f 6f 74 32 10 f3 0f 6f 7c 32 20 f3 44 0f 6f 44 32 30 66 0f 7f 2a 66 0f")
+        emit("7f 72 10 66 0f 7f 7a 20 66 44 0f 7f 42 30 48 83 c2 40 4c 39 c2 72 cb f3 41 0f 7f 00 f3 41 0f 7f")
+        emit("50 10 f3 41 0f 7f 58 20 f3 41 0f 7f 48 30 f3 0f 7f 27 e9 c8 01 00 00 f3 0f 6f 5c 37 20 f3 0f 6f")
+        emit("64 37 30 49 8d 50 ff 48 83 e2 f0 48 8d 47 40 48 39 c2 76 37 f3 0f 6f 6c 32 f0 f3 0f 6f 74 32 e0")
+        emit("f3 0f 6f 7c 32 d0 f3 44 0f 6f 44 32 c0 66 0f 7f 6a f0 66 0f 7f 72 e0 66 0f 7f 7a d0 66 44 0f 7f")
+        emit("42 c0 48 83 ea 40 48 39 c2 77 c9 f3 0f 7f 07 f3 0f 7f 57 10 f3 0f 7f 5f 20 f3 0f 7f 67 30 f3 41")
+        emit("0f 7f 48 f0 e9 56 01 00 00 8b 14 25 f0 ff 00 10 83 fa 01 74 50 77 40 53 50 51 b8 01 00 00 00 31")
+        emit("c9 0f a2 41 b9 02 00 00 00 81 e1 00 00 00 18 81 f9 00 00 00 18 75 13 31 c9 0f 01 d0 83 e0 06 83")
+        emit("f8 06 75 06 41 b9 01 00 00 00 44 89 0c 25 f0 ff 00 10 59 58 5b eb b2 48 39 c8 0f 83 bc fe ff ff")
+        emit("e9 32 ff ff ff c5 fe 6f 04 37 c4 c1 7e 6f 4c 30 e0 48 39 c8 72 77 c4 c1 7e 6f 54 30 c0 c4 c1 7e")
+        emit("6f 5c 30 a0 c4 c1 7e 6f 64 30 80 48 89 fa 48 83 e2 e0 48 83 c2 20 49 83 c0 80 c5 fe 6f 2c 32 c5")
+        emit("fe 6f 74 32 20 c5 fe 6f 7c 32 40 c5 7e 6f 44 32 60 c5 fd 7f 2a c5 fd 7f 72 20 c5 fd 7f 7a 40 c5")
+        emit("7d 7f 42 60 48 83 ea 80 4c 39 c2 72 cd c4 c1 7e 7f 20 c4 c1 7e 7f 58 20 c4 c1 7e 7f 50 40 c4 c1")
+        emit("7e 7f 48 60 c5 fe 7f 07 c5 f8 77 eb 72 c5 fe 6f 54 37 20 c5 fe 6f 5c 37 40 c5 fe 6f 64 37 60 49")
+        emit("8d 50 ff 48 83 e2 e0 48 8d 87 80 00 00 00 c5 fe 6f 6c 32 e0 c5 fe 6f 74 32 c0 c5 fe 6f 7c 32 a0")
+        emit("c5 7e 6f 44 32 80 c5 fd 7f 6a e0 c5 fd 7f 72 c0 c5 fd 7f 7a a0 c5 7d 7f 42 80 48 83 c2 80 48 39")
+        emit("c2 77 cb c5 fe 7f 07 c5 fe 7f 57 20 c5 fe 7f 5f 40 c5 fe 7f 67 60 c4 c1 7e 7f 48 e0 c5 f8 77")
+        return 0
+    }
+    // __fillCode: to, byte, count
+    if named(id, "__fillCode") {
+        checkType(signature, 111)
+        emit("59 58 5f 0f 1f 84 00 7a 00 83 80 0f 1f 84 00 c7 00 01 00 0f b6 c0 48 ba 01 01 01 01 01 01 01 01")
+        emit("48 0f af c2 48 83 f9 10 73 2f 83 f9 08 72 0a 48 89 07 48 89 44 0f f8 eb 4c 83 f9 04 72 08 89 07")
+        emit("89 44 0f fc eb 3f 85 c9 74 3b 89 ca d1 ea 88 07 88 04 17 88 44 0f ff eb 2c 48 81 f9 00 03 00 00")
+        emit("77 21 66 48 0f 6e c0 66 0f 6c c0 48 8d 54 0f f0 f3 0f 7f 07 48 83 c7 10 48 39 d7 72 f3 f3 0f 7f")
+        emit("02 eb 02 f3 aa")
+        return 0
+    }
+    // __scan: address, byte, count -> index of this byte, or count
+    if named(id, "__scan") {
+        checkType(signature, 111)
+        emit("5a 59 5e 0f 1f 84 00 55 00 46 80 0f 1f 84 00 c7 00 03 00 66 0f 6e c1 66 0f 60 c0 66 0f 61 c0 66")
+        emit("0f 70 c0 00 31 c0 48 8d 48 10 48 39 d1 77 1e f3 0f 6f 0c 06 66 0f 74 c8 66 0f d7 f9 85 ff 75 05")
+        emit("48 89 c8 eb e1 0f bc ff 48 01 f8 eb 13 66 0f 7e c1 48 39 d0 73 0a 38 0c 06 74 05 48 ff c0 eb f1")
+        return 1
+    }
+    // __differ: a, b, count -> index of the first different byte, or count
+    if named(id, "__differ") {
+        checkType(signature, 111)
+        emit("5a 5e 5f 0f 1f 84 00 6f 00 c4 80 0f 1f 84 00 c7 00 03 00 31 c0 48 8d 48 10 48 39 d1 77 20 f3 0f")
+        emit("6f 04 07 f3 0f 6f 0c 06 66 0f 74 c1 66 0f d7 c8 81 f1 ff ff 00 00 75 3c 48 83 c0 10 eb d7 48 8d")
+        emit("48 08 48 39 d1 77 0e 48 8b 0c 07 48 33 0c 06 75 17 48 83 c0 08 48 39 d0 73 20 0f b6 0c 07 3a 0c")
+        emit("06 75 17 48 ff c0 eb ed 48 0f bc c9 c1 e9 03 48 01 c8 eb 06 0f bc c9 48 01 c8")
+        return 1
+    }
+    // __checksumCode: from, count -> the bytes as digits of a number to the base 257, modulo 2^31 - 1
+    if named(id, "__checksumCode") {
+        checkType(signature, 11)
+        emit("59 5e 0f 1f 84 00 5d 01 42 80 0f 1f 84 00 47 00 00 00 b8 11 00 00 00 48 83 e9 10 0f 82 0b 01 00")
+        emit("00 48 69 c0 83 81 cf 10 0f b6 16 48 69 d2 02 7f 50 40 48 01 d0 0f b6 56 01 48 69 d2 db a3 ac 13")
+        emit("48 01 d0 0f b6 56 02 48 69 d2 3a 69 43 50 48 01 d0 0f b6 56 03 48 69 d2 b1 b7 8b 44 48 01 d0 0f")
+        emit("b6 56 04 48 69 d2 2f 88 03 41 48 01 d0 0f b6 56 05 48 69 d2 5b 2c d7 69 48 01 d0 0f b6 56 06 48")
+        emit("69 d2 22 0a cd 1c 48 01 d0 0f b6 56 07 48 69 d2 91 78 54 48 48 01 d0 0f b6 56 08 48 69 d2 47 31")
+        emit("23 25 48 01 d0 0f b6 56 09 48 69 d2 1f 12 11 14 48 01 d0 0f b6 56 0a 48 69 d2 0b 07 0a 0a 48 01")
+        emit("d0 0f b6 56 0b 48 69 d2 03 04 06 04 48 01 d0 0f b6 56 0c 48 69 d2 01 03 03 01 48 01 d0 0f b6 56")
+        emit("0d 48 69 d2 01 02 01 00 48 01 d0 0f b6 56 0e 48 69 d2 01 01 00 00 48 01 d0 0f b6 56 0f 48 01 d0")
+        emit("48 89 c2 48 c1 ea 1f 25 ff ff ff 7f 48 01 d0 48 89 c2 48 c1 ea 1f 25 ff ff ff 7f 48 01 d0 48 83")
+        emit("c6 10 48 83 e9 10 0f 83 f5 fe ff ff 48 83 c1 10 74 24 48 69 c0 01 01 00 00 0f b6 16 48 01 d0 48")
+        emit("89 c2 48 c1 ea 1f 25 ff ff ff 7f 48 01 d0 48 ff c6 48 ff c9 75 dc 48 8d 90 01 00 00 80 48 3d ff")
+        emit("ff ff 7f 48 0f 43 c2")
+        return 1
+    }
+    // __plain: from, end -> address of the first quote, backslash or control byte, or end
+    if named(id, "__plain") {
+        checkType(signature, 11)
+        emit("5a 58 0f 1f 84 00 ba 00 05 80 0f 1f 84 00 87 00 07 07 b9 22 22 22 22 66 44 0f 6e c1 66 45 0f 70")
+        emit("c0 00 b9 5c 5c 5c 5c 66 44 0f 6e c9 66 45 0f 70 c9 00 b9 1f 1f 1f 1f 66 44 0f 6e d1 66 45 0f 70")
+        emit("d2 00 48 89 d7 48 29 c7 76 7a 48 83 ff 10 73 10 89 c1 81 e1 ff 0f 00 00 81 f9 f0 0f 00 00 77 42")
+        emit("f3 0f 6f 00 66 0f 6f c8 66 41 0f 74 c8 66 0f 6f d0 66 41 0f 74 d1 66 0f eb ca 66 0f 6f d0 66 41")
+        emit("0f da d2 66 0f 74 d0 66 0f eb ca 66 0f d7 c9 48 83 ff 10 73 03 0f ab f9 85 c9 75 22 48 83 c0 10")
+        emit("eb a0 0f b6 08 80 f9 20 72 1a 80 f9 22 74 15 80 f9 5c 74 10 48 ff c0 48 39 d0 72 e6 eb 06 0f bc")
+        emit("c9 48 01 c8")
+        return 1
+    }
+    // __hashCode: from, count, seed -> 31 bits
+    if named(id, "__hashCode") {
+        checkType(signature, 111)
+        emit("41 5a 59 5e 0f 1f 84 00 98 00 42 84 0f 1f 84 00 c7 0f 00 00 49 b8 2f 64 bd 78 64 1d 76 a0 49 b9")
+        emit("db 28 b4 a0 d1 7e 03 e7 49 89 cb 4d 31 c2 48 83 f9 10 76 20 48 8b 06 4c 31 c8 48 8b 56 08 4c 31")
+        emit("d2 48 f7 e2 48 31 d0 49 89 c2 48 83 c6 10 48 83 e9 10 eb da 31 c0 31 d2 83 f9 08 72 0a 48 8b 06")
+        emit("48 8b 54 0e f8 eb 24 83 f9 04 72 08 8b 06 8b 54 0e fc eb 17 85 c9 74 13 0f b6 06 0f b6 7c 0e ff")
+        emit("c1 e0 08 09 f8 d1 e9 0f b6 14 0e 4c 31 c8 4c 31 d2 48 f7 e2 48 31 d0 4d 31 cb 49 f7 e3 48 31 d0")
+        emit("48 c1 e8 21")
+        return 1
+    }
+    // __dot64: a, b, count -> the sum of the products of two rows of Floats
+    if named(id, "__dot64") {
+        checkType(signature, 111)
+        emit("5a 5f 5e 0f 1f 84 00 57 00 c4 80 0f 1f 84 00 c7 00 07 00 66 0f ef c0 31 c9 48 83 fa 02 72 2b 48")
+        emit("83 ea 02 66 0f 10 0c ce 66 0f 10 14 cf 66 0f 59 ca f2 0f 58 c1 66 0f 15 c9 f2 0f 58 c1 48 83 c1")
+        emit("02 48 39 d1 76 dd 48 83 c2 02 48 39 d1 73 0e f2 0f 10 0c ce f2 0f 59 0c cf f2 0f 58 c1 66 48 0f")
+        emit("7e c0")
+        return 1
+    }
+    // __dot32: a, b, count -> the same for numbers of 4 bytes
+    if named(id, "__dot32") {
+        checkType(signature, 111)
+        emit("5a 5f 5e 0f 1f 84 00 59 00 c4 80 0f 1f 84 00 c7 00 07 00 66 0f ef c0 31 c9 48 83 fa 02 72 29 48")
+        emit("83 ea 02 0f 5a 0c 8e 0f 5a 14 8f 66 0f 59 ca f2 0f 58 c1 66 0f 15 c9 f2 0f 58 c1 48 83 c1 02 48")
+        emit("39 d1 76 df 48 83 c2 02 48 39 d1 73 12 f3 0f 5a 0c 8e f3 0f 5a 14 8f f2 0f 59 ca f2 0f 58 c1 66")
+        emit("48 0f 7e c0")
+        return 1
+    }
+    // __dotFour: rows, query, bytes in a row, out
+    if named(id, "__dotFour") {
+        checkType(signature, 1111)
+        emit("41 58 5a 5f 5e 0f 1f 84 00 90 00 c4 81 0f 1f 84 00 c6 0f 07 3f 4c 8d 0c 16 4d 8d 14 11 4d 8d 1c")
+        emit("12 31 c9 66 0f ef c0 66 0f ef c9 0f 5a 14 0f 44 0f 5a 0c 0e 45 0f 5a 14 09 45 0f 5a 1c 0a 45 0f")
+        emit("5a 24 0b 66 44 0f 59 ca 66 44 0f 59 d2 66 44 0f 59 da 66 44 0f 59 e2 66 45 0f 28 e9 66 45 0f 14")
+        emit("ca 66 45 0f 15 ea 66 45 0f 28 c3 66 45 0f 14 dc 66 45 0f 15 c4 66 41 0f 58 c1 66 41 0f 58 cb 66")
+        emit("41 0f 58 c5 66 41 0f 58 c8 48 83 c1 08 48 39 d1 72 99 66 41 0f 11 00 66 41 0f 11 48 10")
+        return 0
+    }
+    // __ascii: from, end -> address of the first byte above 127, or end
+    if named(id, "__ascii") {
+        checkType(signature, 11)
+        emit("5a 58 0f 1f 84 00 38 00 05 80 0f 1f 84 00 07 00 01 00 48 8d 48 10 48 39 d1 77 12 f3 0f 6f 00 66")
+        emit("0f d7 c8 85 c9 75 15 48 83 c0 10 eb e5 48 39 d0 73 10 80 38 00 7c 0b 48 ff c0 eb f1 0f bc c9 48")
+        emit("01 c8")
+        return 1
+    }
+    // __bump: counter, change
+    if named(id, "__bump") {
+        checkType(signature, 11)
+        emit("5a 59 0f 1f 84 00 18 00 06 80 0f 1f 84 00 06 00 00 00 48 03 11 48 89 11 48 3b 51 08 7e 04 48 89")
+        emit("51 08")
+        return 0
+    }
+    // __probe: cells, mask, tag, start -> the next cell that is 0 or has the tag above bit 32
+    if named(id, "__probe") {
+        checkType(signature, 1111)
+        emit("58 5a 59 5e 0f 1f 84 00 22 00 47 80 0f 1f 84 00 c7 00 00 00 48 21 c8 48 8b 3c c6 48 85 ff 74 0e")
+        emit("48 c1 ef 20 48 39 d7 74 05 48 ff c0 eb e6")
+        return 1
+    }
+    // __lesserCode: a, b, high -> the smaller Float, or the larger one when high is 1
+    if named(id, "__lesserCode") {
+        checkType(signature, 111)
+        emit("5e 59 58 0f 1f 84 00 40 00 43 80 0f 1f 84 00 47 00 03 00 66 48 0f 6e c0 66 48 0f 6e c9 66 0f 2e")
+        emit("c1 7a 1f 74 0f 0f 97 c2 0f b6 d2 39 f2 74 1c 48 89 c8 eb 17 85 f6 75 05 48 09 c8 eb 0e 48 21 c8")
+        emit("eb 09 f2 0f 58 c1 66 48 0f 7e c0")
+        return 1
+    }
+    // __wholeCode: value, kind -> the whole Float below (0), above (1) or nearest (2)
+    if named(id, "__wholeCode") {
+        checkType(signature, 11)
+        emit("59 58 0f 1f 84 00 94 00 03 80 0f 1f 84 00 c7 00 07 00 66 48 0f 6e c0 48 89 c2 48 d1 e2 48 d1 ea")
+        emit("48 be 00 00 00 00 00 00 30 43 48 39 f2 73 6f f2 48 0f 2c d0 66 0f ef c9 f2 48 0f 2a ca 83 f9 01")
+        emit("74 0d 77 16 66 0f 2e c8 76 44 48 ff ca eb 3a 66 0f 2e c1 76 39 48 ff c2 eb 2f 0f 28 d0 f2 0f 5c")
+        emit("d1 66 48 0f 7e d6 48 d1 e6 48 d1 ee 48 bf 00 00 00 00 00 00 e0 3f 48 39 fe 72 13 48 89 c6 48 c1")
+        emit("fe 3f 48 83 ce 01 48 01 f2 f2 48 0f 2a ca 66 48 0f 7e ca 48 c1 e8 3f 48 c1 e0 3f 48 09 d0")
+        return 1
+    }
+    // __start: text -> the address of its bytes, for a text in one piece
+    if named(id, "__start") {
+        checkType(signature, 1)
+        emit("59 0f 1f 84 00 15 00 02 80 0f 1f 84 00 03 00 00 00 48 8b 41 10 48 85 c0 75 04 48 8d 41 18")
+        return 1
+    }
+    // __equal: a, b -> 1 or 0 for two texts of the same length, or -1 when one lies in pieces
+    if named(id, "__equal") {
+        checkType(signature, 11)
+        emit("5e 5f 0f 1f 84 00 e4 00 c0 80 0f 1f 84 00 c7 03 03 00 48 8b 17 48 8b 47 10 48 8d 4f 18 48 85 c0")
+        emit("0f 88 ba 00 00 00 48 0f 44 c1 4c 8b 46 10 48 8d 4e 18 4d 85 c0 0f 88 a5 00 00 00 4c 0f 44 c1 48")
+        emit("83 fa 10 73 62 48 83 fa 08 73 46 48 83 fa 04 73 2c 48 85 d2 0f 84 8f 00 00 00 0f b6 08 41 3a 08")
+        emit("75 7a 0f b6 4c 10 ff 41 3a 4c 10 ff 75 6e 48 d1 ea 0f b6 0c 10 41 3a 0c 10 75 61 eb 6c 8b 08 41")
+        emit("3b 08 75 58 8b 4c 10 fc 41 3b 4c 10 fc 75 4d eb 58 48 8b 08 49 3b 08 75 43 48 8b 4c 10 f8 49 3b")
+        emit("4c 10 f8 75 37 eb 42 31 c9 48 83 ea 10 f3 0f 6f 04 08 f3 41 0f 6f 0c 08 66 0f 74 c1 66 44 0f d7")
+        emit("c8 41 81 f9 ff ff 00 00 75 12 48 39 d1 73 1a 48 83 c1 10 48 39 d1 48 0f 47 ca eb d1 31 c0 eb 0e")
+        emit("48 c7 c0 ff ff ff ff eb 05 b8 01 00 00 00")
+        return 1
+    }
+    // __findText: cells, mask, tag, items, key, count -> the position of this text, or -1 minus the free cell
+    if named(id, "__findText") {
+        checkType(signature, 111111)
+        emit("41 58 5f 41 59 5a 59 5e 0f 1f 84 00 cf 00 c6 83 0f 1f 84 00 c7 0f 00 00 49 89 d2 49 21 ca 4a 8b")
+        emit("04 d6 48 85 c0 0f 84 a5 00 00 00 49 89 c3 49 c1 eb 20 49 39 d3 74 05 49 ff c2 eb df 89 c0 4d 8b")
+        emit("5c c1 f8 4d 39 03 75 ef 51 56 49 8b 73 10 48 85 f6 75 04 49 8d 73 18 45 31 db 49 83 f8 08 72 25")
+        emit("4a 8b 0c 1e 4a 3b 0c 1f 75 5f 49 83 c3 08 49 8d 4b 08 4c 39 c1 76 e9 4a 8b 4c 06 f8 4a 3b 4c 07")
+        emit("f8 74 55 eb 44 41 83 f8 04 72 14 8b 0e 3b 0f 75 38 42 8b 4c 06 fc 42 3b 4c 07 fc 74 3b eb 2a 45")
+        emit("85 c0 74 34 0f b6 0e 3a 0f 75 1e 42 0f b6 4c 06 ff 42 3a 4c 07 ff 75 11 4d 89 c3 49 d1 eb 42 0f")
+        emit("b6 0c 1e 42 3a 0c 1f 74 0f 5e 59 e9 67 ff ff ff 4c 89 d0 48 f7 d0 eb 07 48 83 c4 10 48 ff c8")
+        return 1
+    }
+    // __reindex: old cells, count, new cells, new mask
+    if named(id, "__reindex") {
+        checkType(signature, 1111)
+        emit("59 5a 5f 5e 0f 1f 84 00 35 00 c6 80 0f 1f 84 00 c7 01 00 00 48 85 ff 74 28 48 ff cf 48 8b 04 fe")
+        emit("48 85 c0 74 ef 49 89 c0 49 c1 e8 20 49 21 c8 4a 83 3c c2 00 74 05 49 ff c0 eb f1 4a 89 04 c2 eb")
+        emit("d3")
+        return 0
+    }
+    // __sortWords: data, room of the same size, count -> where the sorted words are
+    if named(id, "__sortWords") {
+        checkType(signature, 111)
+        emit("5a 5f 5e 0f 1f 84 00 7d 01 c4 80 0f 1f 84 00 c7 0f 00 00 53 48 83 fa 30 77 3b b9 01 00 00 00 48")
+        emit("39 d1 0f 83 5c 01 00 00 48 89 c8 48 c1 e0 03 4c 8b 04 06 48 85 c0 74 14 4c 8b 54 06 f8 4d 39 c2")
+        emit("76 0a 4c 89 14 06 48 83 e8 08 eb e7 4c 89 04 06 48 ff c1 eb ca 48 81 ec 00 40 00 00 49 89 f8 48")
+        emit("89 e7 b9 00 08 00 00 31 c0 f3 48 ab 4c 89 c7 48 89 d1 48 c1 e1 03 48 01 f1 48 89 f0 4c 8b 00 45")
+        emit("0f b6 c8 4a ff 04 cc 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 08 00 00 49 c1 e8 08 45 0f b6 c8 4a")
+        emit("ff 84 cc 00 10 00 00 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 18 00 00 49 c1 e8 08 45 0f b6 c8 4a")
+        emit("ff 84 cc 00 20 00 00 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 28 00 00 49 c1 e8 08 45 0f b6 c8 4a")
+        emit("ff 84 cc 00 30 00 00 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 38 00 00 48 83 c0 08 48 39 c8 0f 82")
+        emit("78 ff ff ff 31 c9 48 89 e3 48 8b 06 48 d3 e8 0f b6 c0 48 39 14 c3 74 56 45 31 c0 49 89 f9 4e 8b")
+        emit("14 c3 4e 89 0c c3 49 c1 e2 03 4d 01 d1 41 ff c0 41 81 f8 00 01 00 00 72 e5 49 89 f0 49 89 d1 49")
+        emit("c1 e1 03 49 01 f1 49 8b 00 49 89 c2 49 d3 ea 45 0f b6 d2 4e 8b 1c d3 49 89 03 49 83 c3 08 4e 89")
+        emit("1c d3 49 83 c0 08 4d 39 c8 72 db 48 87 fe 48 81 c3 00 08 00 00 83 c1 08 83 f9 40 72 8c 48 81 c4")
+        emit("00 40 00 00 5b 48 89 f0")
+        return 1
+    }
+    // __sortPairs: data, room of the same size, count -> where the sorted pairs of word and value are
+    if named(id, "__sortPairs") {
+        checkType(signature, 111)
+        emit("5a 5f 5e 0f 1f 84 00 99 01 c4 80 0f 1f 84 00 c7 0f 00 00 53 48 83 fa 30 77 4f b9 01 00 00 00 48")
+        emit("39 d1 0f 83 78 01 00 00 48 89 c8 48 c1 e0 04 4c 8b 04 06 4c 8b 4c 06 08 48 85 c0 74 1e 4c 8b 54")
+        emit("06 f0 4d 39 c2 76 14 4c 89 14 06 4c 8b 54 06 f8 4c 89 54 06 08 48 83 e8 10 eb dd 4c 89 04 06 4c")
+        emit("89 4c 06 08 48 ff c1 eb b6 48 81 ec 00 40 00 00 49 89 f8 48 89 e7 b9 00 08 00 00 31 c0 f3 48 ab")
+        emit("4c 89 c7 48 89 d1 48 c1 e1 04 48 01 f1 48 89 f0 4c 8b 00 45 0f b6 c8 4a ff 04 cc 49 c1 e8 08 45")
+        emit("0f b6 c8 4a ff 84 cc 00 08 00 00 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 10 00 00 49 c1 e8 08 45")
+        emit("0f b6 c8 4a ff 84 cc 00 18 00 00 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 20 00 00 49 c1 e8 08 45")
+        emit("0f b6 c8 4a ff 84 cc 00 28 00 00 49 c1 e8 08 45 0f b6 c8 4a ff 84 cc 00 30 00 00 49 c1 e8 08 45")
+        emit("0f b6 c8 4a ff 84 cc 00 38 00 00 48 83 c0 10 48 39 c8 0f 82 78 ff ff ff 31 c9 48 89 e3 48 8b 06")
+        emit("48 d3 e8 0f b6 c0 48 39 14 c3 74 5e 45 31 c0 49 89 f9 4e 8b 14 c3 4e 89 0c c3 49 c1 e2 04 4d 01")
+        emit("d1 41 ff c0 41 81 f8 00 01 00 00 72 e5 49 89 f0 49 89 d1 49 c1 e1 04 49 01 f1 49 8b 00 49 89 c2")
+        emit("49 d3 ea 45 0f b6 d2 4e 8b 1c d3 49 89 03 49 8b 40 08 49 89 43 08 49 83 c3 10 4e 89 1c d3 49 83")
+        emit("c0 10 4d 39 c8 72 d3 48 87 fe 48 81 c3 00 08 00 00 83 c1 08 83 f9 40 72 84 48 81 c4 00 40 00 00")
+        emit("5b 48 89 f0")
+        return 1
+    }
+    // __sortKeys: from, step, count, to, kind
+    if named(id, "__sortKeys") {
+        checkType(signature, 11111)
+        emit("41 58 5f 59 5a 5e 0f 1f 84 00 76 00 c6 81 0f 1f 84 00 c7 0f 01 00 49 b9 00 00 00 00 00 00 00 80")
+        emit("45 31 d2 49 39 ca 73 5c 4a 8b 04 d6 4d 85 c0 74 3c 41 83 f8 01 75 26 66 48 0f 6e c0 66 0f 2e c0")
+        emit("7b 0a 48 b8 00 00 00 00 00 00 f8 7f 4c 39 c8 75 07 83 fa 10 75 02 31 c0 49 89 c3 eb 06 49 89 c3")
+        emit("49 f7 d3 49 c1 fb 3f 49 d1 eb 4c 31 d8 4c 31 c8 48 89 07 83 fa 10 75 04 4c 89 57 08 48 01 d7 49")
+        emit("ff c2 eb 9f")
+        return 0
+    }
+    // __gather: pairs, count, from, to
+    if named(id, "__gather") {
+        checkType(signature, 1111)
+        emit("5f 5e 59 5a 0f 1f 84 00 25 00 c6 80 0f 1f 84 00 c7 01 00 00 45 31 c0 49 39 c8 73 15 48 8b 42 08")
+        emit("48 8b 04 c6 4a 89 04 c7 48 83 c2 10 49 ff c0 eb e6")
+        return 0
+    }
+    // __front: address, count -> up to 8 bytes as a big-endian number, padded with zeros
+    if named(id, "__front") {
+        checkType(signature, 11)
+        emit("59 5e 0f 1f 84 00 3d 00 42 80 0f 1f 84 00 c7 00 00 00 48 83 f9 08 7c 08 48 8b 06 48 0f c8 eb 27")
+        emit("31 c0 48 85 c9 7e 20 ba 08 00 00 00 29 ca 0f b6 3e 48 c1 e0 08 48 09 f8 48 ff c6 ff c9 75 ef 89")
+        emit("d1 c1 e1 03 48 d3 e0")
+        return 1
+    }
+    // __search: text, count, part, size -> offset of the first match, or -1
+    if named(id, "__search") {
+        checkType(signature, 1111)
+        emit("41 58 5a 59 5e 0f 1f 84 00 02 01 46 81 0f 1f 84 00 c7 0f 03 03 53 41 54 45 31 e4 4c 29 c1 0f 8c")
+        emit("de 00 00 00 0f b6 02 66 44 0f 6e c0 66 45 0f 60 c0 66 45 0f 61 c0 66 45 0f 70 c0 00 42 0f b6 44")
+        emit("02 ff 66 44 0f 6e c8 66 45 0f 60 c9 66 45 0f 61 c9 66 45 0f 70 c9 00 31 c0 4c 8d 50 0f 49 39 ca")
+        emit("0f 87 8b 00 00 00 4c 8d 14 06 f3 41 0f 6f 02 66 41 0f 74 c0 f3 43 0f 6f 4c 02 ff 66 41 0f 74 c9")
+        emit("66 0f db c1 66 44 0f d7 c8 45 85 c9 74 5a 45 0f bc d1 4e 8d 1c 10 45 8d 51 ff 45 21 d1 4e 8d 14")
+        emit("1e 31 ff 48 8d 5f 08 4c 39 c3 77 10 49 8b 1c 3a 48 3b 1c 3a 75 1a 48 83 c7 08 eb e7 4c 39 c7 73")
+        emit("48 41 0f b6 1c 3a 3a 1c 3a 75 05 48 ff c7 eb ec 49 01 fc 4a 8d 1c dd 00 04 00 00 49 39 dc 76 a9")
+        emit("49 f7 d3 49 ff cb eb 21 48 83 c0 10 e9 68 ff ff ff 48 39 c8 77 0c 48 83 e8 0f 41 b9 00 80 00 00")
+        emit("eb 87 49 c7 c3 ff ff ff ff 4c 89 d8 41 5c 5b")
+        return 1
+    }
+    // __letters: from, count, to, first
+    if named(id, "__letters") {
+        checkType(signature, 1111)
+        emit("41 58 5f 59 5e 0f 1f 84 00 9d 00 c2 81 0f 1f 84 00 c7 03 3f 00 31 d2 48 83 f9 10 72 6d b8 80 00")
+        emit("00 00 44 29 c0 66 0f 6e d8 66 0f 60 db 66 0f 61 db 66 0f 70 db 00 b8 9a 9a 9a 9a 66 0f 6e e0 66")
+        emit("0f 70 e4 00 b8 20 20 20 20 66 0f 6e e8 66 0f 70 ed 00 4c 8d 49 f0 f3 0f 6f 04 16 66 0f 6f c8 66")
+        emit("0f fc cb 66 0f 6f d4 66 0f 64 d1 66 0f db d5 66 0f ef c2 f3 0f 7f 04 17 4c 39 ca 73 2d 48 83 c2")
+        emit("10 4c 39 ca 49 0f 47 d1 eb cc 48 39 ca 73 1b 0f b6 04 16 41 89 c1 45 29 c1 41 83 f9 1a 73 03 83")
+        emit("f0 20 88 04 17 48 ff c2 eb e0")
+        return 0
+    }
+    // __writeInt: value, to -> where its decimal digits end. Needs 24 bytes of room.
+    if named(id, "__writeInt") {
+        checkType(signature, 11)
+        emit("5f 58 0f 1f 84 00 ac 00 81 80 0f 1f 84 00 c7 07 00 00 48 85 c0 79 09 c6 07 2d 48 ff c7 48 f7 d8")
+        emit("48 83 f8 0a 73 0e 83 c0 30 88 07 48 8d 47 01 e9 82 00 00 00 48 83 ec 18 48 8d 74 24 18 49 b8 c3")
+        emit("f5 28 5c 8f c2 f5 28 49 89 c1 48 c1 e8 02 49 f7 e0 48 c1 ea 02 48 6b ca 64 49 29 c9 41 6b c9 67")
+        emit("c1 e9 0a 44 6b d1 0a 45 29 d1 41 c1 e1 08 42 8d 8c 09 30 30 00 00 48 83 ee 02 66 89 0e 48 89 d0")
+        emit("48 83 f8 0a 73 c1 85 c0 74 08 48 ff ce 83 c0 30 88 06 48 8d 4c 24 18 48 29 f1 48 8b 06 48 89 07")
+        emit("48 8b 46 08 48 89 47 08 8b 46 10 89 47 10 48 8d 04 0f 48 83 c4 18")
+        return 1
+    }
+    // __copyPlain: from, end, to -> how many bytes came before a quote, backslash, control byte or the end
+    if named(id, "__copyPlain") {
+        checkType(signature, 111)
+        emit("5f 59 5e 0f 1f 84 00 d9 00 c2 80 0f 1f 84 00 c3 03 07 07 49 89 f0 b8 22 22 22 22 66 44 0f 6e c0")
+        emit("66 45 0f 70 c0 00 b8 5c 5c 5c 5c 66 44 0f 6e c8 66 45 0f 70 c9 00 b8 1f 1f 1f 1f 66 44 0f 6e d0")
+        emit("66 45 0f 70 d2 00 49 89 c9 49 29 f1 0f 8e 8c 00 00 00 49 83 f9 10 73 0e 89 f0 25 ff 0f 00 00 3d")
+        emit("f0 0f 00 00 77 59 f3 0f 6f 06 f3 0f 7f 07 66 0f 6f c8 66 41 0f 74 c8 66 0f 6f d0 66 41 0f 74 d1")
+        emit("66 0f eb ca 66 0f 6f d0 66 41 0f da d2 66 0f 74 d0 66 0f eb ca 66 0f d7 c1 85 c0 75 13 48 83 c6")
+        emit("10 48 83 c7 10 49 83 f9 10 73 9b 48 89 ce eb 2e 0f bc c0 4c 39 c8 49 0f 47 c1 48 01 c6 eb 1f 0f")
+        emit("b6 06 83 f8 22 74 17 83 f8 5c 74 12 83 f8 20 72 0d 88 07 48 ff c6 48 ff c7 48 39 ce 72 e1 48 89")
+        emit("f0 4c 29 c0")
+        return 1
+    }
+    // __readInt: from, end, cell -> where the JSON number ends, 0 for no Int, -1 outside 64 bits
+    if named(id, "__readInt") {
+        checkType(signature, 111)
+        emit("41 58 59 5e 0f 1f 84 00 96 00 42 81 0f 1f 84 00 47 07 00 00 45 31 c9 48 39 ce 73 7b 80 3e 2d 75")
+        emit("06 41 ff c1 48 ff c6 49 89 f2 31 c0 48 39 ce 73 18 0f b6 16 83 ea 30 83 fa 09 77 0d 48 8d 04 80")
+        emit("48 8d 04 42 48 ff c6 eb e3 48 89 f2 4c 29 d2 74 46 48 83 fa 01 74 06 41 80 3a 30 74 3a 48 39 ce")
+        emit("73 14 44 0f b6 16 41 83 fa 2e 74 2b 41 83 ca 20 41 83 fa 65 74 21 48 83 fa 13 77 1f 45 85 c9 75")
+        emit("07 48 85 c0 78 15 eb 07 48 f7 d8 74 02 79 0c 49 89 00 48 89 f0 eb 0b 31 c0 eb 07 48 c7 c0 ff ff")
+        emit("ff ff")
+        return 1
+    }
+    // __tenBits: power from -342 to 324, cell -> the cell, which gets the 128 leading bits of this power of ten, low word first
+    if named(id, "__tenBits") {
+        checkType(signature, 11)
+        emit("41 58 59 0f 1f 84 00 c3 03 02 81 0f 1f 84 00 c7 07 00 00 e9 48 03 00 00 00 00 00 00 00 00 00 80")
+        emit("00 00 00 00 00 00 00 a0 00 00 00 00 00 00 00 c8 00 00 00 00 00 00 00 fa 00 00 00 00 00 00 40 9c")
+        emit("00 00 00 00 00 00 50 c3 00 00 00 00 00 00 24 f4 00 00 00 00 00 80 96 98 00 00 00 00 00 20 bc be")
+        emit("00 00 00 00 00 28 6b ee 00 00 00 00 00 f9 02 95 00 00 00 00 40 b7 43 ba 00 00 00 00 10 a5 d4 e8")
+        emit("00 00 00 00 2a e7 84 91 00 00 00 80 f4 20 e6 b5 00 00 00 a0 31 a9 5f e3 00 00 00 04 bf c9 1b 8e")
+        emit("00 00 00 c5 2e bc a2 b1 00 00 40 76 3a 6b 0b de 00 00 e8 89 04 23 c7 8a 00 00 62 ac c5 eb 78 ad")
+        emit("00 80 7a 17 b7 26 d7 d8 00 90 ac 6e 32 78 86 87 00 b4 57 0a 3f 16 68 a9 00 a1 ed cc ce 1b c2 d3")
+        emit("a0 84 14 40 61 51 59 84 c8 a5 19 90 b9 a5 6f a5 0b 43 41 51 9f 1e 26 ac 78 62 7d 77 6d 89 5b 20")
+        emit("ae 11 58 0c ac a4 49 80 7a ad f1 7d 7d 2b 5f 47 b9 75 86 82 ac 4c 06 52 ea 35 ce 5d 4a 89 42 cf")
+        emit("36 3a 32 43 4d 8f 7c 65 4e f2 f6 0a b8 f2 2a af 21 26 ed 38 23 58 6c a7 d7 96 09 cf df ed 35 cc")
+        emit("91 a2 04 e8 a6 44 77 5a 68 4e 22 e2 75 4f 3e 87 62 e6 34 29 cc 94 02 a3 9e 89 6a 50 75 a4 39 af")
+        emit("48 68 96 90 f5 5b 7f da 18 44 f6 6a c8 a5 13 fe b3 cf aa 96 4d 79 8d bd ec 9d 34 c4 2c 39 80 b0")
+        emit("7d 48 21 14 0e 23 b0 41 9c ee 82 72 7b b4 7e 54 3e f5 2a 88 62 86 93 8e 96 83 20 cb b1 61 b5 a3")
+        emit("12 51 2a 11 a3 a5 b4 0c fa 0a 6b 04 b3 29 58 e6 d3 3c 58 10 3e 18 a0 21 13 e4 6c 61 62 4d f3 92")
+        emit("eb dd e4 50 46 1a 12 ba ec e9 c5 e9 25 2f 08 e9 6f f8 10 d5 f8 07 6a 3a 55 26 ba 91 8c 85 4e 96")
+        emit("01 89 85 e8 d7 da 95 36 c3 b9 3f 42 99 72 e2 fa a2 c2 41 ab 90 67 d5 f2 a8 f5 23 53 c9 2d 84 96")
+        emit("86 b8 26 3c 4c e1 97 aa 4c 1e 75 a4 5a d0 28 c4 c7 c9 20 51 c0 f1 49 ca 7d 34 55 cf 64 a2 5e 77")
+        emit("48 7e e0 91 b7 d1 74 9e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 80")
+        emit("00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3a 0f 20 f4 27 8f cb ce 00 00 00 00 00 00 00 00")
+        emit("24 d9 67 5f b6 90 90 99 51 6c 4e a6 40 3c 0c a7 28 4e c0 27 56 91 9f df a3 71 ed 3d bb 28 a0 69")
+        emit("fd da e8 b4 99 ac f0 86 d3 d8 c1 3b d0 aa 4b d7 95 94 cc 20 48 6f 0e e8 e9 8d 70 1a 64 ee 01 da")
+        emit("1f 30 24 e3 ff 79 4c c0 8f 7f 2e f7 cf 5d c0 5e e4 e9 01 b1 45 e7 1a b0 f5 02 c0 59 20 6a bd 23")
+        emit("07 73 84 be 13 8f 58 14 7d c2 eb fb e9 ad 41 8e 7c cc 6e 17 f5 cc b5 f0 fa a5 6d a8 c8 68 16 8f")
+        emit("81 2e 24 2a 28 ef d3 e5 de 8b c0 7a 03 b0 ef 88 92 36 17 d7 2b 3e 95 6d e1 2e ce 37 06 4a a7 b9")
+        emit("47 8e a9 b3 f7 4a 5a 0d 8e f9 64 15 10 af bd 4a d9 9c b6 1f 0a 3d f8 95 7c 91 36 2f cd 44 9c 3d")
+        emit("ec 8c 3c 67 39 3b 63 bc cf dc f2 3c a7 01 4a f2 37 dc 29 10 a0 6e 60 02 c8 00 47 ec 80 2f 86 0a")
+        emit("07 4f e8 09 81 35 b8 c3 c2 de d0 2c f5 d9 44 49 d1 46 83 6a c2 a2 07 6c a9 1b e3 b4 92 db 19 9e")
+        emit("48 8d 05 b1 fc ff ff 48 89 c6 8d 81 5f 01 00 00 69 c8 7c 09 00 00 c1 e9 10 6b d1 1b 29 d0 8d 0c")
+        emit("49 4c 8b 14 c6 48 8d b4 ce d8 00 00 00 4c 89 d0 48 f7 26 49 89 d1 4c 89 d0 48 f7 66 08 49 01 c1")
+        emit("48 83 d2 00 48 89 d7 4c 89 d0 48 f7 66 10 48 01 c7 48 83 d2 00 48 85 d2 78 0a 48 0f a4 fa 01 4c")
+        emit("0f a4 cf 01 49 89 38 49 89 50 08 4c 89 c0")
+        return 1
+    }
+    // __shortest: bits of a positive Float, place of the last digit that can matter, cell with the leading bits of 10^-place -> the shortest digits that read back as the same number
+    if named(id, "__shortest") {
+        checkType(signature, 111)
+        emit("41 58 5e 58 0f 1f 84 00 3d 02 41 81 0f 1f 84 00 c7 0f 00 00 53 41 54 41 55 4d 8b 08 4d 8b 50 08")
+        emit("8d 56 37 b9 37 00 00 00 39 d1 49 83 d1 00 49 83 d2 00 48 89 c1 48 c1 e9 34 48 ba ff ff ff ff ff")
+        emit("ff 0f 00 48 21 d0 31 db 85 c9 74 0f 48 0f ba e8 34 ff c9 74 06 48 85 c2 0f 94 c3 48 69 d6 b1 6c")
+        emit("e5 ff 48 c1 fa 13 8d 8c 11 cf fb ff ff 41 89 c3 41 83 e3 01 48 c1 e0 02 4c 8d 60 02 4c 8d 6c 18")
+        emit("fe 48 89 c7 48 d3 e7 49 d3 e4 49 d3 e5 48 89 f8 49 f7 e1 48 89 d1 48 89 f8 49 f7 e2 48 01 c8 48")
+        emit("83 d2 00 48 83 f8 01 0f 97 c0 0f b6 c0 48 09 d0 48 89 c7 4c 89 e0 49 f7 e1 48 89 d1 4c 89 e0 49")
+        emit("f7 e2 48 01 c8 48 83 d2 00 48 83 f8 01 0f 97 c0 0f b6 c0 48 09 d0 49 89 c4 4c 89 e8 49 f7 e1 48")
+        emit("89 d1 4c 89 e8 49 f7 e2 48 01 c8 48 83 d2 00 48 83 f8 01 0f 97 c0 0f b6 c0 48 09 d0 49 89 c5 4d")
+        emit("29 dc 4d 01 dd 49 89 fb 49 c1 eb 02 49 83 fb 0a 0f 82 e0 00 00 00 4c 89 d8 48 ba cd cc cc cc cc")
+        emit("cc cc cc 48 f7 e2 48 c1 ea 03 48 8d 04 92 48 c1 e0 03 49 39 c5 0f 96 c1 48 83 c0 28 4c 39 e0 0f")
+        emit("96 c0 38 c8 0f 84 ac 00 00 00 0f b6 c0 48 01 d0 48 ff c6 48 ba 21 0e e9 22 4b 07 67 c7 48 0f af")
+        emit("d0 48 c1 ca 08 48 b9 61 c4 1d f3 2a 00 00 00 48 39 ca 77 09 48 89 d0 48 83 c6 08 eb d6 48 ba 91")
+        emit("7e fb 3a 70 ce 88 d2 48 0f af d0 48 c1 ca 04 48 b9 cb 10 c7 ba b8 8d 06 00 48 39 ca 77 07 48 89")
+        emit("d0 48 83 c6 04 48 ba 29 5c 8f c2 f5 28 5c 8f 48 0f af d0 48 c1 ca 02 48 b9 5c 8f c2 f5 28 5c 8f")
+        emit("02 48 39 ca 77 07 48 89 d0 48 83 c6 02 48 ba cd cc cc cc cc cc cc cc 48 0f af d0 48 d1 ca 48 b9")
+        emit("99 99 99 99 99 99 99 19 48 39 ca 77 07 48 89 d0 48 83 c6 01 eb 4b 4a 8d 04 9d 00 00 00 00 49 39")
+        emit("c5 0f 96 c1 48 8d 50 04 4c 39 e2 0f 96 c2 38 ca 74 08 0f b6 c2 4c 01 d8 eb 27 48 83 c0 02 44 89")
+        emit("da 83 e2 01 48 01 fa 48 39 c2 0f 97 c0 0f b6 c0 4c 01 d8 48 83 f8 0a 75 08 b8 01 00 00 00 48 ff")
+        emit("c6 49 89 30 41 5d 41 5c 5b")
+        return 1
+    }
+    // __scaled: digits, power of ten from -342 to 308, cell with its leading bits -> bits of the nearest Float
+    if named(id, "__scaled") {
+        checkType(signature, 111)
+        emit("41 58 41 59 58 0f 1f 84 00 be 00 01 83 0f 1f 84 00 c7 0f 00 00 48 0f bd c8 83 f1 3f 48 d3 e0 41")
+        emit("89 ca 48 89 c6 4d 8b 18 41 8d 51 1b 83 fa 1b 49 83 d3 00 49 f7 e3 48 89 d7 48 89 f0 49 f7 60 08")
+        emit("48 01 c7 48 83 d2 00 48 89 d1 48 c1 e9 3f 4d 69 d9 6a 52 03 00 49 c1 fb 10 4d 8d 9c 0b 3d 04 00")
+        emit("00 4d 29 d3 83 c1 09 4d 85 db 79 0c 4c 29 d9 45 31 db 48 83 f9 40 73 51 48 89 d0 48 d3 e8 45 8d")
+        emit("51 04 41 83 fa 1b 77 1d 48 85 ff 75 18 48 89 c6 48 d3 e6 48 39 d6 75 0d 89 c6 83 e6 03 83 fe 01")
+        emit("75 03 48 ff c8 48 ff c0 48 d1 e8 49 81 fb fe 07 00 00 73 09 49 c1 e3 34 4c 01 d8 eb 0e 48 b8 00")
+        emit("00 00 00 00 00 f0 7f eb 02 31 c0")
+        return 1
+    }
+    // __freeSlot: size -> a free block of that size, or 0
+    if named(id, "__freeSlot") {
+        checkType(signature, 1)
+        emit("58 0f 1f 84 00 67 00 01 80 0f 1f 84 00 07 00 00 00 48 3d 00 04 00 00 77 3c 48 83 c0 07 48 c1 e8")
+        emit("03 0f b6 80 00 00 01 10 c1 e0 04 48 8b 90 78 01 01 10 48 85 d2 74 37 48 8b 42 18 48 85 c0 74 30")
+        emit("48 8b 08 48 89 4a 18 48 ff 42 10 48 ff 04 25 20 08 00 10 eb 1b 48 3d c0 3b 00 00 77 11 48 83 c0")
+        emit("3f 48 c1 e8 06 0f b6 80 88 00 01 10 eb ba 31 c0")
+        return 1
+    }
+    // __giveSlot: block -> 1 when its area is empty or was full
+    if named(id, "__giveSlot") {
+        checkType(signature, 1)
+        emit("5f 0f 1f 84 00 43 00 80 80 0f 1f 84 00 87 00 00 00 48 89 f8 48 89 fa 48 25 00 00 ff ff 48 c1 ea")
+        emit("0a 81 e2 c0 0f 00 00 48 01 d0 48 8b 50 18 48 89 17 48 89 78 18 31 d2 31 c9 48 ff 48 10 0f 94 c2")
+        emit("48 83 78 08 00 0f 94 c1 09 ca 89 d0")
+        return 1
+    }
+    // __dropQuick: value -> 0 done, 1 dispose of a group, 2 another kind, 3 its area needs attention
+    if named(id, "__dropQuick") {
+        checkType(signature, 1)
+        emit("5f 0f 1f 84 00 ee 00 80 80 0f 1f 84 00 87 00 00 00 48 8b 47 08 48 85 c0 0f 84 d7 00 00 00 48 ff")
+        emit("c8 48 89 47 08 0f 85 ca 00 00 00 48 8b 47 10 48 8d 57 20 48 39 d0 75 61 48 83 7f 18 00 0f 85 ab")
+        emit("00 00 00 48 8b 07 48 29 04 25 08 00 00 10 b8 20 00 00 00 48 29 04 25 10 08 00 10 48 89 f8 48 89")
+        emit("fa 48 25 00 00 ff ff 48 c1 ea 0a 81 e2 c0 0f 00 00 48 01 d0 48 8b 50 18 48 89 17 48 89 78 18 31")
+        emit("d2 31 c9 48 ff 48 10 0f 94 c2 48 83 78 08 00 0f 94 c1 09 ca 8d 04 52 eb 5e 48 83 f8 ff 75 1a 48")
+        emit("83 7f 18 00 75 41 48 8b 07 48 83 f8 40 77 38 48 8d 04 c5 20 00 00 00 eb 9a 48 83 f8 fb 74 28 48")
+        emit("83 f8 fe 75 29 48 8b 47 18 48 3d 74 07 00 00 77 16 48 c1 e0 03 48 29 04 25 30 08 00 10 b8 20 00")
+        emit("00 00 e9 6c ff ff ff b8 01 00 00 00 eb 09 b8 02 00 00 00 eb 02 31 c0")
+        return 1
+    }
+    // __disposeRun: group, cell -> the group to go on with, or 0
+    if named(id, "__disposeRun") {
+        checkType(signature, 11)
+        emit("41 58 5e 0f 1f 84 00 b1 01 40 81 0f 1f 84 00 c7 01 00 00 49 c7 00 00 00 00 00 48 85 f6 0f 84 96")
+        emit("01 00 00 48 83 7e 10 fb 74 24 48 8b 46 18 48 85 c0 0f 84 b5 00 00 00 f3 48 0f bc c8 48 8d 50 ff")
+        emit("48 21 c2 48 89 56 18 48 8b 7c ce 20 eb 29 48 8b 06 48 85 c0 0f 84 c0 00 00 00 48 ff c8 48 89 06")
+        emit("48 8b 7c c6 20 48 83 f8 08 72 0c 48 8b 54 c6 e0 0f 18 0a 0f 18 4a 40 48 8b 47 08 48 85 c0 74 9a")
+        emit("48 ff c8 48 89 47 08 75 91 48 8b 47 10 48 8d 57 20 48 39 d0 75 20 48 83 7f 18 00 75 2b 48 8b 07")
+        emit("48 29 04 25 08 00 00 10 48 83 2c 25 10 08 00 10 20 e9 b7 00 00 00 48 83 f8 ff 74 24 48 83 f8 fb")
+        emit("74 1e 48 83 f8 fe 74 6f 48 c7 47 08 01 00 00 00 49 c7 00 02 00 00 00 49 89 78 08 e9 d9 00 00 00")
+        emit("48 89 77 08 48 89 fe e9 2e ff ff ff 48 8b 06 48 83 f8 40 77 19 48 89 f7 48 8b 77 08 48 8d 04 c5")
+        emit("20 00 00 00 48 29 04 25 10 08 00 10 eb 5f 49 c7 00 04 00 00 00 e9 9f 00 00 00 48 89 f7 48 8b 77")
+        emit("08 48 8b 47 18 48 8d 04 c5 20 00 00 00 48 29 04 25 10 08 00 10 eb 1d 48 8b 47 18 48 c1 e0 03 48")
+        emit("29 04 25 30 08 00 10 48 83 2c 25 10 08 00 10 20 48 83 c0 20 48 3d c0 3b 00 00 76 11 49 c7 00 03")
+        emit("00 00 00 49 89 78 08 49 89 40 10 eb 4c 48 89 f8 48 89 fa 48 25 00 00 ff ff 48 c1 ea 0a 81 e2 c0")
+        emit("0f 00 00 48 01 d0 48 8b 50 18 48 89 17 48 89 78 18 31 d2 31 c9 48 ff 48 10 0f 94 c2 48 83 78 08")
+        emit("00 0f 94 c1 09 ca 85 d2 0f 84 6c fe ff ff 49 c7 00 01 00 00 00 49 89 40 08 48 89 f0")
+        return 1
+    }
+    // __joinQuick: a, b -> 0 when text b follows the bytes of a in the block of a, 1 when b still needs its release, 2 for all other cases
+    if named(id, "__joinQuick") {
+        checkType(signature, 11)
+        emit("5e 5f 0f 1f 84 00 85 01 c0 80 0f 1f 84 00 c7 0f 03 00 b8 02 00 00 00 48 83 7f 08 01 0f 85 6d 01")
+        emit("00 00 48 83 7f 18 00 0f 85 62 01 00 00 4c 8b 47 10 4d 85 c0 0f 8e 55 01 00 00 48 8b 0e 48 81 f9")
+        emit("00 01 00 00 0f 87 45 01 00 00 4c 8b 0f 4d 8d 14 09 48 8d 57 20 4c 8b 5f 20 49 39 d0 75 30 49 89")
+        emit("fb 48 89 fa 49 81 e3 00 00 ff ff 48 c1 ea 0a 81 e2 c0 0f 00 00 4d 8b 5c 13 28 4d 8b 5b 08 ba e0")
+        emit("07 00 00 49 83 eb 20 49 39 d3 4c 0f 47 da 4d 39 da 0f 8f f8 00 00 00 49 81 fa 00 00 00 40 0f 87")
+        emit("eb 00 00 00 48 8b 56 10 4c 8d 5e 18 48 85 d2 0f 88 da 00 00 00 49 0f 44 d3 4c 89 17 48 01 0c 25")
+        emit("18 00 00 10 4c 01 0c 25 40 08 00 10 48 8b 04 25 08 00 00 10 48 01 c8 48 89 04 25 08 00 00 10 48")
+        emit("3b 04 25 10 00 00 10 7e 08 48 89 04 25 10 00 00 10 4d 01 c8 83 f9 10 77 53 83 f9 08 72 12 48 8b")
+        emit("02 4c 8b 4c 0a f8 49 89 00 4d 89 4c 08 f8 eb 62 83 f9 04 72 11 8b 02 44 8b 4c 0a fc 41 89 00 45")
+        emit("89 4c 08 fc eb 4c 85 c9 74 48 41 89 ca 41 d1 ea 0f b6 02 46 0f b6 0c 12 44 0f b6 5c 0a ff 41 88")
+        emit("00 47 88 0c 10 45 88 5c 08 ff eb 26 f3 0f 6f 4c 0a f0 4d 8d 4c 08 f0 f3 0f 6f 02 48 83 c2 10 f3")
+        emit("41 0f 7f 00 49 83 c0 10 4d 39 c8 72 ea f3 41 0f 7f 09 48 8b 4e 08 b8 01 00 00 00 48 83 f9 01 74")
+        emit("0e 31 c0 48 85 c9 74 07 48 ff c9 48 89 4e 08")
+        return 1
+    }
+    // __copyParts: at, count, to, cell -> how many texts are left when one needs the general way, or -1 minus this number when it only needs its release
+    if named(id, "__copyParts") {
+        checkType(signature, 1111)
+        emit("41 5a 41 58 58 5e 0f 1f 84 00 e8 00 41 85 0f 1f 84 00 c7 0f 03 00 48 85 c0 0f 84 d4 00 00 00 48")
+        emit("8b 54 c6 f8 48 8b 0a 48 81 f9 00 01 00 00 0f 87 bf 00 00 00 4c 8b 5a 10 48 8d 7a 18 4d 85 db 0f")
+        emit("88 ae 00 00 00 4c 0f 44 df 48 ff c8 83 f9 10 77 53 83 f9 08 72 12 49 8b 3b 4d 8b 4c 0b f8 49 89")
+        emit("38 4d 89 4c 08 f8 eb 66 83 f9 04 72 12 41 8b 3b 45 8b 4c 0b fc 41 89 38 45 89 4c 08 fc eb 4f 85")
+        emit("c9 74 4b 45 0f b6 0b 45 88 08 45 0f b6 4c 0b ff 45 88 4c 08 ff 89 cf d1 ef 45 0f b6 0c 3b 45 88")
+        emit("0c 38 eb 2a f3 41 0f 6f 4c 0b f0 4d 8d 4c 08 f0 4c 89 c7 f3 41 0f 6f 03 49 83 c3 10 f3 0f 7f 07")
+        emit("48 83 c7 10 4c 39 cf 72 ea f3 41 0f 7f 09 49 01 c8 4c 8b 4a 08 4d 85 c9 0f 84 38 ff ff ff 49 83")
+        emit("f9 01 74 0c 49 ff c9 4c 89 4a 08 e9 26 ff ff ff 48 f7 d0 4d 89 02")
+        return 1
+    }
+    // __mapSeek: map, key -> where the key stands, -1 when it is missing, -2 when only the general way can tell
+    if named(id, "__mapSeek") {
+        checkType(signature, 11)
+        emit("5f 5e 0f 1f 84 00 fc 01 c0 80 0f 1f 84 00 c7 0f 00 00 4c 8b 1c 25 30 fb 00 10 4d 85 db 0f 84 dc")
+        emit("01 00 00 48 8b 46 38 48 83 38 00 0f 85 ce 01 00 00 49 b8 2f 64 bd 78 64 1d 76 a0 4d 31 c3 49 ba")
+        emit("db 28 b4 a0 d1 7e 03 e7 48 8b 46 20 41 b8 08 00 00 00 48 83 78 10 fb 48 89 f8 48 89 fa 0f 85 80")
+        emit("00 00 00 4c 8b 07 4c 8b 4f 10 48 8d 47 18 4d 85 c9 0f 88 88 01 00 00 4c 0f 44 c8 4c 89 cf 4c 89")
+        emit("c1 48 83 f9 10 76 20 49 8b 01 4c 31 d0 49 8b 51 08 4c 31 da 48 f7 e2 48 31 d0 49 89 c3 49 83 c1")
+        emit("10 48 83 e9 10 eb da 31 c0 31 d2 83 f9 08 72 0a 49 8b 01 49 8b 54 09 f8 eb 29 83 f9 04 72 0a 41")
+        emit("8b 01 41 8b 54 09 fc eb 1a 85 c9 74 16 41 0f b6 01 41 0f b6 54 09 ff c1 e0 08 09 d0 d1 e9 41 0f")
+        emit("b6 14 09 4c 31 d0 4c 31 da 48 f7 e2 48 31 d0 4d 31 c2 49 f7 e2 48 31 d0 48 c1 e8 21 48 89 04 25")
+        emit("08 fc 00 10 48 89 c2 4c 8b 4e 20 48 8b 76 30 48 8b 0e 48 ff c9 0f 88 e4 00 00 00 49 89 d2 49 21")
+        emit("ca 4a 8b 44 d6 20 48 85 c0 0f 84 bf 00 00 00 49 89 c3 49 c1 eb 20 49 39 d3 74 05 49 ff c2 eb de")
+        emit("89 c0 49 83 79 10 fb 4d 8b 5c c1 18 74 0e 49 39 fb 0f 84 8a 00 00 00 e9 a3 00 00 00 4d 39 03 0f")
+        emit("85 9a 00 00 00 49 8b 73 10 4d 8d 5b 18 48 85 f6 49 0f 44 f3 49 83 f8 08 72 26 4d 8d 48 f8 45 31")
+        emit("db 4a 8b 0c 1e 4a 3b 0c 1f 75 74 49 83 c3 08 4d 39 cb 72 ed 4a 8b 0c 0e 4a 3b 0c 0f 75 61 eb 41")
+        emit("41 83 f8 04 72 14 8b 0e 3b 0f 75 53 42 8b 4c 06 fc 42 3b 4c 07 fc 75 47 eb 27 45 85 c0 74 22 0f")
+        emit("b6 0e 3a 0f 75 39 42 0f b6 4c 06 ff 42 3a 4c 07 ff 75 2c 41 d1 e8 42 0f b6 0c 06 42 3a 0c 07 75")
+        emit("1e 48 ff c8 48 89 04 25 e8 fb 00 10 eb 18 4c 89 14 25 38 fb 00 10 48 c7 c0 ff ff ff ff eb 07 48")
+        emit("c7 c0 fe ff ff ff")
+        return 1
+    }
+    // __askClock: code, clock, to -> 0 or an error
+    if named(id, "__askClock") {
+        checkType(signature, 111)
+        emit("5e 5f 58 0f 1f 84 00 18 00 c1 80 0f 1f 84 00 c7 0f ff ff 53 48 89 e3 48 83 e4 f0 ff d0 48 89 dc")
+        emit("5b 48 98")
+        return 1
+    }
+    return -1
+}

@@ -1,0 +1,132 @@
+// What jobs in a store file and jobs in PostgreSQL have in common. The modules
+// jobs and pgjobs load it.
+use cron
+use crypto
+use math
+use time
+
+/// A piece of work. Its payload is the JSON text of a value. A `key` keeps
+/// other jobs of the queue with the same key out while this one waits or runs.
+/// `runAt` in Unix milliseconds starts it later. The queue fills in the rest.
+/// `createdAt` is the time of the slot for a job from a schedule. The lease of a
+/// running job ends at `heldUntil`, and at `heldTicks` on the clock of the
+/// computer that nobody can set.
+record Job {
+    payload: Text
+    key: Text = ""
+    runAt: Int = 0
+    requestId: Text = ""
+    id: Text = ""
+    name: Text = ""
+    attempt: Int = 0
+    createdAt: Int = 0
+    heldUntil: Int = 0
+    heldTicks: Int = 0
+    failedAt: Int = 0
+    error: Text = ""
+}
+
+/// How many jobs wait, how many of them could run now, how many run and how
+/// many have failed for good. `oldest` is the time of the first that could run,
+/// or 0.
+record JobCounts {
+    waiting: Int = 0
+    due: Int = 0
+    running: Int = 0
+    failed: Int = 0
+    oldest: Int = 0
+}
+
+/// Milliseconds between the time limit of an attempt and the moment from which
+/// another process may take the job.
+const JOB_MARGIN = 5000
+
+/// The last moment with 13 digits.
+const JOB_LAST = 9999999999999
+
+private const JOB_BYTES = 1048576
+
+/// The pause after a failed attempt in milliseconds: `delay` after the first,
+/// twice as much after each further one, and `maxDelay` at most. Chance takes
+/// off up to half of it, so that jobs that failed together come back apart.
+fn jobPause(attempt: Int, delay: Int, maxDelay: Int) -> Int uses random {
+    var pause = max(0, min(delay, JOB_LAST))
+    for _i in 1..attempt { if pause < maxDelay { pause *= 2 } }
+    if pause > maxDelay { pause = max(0, min(maxDelay, JOB_LAST)) }
+    return pause - randomInt(0, pause / 2 + 1)
+}
+
+/// A job with everything that its queue fills in, after a check of the rest.
+fn newJob(name: Text, job: Job) -> Result<Job> uses clock, random {
+    if name == "" { return Err("a queue needs a name") }
+    if job.payload.len > JOB_BYTES { return Err("the payload of a job has at most " + intText(JOB_BYTES) + " bytes, found " + intText(job.payload.len)) }
+    if job.key.len > 1000 { return Err("the key of a job has at most 1000 bytes, found " + intText(job.key.len)) }
+    if job.runAt < 0 || job.runAt > JOB_LAST { return Err("expected runAt in Unix milliseconds of at most 13 digits, found " + intText(job.runAt)) }
+    var ready = job
+    let now = unixMillis()
+    if job.id == "" { ready.id = timeUuid() }
+    if ready.id.len > 100 || ready.id.contains("/") || ready.id.contains("\"") { return Err("the id of a job has at most 100 bytes without a slash or a quote, found " + quoted(ready.id)) }
+    ready.name = name
+    if job.createdAt == 0 { ready.createdAt = now }
+    if job.runAt < now { ready.runAt = now }
+    ready.attempt = 0
+    ready.heldUntil = 0
+    ready.heldTicks = 0
+    ready.failedAt = 0
+    return Ok(ready)
+}
+
+/// The job of a schedule as its queue keeps it, once the time `slot` has come.
+/// Its key makes sure that there is one at a time.
+fn slotJob(name: Text, cron: Text, zone: Text, job: Job, slot: Int) -> Result<Job> uses clock, random {
+    var its = job
+    if job.key == "" { its.key = cron + " " + zone }
+    its.runAt = 0
+    its.createdAt = slot
+    return newJob(name, its)
+}
+
+/// The last time at which a schedule came up after `seen` and until `now`, or
+/// None. An expression or a zone that nobody can read is an error, and so is a
+/// schedule that never comes up.
+fn lastSlot(cron: Text, zone: Text, seen: Int, now: Int) -> Result<Option<Int>> uses files {
+    let rule = parseCron(cron)?
+    let clocks = timeZone(zone)?
+    var slot = None<Int>()
+    var from = seen
+    var end = now
+    while true {
+        let next = nextRun(rule, clocks, from).getOr(-1)
+        if next < 0 { return Err("this schedule never comes up: " + cron) }
+        if next > now { return Ok(slot) }
+        slot = Some(next)
+        from = next
+        // After a long pause of the program many have passed. Look behind the middle.
+        let middle = next + (end - next) / 2
+        let later = nextRun(rule, clocks, middle).getOr(now + 1)
+        if later > now { end = middle } else {
+            slot = Some(later)
+            from = later
+        }
+    }
+    return Ok(slot)
+}
+
+/// The time limits that a queue accepts, or the reason against one.
+fn jobTimeout(timeout: Int) -> Result<Int> {
+    if timeout < 1 || timeout > 86400000 { return Err("expected a timeout of the queue from 1 to 86400000 ms, found " + intText(timeout)) }
+    return Ok(timeout)
+}
+
+/// What stays of the reason of a failure.
+fn jobReason(reason: Text) -> Text {
+    if reason.len <= 4000 { return reason }
+    var end = 4000
+    while end > 3996 {
+        match tryText(reason.asBytes().slice(0, end)) {
+            Ok(start) { return start + "..." }
+            Err(_inside) { end -= 1 }
+        }
+    }
+    return "..."
+}

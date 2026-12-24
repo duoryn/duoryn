@@ -1,0 +1,736 @@
+// The simple code of a function. Every expression leaves its value in RAX, and what
+// waits for the rest of an expression is pushed. Each variable has a word in the
+// frame. Arguments are pushed from left to right, and the caller owns their area.
+// This code never runs, except for the start of a program: the optimizer reads it back
+// into values, see values.duo, and writes the real one. So nothing here cares about
+// registers or about speed.
+fn pc() -> Int uses workspace {
+    return workGet(9)
+}
+
+fn out(b: Int) uses workspace, console {
+    let i = pc()
+    let place = workGet(1016) + i
+    if place >= workGet(1017) { tooLarge("E406", "bytes of machine code", 1016, 1) }
+    assert(b >= 0 && b <= 255)
+    if workGet(40) != 1 { workSet(place, b) }
+    workSet(9, i + 1)
+}
+
+fn hexDigit(c: Int) -> Int {
+    if digit(c) {
+        return c - 48
+    }
+    assert(c >= 97 && c <= 102)
+    return c - 87
+}
+
+// Push RAX.
+fn pushValue() uses workspace, console { out(80) }
+
+// The place behind the last words that wait on the stack, for a function that
+// reads them there. The first one stands right in front of it.
+fn waitingWords(count: Int) uses workspace, console {
+    emit("48 8d 84 24")
+    bits(8 * count, 4)
+}
+
+// A place where other ways meet. What the last code has left there counts no more.
+fn label() -> Int uses workspace {
+    workSet(28, -1)
+    return pc()
+}
+
+fn rewind(to: Int) uses workspace {
+    label()
+    workSet(9, to)
+}
+
+// The simple code has six instructions that no processor knows. They tell what happens
+// to the owners of the value in RAX or make a record, and the optimizer makes real code
+// out of them, see owners.duo. Behind four of them stands the place in the source.
+//
+// One owner more. The value stays in RAX.
+fn keepValue() uses workspace, console { out(6) }
+
+// One owner less. Nobody reads RAX afterwards.
+fn dropValue() uses workspace, console { ownersChange(7) }
+
+// The same value with a single owner in its place, which is a copy when others have it
+// as well.
+fn ownValue() uses workspace, console { ownersChange(14) }
+
+// The same for the value in the slot whose address stands in RAX.
+fn ownSlot() uses workspace, console { ownersChange(22) }
+
+// Somebody else has a part of the record in RAX from now on. The places lead to it from
+// record to record. It leaves the last one, or it gets one owner more when anybody else
+// has one of the records. The record stays in RAX.
+fn handOver(places: List<Int>) uses workspace, console {
+    out(23)
+    out(places.len)
+    for place in places { bits(place, 4) }
+}
+
+// Where field i of a record stands. The fields stand in groups of up to 64, and the word in
+// front of a group has a bit for each one that the record owns. The first field of an
+// enum value is the number of its variant, the one of an Option or a Result is 1 for a
+// value and 0 without.
+fn fieldPlace(i: Int) -> Int { return 32 + 8 * i + i / 64 * 8 }
+
+fn fieldGroups(n: Int) -> Int { return max(1, (n + 63) / 64) }
+
+// A record of the last words that wait on the stack. The list has two numbers for each
+// of its fields: which of these words, from 0 on, and who owns it: 0 nobody, 1 the record,
+// 2 the next word tells. With 3 the first number is the value itself.
+fn makeRecord(count: Int, slots: List<Int>) uses workspace, console {
+    ownersChange(30)
+    bits(count, 2)
+    bits(slots.len / 2, 2)
+    for i in 0..slots.len / 2 {
+        bits(slots[2 * i], 4)
+        out(slots[2 * i + 1])
+    }
+}
+
+// Some(x), Ok(x) or Err(x), with the value on the stack.
+fn makeChoice(tag: Int, owned: Bool) uses workspace, console { makeRecord(1, [tag, 3, 0, if owned { 1 } else { 0 }]) }
+
+// The part at this place of the record in RAX, of which nobody needs the rest.
+fn onlyPart(place: Int, owned: Bool) uses workspace, console {
+    emit("48 8b 88")
+    bits(place, 4)
+    emit("51")
+    if owned { handOver([place]) }
+    dropValue()
+    emit("58")
+}
+
+fn ownersChange(code: Int) uses workspace, console {
+    out(code)
+    bits(cursor() - 1, 4)
+}
+
+fn emit(hex: Text) uses workspace, console {
+    let b = hex.asBytes()
+    var i = 0
+    while i < b.len {
+        if b[i] == 32 { i += 1 } else {
+            out(16 * hexDigit(b[i]) + hexDigit(b[i + 1]))
+            i += 2
+        }
+    }
+}
+
+fn bits(value: Int, width: Int) uses workspace, console {
+    var x = value
+    for i in 0..width {
+        var b = x % 256
+        if b < 0 {
+            b += 256
+        }
+        out(b)
+        x = (x - b) / 256
+    }
+}
+
+fn patch(at: Int, value: Int) uses workspace, console {
+    let saved = pc()
+    assert(at >= 0 && at + 4 <= saved)
+    workSet(9, at)
+    bits(value, 4)
+    workSet(9, saved)
+}
+
+fn reserve() -> Int uses workspace, console {
+    let at = pc()
+    bits(0, 4)
+    return at
+}
+
+fn bind(at: Int) uses workspace, console { patch(at, label() - at - 4) }
+
+fn jump() -> Int uses workspace, console {
+    out(233)
+    return reserve()
+}
+
+fn back(to: Int) uses workspace, console {
+    let site = jump()
+    patch(site, to - site - 4)
+}
+
+// The answer of a comparison as a value: 1 when the condition holds.
+fn condition(code: Int) uses workspace, console {
+    out(15)
+    out(code)
+    emit("c0 48 0f b6 c0")
+}
+
+// Jump when the value in RAX is true, or when it is false. It stays there.
+fn branch(truth: Bool) -> Int uses workspace, console {
+    emit("48 85 c0 0f")
+    out(if truth { 133 } else { 132 })
+    return reserve()
+}
+
+// The condition of an if or a while, up to its block. Every part jumps as soon as it
+// settles the answer. The result are the places of the jumps that leave when the
+// condition holds, or when it fails.
+fn decide(holds: Bool) -> List<Int> uses workspace, console {
+    var yes = emptyList<Int>()
+    var no = emptyList<Int>()
+    typed(3, 2)
+    while current() == 38 * 257 || current() == 124 * 257 {
+        if eat(38 * 257) { no.push(branch(false)) } else {
+            advance()
+            yes.push(branch(true))
+            for site in no { bind(site) }
+            no = []
+        }
+        openBlock(MAYBE_BLOCK, 0, false)
+        typed(3, 2)
+        closeBlock()
+    }
+    if holds { yes.push(branch(true)) } else { no.push(branch(false)) }
+    for site in if holds { no } else { yes } { bind(site) }
+    return if holds { yes } else { no }
+}
+
+fn immediate(n: Int) uses workspace, console {
+    if n >= 0 && n < 4294967296 {
+        out(184)
+        bits(n, 4)
+    } else {
+        emit("48 b8")
+        bits(n, 8)
+    }
+}
+
+// Compare RAX with a number.
+fn compareWith(n: Int) uses workspace, console {
+    if n >= -2147483648 && n <= 2147483647 {
+        emit("48 3d")
+        bits(n, 4)
+    } else {
+        emit("48 b9")
+        bits(n, 8)
+        emit("48 39 c8")
+    }
+}
+
+// The linker fills in the address of a function here. The cells of such a call
+// are the function that it stands in or 0 for the start of the program, the
+// target, the place in the code, the token in the source, and 0 or, when it
+// belongs to a small function in the place of its call, the token of this call
+// and the one around it.
+fn fixup(target: Int) uses workspace, console {
+    let count = workGet(10)
+    let p = callCells(count)
+    if p + 5 > workGet(1015) { tooLarge("E407", "calls", 1014, 5) }
+    workSet(target + 11, 1)
+    workSet(p, active())
+    workSet(p + 1, target)
+    workSet(p + 2, reserve())
+    workSet(p + 3, cursor() - 1)
+    workSet(p + 4, 0)
+    workSet(10, count + 1)
+}
+
+fn callCells(i: Int) -> Int uses workspace { return workGet(1014) + 5 * i }
+
+// The call with this number goes to another function of the runtime.
+fn callInstead(i: Int, name: Text) uses workspace {
+    let target = workGet(symbol(name) + 4)
+    workSet(target + 11, 1)
+    workSet(callCells(i) + 1, target)
+}
+
+fn invoke(f: Int) uses workspace, console {
+    assert(f >= 3400000)
+    out(232)
+    fixup(f)
+    let n = workGet(f + 3)
+    if n > 0 {
+        emit("48 81 c4")
+        bits(8 * n, 4)
+    }
+}
+
+// The goal of a jump or a call: a function of the runtime. A jump on a condition
+// leads to a failure, and the optimizer makes a call of it that knows this place
+// in the source.
+fn failsAt(name: Text) uses workspace, console { fixup(workGet(symbol(name) + 4)) }
+
+// The jump back at the end of a loop whose condition still holds.
+fn backLess(to: Int) uses workspace, console {
+    emit("0f 8c")
+    let site = reserve()
+    patch(site, to - site - 4)
+}
+
+// Code for rare cases stands behind the function: the place where it goes on
+// and its source token, then the jumps that lead there. READS a byte, STORES
+// one in a variable, PUSHES the value in RAX onto the list in RCX and stores the new
+// list in a variable, or PUSHES_AT the address in the variable.
+const READS = 0
+const STORES = 1
+const PUSHES = 2
+const PUSHES_AT = 3
+
+fn later(sites: List<Int>, p: Int, what: Int) uses workspace, console {
+    let rare = irSpace(6 + sites.len)
+    workSet(rare, workGet(92))
+    workSet(rare + 1, label())
+    workSet(rare + 2, cursor())
+    workSet(rare + 3, sites.len)
+    workSet(rare + 4, what)
+    workSet(rare + 5, p)
+    for i in 0..sites.len { workSet(rare + 6 + i, sites[i]) }
+    workSet(92, rare)
+}
+
+fn rareCases() uses workspace, console {
+    let at = cursor()
+    var rare = workGet(92)
+    workSet(92, 0)
+    // A NOP tells the optimizer that only rare code follows.
+    if rare != 0 { emit("0f 1f 84 00 00 00 00 00") }
+    while rare != 0 {
+        for i in 0..workGet(rare + 3) { bind(workGet(rare + 6 + i)) }
+        workSet(2, workGet(rare + 2))
+        let what = workGet(rare + 4)
+        let p = workGet(rare + 5)
+        if what == READS {
+            emit("51 50")
+            runtime("__peek")
+        } else if what == STORES {
+            emit("52 51 50")
+            runtime("__put")
+            save(p)
+        } else {
+            emit("51 50")
+            runtime("__listPush")
+            if what == PUSHES { save(p) } else {
+                loadInto(1, p)
+                emit("48 89 01")
+            }
+        }
+        back(workGet(rare + 1))
+        rare = workGet(rare)
+    }
+    workSet(2, at)
+    workSet(13, 0)
+}
+
+// Add the value in RAX to the list in RCX. The usual case needs no call: the
+// list has one owner and a free place behind its last item.
+fn pushItem(p: Int, through: Bool) uses workspace, console {
+    emit("48 83 79 08 01 0f 85")
+    let shared = reserve()
+    emit("48 8b 11 48 3b 51 18 0f 8d")
+    let full = reserve()
+    emit("48 89 44 d1 20 48 ff 01")
+    later([shared, full], p, if through { PUSHES_AT } else { PUSHES })
+}
+
+fn runtime(name: Text) uses workspace, console {
+    let id = symbol(name)
+    assert(id != 0 && workGet(id + 4) != 0)
+    invoke(workGet(id + 4))
+}
+
+fn overflow() uses workspace, console {
+    emit("0f 80")
+    failsAt("__arithmeticFailure")
+}
+
+fn beginData() -> Int uses workspace, console {
+    let header = jump()
+    bits(0, 8)
+    bits(0, 8)
+    bits(0, 8)
+    return header
+}
+
+fn finishData(header: Int) uses workspace, console {
+    bind(header)
+    patch(header + 4, pc() - header - 28)
+    // lea rax, [rip + header + 4 - next]
+    emit("48 8d 05")
+    bits(header - pc(), 4)
+}
+
+// Where the text of a line begins behind its margin. A line of blanks is empty.
+fn lineStart(at: Int, last: Int, margin: Int) -> Int uses workspace {
+    var p = at
+    while p < last && blank(source(p)) { p += 1 }
+    if p >= last || source(p) == 10 { return p }
+    return at + margin
+}
+
+fn stringLiteral() uses workspace, console {
+    let header = beginData()
+    let at = literalText(cursor())
+    var p = begin(at) + 1
+    var last = end(at) - 1
+    // The width of what stands in front of every line, or -1 for one line.
+    var margin = -1
+    if tripled(at) {
+        p += 2
+        last -= 2
+        var first = p
+        while blank(source(first)) { first += 1 }
+        if source(first) == 10 {
+            let end = last
+            while source(last) != 10 { last -= 1 }
+            margin = end - last - 1
+            p = lineStart(first + 1, last, margin)
+        }
+    }
+    while p < last {
+        var b = source(p)
+        // A line break of Windows is the same as any other.
+        let nothing = margin >= 0 && b == 13 && source(p + 1) == 10
+        if b == 92 {
+            p += 1
+            b = source(p)
+            if b == 110 {
+                b = 10
+            } else if b == 116 {
+                b = 9
+            } else if b == 114 {
+                b = 13
+            } else if b == 98 {
+                b = 8
+            } else if b == 102 {
+                b = 12
+            } else if b == 117 {
+                let hi = escapeCode(p + 1)
+                p += 4
+                var scalar = hi
+                if hi >= 55296 && hi <= 56319 {
+                    if source(p + 1) != 92 || source(p + 2) != 117 {
+                        escapeProblem(p - 5, "is the first half of a character, write its second half behind it or the character itself")
+                    }
+                    let lo = escapeCode(p + 3)
+                    if lo < 56320 || lo > 57343 { escapeProblem(p + 1, "is no second half of a character, write the character itself") }
+                    scalar = 65536 + (hi - 55296) * 1024 + lo - 56320
+                    p += 6
+                } else if hi >= 56320 && hi <= 57343 {
+                    escapeProblem(p - 5, "is the second half of a character without the first one, write the character itself")
+                }
+                if scalar < 128 {
+                    b = scalar
+                } else {
+                    if scalar >= 65536 {
+                        out(240 + scalar / 262144)
+                        out(128 + scalar / 4096 % 64)
+                    } else if scalar >= 2048 {
+                        out(224 + scalar / 4096)
+                    }
+                    if scalar >= 2048 {
+                        out(128 + scalar / 64 % 64)
+                    } else {
+                        out(192 + scalar / 64)
+                    }
+                    b = 128 + scalar % 64
+                }
+            } else if b != 34 && b != 92 && b != 47 {
+                spot(cursor(), p - 1)
+                stop("E101 a text has no escape \\" + spanText(p, characterEnd(p)) + ", use \\n, \\t, \\\", \\\\ or \\u0041")
+            }
+        } else if margin >= 0 && b == 10 {
+            p = lineStart(p + 1, last, margin) - 1
+        } else if b < 32 && !nothing && (margin < 0 || b != 9) {
+            spot(cursor(), p)
+            stop("E101 " + if b == 9 { "a tab in a text is written \\t" } else if b == 13 { "a carriage return in a text is written \\r" } else { "the control character " + intText(b) + " in a text needs an escape such as \\u0001" })
+        }
+        if !nothing { out(b) }
+        p += 1
+    }
+    workSet(16, pc() - header - 28)
+    finishData(header)
+    advance()
+}
+
+// The text that stringLiteral has just written. The first pass only counts
+// its bytes.
+fn lastLiteral() -> Text uses workspace, console {
+    if workGet(40) == 1 { return spanText(begin(cursor() - 1), end(cursor() - 1)) }
+    var data = bytes(workGet(16))
+    let start = workGet(1016) + pc() - 7 - data.len
+    for i in 0..data.len { data[i] = workGet(start + i) }
+    return data.asText()
+}
+
+// The headers of the private runtime. Its code is embedded as well, so a
+// build needs nothing else of the source.
+fn embedCore() uses workspace, console {
+    let header = beginData()
+    for i in 0..workGet(32) {
+        let f = func(i)
+        for p in begin(workGet(f + 15))..end(workGet(f + 1)) { out(source(p)) }
+        out(125)
+        out(10)
+    }
+    finishData(header)
+}
+
+// Whether the program has cells for workGet and workSet, and whether it is a
+// compiler, which has more of them.
+fn compiles() -> Bool uses workspace { return workGet(8) != 0 && has(workGet(workGet(8) + 6), 16) && has(workGet(workGet(8) + 6), 32) }
+
+fn usesWorkspace() -> Bool uses workspace {
+    for i in 0..workGet(6) {
+        let f = func(i)
+        // The default value of a field may use everything, so its text counts.
+        if workGet(f + 48) == 4 {
+            for at in workGet(f + 1)..workGet(f + 2) { if named(token(at), "workGet") || named(token(at), "workSet") { return true } }
+        } else if workGet(f + 10) != 1 && has(workGet(f + 6), 16) { return true }
+    }
+    return false
+}
+
+// Read or write a cell of the workspace. The number of cells stands in a fixed
+// place.
+fn inlineWorkspace(write: Bool) uses workspace, console {
+    if write { out(89) }
+    out(88)
+    emit("48 3b 04 25")
+    bits(268500400, 4)
+    emit("0f 83")
+    failsAt("__cellFailure")
+    if write { emit("48 89 0c c5") } else { emit("48 8b 04 c5") }
+    bits(553648128, 4)
+}
+
+// Call a function of the runtime with the value in RAX as its argument. The
+// optimizer does not see the start of a program, so it takes its way at once.
+fn enterWith(name: Text) uses workspace, console {
+    emit("48 89 c7 e8")
+    failsAt(name)
+}
+
+fn elfStart() uses workspace, console {
+    // ELF64, ET_EXEC, EM_X86_64. Three program headers and no sections.
+    emit("7f 45 4c 46 02 01 01 00")
+    bits(0, 8)
+    emit("02 00 3e 00 01 00 00 00")
+    bits(4194304 + 232, 8)
+    bits(64, 8)
+    bits(0, 8)
+    // Flags for the portable edition: 1 for a program with a workspace
+    let workspace = usesWorkspace()
+    if workspace { bits(1, 4) } else { bits(0, 4) }
+    emit("40 00 38 00 03 00 00 00 00 00 00 00")
+    // RX load segment
+    emit("01 00 00 00 05 00 00 00")
+    bits(0, 8)
+    bits(4194304, 8)
+    bits(4194304, 8)
+    bits(0, 8)
+    bits(0, 8)
+    bits(4096, 8)
+    // RW zero-initialized globals
+    emit("01 00 00 00 06 00 00 00")
+    bits(0, 8)
+    bits(268435456, 8)
+    bits(268435456, 8)
+    bits(0, 8)
+    bits(65536, 8)
+    bits(4096, 8)
+    // PT_GNU_STACK with no executable bit
+    emit("51 e5 74 64 06 00 00 00")
+    for i in 0..5 {
+        bits(0, 8)
+    }
+    bits(16, 8)
+    assert(pc() == 232)
+    emit("48 89 24 25 00 00 00 10")
+    runtime("__beginProgram")
+    if workspace {
+        if compiles() { runtime("__openTables") } else { runtime("__openWorkspace") }
+    }
+    if workGet(24) == 2 { runtime("__profileStart") }
+    if workGet(17) == 1 {
+        for i in 0..workGet(6) {
+            if workGet(func(i) + 48) == 1 {
+                let saved = cursor()
+                workSet(2, workGet(func(i) + 15) + 1)
+                stringLiteral()
+                workSet(2, saved)
+                enterWith("__beginTest")
+                let parent = branch(false)
+                invoke(func(i))
+                runtime("__finishTest")
+                bind(parent)
+            }
+        }
+    } else {
+        invoke(workGet(8))
+    }
+    if workGet(17) == 1 {
+        immediate(workGet(18))
+        enterWith("__passed")
+    }
+    if workGet(24) > 0 {
+        immediate(workGet(21))
+        enterWith("__report")
+    }
+    emit("31 ff b8 3c 00 00 00 0f 05 0f 0b")
+    workSet(12, pc())
+}
+
+// Memory access of the runtime, behind the opening parenthesis.
+fn memoryAccess(id: Int) -> Int uses workspace, console {
+    let short = named(id, "__byte") || named(id, "__writeByte")
+    typed(1, 1)
+    if named(id, "__word") || named(id, "__byte") {
+        want(41)
+        if short { emit("48 0f b6 00") } else { emit("48 8b 00") }
+        workSet(16, -1)
+        return 1
+    }
+    waits(false)
+    want(44)
+    expression(1)
+    arrived(1)
+    want(41)
+    if short { emit("59 88 01") } else { emit("59 48 89 01") }
+    workSet(16, -1)
+    return 0
+}
+
+// The operations of the runtime on single words, and those of machine.s and
+// ciphers.s. Each takes exactly the declared number of words from the stack. Returns
+// 1 for a result, 0 for none and 2 for a Bool.
+fn primitive(id: Int, signature: Int) -> Int uses workspace, console {
+    if named(id, "__xor") || named(id, "__and") || named(id, "__or") {
+        checkType(signature, 11)
+        emit(if named(id, "__xor") { "59 58 48 31 c8" } else if named(id, "__and") { "59 58 48 21 c8" } else { "59 58 48 09 c8" })
+        return 1
+    }
+    if named(id, "__shiftLeft") || named(id, "__shiftRight") {
+        // Only the last six bits of the distance count.
+        checkType(signature, 11)
+        emit(if named(id, "__shiftLeft") { "59 58 48 d3 e0" } else { "59 58 48 d3 e8" })
+        return 1
+    }
+    if named(id, "__cas") {
+        // Store the new word only when the old one is still there.
+        checkType(signature, 111)
+        emit("59 58 5a f0 48 0f b1 0a 0f 94 c0 0f b6 c0")
+        return 2
+    }
+    if named(id, "__framePointer") {
+        checkType(signature, 0)
+        emit("48 89 e8")
+        return 1
+    }
+    if named(id, "__sys") {
+        checkType(signature, 1111111)
+        emit("41 59 41 58 41 5a 5a 5e 5f 58 0f 05")
+        return 1
+    }
+    if named(id, "__none") {
+        checkType(signature, 0)
+        immediate(NONE)
+        return 1
+    }
+    if named(id, "__success") {
+        // Some or Ok, and whether the value has an owner
+        checkType(signature, 11)
+        makeRecord(2, [1, 3, 0, 2])
+        return 1
+    }
+    if named(id, "__error") {
+        checkType(signature, 1)
+        makeChoice(0, true)
+        return 1
+    }
+    if named(id, "__quit") {
+        // End this process with a status. UD2 tells the optimizer that nothing follows.
+        checkType(signature, 1)
+        emit("5f b8 3c 00 00 00 0f 05 0f 0b")
+        return 0
+    }
+    if named(id, "__copy") {
+        checkType(signature, 111)
+        runtime("__move")
+        return 0
+    }
+    if named(id, "__fill") {
+        checkType(signature, 111)
+        runtime("__fillBlock")
+        return 0
+    }
+    if named(id, "__toFloat") || named(id, "__toInt") {
+        checkType(signature, 1)
+        if named(id, "__toFloat") {
+            emit("58 f2 48 0f 2a c0 66 48 0f 7e c0")
+        } else {
+            emit("58 66 48 0f 6e c0 f2 48 0f 2c c0")
+        }
+        return 1
+    }
+    if named(id, "__fmul") || named(id, "__fdiv") || named(id, "__fadd") {
+        checkType(signature, 11)
+        out(88)
+        if named(id, "__fmul") {
+            floating(42)
+        } else if named(id, "__fadd") {
+            floating(43)
+        } else {
+            floating(47)
+        }
+        return 1
+    }
+    if named(id, "__apply") {
+        checkType(signature, 11)
+        emit("58 59 50 ff d1 48 83 c4 08")
+        return 1
+    }
+    let routine = machineCode(id, signature)
+    if routine >= 0 { return routine }
+    let cipher = cipherPrimitive(id, signature)
+    if cipher >= 0 { return cipher }
+    stop("E205 the runtime has no operation " + spelling(id) + " for these arguments")
+    return 0
+}
+
+fn badUnicode(start: Int) uses workspace, console {
+    spot(cursor(), start - 2)
+    stop("E101 a Unicode escape has four hex digits, such as \\u00e9, or write the character itself")
+}
+
+fn escapeProblem(start: Int, what: Text) uses workspace, console {
+    spot(cursor(), start)
+    stop("E101 " + spanText(start, start + 6) + " " + what)
+}
+
+// The end of the UTF-8 character that starts here.
+fn characterEnd(start: Int) -> Int uses workspace {
+    var p = start + 1
+    while source(p) >= 128 && source(p) < 192 { p += 1 }
+    return p
+}
+
+fn escapeCode(start: Int) -> Int uses workspace, console {
+    if start + 4 > end(cursor()) - 1 { badUnicode(start) }
+    var n = 0
+    for i in start..start + 4 {
+        let c = source(i)
+        n *= 16
+        if digit(c) {
+            n += c - 48
+        } else if c >= 65 && c <= 70 {
+            n += c - 55
+        } else if c >= 97 && c <= 102 {
+            n += c - 87
+        } else {
+            badUnicode(start)
+        }
+    }
+    return n
+}

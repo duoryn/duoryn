@@ -1,0 +1,15 @@
+record Product {
+    name: Text
+    price: Float
+}
+
+fn total(products: List<Product>) -> Float { return products.sum(product => product.price) }
+
+fn main() {
+    let items = [
+        Product { name: "tea", price: 2.5 },
+        Product { name: "bread", price: 4.25 },
+    ]
+    print(items[0].name)
+    print(total(items))
+}

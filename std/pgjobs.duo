@@ -1,0 +1,354 @@
+// Durable work in the background, kept in a table of PostgreSQL. The functions
+// are those of the module jobs, for several machines and long queues. All times
+// come from the clock of the database, so those of the machines may differ.
+use jobrules
+use postgres
+
+/// The jobs of one name in a table, and how they are tried. createJobs() makes
+/// the table. After a failed attempt a job waits for `delay` milliseconds, then
+/// twice as long each time up to `maxDelay`. The last of `attempts` makes it a
+/// dead letter. A process that works longer than `timeout` milliseconds on one
+/// job is ended.
+record JobQueue {
+    db: Postgres
+    name: Text
+    table: Text = "duoryn_jobs"
+    attempts: Int = 3
+    delay: Int = 10000
+    maxDelay: Int = 3600000
+    timeout: Int = 60000
+}
+
+/// Create the table and its index unless they exist. Call it before the server
+/// starts, or run the same statements with your other migrations.
+fn createJobs(queue: JobQueue) -> Result<Bool> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let id = pgBegin(queue.db)?
+    let created = createOn(id, queue.db, table)
+    pgFinish(id, queue.db)
+    return created
+}
+
+/// Keep a job until it is done. The result is its id, or the id of the job with
+/// the same key that waits or runs already.
+fn addJob(queue: JobQueue, job: Job) -> Result<Text> uses connect, files, clock, random {
+    let id = pgBegin(queue.db)?
+    let added = addJobOn(id, queue, job)
+    pgFinish(id, queue.db)
+    if added.getOr("") != "" { wakeJobs(queue) }
+    return added
+}
+
+/// The same on a connection from pgBegin(). In a transaction the job and the
+/// other changes come into being together with the commit. Call wakeJobs() then.
+fn addJobOn(id: Int, queue: JobQueue, job: Job) -> Result<Text> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let ready = newJob(queue.name, job)?
+    for _round in 0..20 {
+        let sql = "insert into " + table + ADDED + "values ($1, $2, $3, 'queued', 0, greatest($4::int8, " + NOW + "), 0, $5, $6, case when $7::int8 > 0 then $7::int8 else " + NOW + " end) on conflict do nothing"
+        let rows = answered(pgQueryOn(id, queue.db, sql, [Some(ready.id), Some(ready.name), Some(ready.payload), Some(intText(job.runAt)), keyOf(ready), someText(ready.requestId), Some(intText(job.createdAt))]))?
+        if rows.affected == 1 { return Ok(ready.id) }
+        if ready.key == "" { return Err("there is already a job with the id " + ready.id) }
+        // The other job with this key may have ended since.
+        let other = answered(pgQueryOn(id, queue.db, "select id from " + table + " where job_key = $1", [keyOf(ready)]))?
+        if other.rows.len == 1 { return Ok(other.rows[0][0].getOr("")) }
+    }
+    return Err("other processes add and finish the job with the key " + quoted(ready.key) + " all the time")
+}
+
+/// Keep many jobs with one statement. Those whose key is taken already follow
+/// one by one. The result has the ids in the same order.
+fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    var rows = emptyList<NewRow>()
+    for i in 0..jobs.len {
+        let ready = newJob(queue.name, jobs[i])?
+        rows.push(NewRow { n: i, id: ready.id, payload: ready.payload, run_at: jobs[i].runAt, job_key: keyOf(ready), request_id: someText(ready.requestId), created_at: jobs[i].createdAt })
+    }
+    if rows.len == 0 { return Ok([]) }
+    let sql = "insert into " + table + ADDED + "select id, $2, payload, 'queued', 0, greatest(run_at, " + NOW + "), 0, job_key, request_id, case when created_at > 0 then created_at else " + NOW + " end from json_to_recordset($1::json) as new(n int8, id text, payload text, run_at int8, job_key text, request_id text, created_at int8) order by n on conflict do nothing returning id"
+    let added = answered(pgQuery(queue.db, sql, [Some(toJson(rows)), Some(queue.name)]))?
+    wakeJobs(queue)
+    var there = emptyMap<Text, Bool>()
+    for row in added.rows { there.put(row[0].getOr(""), true) }
+    var ids = emptyList<Text>()
+    for i in 0..jobs.len {
+        if there.has(rows[i].id) { ids.push(rows[i].id) } else {
+            let id = addJob(queue, jobs[i])?
+            ids.push(id)
+        }
+    }
+    return Ok(ids)
+}
+
+/// Keep a job each time a schedule comes up, once for all processes. Call this
+/// again and again, before takeJob() in the function of `runEvery`. The schedule
+/// is a cron expression such as "0 2 * * *", which counts on the clocks of the
+/// time zone `zone`, for example "Europe/Berlin" or "UTC".
+///
+/// Ok(true) means that this call has added the job. Its `createdAt` is the time
+/// of the schedule. The next one follows when the last one is done or has failed
+/// for good, and times that pass until then, or while the program does not run,
+/// become one job. A new schedule starts with its next time. Two schedules with
+/// the same expression in one queue need different keys.
+fn scheduleJob(queue: JobQueue, cron: Text, zone: Text, job: Job) -> Result<Bool> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    // The last time stands in the table as well, in a row with a state of its own.
+    let next = slotJob(queue.name, cron, zone, job, 1)?
+    let place = Some("slot " + toJson([queue.name, cron, zone, next.key]))
+    let rows = answered(pgSelect<Slot>(queue.db, "select (select run_at from " + table + " where id = $1) as seen, " + NOW + " as now", [place]))?
+    let now = rows[0].now
+    let seen = rows[0].seen.getOr(0)
+    // A time far ahead comes from a clock that was wrong.
+    let fresh = seen < 1 || seen > now + 86400000
+    let slot = lastSlot(cron, zone, if fresh { now } else { seen }, now)?
+    if fresh {
+        let _begun = answered(pgQuery(queue.db, "insert into " + table + " as slot" + ADDED + "values ($1, $2, null, 'slot', 0, $3::int8, 0, null, null, $3::int8) on conflict (id) do update set run_at = excluded.run_at where slot.run_at = $4::int8", [place, Some(queue.name), Some(intText(now)), Some(intText(seen))]))?
+        return Ok(false)
+    }
+    match slot {
+        Some(time) {
+            let sql = "with slot as (update " + table + " set run_at = $2::int8 where id = $1 and run_at = $3::int8 and not exists (select from " + table + " where job_key = $4) returning 1) insert into " + table + ADDED + "select $5, $6, $7, 'queued', 0, " + NOW + ", 0, $4, $8, $2::int8 from slot"
+            match pgQuery(queue.db, sql, [place, Some(intText(time)), Some(intText(seen)), keyOf(next), Some(next.id), Some(next.name), Some(next.payload), someText(next.requestId)]) {
+                Ok(added) { return Ok(added.affected == 1) }
+                Err(reason) {
+                    // Somebody has added a job with this key at the same moment.
+                    if reason.startsWith("23505") { return Ok(false) }
+                    return Err(reason)
+                }
+            }
+        }
+        None { return Ok(false) }
+    }
+}
+
+/// Start the function of `runEvery` that waits for jobs of this queue, without
+/// waiting for the end of its pause. The functions that add jobs do it. Other
+/// machines see a new job when their pause is over.
+fn wakeJobs(queue: JobQueue) uses clock { wake(jobSignal(queue)) }
+
+/// Take the next job that is due, or None. It belongs to this process until one
+/// of the functions below reports what has become of it, for `timeout`
+/// milliseconds at most. Then the process ends, and the job comes up again as
+/// its next attempt. While the server stops, there is no next job.
+fn takeJob(queue: JobQueue) -> Result<Option<Job>> uses connect, files, clock, random {
+    if queue.name == "" { return Err("a queue needs a name") }
+    let table = tableOf(queue)?
+    let timeout = jobTimeout(queue.timeout)?
+    // Pass by what another process is taking. A lease that has run out belongs
+    // to a job that has lost its process, perhaps in its last attempt.
+    let sql = "with next as (select id as next_id, held_until > 0 as lost, held_until > 0 and attempts >= $2::int8 as dead from " + table + " where name = $1 and state = 'queued' and run_at <= " + NOW + " and held_until <= " + NOW + " order by run_at limit 1 for update skip locked) update " + table + " set state = case when dead then 'failed' else state end, attempts = case when dead then attempts else attempts + 1 end, held_until = case when dead then 0 else " + NOW + " + $3::int8 end, job_key = case when dead then null else job_key end, error = case when lost then 'attempt ' || attempts || ' did not come to its end' else error end, failed_at = case when dead then " + NOW + " end from next where id = next_id returning " + COLUMNS
+    timeLimit(0)
+    wakeOn(jobSignal(queue))
+    while !stopping() {
+        let started = monotonicNanos()
+        let jobs = answered(pgSelect<Job>(queue.db, sql, [Some(queue.name), Some(intText(queue.attempts)), Some(intText(timeout + JOB_MARGIN))]))?
+        if jobs.len == 0 { return Ok(None) }
+        if jobs[0].failedAt == 0 {
+            limitSince(started, timeout)
+            return Ok(Some(withKey(jobs[0])))
+        }
+    }
+    return Ok(None)
+}
+
+/// Report the end of an attempt: done after Ok, failed with its reason after
+/// Err. Like the next five functions it returns Ok(false) when the job no longer
+/// belongs to this process.
+fn finishJob<T>(queue: JobQueue, job: Job, outcome: Result<T>) -> Result<Bool> uses connect, files, clock, random {
+    match outcome {
+        Ok(_value) { return doneJob(queue, job) }
+        Err(reason) { return failJob(queue, job, reason) }
+    }
+}
+
+/// The job is done. It never runs again after Ok(true).
+fn doneJob(queue: JobQueue, job: Job) -> Result<Bool> uses connect, files, clock, random {
+    let id = pgBegin(queue.db)?
+    let done = doneJobOn(id, queue, job)
+    pgFinish(id, queue.db)
+    timeLimit(0)
+    return done
+}
+
+/// The same on a connection from pgBegin(), for a transaction with the changes
+/// that the job has made. So they happen once, together with its end. Roll back
+/// after Ok(false).
+fn doneJobOn(id: Int, queue: JobQueue, job: Job) -> Result<Bool> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let rows = answered(pgQueryOn(id, queue.db, "delete from " + table + MINE, [Some(job.id), Some(intText(job.attempt))]))?
+    return Ok(rows.affected == 1)
+}
+
+/// The attempt has failed. The job runs again after a pause, or becomes a dead
+/// letter after the last attempt.
+fn failJob(queue: JobQueue, job: Job, reason: Text) -> Result<Bool> uses connect, files, clock, random {
+    if job.attempt >= queue.attempts { return dropJob(queue, job, reason) }
+    return settle(queue, job, "run_at = " + NOW + " + $3::int8, held_until = 0, error = $4", [Some(intText(jobPause(job.attempt, queue.delay, queue.maxDelay))), kept(reason)])
+}
+
+/// The attempt has failed, and the program itself chooses the time of the next
+/// one in Unix milliseconds.
+fn retryJob(queue: JobQueue, job: Job, reason: Text, runAt: Int) -> Result<Bool> uses connect, files, clock, random {
+    return settle(queue, job, "run_at = $3::int8, held_until = 0, error = $4", [Some(intText(max(0, min(runAt, JOB_LAST)))), kept(reason)])
+}
+
+/// The job cannot succeed. It becomes a dead letter at once.
+fn dropJob(queue: JobQueue, job: Job, reason: Text) -> Result<Bool> uses connect, files, clock, random {
+    return settle(queue, job, "state = 'failed', job_key = null, held_until = 0, error = $3, failed_at = " + NOW, [kept(reason)])
+}
+
+/// Give a job back untouched. The attempt does not count.
+fn releaseJob(queue: JobQueue, job: Job) -> Result<Bool> uses connect, files, clock, random {
+    let released = settle(queue, job, "run_at = " + NOW + ", held_until = 0, attempts = attempts - 1", [])
+    wakeJobs(queue)
+    return released
+}
+
+/// Give a long attempt its full time once more.
+fn keepJob(queue: JobQueue, job: Job) -> Result<Bool> uses connect, files, clock, random {
+    let started = monotonicNanos()
+    let longer = change(queue, job, "held_until = " + NOW + " + $3::int8", [Some(intText(queue.timeout + JOB_MARGIN))])?
+    if longer { limitSince(started, queue.timeout) }
+    return Ok(longer)
+}
+
+/// The dead letters of a queue, the newest first. For this function and the
+/// next three, the name "" stands for all queues of the table.
+fn failedJobs(queue: JobQueue, limit: Int) -> Result<List<Job>> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    return answered(pgSelect<Job>(queue.db, "select " + COLUMNS + " from " + table + " where state = 'failed'" + andName(queue, 2) + " order by failed_at desc, id limit $1::int8", [Some(intText(max(0, limit)))] + nameValue(queue)))
+}
+
+/// Start a dead letter again with all its attempts. Ok(false) means that there
+/// is none with this id.
+fn restartJob(queue: JobQueue, id: Text) -> Result<Bool> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let rows = answered(pgQuery(queue.db, "update " + table + " set state = 'queued', attempts = 0, run_at = " + NOW + ", held_until = 0, failed_at = null where id = $1 and state = 'failed'" + andName(queue, 2) + " returning name", [Some(id)] + nameValue(queue)))?
+    if rows.affected == 0 { return Ok(false) }
+    var its = queue
+    its.name = rows.rows[0][0].getOr("")
+    wakeJobs(its)
+    return Ok(true)
+}
+
+/// Take a job out that waits or has failed for good. Ok(false) means that there
+/// is none with this id, or that it runs.
+fn removeJob(queue: JobQueue, id: Text) -> Result<Bool> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let rows = answered(pgQuery(queue.db, "delete from " + table + " where id = $1 and held_until = 0" + andName(queue, 2), [Some(id)] + nameValue(queue)))?
+    return Ok(rows.affected == 1)
+}
+
+/// Count the jobs of a queue, for example for `/metrics`.
+fn countJobs(queue: JobQueue) -> Result<JobCounts> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let waits = "state = 'queued' and held_until <= " + NOW
+    let due = " filter (where " + waits + " and run_at <= " + NOW + ")"
+    let counts = answered(pgSelect<JobCounts>(queue.db, "select count(*) filter (where " + waits + ") as waiting, count(*)" + due + " as due, count(*) filter (where held_until > " + NOW + ") as running, count(*) filter (where state = 'failed') as failed, coalesce(min(greatest(run_at, held_until))" + due + ", 0) as oldest from " + table + " where true" + andName(queue, 1), nameValue(queue)))?
+    return Ok(counts[0])
+}
+
+private const NOW = "(extract(epoch from statement_timestamp()) * 1000)::int8"
+
+private const ADDED = " (id, name, payload, state, attempts, run_at, held_until, job_key, request_id, created_at) "
+
+private const COLUMNS = "id, name, coalesce(payload, 'null') as payload, coalesce(job_key, '') as key, run_at as \"runAt\", coalesce(request_id, '') as \"requestId\", attempts as attempt, created_at as \"createdAt\", held_until as \"heldUntil\", coalesce(failed_at, 0) as \"failedAt\", coalesce(error, '') as error"
+
+// The row of an attempt, as long as nobody else has started another one.
+private const MINE = " where id = $1 and attempts = $2::int8 and held_until > 0"
+
+// What scheduleJob asks for: the last time of a schedule and the time now.
+private record Slot {
+    seen: Option<Int>
+    now: Int
+}
+
+// The columns of a new row for json_to_recordset.
+private record NewRow {
+    n: Int
+    id: Text
+    payload: Text
+    run_at: Int
+    job_key: Option<Text>
+    request_id: Option<Text>
+    created_at: Int
+}
+
+private fn createOn(id: Int, db: Postgres, table: Text) -> Result<Bool> uses connect, files, clock, random {
+    let parts = table.split(".")
+    for sql in [
+        "begin",
+        // Two servers that start together must not create it twice.
+        "select pg_advisory_xact_lock(72331629)",
+        "create table if not exists " + table + " (id text primary key, name text not null, payload text, state text not null, attempts bigint not null, run_at bigint not null, held_until bigint not null, job_key text unique, request_id text, error text, created_at bigint not null, failed_at bigint)",
+        "create index if not exists " + parts[parts.len - 1] + "_due on " + table + " (name, state, run_at)",
+        "commit"
+    ] {
+        let _done = pgQueryOn(id, db, sql, [])?
+    }
+    return Ok(true)
+}
+
+private fn someText(value: Text) -> Option<Text> { return if value == "" { None } else { Some(value) } }
+
+// The server refuses a text with a zero byte, and the reason of a failure must
+// not be the cause of the next one.
+private fn kept(reason: Text) -> Option<Text> { return Some(jobReason(reason).replace("\u0000", " ")) }
+
+// Keys are unique in the whole table, so the name of the queue is a part.
+private fn keyPrefix(name: Text) -> Text { return toJson(name) + ":" }
+
+private fn keyOf(job: Job) -> Option<Text> { return if job.key == "" { None } else { Some(keyPrefix(job.name) + job.key) } }
+
+private fn withKey(job: Job) -> Job {
+    let prefix = keyPrefix(job.name)
+    if !job.key.startsWith(prefix) { return job }
+    var same = job
+    same.key = job.key.slice(prefix.len, job.key.len)
+    return same
+}
+
+private fn andName(queue: JobQueue, place: Int) -> Text { return if queue.name == "" { "" } else { " and name = $" + intText(place) } }
+
+private fn nameValue(queue: JobQueue) -> List<Option<Text>> { return if queue.name == "" { [] } else { [Some(queue.name)] } }
+
+private fn jobSignal(queue: JobQueue) -> Text { return "jobs " + queue.name + " in " + queue.table + " of " + queue.db.database + " at " + queue.db.host + ":" + intText(queue.db.port) }
+
+// The lease began when the server had read the statement, so later than this.
+private fn limitSince(started: Int, timeout: Int) uses clock { timeLimit(max(1, timeout - (monotonicNanos() - started) / 1000000)) }
+
+// The name of the table is a part of the statements, so only plain names pass.
+private fn tableOf(queue: JobQueue) -> Result<Text> {
+    let parts = queue.table.split(".")
+    var good = parts.len < 3
+    for part in parts {
+        let name = part.asBytes()
+        if name.len == 0 || name.len > 58 || name[0] >= 48 && name[0] <= 57 { good = false }
+        for c in name { if !(c == 95 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57) { good = false } }
+    }
+    if !good { return Err("invalid name of a table: " + queue.table) }
+    return Ok(queue.table)
+}
+
+private fn answered<T>(answer: Result<T>) -> Result<T> {
+    match answer {
+        Ok(_rows) { return answer }
+        Err(reason) {
+            if reason.startsWith("42P01") { return Err(reason + ", createJobs(queue) makes the table") }
+            return Err(reason)
+        }
+    }
+}
+
+private fn change(queue: JobQueue, job: Job, what: Text, values: List<Option<Text>>) -> Result<Bool> uses connect, files, clock, random {
+    let table = tableOf(queue)?
+    let rows = answered(pgQuery(queue.db, "update " + table + " set " + what + MINE, [Some(job.id), Some(intText(job.attempt))] + values))?
+    return Ok(rows.affected == 1)
+}
+
+private fn settle(queue: JobQueue, job: Job, what: Text, values: List<Option<Text>>) -> Result<Bool> uses connect, files, clock, random {
+    let settled = change(queue, job, what, values)
+    timeLimit(0)
+    return settled
+}

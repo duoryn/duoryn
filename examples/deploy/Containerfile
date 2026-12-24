@@ -1,0 +1,6 @@
+FROM scratch
+COPY service /service
+USER 65532:65532
+ENV HOST=0.0.0.0 PORT=8080 WORKERS=4
+EXPOSE 8080
+ENTRYPOINT ["/service"]

@@ -1,0 +1,840 @@
+// Names belong to files, and two files may declare the same one. A name then
+// means the declaration in its own file, else the one in a module that the
+// file loads, else the operation of the language, else the only other one in
+// the program. orders.total says which module is meant, and private keeps a
+// name to its file.
+//
+// All this is settled here, before anything is compiled. A declaration that
+// shares its name gets an entry of its own in the table of names, and every
+// token that means it leads there. orders.total becomes one token, and the
+// lines with use disappear. Without shared names all other tokens stay.
+//
+// An entry in the table of names has ten cells. The first five belong to the
+// scanner and to the headers. Then come the entry for orders.total, the last
+// declaration of the name, the shared name or 0, the last line that loads a
+// module of this name, and 1 when a file calls one of its modules so. The
+// entry of a shared declaration knows only this one, and the entry for an
+// unclear name knows none. orders.total has an entry of its own, which no
+// variable with the name total can take. Its last cell is the true entry.
+//
+// A declaration has seven cells: the one before it of the same name, its
+// entry, its file, what it is, 1 when it is private, its line, and the one
+// before it in its file. A line with use has four: the one before it in its
+// file, what the file calls the module, the file of the module, and the one
+// before it for a module of the same name. A shared name has nine: its plain
+// entry, the next shared name, the file that asked last with the answer and
+// its rank, the entry for an unclear name, the only public declaration in the
+// modules of the program or -1 for several, the public one in a module of the
+// compiler, and 1 when the plain entry stands for an operation.
+
+// Cells for these notes. The tables of the code generator start behind them.
+fn noteSpace(n: Int) -> Int uses workspace, console {
+    let p = workGet(1020)
+    if p + n > workGet(1021) { stop("E408 this program has too many declarations for the compiler") }
+    workSet(1020, p + n)
+    clearCells(p, p + n)
+    return p
+}
+
+fn standardFile(file: Int) -> Bool uses workspace { return workGet(file + 5) != 0 }
+
+// The folder of the entry file, for the names of modules in messages.
+fn noteRoot(root: Bytes) uses workspace, console {
+    let p = noteSpace(root.len + 1)
+    workSet(p, root.len)
+    for i in 0..root.len { workSet(p + 1 + i, root[i]) }
+    workSet(31, p)
+}
+
+fn rootFolder() -> Text uses workspace {
+    let p = workGet(31)
+    var data = bytes(workGet(p))
+    for i in 0..data.len { data[i] = workGet(p + 1 + i) }
+    return data.asText()
+}
+
+// The first token behind a file.
+fn lastToken(file: Int) -> Int uses workspace {
+    if nextFile(file) < workGet(22) { return workGet(nextFile(file) + 2) }
+    return workGet(3) - 1
+}
+
+// What a word at the top level declares: 1 a function, 2 a constant, 3 a
+// record, 4 an enum, 0 nothing.
+fn declares(id: Int) -> Int uses workspace {
+    if named(id, "fn") { return 1 }
+    if named(id, "const") { return 2 }
+    if named(id, "record") { return 3 }
+    if named(id, "enum") { return 4 }
+    return 0
+}
+
+fn dropToken(i: Int) uses workspace { workSet(workGet(1004) + 4 * i, -1) }
+
+// Walk over the top level of a file, load its modules and note its names.
+fn readNames(file: Int) uses workspace, files, console {
+    let last = lastToken(file)
+    var depth = 0
+    var hidden = false
+    var at = workGet(file + 2)
+    while at < last {
+        let here = token(at)
+        if here == 123 || here == 40 { depth += 1 }
+        if here == 125 || here == 41 { depth -= 1 }
+        if depth != 0 && here >= 1120000 && declarationHere(at) { depth = 0 }
+        if depth == 0 && here >= 1120000 {
+            let next = token(at + 1)
+            let what = declares(here)
+            if what > 0 && next >= 1120000 {
+                at += 1
+                declareName(file, at, what, hidden)
+                hidden = false
+            } else if named(here, "use") && (next >= 1120000 || next == 46 || next == 46 * 257) {
+                at = loadModule(file, at)
+            } else if named(here, "private") && declares(next) > 0 {
+                hidden = true
+                dropToken(at)
+            }
+        }
+        at += 1
+    }
+}
+
+fn declareName(file: Int, at: Int, what: Int, hidden: Bool) uses workspace, console {
+    let id = token(at)
+    let p = noteSpace(7)
+    let before = workGet(id + 6)
+    workSet(p, before)
+    workSet(p + 1, id)
+    workSet(p + 2, file)
+    workSet(p + 3, what)
+    if hidden { workSet(p + 4, 1) }
+    workSet(p + 5, line(at))
+    workSet(p + 6, workGet(file + 6))
+    workSet(file + 6, p)
+    workSet(id + 6, p)
+    if hidden || before != 0 { shareName(id) }
+}
+
+fn shareName(id: Int) uses workspace, console {
+    if workGet(id + 7) != 0 { return }
+    let shared = noteSpace(9)
+    workSet(shared, id)
+    workSet(shared + 1, workGet(67))
+    workSet(67, shared)
+    workSet(id + 7, shared)
+}
+
+fn moduleWord(at: Int) -> Int uses workspace, console {
+    workSet(2, at)
+    return identifier()
+}
+
+// Leave out a line that loads nothing, and return its last token.
+fn skipUse(at: Int) -> Int uses workspace {
+    var i = at
+    while line(i + 1) == line(at) && token(i + 1) > 0 { i += 1 }
+    for j in at..i + 1 { dropToken(j) }
+    return i
+}
+
+// Whether a token can name a module.
+fn canName(id: Int) -> Bool uses workspace { return id >= 1120000 && !reservedWord(id) && !privateName(id) }
+
+// Whether all names of a line with use stand on it.
+fn completeUse(at: Int) -> Bool uses workspace {
+    var i = at + 1
+    while (token(i) == 46 || token(i) == 46 * 257 || canName(token(i))) && token(i + 1) == 47 && line(i + 2) == line(at) { i += 2 }
+    if !canName(token(i)) || line(i) != line(at) || line(i + 1) == line(at) && token(i + 1) == 47 { return false }
+    return !(named(token(i + 1), "as") && line(i + 1) == line(at) && (!canName(token(i + 2)) || line(i + 2) != line(at)))
+}
+
+// use NAME, use folder/NAME or use ../folder/NAME, and each with as OTHER.
+// Returns the last token of the line.
+fn loadModule(file: Int, at: Int) -> Int uses workspace, files, console {
+    if !completeUse(at) {
+        workSet(2, at)
+        problem("E110 a module is loaded with use name, use folder/name or use ../folder/name, each with as other for another name")
+        return skipUse(at)
+    }
+    var i = at + 1
+    var path = ""
+    while (token(i) == 46 || token(i) == 46 * 257) && token(i + 1) == 47 {
+        path = path + spanText(begin(i), end(i)) + "/"
+        i += 2
+    }
+    var id = moduleWord(i)
+    path = path + spelling(id)
+    while token(i + 1) == 47 {
+        i += 2
+        id = moduleWord(i)
+        path = path + "/" + spelling(id)
+    }
+    var word = id
+    if named(token(i + 1), "as") && token(i + 2) >= 1120000 {
+        i += 2
+        word = moduleWord(i)
+    }
+    workSet(2, at + 1)
+    let target = moduleFile(file, id, path)
+    let known = moduleHere(file, word)
+    if target == 0 { return skipUse(at) }
+    if known != 0 && workGet(known + 2) != target {
+        workSet(2, i)
+        problem("E211 another module is called " + spelling(word) + " here, write use " + path + " as " + otherWordFor(path, id))
+        return skipUse(at)
+    }
+    if known == 0 {
+        let load = noteSpace(4)
+        workSet(load, workGet(file + 3))
+        workSet(load + 1, word)
+        workSet(load + 2, target)
+        workSet(load + 3, workGet(id + 8))
+        workSet(file + 3, load)
+        workSet(id + 8, load)
+        workSet(word + 9, 1)
+    }
+    if token(i + 1) == 59 { i += 1 }
+    for j in at..i + 1 { dropToken(j) }
+    return i
+}
+
+// A name for users/api beside another api: usersApi.
+fn otherWordFor(path: Text, id: Int) -> Text uses workspace {
+    var folders = directory(path).asBytes()
+    var name = spelling(id).asBytes()
+    if name[0] >= 97 && name[0] <= 122 { name[0] = name[0] - 32 }
+    if folders.len > 0 { folders = folders.take(folders.len - 1) }
+    let folder = folders.asText()
+    let last = folders.slice(directory(folder).len, folders.len)
+    if last.len == 0 || last[0] == 46 { return "other" + name.asText() }
+    return last.asText() + name.asText()
+}
+
+// The line that loads the module of this name in a file, or 0.
+fn moduleHere(file: Int, word: Int) -> Int uses workspace {
+    var load = workGet(file + 3)
+    while load != 0 && workGet(load + 1) != word { load = workGet(load) }
+    return load
+}
+
+// What a file calls another one that it loads, or 0.
+fn wordFor(file: Int, target: Int) -> Int uses workspace {
+    var load = workGet(file + 3)
+    while load != 0 && workGet(load + 2) != target { load = workGet(load) }
+    if load == 0 { return 0 }
+    return workGet(load + 1)
+}
+
+// The file of a module. It is loaded now unless it is there already.
+fn moduleFile(file: Int, id: Int, path: Text) -> Int uses workspace, files, console {
+    let near = path.asBytes()[0] == 46
+    if !near {
+        let embedded = standardModule(path)
+        if embedded.len > 0 {
+            let place = "std/" + path + ".duo"
+            var known = loadedFile(id, place)
+            if known == 0 { known = addModule(place, embedded.asBytes(), id, 1) }
+            if !standardFile(file) && workGet(known + 5) == 1 {
+                match readFile(folderOf(file) + path + ".duo", 16777216) {
+                    Ok(own) { workSet(known + 5, 2) }
+                    Err(ignored) {}
+                }
+            }
+            return known
+        }
+    }
+    let here = folderOf(file)
+    let root = rootFolder()
+    var found = tryModule(id, plainPath(here + path + ".duo"))
+    if found == 0 && !near && root != here { found = tryModule(id, plainPath(root + path + ".duo")) }
+    if found == 0 && !near { found = dependencyFile(id, here, path) }
+    if found < 0 { return 0 }
+    if found != 0 { return found }
+    var looked = ", there is no " + plainPath(here + path + ".duo")
+    if !near && root != here { looked = looked + " and no " + plainPath(root + path + ".duo") }
+    problem("E110 cannot resolve module " + path + looked + meant(path, standardNames()))
+    return 0
+}
+
+// A local path from the section dependencies of duoryn.toml, 0 when none of
+// them has this name, or -1 after a message about it.
+fn dependencyFile(id: Int, here: Text, path: Text) -> Int uses workspace, files, console {
+    var base = here
+    for i in 0..2 {
+        let manifest = base + "duoryn.toml"
+        match readFile(manifest, 1048576) {
+            Ok(data) {
+                let known = readPackages(data)
+                if known.fault != "" { problem("E110 " + base + known.fault) return -1 }
+                for item in known.items {
+                    if item.name == path {
+                        let file = tryModule(id, plainPath(base + item.path))
+                        if file != 0 { return file }
+                        let entry = tryModule(id, plainPath(base + item.path + "/src/lib.duo"))
+                        if entry != 0 { return entry }
+                        problem("E110 " + manifest + " has the place " + quoted(item.path) + " for " + path + ", but there is neither a file " + plainPath(base + item.path) + " nor src/lib.duo in it")
+                        return -1
+                    }
+                }
+            }
+            Err(reason) { if !reason.startsWith("no such file or folder") { problem("E110 " + reason) return -1 } }
+        }
+        if base.len > 0 { base = directory(base.asBytes().take(base.len - 1).asText()) }
+    }
+    return 0
+}
+
+fn tryModule(id: Int, place: Text) -> Int uses workspace, files, console {
+    let known = loadedFile(id, place)
+    if known != 0 { return known }
+    match readSource(place) {
+        Ok(contents) {
+            var entry = pathOf(workGet(1012))
+            if entry.len > 0 && entry.asBytes()[0] != 47 { entry = workingDirectory() + entry }
+            if place == plainPath(entry) { return workGet(1012) }
+            return addModule(place, contents, id, 0)
+        }
+        Err(reason) {
+            if reason.startsWith("longer than the limit") { stop("E402 " + place + " is longer than 16 MiB") }
+            if reason.startsWith("permission denied") { stop("E112 " + reason) }
+            return 0
+        }
+    }
+}
+
+// The same file can be a module of many others.
+fn loadedFile(id: Int, place: Text) -> Int uses workspace {
+    var load = workGet(id + 8)
+    while load != 0 {
+        if samePath(workGet(load + 2), place) { return workGet(load + 2) }
+        load = workGet(load + 3)
+    }
+    return 0
+}
+
+fn samePath(file: Int, place: Text) -> Bool uses workspace {
+    if workGet(file + 1) != place.len { return false }
+    let data = place.asBytes()
+    var i = data.len
+    while i > 0 {
+        i -= 1
+        if workGet(file + 7 + i) != data[i] { return false }
+    }
+    return true
+}
+
+fn addModule(place: Text, contents: Bytes, id: Int, standard: Int) -> Int uses workspace, console {
+    let file = workGet(22)
+    addSource(place, contents)
+    workSet(file + 4, id)
+    workSet(file + 5, standard)
+    return file
+}
+
+// The folder of a file, from the root and with the last slash.
+fn folderOf(file: Int) -> Text uses workspace, files {
+    let folder = directory(pathOf(file))
+    if folder.len > 0 && folder.asBytes()[0] == 47 { return plainPath(folder) }
+    return plainPath(workingDirectory() + folder)
+}
+
+// A path from the root without . and .. in it.
+fn plainPath(path: Text) -> Text {
+    let data = path.asBytes()
+    var out = bytes(data.len + 1)
+    var n = 0
+    var i = 0
+    while i < data.len {
+        var stopAt = i + 1
+        while stopAt < data.len && data[stopAt] != 47 { stopAt += 1 }
+        let size = stopAt - i - 1
+        if size == 2 && data[i + 1] == 46 && data[i + 2] == 46 {
+            while n > 0 && out[n - 1] != 47 { n -= 1 }
+            if n > 0 { n -= 1 }
+        } else if size > 1 || size == 1 && data[i + 1] != 46 {
+            for j in i..stopAt { out[n + j - i] = data[j] }
+            n += stopAt - i
+        }
+        i = stopAt
+    }
+    if data.len > 0 && data[data.len - 1] == 47 {
+        out[n] = 47
+        n += 1
+    }
+    return out.take(n).asText()
+}
+
+// Another entry with the same spelling.
+fn sameSpelling(id: Int) -> Int uses workspace, console {
+    let entry = workGet(1002) + 10 * workGet(5)
+    if entry + 10 > workGet(1003) { tooLarge("E405", "names", 1002, 10) }
+    workSet(5, workGet(5) + 1)
+    workSet(entry, workGet(id))
+    workSet(entry + 1, workGet(id + 1))
+    return entry
+}
+
+fn nameLike(shared: Int, p: Int) -> Int uses workspace, console {
+    let entry = sameSpelling(workGet(shared))
+    workSet(entry + 6, p)
+    workSet(entry + 7, shared)
+    return entry
+}
+
+// The entry for orders.total of the one for total in that module.
+fn behindModule(id: Int) -> Int uses workspace, console {
+    if workGet(id + 5) == 0 {
+        let entry = sameSpelling(id)
+        workSet(entry + 9, id)
+        workSet(id + 5, entry)
+    }
+    return workGet(id + 5)
+}
+
+// The entry of a declaration, also for a token such as orders.total.
+fn trueName(id: Int) -> Int uses workspace {
+    if workGet(id + 9) > 1 { return workGet(id + 9) }
+    return id
+}
+
+// The entry that a shared name has in the table, whatever it means.
+fn plainName(id: Int) -> Int uses workspace {
+    if workGet(id + 7) == 0 { return id }
+    return workGet(workGet(id + 7))
+}
+
+fn unclearName(shared: Int) -> Int uses workspace, console {
+    if workGet(shared + 5) == 0 { workSet(shared + 5, nameLike(shared, 0)) }
+    return workGet(shared + 5)
+}
+
+// Declarations that share a name get their own entries. The first module of
+// the compiler that offers the name keeps the plain one.
+fn settleNames() uses workspace, console {
+    for name in operationNames() {
+        let id = symbol(name)
+        if id != 0 && workGet(id + 6) != 0 {
+            shareName(id)
+            workSet(workGet(id + 7) + 8, 1)
+        }
+    }
+    let main = workGet(1012)
+    var shared = workGet(67)
+    while shared != 0 {
+        let id = workGet(shared)
+        let last = workGet(id + 6)
+        var apart = workGet(shared + 8) == 1
+        var p = last
+        while p != 0 {
+            if workGet(p + 4) == 1 || workGet(p + 2) != workGet(last + 2) { apart = true }
+            p = workGet(p)
+        }
+        if !apart { workSet(id + 7, 0) } else {
+            var later = 0
+            var entry = 0
+            var several = false
+            p = last
+            while p != 0 {
+                let file = workGet(p + 2)
+                let hidden = workGet(p + 4) == 1
+                let offered = workGet(shared + 7)
+                if standardFile(file) && !hidden && offered == 0 { workSet(shared + 7, p) }
+                else if standardFile(file) && !hidden && workGet(offered + 2) == file {}
+                else if later != 0 && workGet(later + 2) == file { workSet(p + 1, workGet(later + 1)) }
+                else { workSet(p + 1, nameLike(shared, p)) }
+                if !hidden && standardFile(file) && offered != 0 && workGet(offered + 2) != file { several = true }
+                if !hidden && !standardFile(file) {
+                    let only = workGet(shared + 6)
+                    if file == main { entry = p }
+                    else if only == 0 { workSet(shared + 6, p) }
+                    else if only > 0 && workGet(only + 2) != file { workSet(shared + 6, -1) }
+                }
+                later = p
+                p = workGet(p)
+            }
+            if workGet(shared + 6) == 0 { workSet(shared + 6, entry) }
+            if workGet(shared + 6) == 0 && several { workSet(shared + 6, -1) }
+        }
+        shared = workGet(shared + 1)
+    }
+}
+
+// What the shared names mean in a file. Its own declarations go before those
+// of its modules, and there the ones of the program go before the compiler's.
+fn answerNames(file: Int) uses workspace, console {
+    for rank in 1..3 {
+        var load = workGet(file + 3)
+        while load != 0 {
+            let module = workGet(load + 2)
+            if standardFile(module) == (rank == 1) { answerFor(file, module, rank) }
+            load = workGet(load)
+        }
+    }
+    answerFor(file, file, 3)
+}
+
+fn answerFor(file: Int, module: Int, rank: Int) uses workspace, console {
+    var p = workGet(module + 6)
+    while p != 0 {
+        let entry = workGet(p + 1)
+        let shared = workGet(entry + 7)
+        if shared != 0 && (rank == 3 || workGet(p + 4) == 0) {
+            let same = workGet(shared + 2) == file && workGet(shared + 4) == rank
+            if same && workGet(shared + 3) != entry { workSet(shared + 3, unclearName(shared)) }
+            else {
+                workSet(shared + 2, file)
+                workSet(shared + 3, entry)
+                workSet(shared + 4, rank)
+            }
+        }
+        p = workGet(p + 6)
+    }
+}
+
+// The entry that a shared name leads to in a file.
+fn meaning(file: Int, shared: Int) -> Int uses workspace, console {
+    if workGet(shared + 2) == file { return workGet(shared + 3) }
+    let only = workGet(shared + 6)
+    if standardFile(file) || only == 0 { return workGet(shared) }
+    if only < 0 { return unclearName(shared) }
+    return workGet(only + 1)
+}
+
+// Whether a call in this file means an operation before any declaration.
+fn operationFirst(file: Int, shared: Int) -> Bool uses workspace {
+    return workGet(shared + 8) == 1 && workGet(shared + 2) != file
+}
+
+// The entry of the only function with the name of an operation in the rest of
+// the program. A call that the operation cannot serve means it.
+fn farEntry(id: Int, t: Int) -> Int uses workspace {
+    let shared = workGet(id + 7)
+    if shared == 0 || workGet(active() + 10) != 0 || workGet(shared) != id || workGet(shared + 8) != 1 { return id }
+    let only = workGet(shared + 6)
+    if only <= 0 || workGet(only + 3) != 1 || operationTakes(id, t) { return id }
+    return workGet(only + 1)
+}
+
+// The declaration of a name in one file, or 0.
+fn declaredIn(file: Int, id: Int) -> Int uses workspace {
+    if workGet(id + 7) == 0 {
+        let p = workGet(id + 6)
+        if p != 0 && workGet(p + 2) == file { return p }
+        return 0
+    }
+    var p = workGet(file + 6)
+    while p != 0 && plainName(workGet(p + 1)) != id { p = workGet(p + 6) }
+    return p
+}
+
+// Whether a name with a colon behind it is a field in braces.
+fn fieldLabel(at: Int, open: Bool) -> Bool uses workspace {
+    return open && token(at + 1) == 58 && !named(token(at - 1), "let") && !named(token(at - 1), "var")
+}
+
+// Whether a declaration starts at a token at the beginning of its line. Such a
+// line can stand in no function, so it ends one without its last brace.
+fn declarationHere(at: Int) -> Bool uses workspace {
+    let p = begin(at)
+    let first = p == 0 || source(p - 1) == 10
+    if !first && (source(p - 2) != 101 || source(p - 1) != 32) { return false }
+    let id = token(at)
+    if !(declares(id) > 0 && token(at + 1) >= 1120000 || named(id, "test") && token(at + 1) == 129) { return false }
+    let word = "private ".asBytes()
+    if first || p < word.len { return first }
+    for i in 0..word.len { if source(p - word.len + i) != word[i] { return false } }
+    return p == word.len || source(p - word.len - 1) == 10
+}
+
+// The declaration at a token goes up to the next one.
+fn declarationEnd(first: Int, last: Int) -> Int uses workspace {
+    var depth = 0
+    var i = first
+    while i < last {
+        let here = token(i)
+        if here == 123 || here == 40 || here == 91 { depth += 1 }
+        if here == 125 || here == 41 || here == 93 { depth -= 1 }
+        i += 1
+        if depth != 0 && token(i) >= 1120000 && declarationHere(i) { return i }
+        if depth == 0 && token(i) >= 1120000 && (declares(token(i)) > 0 && token(i + 1) >= 1120000 || named(token(i), "test") && token(i + 1) == 129) { return i }
+    }
+    return last
+}
+
+// Whether an arm such as Shape.Circle(radius) { } starts with this name.
+fn armHere(at: Int) -> Bool uses workspace {
+    var i = at + 2
+    while token(i) >= 1120000 || token(i) == 44 { i += 1 }
+    if token(at + 1) != 40 || token(i) != 41 || token(i + 1) != 123 { return false }
+    i = at
+    while token(i - 1) == 46 { i -= 2 }
+    return token(i - 1) == 123 || token(i - 1) == 125
+}
+
+// Whether a token names a new variable: a parameter, one of let, var or for,
+// the one in front of =>, or a part of an arm.
+fn bindsHere(at: Int, open: Bool) -> Bool uses workspace {
+    let before = token(at - 1)
+    let after = token(at + 1)
+    if !open { return after == 58 && (before == 40 || before == 44) }
+    if named(before, "let") || named(before, "var") || named(before, "for") || before == 44 && named(after, "in") || arrow(at + 1) { return true }
+    if before != 40 && before != 44 || after != 41 && after != 44 { return false }
+    var i = at
+    while token(i) >= 1120000 || token(i) == 44 { i -= 1 }
+    return token(i) == 40 && token(i - 1) >= 1120000 && armHere(i - 1)
+}
+
+// A variable hides the module of its name in the whole function.
+fn markVariables(first: Int, last: Int) uses workspace {
+    var open = false
+    for i in first..last {
+        let id = token(i)
+        if id == 123 { open = true }
+        if id >= 1120000 && workGet(id + 9) == 1 && bindsHere(i, open) { workSet(id + 3, first + 1) }
+    }
+}
+
+// Whether a name can only be a type: in a header, behind let x: or among the
+// types of a call, and in front of the fields of a record.
+fn typeHere(at: Int, open: Bool) -> Bool uses workspace {
+    if !open || token(at + 3) == 123 && token(at + 5) == 58 { return true }
+    var i = at - 1
+    while token(i) >= 1120000 || token(i) == 60 || token(i) == 62 || token(i) == 44 || token(i) == 46 {
+        if token(i) == 60 && typesHere(i) { return true }
+        i -= 1
+    }
+    return token(i) == 58 && (named(token(i - 2), "let") || named(token(i - 2), "var"))
+}
+
+// Whether a name does not mean its module: a variable of the function or a
+// constant or an enum of the file has the same one.
+fn hidesModule(file: Int, id: Int, first: Int) -> Bool uses workspace {
+    if workGet(id + 3) == first + 1 { return true }
+    let p = declaredIn(file, id)
+    return p != 0 && (workGet(p + 3) == 2 || workGet(p + 3) == 4)
+}
+
+// The entry that orders.total means, or 0 when the first name is not that of a
+// module here.
+fn qualified(file: Int, at: Int, first: Int, open: Bool) -> Int uses workspace, console {
+    let id = token(at)
+    if workGet(id + 9) == 0 || token(at + 1) != 46 || token(at + 2) < 1120000 || token(at - 1) == 46 { return 0 }
+    let load = moduleHere(file, id)
+    if load == 0 { return 0 }
+    let name = token(at + 2)
+    let hidden = hidesModule(file, id, first)
+    if hidden && !typeHere(at, open) { return 0 }
+    let p = declaredIn(workGet(load + 2), name)
+    if p != 0 && workGet(p + 4) == 0 && (workGet(p + 3) > 2 || !hidden) { return behindModule(workGet(p + 1)) }
+    if hidden || workGet(id + 6) != 0 { return 0 }
+    workSet(2, at + 2)
+    if p != 0 { problem("E205 " + spelling(name) + " is private in the module " + spelling(id)) }
+    else { problem("E205 the module " + spelling(id) + " has no " + spelling(name) + absentText(file, id, name)) }
+    return 0
+}
+
+// Whether < at a token opens the types of a call, as in readAll<User>(text).
+fn typesHere(at: Int) -> Bool uses workspace {
+    var i = at + 1
+    var depth = 1
+    while depth > 0 && (token(i) >= 1120000 || token(i) == 60 || token(i) == 62 || token(i) == 44 || token(i) == 46) {
+        if token(i) == 60 { depth += 1 }
+        if token(i) == 62 { depth -= 1 }
+        i += 1
+    }
+    return depth == 0 && token(i) == 40
+}
+
+// The entry for a name on its own, behind a dot or before a colon. Fields and
+// variants keep the plain name.
+fn meantHere(file: Int, at: Int, open: Bool, variants: Bool) -> Int uses workspace, console {
+    let id = token(at)
+    let shared = workGet(id + 7)
+    let call = token(at + 1) == 40
+    if shared == 0 || fieldLabel(at, open) || call && (variants || armHere(at) || operationFirst(file, shared)) { return id }
+    let answer = meaning(file, shared)
+    if token(at - 1) == 46 {
+        // A call behind a value means a function.
+        if !call && !(token(at + 1) == 60 && typesHere(at + 1)) { return id }
+        if workGet(answer + 6) != 0 && answer != id && workGet(workGet(answer + 6) + 3) != 1 { return id }
+    } else if call && answer != id && answer == workGet(shared + 5) {
+        workSet(2, at)
+        problem(unclearText(shared))
+    }
+    return answer
+}
+
+// Move the tokens of a file to their last places, each with its meaning.
+fn placeNames(file: Int, to: Int) -> Int uses workspace, console {
+    let last = lastToken(file)
+    var first = workGet(file + 2)
+    var w = to
+    workSet(file + 2, to)
+    if workGet(67) != 0 { answerNames(file) }
+    while first < last {
+        let next = declarationEnd(first, last)
+        if workGet(file + 3) != 0 { markVariables(first, next) }
+        // A record or an enum has names of types and of fields only.
+        let variants = named(token(first), "enum") || named(token(first + 1), "enum")
+        let types = variants || named(token(first), "record") || named(token(first + 1), "record")
+        var open = false
+        var i = first
+        // The default value of a field has values like a function.
+        var valueEnd = 0
+        while i < next {
+            var code = token(i)
+            var until = i
+            if code == 123 || code == 61 { open = true }
+            if types && !variants && code == 61 && i >= valueEnd { valueEnd = defaultEnd(i + 1) }
+            if code >= 1120000 {
+                let entry = qualified(file, i, first, open && (!types || i < valueEnd))
+                if entry != 0 {
+                    code = entry
+                    until = i + 2
+                } else { code = meantHere(file, i, open, variants) }
+            }
+            if code >= 0 {
+                if w != i || until != i || code != token(i) { moveToken(w, code, i, until) }
+                w += 1
+            }
+            i = until + 1
+        }
+        first = next
+    }
+    return w
+}
+
+fn moveToken(to: Int, code: Int, from: Int, until: Int) uses workspace {
+    let base = workGet(1004)
+    workSet(base + 4 * to, code)
+    workSet(base + 4 * to + 1, workGet(base + 4 * from + 1))
+    workSet(base + 4 * to + 2, workGet(base + 4 * until + 2))
+    workSet(base + 4 * to + 3, workGet(base + 4 * from + 3))
+}
+
+// Give every name of the program its meaning. All files are loaded.
+fn resolveNames() uses workspace, console {
+    settleNames()
+    let last = workGet(3) - 1
+    var file = workGet(1012)
+    var w = workGet(file + 2)
+    while file < workGet(22) {
+        w = placeNames(file, w)
+        file = nextFile(file)
+    }
+    moveToken(w, 0, last, last)
+    workSet(3, w + 1)
+}
+
+// The declaration that an entry stands for, or 0 for a name that nobody
+// shares. A test has no name.
+fn sharedDeclaration(id: Int) -> Int uses workspace {
+    if id == 0 { return 0 }
+    let shared = workGet(id + 7)
+    if shared == 0 { return 0 }
+    if workGet(shared) == id { return workGet(shared + 7) }
+    return workGet(id + 6)
+}
+
+// The name of a module in messages and reports. Its folders stand before it
+// when another file has the same name.
+fn moduleText(file: Int) -> Text uses workspace {
+    let id = workGet(file + 4)
+    var load = workGet(id + 8)
+    while load != 0 && workGet(load + 2) == file { load = workGet(load + 3) }
+    if load == 0 { return spelling(id) }
+    let path = pathOf(file).asBytes()
+    let root = workGet(31)
+    var n = workGet(root)
+    for i in 0..n { if i >= path.len || path[i] != workGet(root + 1 + i) { n = 0 } }
+    return path.slice(n, path.len - 4).asText()
+}
+
+// The name of a shared declaration in messages and reports.
+fn fullName(id: Int) -> Text uses workspace {
+    let p = sharedDeclaration(trueName(id))
+    if p == 0 || workGet(p + 2) == workGet(1012) { return spelling(id) }
+    return moduleText(workGet(p + 2)) + "." + spelling(id)
+}
+
+// Advice when a file has the name of a module of the compiler, which goes first.
+fn ownFileText(file: Int) -> Text uses workspace {
+    var load = workGet(file + 3)
+    while load != 0 {
+        let target = workGet(load + 2)
+        let name = spelling(workGet(target + 4))
+        if workGet(target + 5) == 2 && wordFor(file, target) != 0 { return ", write use ./" + name + " for your own " + name + ".duo" }
+        load = workGet(load)
+    }
+    return ""
+}
+
+fn privateEntry(id: Int) -> Bool uses workspace {
+    let p = sharedDeclaration(id)
+    return p != 0 && workGet(p + 4) == 1
+}
+
+// Whether a public declaration takes part in an unclear name. Modules of the
+// compiler do when the program has none.
+fn competes(p: Int, standard: Bool) -> Bool uses workspace {
+    let file = workGet(p + 2)
+    return workGet(p + 4) == 0 && standardFile(file) == standard && file != workGet(1012)
+}
+
+// What to write when several modules have the name.
+fn unclearText(shared: Int) -> Text uses workspace {
+    let name = spelling(workGet(shared))
+    let here = fileAt(begin(cursor()))
+    var modules = ""
+    var ways = ""
+    var first = 0
+    var n = 0
+    var standard = true
+    var p = workGet(workGet(shared) + 6)
+    while p != 0 {
+        if competes(p, false) { standard = false }
+        p = workGet(p)
+    }
+    p = workGet(workGet(shared) + 6)
+    while p != 0 {
+        let file = workGet(p + 2)
+        if competes(p, standard) && file != first {
+            let word = wordFor(here, file)
+            if word != 0 {
+                if ways != "" { ways = " or " + ways }
+                ways = spelling(word) + "." + name + ways
+            }
+            if n > 0 && n < 4 { modules = moduleText(file) + ", " + modules } else if n == 0 { modules = moduleText(file) }
+            first = file
+            n += 1
+        }
+        p = workGet(p)
+    }
+    if n > 4 { modules = modules + " and " + intText(n - 4) + " more" }
+    if ways == "" { ways = "use " + moduleText(first) + " and " + spelling(workGet(first + 4)) + "." + name }
+    return "E211 " + name + " stands in several modules (" + modules + "), write " + ways
+}
+
+// Words for a name without a meaning in its file, or an empty text.
+fn sharedText(what: Text, id: Int) -> Text uses workspace {
+    let shared = workGet(id + 7)
+    if shared == 0 { return "" }
+    if workGet(shared + 5) == id { return unclearText(shared) }
+    if workGet(shared) != id || workGet(shared + 6) != 0 || workGet(shared + 7) != 0 { return "" }
+    let p = workGet(id + 6)
+    if workGet(p + 2) == workGet(1012) { return what + ": " + spelling(id) + ", it is private in " + pathOf(workGet(p + 2)) }
+    return what + ": " + spelling(id) + ", it is private in the module " + moduleText(workGet(p + 2))
+}
+
+// What helps when a module has no such name.
+fn absentText(file: Int, module: Int, id: Int) -> Text uses workspace {
+    var help = withoutModule(id) + ownFileText(file)
+    if help == "" { help = meant(spelling(id), namesOfLines(standardModule(spelling(module)), ["fn ", "record ", "enum ", "const "])) }
+    return help
+}
+
+fn withoutModule(id: Int) -> Text uses workspace {
+    if !builtin(id) { return "" }
+    return ", write " + spelling(id) + "(...) without a module"
+}

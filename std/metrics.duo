@@ -1,0 +1,159 @@
+use http
+use time
+
+private const METHODS: List<Text> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+/// Count a request and the time since `started`, a value of monotonicNanos().
+/// Name the route by its pattern, such as "/notes/:id". Every new text takes
+/// up to 16 of the 16,384 places for counters, so the paths themselves would
+/// fill them. A method that no client needs counts as "other" for that reason.
+fn observeRequest(method: Text, route: Text, status: Int, started: Int) uses clock, net {
+    let known = if METHODS.contains(method) { method } else { "other" }
+    let labels = "method=" + metricLabel(known) + ",route=" + metricLabel(route)
+    addCounter("http_requests_total{" + labels + ",status=\"" + intText(status) + "\"}", 1)
+    observe("http_request_duration_seconds", labels, started)
+}
+
+/// Put the time since `started` into a histogram. The labels are empty or have
+/// the form query="list",table="notes".
+fn observe(name: Text, labels: Text, started: Int) uses clock, net {
+    let nanos = max(0, monotonicNanos() - started)
+    // 0.5, 1, 2.5 and 5 milliseconds, and so on up to 10 seconds.
+    var bound = 500000
+    var i = 0
+    while bound < nanos && i < 14 {
+        bound = if i % 3 == 1 { bound / 2 * 5 } else { bound * 2 }
+        i += 1
+    }
+    let stem = name + "~" + labels + "~"
+    addCounter(stem + intText(i), 1)
+    addCounter(stem + "sum", nanos)
+}
+
+/// A label value in quotes, with escapes for quotes and backslashes. Control
+/// characters, which the format does not know, become spaces.
+fn metricLabel(value: Text) -> Text {
+    var data = value.asBytes()
+    for i in 0..data.len { if data[i] < 32 { data[i] = 32 } }
+    return jsonQuote(data.asText())
+}
+
+/// All totals of addCounter, the histograms and the state of the worker pool
+/// in the text format of Prometheus. Send it with metricsType().
+fn metricsText() -> Text uses net {
+    var out = ""
+    let state = poolState()
+    if state[0] > 0 {
+        out += metricPart("http_workers", "gauge") + "http_workers " + intText(state[0]) + "\n"
+        out += metricPart("http_workers_busy", "gauge") + "http_workers_busy " + intText(state[1]) + "\n"
+        out += metricPart("open_connections", "gauge") + "open_connections " + intText(state[2]) + "\n"
+        out += metricPart("http_workers_failed_total", "counter") + "http_workers_failed_total " + intText(state[3]) + "\n"
+        out += metricPart("http_pool_answers_total", "counter")
+        for i in 0..6 { out += "http_pool_answers_total{status=\"" + ["400", "408", "413", "500", "503", "504"][i] + "\"} " + intText(state[4 + i]) + "\n" }
+        out += metricPart("http_clients_cut_total", "counter")
+        for i in 0..2 { out += "http_clients_cut_total{reason=\"" + ["slow", "memory"][i] + "\"} " + intText(state[10 + i]) + "\n" }
+    }
+    var last = ""
+    var stem = ""
+    var counts = emptyList<Int>()
+    // This order keeps the lines of a metric and of a histogram together.
+    for line in readCounters().sortedBy(line => metricName(line) + " " + line) {
+        let name = metricName(line)
+        let bucket = metricBucket(line)
+        if stem != "" && (bucket.place < 0 || line.slice(0, bucket.start) != stem) {
+            out += metricHistogram(stem, counts)
+            stem = ""
+        }
+        if name != last {
+            out += metricPart(name, if bucket.place >= 0 { "histogram" } else if name.endsWith("_total") { "counter" } else { "gauge" })
+            last = name
+        }
+        if bucket.place < 0 { out += name + line.slice(name.len, line.len) + "\n" } else {
+            if stem == "" {
+                stem = line.slice(0, bucket.start)
+                counts = filledList(16, 0)
+            }
+            counts[bucket.place] = bucket.total
+        }
+    }
+    if stem != "" { out += metricHistogram(stem, counts) }
+    return out
+}
+
+// The name ends before the labels or the total. Prometheus would refuse the
+// whole page for one other character in a name, so that becomes a _.
+private fn metricName(line: Text) -> Text {
+    var data = line.asBytes()
+    var i = 0
+    while data[i] != 126 && data[i] != 123 && data[i] != 32 {
+        let c = data[i]
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 58 || c >= 48 && c <= 57 && i > 0) { data[i] = 95 }
+        i += 1
+    }
+    return data.take(i).asText()
+}
+
+// One number of a histogram: where it stands in the line, and as which one.
+private record MetricBucket { start: Int = 0, place: Int = -1, total: Int = 0 }
+
+// observe() writes lines such as name~labels~3 17 and name~labels~sum 500. The
+// place is -1 for every other line.
+private fn metricBucket(line: Text) -> MetricBucket {
+    let data = line.asBytes()
+    let first = data.indexOf(126, 0)
+    var at = data.len
+    while at > first + 1 && data[at - 1] != 126 { at -= 1 }
+    let words = line.slice(at, line.len).split(" ")
+    if at <= first + 1 || words.len != 2 { return MetricBucket {} }
+    let place = if words[0] == "sum" { 15 } else { parseInt(words[0]).getOr(-1) }
+    let known = place >= 0 && place < 15 && intText(place) == words[0] || words[0] == "sum"
+    return MetricBucket { start: at, place: if known { place } else { -1 }, total: parseInt(words[1]).getOr(0) }
+}
+
+/// The content type of metricsText.
+fn metricsType() -> Text { return "text/plain; version=0.0.4; charset=utf-8" }
+
+private fn metricPart(name: Text, kind: Text) -> Text { return "# TYPE " + name + " " + kind + "\n" }
+
+// 15 counts for the buckets, then the sum in nanoseconds.
+private fn metricHistogram(stem: Text, counts: List<Int>) -> Text {
+    let bounds = ["0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf"]
+    let name = metricName(stem)
+    let labels = stem.slice(name.len + 1, stem.len - 1)
+    let first = if labels == "" { "{" } else { "{" + labels + "," }
+    let all = if labels == "" { "" } else { "{" + labels + "}" }
+    var out = ""
+    var total = 0
+    for i in 0..15 {
+        total += counts[i]
+        out += name + "_bucket" + first + "le=\"" + bounds[i] + "\"} " + intText(total) + "\n"
+    }
+    out += name + "_sum" + all + " " + intText(counts[15] / 1000000000) + "." + intText(counts[15] % 1000000000).padStart(9, "0") + "\n"
+    return out + name + "_count" + all + " " + intText(total) + "\n"
+}
+
+private record LogLine {
+    time: Text
+    client: Text
+    method: Text
+    path: Text
+    status: Int
+    millis: Float
+}
+
+/// Write one line of JSON about a request to the diagnostic output. The query
+/// stays out, because it often holds secrets. Behind a proxy the client is the
+/// last entry of X-Forwarded-For, which that proxy adds.
+fn logRequest(req: Request, status: Int, started: Int, proxied: Bool) uses clock, net, console {
+    var client = requestAddress()
+    if proxied {
+        // Every proxy adds its entry at the end, some as a line of their own.
+        let lines = requestHeaders("X-Forwarded-For")
+        if lines.len > 0 {
+            let entries = tryText(lines[lines.len - 1]).getOr("").split(",")
+            client = entries[entries.len - 1].trim()
+        }
+    }
+    let micros = (monotonicNanos() - started) / 1000
+    eprint(toJson(LogLine { time: isoTime(unixMillis()), client: client, method: req.method, path: req.path, status: status, millis: toFloat(micros) / 1000.0 }))
+}

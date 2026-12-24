@@ -1,0 +1,124 @@
+// Values wait on the stack while the rest of their expression is worked out,
+// such as the arguments in front of the present one. A path can leave in the
+// middle of an expression: behind a ?, or with a return, break or continue in a
+// part of an if or a match. It releases the waiting values first, for nobody
+// else knows them.
+//
+// Cell 605 counts the words that wait. The cells from 3774000 on tell for each
+// of them whether the expression owns its value, and those from 3773500 on how
+// many words waited in front of each loop.
+const MOST_WAITING = 6000
+
+// Push the value in RAX. It waits there until arrived.
+fn waits(owned: Bool) uses workspace, console {
+    pushValue()
+    waiting(owned)
+}
+
+// The same for a word that is on the stack already.
+fn waiting(owned: Bool) uses workspace, console {
+    let n = workGet(605)
+    if n >= MOST_WAITING { stop("E413 more than " + intText(MOST_WAITING) + " values of this expression wait for the rest of it, give names to parts of it in front of it") }
+    workSet(3774000 + n, if owned { 1 } else { 0 })
+    workSet(605, n + 1)
+}
+
+// Everything is there that the last n words have waited for.
+fn arrived(n: Int) uses workspace { workSet(605, workGet(605) - n) }
+
+// Whether one of the words above the first ones owns its value.
+fn ownsWaiting(first: Int) -> Bool uses workspace {
+    for i in first..workGet(605) { if workGet(3774000 + i) == 1 { return true } }
+    return false
+}
+
+// Release these values on a path that leaves. A result in RAX stays there.
+fn releaseWaiting(first: Int, result: Bool) uses workspace, console {
+    if !ownsWaiting(first) { return }
+    var above = 0
+    if result {
+        pushValue()
+        above = 1
+    }
+    var i = workGet(605)
+    while i > first {
+        i -= 1
+        if workGet(3774000 + i) == 1 {
+            // MOV RAX, [RSP + distance]
+            emit("48 8b 84 24")
+            bits(8 * above, 4)
+            dropValue()
+        }
+        above += 1
+    }
+    if result { emit("58") }
+}
+
+// Take the words themselves off the stack, where the function goes on.
+fn dropWaiting(first: Int) uses workspace, console {
+    let n = workGet(605) - first
+    if n > 0 {
+        emit("48 81 c4")
+        bits(8 * n, 4)
+    }
+}
+
+// The ? behind a value. An Err or a None ends the function at once and is its
+// result. main and tests have no result, so the reason ends them.
+fn passFailure(t: Int) -> Int uses workspace, console {
+    let f = active()
+    let result = workGet(f + 4)
+    let ends = f == workGet(8) || workGet(f + 48) == 1
+    if kind(t) != 2 && kind(t) != 5 || kind(t) != kind(result) && !(ends && kind(t) == 2) {
+        workSet(2, cursor() - 1)
+        stop("E209 " + cannotPass(t, result, ends))
+    }
+    emit("48 83 78 20 00 0f 85")
+    let fine = reserve()
+    if ends {
+        onlyPart(fieldPlace(1), true)
+        pushValue()
+        runtime("__unpassed")
+    } else { finishFunction(result) }
+    bind(fine)
+    onlyPart(fieldPlace(1), managed(workGet(t + 1)))
+    workSet(16, -1)
+    return workGet(t + 1)
+}
+
+fn cannotPass(t: Int, result: Int, ends: Bool) -> Text uses workspace {
+    if t == 2 { return "? stands behind a Result or an Option, a choice between two values is written if ready { a } else { b }" }
+    if kind(t) != 2 && kind(t) != 5 { return "? stands behind a Result or an Option, got " + describeType(t) }
+    if kind(t) == 5 {
+        if ends || kind(result) != 2 { return "? behind an Option needs a function that returns an Option, write getOr(value) for a missing one or take it apart with match" }
+        return "? behind an Option needs a function that returns an Option, give the reason with match value { Some(x) { x } None { return Err(\"...\") } }"
+    }
+    var other = "Bool"
+    if result != 0 && kind(result) != 5 { other = describeType(result) }
+    return "? passes a failure on, so this function needs a Result such as -> Result<" + other + ">, or take the value apart with match"
+}
+
+// One more loop. break and continue have a target as soon as its body starts.
+fn openLoop() uses workspace {
+    let slot = 100 + 3 * workGet(60)
+    workSet(slot + 1, 0)
+    workSet(slot + 2, 0)
+    workSet(60, workGet(60) + 1)
+}
+
+// break and continue, with the cursor on the word.
+fn leaveLoop() uses workspace, console {
+    let word = current()
+    if workGet(60) == 0 { stop("E205 " + spelling(word) + " stands only in a loop") }
+    let slot = 100 + 3 * (workGet(60) - 1)
+    var target = workGet(slot + 1)
+    if named(word, "continue") { target = workGet(slot + 2) } else { workSet(85, 1) }
+    if target == 0 { stop("E205 " + spelling(word) + " stands in the body of a loop, not in its first line and not behind =>") }
+    // Only what waits since the loop began goes with this path.
+    let before = workGet(3773500 + workGet(60))
+    advance()
+    releaseWaiting(before, false)
+    retire(workGet(slot), true)
+    dropWaiting(before)
+    back(target)
+}

@@ -1,0 +1,320 @@
+// Constants at the top level: const NAME: Type = EXPRESSION. The program works
+// a constant out at its first use and keeps the value, one per process. A
+// single number, text or Bool, and an Int made of such constants, stands
+// directly in the code instead.
+//
+// A constant has an entry like that of a function without parameters. Word
+// +48 is 2, or 3 for one without a name, +16 its cell, +17 a known Int value
+// plus 1 and +18 the next one without a name. The body is the expression.
+//
+// The default value of a field in a record has such an entry as well, with 4
+// in word +48. It keeps nothing: each literal without the field works the
+// value out again.
+
+// Make an entry for the declaration at the cursor.
+fn newEntry() -> Int uses workspace, console {
+    let f = func(workGet(6))
+    workSet(7, f)
+    if f + 64 > workGet(1007) { tooLarge("E404", "functions", 1006, 64) }
+    workSet(6, workGet(6) + 1)
+    workSet(f + 15, cursor())
+    if begin(cursor()) < workGet(4) {
+        workSet(f + 10, 1)
+    } else if inStandard(begin(cursor())) { workSet(f + 10, 2) }
+    return f
+}
+
+// Register the name of a function or constant.
+fn nameEntry(f: Int, name: Int) uses workspace, console {
+    let previous = workGet(name + 4)
+    if workGet(f + 10) != 1 && fixedName(name) {
+        workSet(2, cursor() - 1)
+        stop("E211 " + spelling(name) + " is a name of the language, choose another one")
+    }
+    if previous != 0 {
+        workSet(2, cursor() - 1)
+        var what = "function "
+        if workGet(f + 48) == 2 || workGet(previous + 48) == 2 { what = "name " }
+        stop("E211 duplicate " + what + spelling(name))
+    }
+    workSet(name + 4, f)
+    if workGet(name + 5) != 0 { workSet(workGet(name + 5) + 4, f) }
+    workSet(f, name)
+}
+
+fn constantHeader() uses workspace, console {
+    let f = newEntry()
+    advance()
+    let name = identifier()
+    workSet(f + 48, 2)
+    nameEntry(f, name)
+    workSet(f + 9, -1)
+    var t = 0
+    if eat(58) { t = parseType() }
+    if keyword("uses") { workSet(f + 6, permissions()) }
+    if current() != 61 { expected("E103 a constant is written const " + spelling(name) + ": Type = value") }
+    advance()
+    if t == 0 { t = evidentType(name) }
+    workSet(f + 4, t)
+    workSet(f + 16, workGet(25))
+    workSet(25, workGet(25) + 1)
+    workSet(f + 1, cursor())
+    var missing = false
+    for word in ["const", "fn", "record", "enum", "test", "use"] { if named(current(), word) { missing = true } }
+    if !missing { skipValue() }
+    if cursor() == workGet(f + 1) { expected("E103 expected the value of the constant " + spelling(name)) }
+    workSet(f + 2, cursor())
+    eat(59)
+}
+
+// The type of a constant whose first token shows it.
+fn evidentType(name: Int) -> Int uses workspace, console {
+    var at = cursor()
+    if token(at) == 45 { at += 1 }
+    if token(at) == 128 { return 1 }
+    if token(at) == 130 { return 5 }
+    if at == cursor() {
+        if current() == 129 { return 3 }
+        if named(current(), "true") || named(current(), "false") { return 2 }
+        let next = token(at + 1)
+        let other = constantNamed(current())
+        if current() >= 1120000 && other != 0 && next != 46 && next != 91 && (precedence(next) == 0 || precedence(next) > 4) { return workGet(other + 4) }
+        if current() >= 1120000 && (next == 123 || next == 46 && enumNamed(current()) != 0) {
+            let t = parseType()
+            workSet(2, at)
+            return t
+        }
+    }
+    stop("E206 this constant needs its type: const " + spelling(name) + ": Type = ...")
+    return 0
+}
+
+// Go to the end of an expression at the top level. A name behind a complete
+// value starts the next declaration.
+fn skipValue() uses workspace, console {
+    let start = cursor()
+    var depth = 0
+    var open = true
+    while open {
+        let c = current()
+        let last = token(cursor() - 1)
+        if c == 0 || depth == 0 && c == 59 {
+            if depth != 0 { expected("E106 a closing bracket is missing in the value of this constant") }
+            open = false
+        } else if depth == 0 && cursor() > start && c >= 1120000 && !named(c, "else") && (last >= 128 && last <= 130 || last >= 1120000 && !named(last, "if") && !named(last, "else") || last == 41 || last == 93 || last == 125) {
+            open = false
+        } else {
+            if c == 40 || c == 91 || c == 123 { depth += 1 }
+            if c == 41 || c == 93 || c == 125 { depth -= 1 }
+            if depth < 0 { stop("E106 nothing is open that this " + foundHere() + " could close") }
+            advance()
+        }
+    }
+}
+
+// The token behind the default value that starts at a token in a record.
+fn defaultEnd(start: Int) -> Int uses workspace {
+    var depth = 0
+    var at = start
+    while token(at) != 0 {
+        let c = token(at)
+        if depth == 0 && (c == 44 || c == 125 || c >= 1120000 && (token(at + 1) == 58 || token(at + 1) == 129 && named(c, "as"))) { return at }
+        if c == 60 && typesHere(at) { while token(at + 1) != 40 { at += 1 } }
+        if c == 40 || c == 91 || c == 123 { depth += 1 }
+        if c == 41 || c == 93 || c == 125 { depth -= 1 }
+        at += 1
+    }
+    return at
+}
+
+// Make the entry for the default value of a field. The cursor moves from its
+// first token to the one behind it.
+fn defaultHeader(field: Int, t: Int) -> Int uses workspace, console {
+    let last = defaultEnd(cursor())
+    if last == cursor() { expected("E103 expected the default value of the field " + spelling(field)) }
+    let f = newEntry()
+    workSet(f, field)
+    workSet(f + 48, 4)
+    workSet(f + 4, t)
+    // A literal needs the permissions of the values that it leaves out.
+    workSet(f + 6, 16319)
+    workSet(f + 9, -1)
+    workSet(f + 1, cursor())
+    workSet(f + 2, last)
+    workSet(2, last)
+    workSet(7, 0)
+    if named(current(), "as") { stop("E210 the name for JSON stands in front of the default value, such as " + spelling(field) + ": " + describeType(t) + " as \"name\" = ...") }
+    return f
+}
+
+// The default value of a field in RAX. One or two words are shorter than a
+// call.
+fn defaultValue(f: Int) uses workspace, console {
+    let at = workGet(f + 1)
+    let c = token(at)
+    let next = token(at + 1)
+    let word = c >= 128 && c <= 130 || named(c, "true") || named(c, "false") || named(c, "None")
+    let two = c == 91 && next == 93 || c == 45 && (next == 128 || next == 130)
+    if workGet(f + 2) == at + 1 && word || workGet(f + 2) == at + 2 && two {
+        let back = cursor()
+        workSet(2, at)
+        typedValue(workGet(f + 4))
+        workSet(2, back)
+        return
+    }
+    invoke(f)
+    workSet(16, -1)
+}
+
+// pattern("...") in the body of a function is prepared once, too. The cursor
+// is at the text.
+fn preparedPattern() uses workspace, console {
+    let at = cursor()
+    if token(at - 1) != 40 || token(at + 1) != 41 || !named(token(at - 2), "pattern") || token(at - 3) == 46 { return }
+    let owner = active()
+    workSet(2, at - 2)
+    let f = newEntry()
+    workSet(f, token(at - 2))
+    workSet(f + 10, 2)
+    workSet(f + 48, 3)
+    workSet(f + 9, -1)
+    workSet(f + 16, workGet(25))
+    workSet(25, workGet(25) + 1)
+    workSet(f + 1, at - 2)
+    workSet(f + 2, at + 2)
+    workSet(f + 18, workGet(30))
+    workSet(30, f)
+    workSet(2, at)
+    workSet(7, owner)
+}
+
+// The entry for a pattern("...") at this token, or 0.
+fn patternEntry(at: Int) -> Int uses workspace {
+    if token(at + 1) != 40 || token(at + 2) != 129 || token(at + 3) != 41 || !named(token(at), "pattern") { return 0 }
+    let maker = called(token(at))
+    if maker == 0 || workGet(maker + 10) != 2 { return 0 }
+    var f = workGet(30)
+    while f != 0 && workGet(f + 1) != at { f = workGet(f + 18) }
+    if f == 0 || f == active() { return 0 }
+    workSet(f + 4, workGet(maker + 4))
+    return f
+}
+
+fn constantNamed(id: Int) -> Int uses workspace {
+    let f = called(id)
+    if f != 0 && workGet(f + 48) == 2 { return f }
+    return 0
+}
+
+// The cells stand behind the fixed area of the runtime. Each has a state, 1
+// when the value is ready and 2 while the program works it out, and the value.
+fn placeCells() uses workspace { workSet(26, 268502016) }
+
+fn constantCell(f: Int) -> Int uses workspace { return workGet(26) + 16 * workGet(f + 16) }
+
+// The code that works a constant out, instead of the body of a function.
+fn constantBody(f: Int) uses workspace, console {
+    let t = workGet(f + 4)
+    if workGet(f + 48) == 4 {
+        typedValue(t)
+        if cursor() != workGet(f + 2) { expected("E100 expected an operator or the next field behind this default value") }
+        finishFunction(0)
+        return
+    }
+    let cell = constantCell(f)
+    emit("48 83 3c 25")
+    bits(cell, 4)
+    emit("00 0f 85")
+    failsAt("__constantLoop")
+    emit("48 c7 04 25")
+    bits(cell, 4)
+    bits(2, 4)
+    if workGet(f + 48) == 3 { checkType(primary(), t) } else { typedValue(t) }
+    if cursor() != workGet(f + 2) { expected("E100 expected an operator or the next declaration behind the value of this constant") }
+    let known = workGet(16)
+    if t == 1 && known >= 0 && known < 9223372036854775807 { workSet(f + 17, known + 1) }
+    emit("48 89 04 25")
+    bits(cell + 8, 4)
+    emit("48 c7 04 25")
+    bits(cell, 4)
+    bits(1, 4)
+    finishFunction(0)
+}
+
+// Whether the value is one literal, whose token can take the place of the name.
+fn literalValue(f: Int) -> Bool uses workspace {
+    let c = token(workGet(f + 1))
+    return workGet(f + 2) == workGet(f + 1) + 1 && c >= 128 && c <= 130
+}
+
+// The value of a constant whose name has just been read.
+fn constantValue(f: Int) -> Int uses workspace, console {
+    let t = workGet(f + 4)
+    let at = cursor() - 1
+    workSet(16, -1)
+    if f == active() {
+        workSet(2, at)
+        stop("E211 the constant " + spelling(workGet(f)) + " needs its own value")
+    }
+    if workGet(f + 17) > 0 || literalValue(f) {
+        // The next pass finds a literal here and can choose shorter code.
+        if workGet(40) == 1 && t != 2 {
+            let note = irSpace(3)
+            workSet(note, workGet(29))
+            workSet(note + 1, at)
+            workSet(note + 2, f)
+            workSet(29, note)
+        }
+        if workGet(f + 17) > 0 {
+            immediate(workGet(f + 17) - 1)
+            workSet(16, workGet(f + 17) - 1)
+            return 1
+        }
+        workSet(2, workGet(f + 1))
+        checkType(primary(), t)
+        workSet(2, at + 1)
+        return t
+    }
+    let cell = constantCell(f)
+    emit("48 83 3c 25")
+    bits(cell, 4)
+    emit("01 0f 84")
+    let ready = reserve()
+    invoke(f)
+    bind(ready)
+    emit("48 8b 04 25")
+    bits(cell + 8, 4)
+    if managed(t) { return directRead(0, t, 0) }
+    return t
+}
+
+// Between the passes: names of literals become tokens like the literals.
+fn placeLiterals() uses workspace {
+    var note = workGet(29)
+    while note != 0 {
+        let f = workGet(note + 2)
+        var code = 128
+        if workGet(f + 17) <= 0 { code = token(workGet(f + 1)) }
+        let place = workGet(1004) + workGet(note + 1) * 4
+        workSet(place, code)
+        // The number of the constant stands above its line.
+        workSet(place + 3, workGet(place + 3) % 4294967296 + ((f - func(0)) / 64 + 1) * 4294967296)
+        note = workGet(note)
+    }
+    workSet(29, 0)
+}
+
+// The token with the text of a literal. It is another one for the name of a
+// constant.
+fn literalText(at: Int) -> Int uses workspace {
+    let f = literalName(at)
+    if f == 0 { return at }
+    return workGet(f + 1)
+}
+
+// The constant whose name stands at this literal, or 0.
+fn literalName(at: Int) -> Int uses workspace {
+    let n = workGet(workGet(1004) + 4 * at + 3) / 4294967296
+    if n == 0 { return 0 }
+    return func(n - 1)
+}

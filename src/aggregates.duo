@@ -1,0 +1,779 @@
+// Composite types are interned by constructor and element type or name.
+// Type descriptors and variable-size field layouts have separate arenas.
+fn managed(t: Int) -> Bool {
+    return t == 3 || t == 4 || t >= 3710000
+}
+
+fn kind(t: Int) -> Int uses workspace {
+    if t < 3710000 {
+        return 0
+    }
+    return workGet(t)
+}
+
+fn typeAt(i: Int) -> Int uses workspace {
+    return workGet(1008) + 5 * i
+}
+
+// The first type of the chain in which this one stands or would stand. The
+// last cell of a type leads to the next one of its chain.
+fn typeChain(k: Int, inner: Int) -> Int { return 1115521 + (k * 131 + inner) % 1021 }
+
+// A type that is known already, or 0.
+fn knownType(k: Int, inner: Int) -> Int uses workspace {
+    var p = workGet(typeChain(k, inner))
+    while p != 0 && (workGet(p) != k || workGet(p + 1) != inner) { p = workGet(p + 4) }
+    return p
+}
+
+fn typeOf(k: Int, inner: Int) -> Int uses workspace, console {
+    let known = knownType(k, inner)
+    if known != 0 { return known }
+    let p = typeAt(workGet(19))
+    if p + 5 > workGet(1009) { tooLarge("E410", "types", 1008, 5) }
+    let chain = typeChain(k, inner)
+    workSet(p, k)
+    workSet(p + 1, inner)
+    workSet(p + 4, workGet(chain))
+    workSet(chain, p)
+    workSet(19, workGet(19) + 1)
+    return p
+}
+
+fn reservedType(id: Int) -> Bool uses workspace {
+    return fixedName(id) || named(id, "Int") || named(id, "Text") || named(id, "Bool") || named(id, "Bytes") || named(id, "Float") || named(id, "List") || named(id, "Result") || named(id, "Option") || named(id, "Map")
+}
+
+// The name of a record or an enum at a token is taken in the same file.
+fn typeTaken(at: Int) uses workspace, console {
+    let id = token(at)
+    var other = 0
+    for j in 1..at {
+        if token(j) == id && (named(token(j - 1), "record") || named(token(j - 1), "enum")) { other = j }
+    }
+    workSet(2, at)
+    if other == 0 {
+        if reservedType(id) { stop("E211 " + spelling(id) + " is a name of the language, choose another one for this type") }
+        stop("E211 " + spelling(id) + " is the name of a function as well, choose another one for this type")
+    }
+    stop("E211 the type " + spelling(id) + " stands twice, also in line " + intText(line(other)))
+}
+
+fn recordBody() uses workspace, console {
+    let id = identifier()
+    let t = typeOf(3, id)
+    if current() == 60 { noTypesFor(spelling(id)) }
+    if workGet(t + 3) != 0 || workGet(id + 4) != 0 || reservedType(id) || enumNamed(id) != 0 { typeTaken(cursor() - 1) }
+    // The word before the fields is the place of the declaration.
+    let layout = workGet(1010) + 1 + workGet(68)
+    workSet(t + 3, layout)
+    workSet(layout - 1, cursor())
+    want(123)
+    var n = 0
+    // The name and the type of every field, and behind them the entries of
+    // their default values or 0.
+    var defaults = emptyList<Int>()
+    while !eat(125) {
+        if layout + 3 * n + 3 > workGet(1011) { tooLarge("E410", "fields and variants", 1010, 3) }
+        let field = identifier()
+        for i in 0..n {
+            if field == workGet(workGet(t + 3) + 2 * i) {
+                workSet(2, cursor() - 1)
+                stop("E210 the field " + spelling(field) + " stands twice")
+            }
+        }
+        want(58)
+        workSet(layout + n * 2, field)
+        workSet(layout + 1 + n * 2, parseType())
+        skipJsonName()
+        var value = 0
+        if eat(61) { value = defaultHeader(field, workGet(layout + 1 + n * 2)) }
+        defaults = defaults.push(value)
+        n += 1
+        eat(44)
+    }
+    for i in 0..n { workSet(layout + 2 * n + i, defaults[i]) }
+    workSet(t + 2, n)
+    workSet(68, workGet(68) + 1 + n * 3)
+}
+
+// The entry for the default value of a field, or 0.
+fn defaultOf(t: Int, i: Int) -> Int uses workspace { return workGet(workGet(t + 3) + 2 * workGet(t + 2) + i) }
+
+// The types of a call as text.
+fn typeList(args: Int, count: Int) -> Text uses workspace {
+    var text = ""
+    for i in 0..count {
+        if i > 0 { text = text + ", " }
+        text = text + describeType(workGet(args + i))
+    }
+    return "(" + text + ")"
+}
+
+fn wrongArguments(f: Int, args: Int, count: Int) uses workspace, console {
+    workSet(2, workGet(81))
+    var way = ""
+    if count == workGet(f + 3) {
+        for i in 0..count {
+            let wanted = workGet(f + 17 + 2 * i)
+            if way == "" && !suits(workGet(args + i), wanted) { way = conversion(wanted, workGet(args + i)) }
+        }
+    }
+    stop("E206 wrong arguments to " + fullName(workGet(f)) + ": got " + typeList(args, count) + ", it is declared as " + signatureText(f) + way)
+}
+
+// How the values of a call get the types that an operation takes. Of several
+// forms the one counts that the call comes closest to.
+fn wayToForm(name: Text, args: Int, count: Int) -> Text uses workspace {
+    var fewest = count + 1
+    var way = ""
+    for line in referenceLines(name) {
+        let types = typesOfForm(line)
+        if count == 1 && partOfLine(line, 2).endsWith("-> " + describeType(workGet(args))) { return ", the value is " + oneOf(workGet(args)) + " already" }
+        if types.len == count {
+            var wrong = 0
+            var first = ""
+            for i in 0..count {
+                let got = workGet(args + i)
+                let wanted = ["Int", "Bool", "Text", "Bytes", "Float"].indexOf(types[i]) + 1
+                let fits = if wanted < 6 { suits(got, wanted) } else { types[i].len < 2 || beforeSign(types[i], 60) == beforeSign(describeType(got), 60) }
+                if !fits {
+                    wrong += 1
+                    if first == "" { first = conversion(wanted, got) }
+                }
+            }
+            if wrong < fewest {
+                fewest = wrong
+                way = first
+            }
+        }
+    }
+    return way
+}
+
+fn startsAt(source: Bytes, at: Int, start: Text) -> Bool {
+    return at + start.len <= source.len && source.slice(at, at + start.len) == start.asBytes()
+}
+
+// The bundled module that declares a function or record, or an empty text.
+fn moduleWith(name: Text) -> Text {
+    for module in standardNames() {
+        let source = standardModule(module).asBytes()
+        var first = true
+        for at in 0..source.len {
+            if first && (startsAt(source, at, "fn " + name + "(") || startsAt(source, at, "fn " + name + "<") || startsAt(source, at, "record " + name + " ")) { return module }
+            first = source[at] == 10
+        }
+    }
+    return ""
+}
+
+// The first fields of a record, as they stand in a new value.
+fn fieldsOf(t: Int) -> Text uses workspace {
+    var out = ""
+    for i in 0..workGet(t + 2) {
+        if i == 4 { return out + ", ..." }
+        if i > 0 { out = out + ", " }
+        out = out + spelling(workGet(workGet(t + 3) + 2 * i)) + ": " + describeType(workGet(workGet(t + 3) + 2 * i + 1))
+    }
+    return out
+}
+
+fn unknownName(what: Text, id: Int) uses workspace, console {
+    let name = spelling(id)
+    let clash = sharedText(what, id)
+    if clash != "" { stop(clash) }
+    if what == "E210 unknown type" && name.len == 1 { stop(what + ": " + name + ", only a function has type parameters, and they stand behind its name, such as fn first<T>(items: List<T>) -> Option<T>") }
+    let shape = knownType(3, trueName(id))
+    if shape != 0 && workGet(shape + 3) != 0 {
+        if what == "E205 unknown function" { stop("E205 " + name + " is a record and no function, write " + name + " { " + fieldsOf(shape) + " }") }
+        if what == "E205 unknown variable" { stop("E205 " + name + " is a record, a value is written " + name + " { " + fieldsOf(shape) + " }") }
+    }
+    let module = moduleWith(name)
+    var word = otherWord(name)
+    if what == "E205 unknown variable" && word != "None<T>()" && word != "true" && word != "false" || what == "E210 unknown type" { word = "" }
+    if module == "" && word != "" {
+        let home = moduleWith(word)
+        if home == "" { stop(what + ": " + name + ", Duoryn has " + word) }
+        stop(what + ": " + name + ", Duoryn has " + word + " in use " + home)
+    }
+    if module == "" {
+        let text = what + ": " + name + ownFileText(fileAt(begin(cursor())))
+        if text != what + ": " + name || adviceHere(text) != "" { stop(text) }
+        stop(text + meant(name, knownNames(what)))
+    }
+    stop(what + ": " + name + ", add use " + module)
+}
+
+fn unknownCall(id: Int, args: Int, count: Int) uses workspace, console {
+    workSet(2, workGet(81))
+    let name = spelling(id)
+    var forms = formsOf(name)
+    if builtin(id) || cipherName(id) || forms != "" && otherWord(name) == "" {
+        if forms != "" { forms = ", write " + forms + wayToForm(name, args, count) }
+        stop("E205 wrong arguments to " + name + ": got " + typeList(args, count) + forms)
+    }
+    unknownName("E205 unknown function", id)
+}
+
+// False means that the argument has another type.
+fn infer(formal: Int, actual: Int, bindings: Int) -> Bool uses workspace, console {
+    let k = kind(formal)
+    if k == 4 {
+        let slot = bindings + workGet(formal + 1)
+        if workGet(slot) != 0 && workGet(slot) != actual {
+            stop("E212 one type parameter stands for " + describeType(workGet(slot)) + " and for " + describeType(actual))
+        }
+        workSet(slot, actual)
+        return true
+    }
+    if (k == 1 || k == 2 || k > 4 && k < 8) && kind(actual) == k { return infer(workGet(formal + 1), workGet(actual + 1), bindings) }
+    return actual == formal
+}
+
+fn substitute(t: Int, bindings: Int) -> Int uses workspace, console {
+    let k = kind(t)
+    if k == 4 {
+        return workGet(bindings + workGet(t + 1))
+    }
+    if k == 1 || k == 2 || k > 4 && k < 8 {
+        return typeOf(k, substitute(workGet(t + 1), bindings))
+    }
+    return t
+}
+
+// The same as far as the types are known. A parameter without a type yet can
+// stand in the result, for which the place of the call wants a type. The
+// result is 0 when something stays open.
+fn settledType(t: Int, bindings: Int, result: Int, wanted: Int) -> Int uses workspace, console {
+    let k = kind(t)
+    if k == 4 {
+        let known = workGet(bindings + workGet(t + 1))
+        if known != 0 || wanted == 0 { return known }
+        return partOf(result, wanted, t)
+    }
+    if k == 1 || k == 2 || k > 4 && k < 8 {
+        let inner = settledType(workGet(t + 1), bindings, result, wanted)
+        if inner == 0 { return 0 }
+        return typeOf(k, inner)
+    }
+    return t
+}
+
+// What the second type has at the place of a parameter in the first one.
+fn partOf(formal: Int, actual: Int, parameter: Int) -> Int uses workspace {
+    if formal == parameter { return actual }
+    let k = kind(formal)
+    if k != kind(actual) || !(k == 1 || k == 2 || k > 4 && k < 8) { return 0 }
+    return partOf(workGet(formal + 1), workGet(actual + 1), parameter)
+}
+
+// How many types stand in each other, such as 2 in List<Option<Int>>.
+fn typeDepth(t: Int) -> Int uses workspace {
+    var inner = t
+    var n = 0
+    while kind(inner) == 1 || kind(inner) == 2 || kind(inner) > 4 && kind(inner) < 8 {
+        inner = workGet(inner + 1)
+        n += 1
+    }
+    return n
+}
+
+// The version of a generic function for these arguments. Types that the call
+// names already stand behind them. The place of the call can want a type.
+fn specialize(f: Int, args: Int, n: Int, wanted: Int) -> Int uses workspace, console {
+    if n != workGet(f + 3) { wrongArguments(f, args, n) }
+    let bindings = args + 16
+    for i in 0..n {
+        if suits(workGet(args + i), workGet(f + 17 + 2 * i)) { workSet(args + i, workGet(f + 17 + 2 * i)) }
+        if !infer(workGet(f + 17 + 2 * i), workGet(args + i), bindings) { wrongArguments(f, args, n) }
+    }
+    if workGet(f + 50) == 0 {
+        return f
+    }
+    for i in 0..workGet(f + 50) {
+        if workGet(bindings + i) == 0 && (wanted == 0 || !infer(workGet(f + 4), wanted, bindings) || workGet(bindings + i) == 0) {
+            workSet(2, workGet(81))
+            stop("E212 nothing tells the type " + spelling(workGet(f + 51 + i)) + " of " + fullName(workGet(f)) + ", write " + fullName(workGet(f)) + "<Type>(...)")
+        }
+    }
+    var variant = workGet(f + 60)
+    while variant != 0 {
+        var same = true
+        for i in 0..n {
+            if workGet(variant + 17 + i * 2) != workGet(args + i) {
+                same = false
+            }
+        }
+        // A type that only the result or the body uses tells versions apart.
+        for i in 0..workGet(f + 50) { if workGet(variant + 51 + i) != workGet(bindings + i) { same = false } }
+        if same {
+            return variant
+        }
+        variant = workGet(variant + 60)
+    }
+    let p = func(workGet(6))
+    if p + 64 > workGet(1007) { tooLarge("E404", "functions and versions of generic ones", 1006, 64) }
+    for i in 0..workGet(f + 50) {
+        if typeDepth(workGet(bindings + i)) > 40 { stop("E212 endless versions of " + fullName(workGet(f)) + ", it calls itself with another type each time") }
+    }
+    workSet(6, workGet(6) + 1)
+    for i in 0..64 {
+        workSet(p + i, workGet(f + i))
+    }
+    workSet(f + 60, p)
+    workSet(p + 59, f)
+    workSet(p + 4, substitute(workGet(f + 4), bindings))
+    for i in 0..n {
+        workSet(p + 17 + 2 * i, workGet(args + i))
+    }
+    for i in 0..workGet(f + 50) { workSet(p + 51 + i, workGet(bindings + i)) }
+    return p
+}
+
+// An immutable one-field record with a managed child has exactly the
+// same lifetime and aliasing rules as the child. Erase only the wrapper.
+fn transparentRecord(t: Int) -> Bool uses workspace {
+    return kind(t) == 3 && workGet(t + 2) == 1 && managed(workGet(workGet(t + 3) + 1))
+}
+
+// The bound of a value with one more part, whose own bound is in cell 16. One
+// logical slot counts and, for a managed part, its retained payload. Do not
+// assume aliasing or discount erased wrappers.
+fn withPart(bound: Int, t: Int) -> Int uses workspace {
+    var child = 0
+    if managed(t) { child = workGet(16) }
+    if bound < 0 || child < 0 || 9223372036854775799 - bound < child { return -1 }
+    return bound + 8 + child
+}
+
+// The fields of a record behind its opening brace, in any order. Their values
+// wait on the stack until the record exists.
+fn recordLiteral(t: Int) -> Int uses workspace, console {
+    effect(64)
+    let n = workGet(t + 2)
+    let layout = workGet(t + 3)
+    let transparent = transparentRecord(t)
+    var given = emptyList<Int>()
+    var bound = 0
+    while current() != 125 {
+        if workGet(54) != 0 { probed(6, t, current()) }
+        var i = 0
+        while i < n && workGet(layout + 2 * i) != current() { i += 1 }
+        if i == n {
+            if current() < 1120000 { expected("E104 expected a field of " + describeType(t) + ", written name: value") }
+            unknownField(t, current())
+        }
+        if position(given, i) >= 0 { stop("E210 the field " + spelling(current()) + " stands twice") }
+        advance()
+        want(58)
+        let item = workGet(layout + 2 * i + 1)
+        expect(item)
+        let field = expression(1)
+        if field == 0 { givesNothing() }
+        checkType(field, item)
+        bound = withPart(bound, item)
+        if !transparent { waits(managed(item)) }
+        given = given.push(i)
+        if !eat(44) && current() != 125 { expected("E100 expected a comma or } behind the value of a field") }
+    }
+    advance()
+    if !transparent { arrived(given.len) }
+    var missing = ""
+    var word = "field "
+    for i in 0..n {
+        if position(given, i) < 0 {
+            let f = defaultOf(t, i)
+            if f == 0 {
+                if missing != "" {
+                    missing = missing + ", "
+                    word = "fields "
+                }
+                missing = missing + spelling(workGet(layout + 2 * i))
+            } else {
+                defaultValue(f)
+                bound = withPart(bound, workGet(layout + 2 * i + 1))
+                if !transparent { pushValue() }
+                given = given.push(i)
+            }
+        }
+    }
+    if missing != "" {
+        workSet(2, cursor() - 1)
+        stop("E210 missing " + word + missing + " of " + describeType(t))
+    }
+    if !transparent {
+        var slots = emptyList<Int>()
+        for i in 0..n {
+            slots.push(position(given, i))
+            slots.push(if managed(workGet(layout + 2 * i + 1)) { 1 } else { 0 })
+        }
+        makeRecord(n, slots)
+    }
+    workSet(16, bound)
+    return t
+}
+
+// The items of a list behind its opening bracket. They go into the list one
+// by one.
+fn listLiteral() -> Int uses workspace, console {
+    effect(64)
+    var bound = 0
+    var hint = 0
+    if workGet(95) == cursor() - 1 && kind(workGet(94)) == 1 { hint = workGet(workGet(94) + 1) }
+    out(184)
+    let capacity = reserve()
+    pushValue()
+    let made = workGet(10)
+    runtime("__packed")
+    var count = 0
+    var item = 0
+    while current() != 93 {
+        waits(true)
+        let at = cursor()
+        if item == 0 { expect(hint) } else { expect(item) }
+        var field = expression(1)
+        arrived(1)
+        if suits(field, hint) { field = hint }
+        if item == 0 { item = field }
+        if suits(field, item) { field = item }
+        if field == 0 { givesNothing() }
+        if field != item {
+            workSet(2, at)
+            checkType(field, item)
+        }
+        bound = withPart(bound, field)
+        // Nobody else has the list yet, and it gets room for exactly these items.
+        emit("59 48 89 81")
+        bits(32 + 8 * count, 4)
+        emit("48 ff 01 48 89 c8")
+        count += 1
+        if count > 1048576 { stop("E411 a list in brackets has at most 1,048,576 items, read more of them from a file") }
+        if !eat(44) && current() != 93 {
+            expected("E100 expected a comma or ] behind an item of a list")
+        }
+    }
+    advance()
+    patch(capacity, count)
+    if managed(item) { callInstead(made, "__references") }
+    workSet(16, bound)
+    return typeOf(1, item)
+}
+
+fn project(t: Int, field: Int) -> Int uses workspace, console {
+    if kind(t) == 3 {
+        for i in 0..workGet(t + 2) {
+            if workGet(workGet(t + 3) + 2 * i) == field {
+                if !transparentRecord(t) { onlyPart(fieldPlace(i), managed(typeOfField(t, field))) }
+                return workGet(workGet(t + 3) + 1 + 2 * i)
+            }
+        }
+    }
+    if named(field, "len") && isMap(t) {
+        pushValue()
+        runtime("__mapSize")
+        return 1
+    }
+    if named(field, "len") && (kind(t) == 1 || t == 3 || t == 4) {
+        pushValue()
+        runtime("__len")
+        return 1
+    }
+    if named(field, "name") && enumOf(t) != 0 { return nameOfVariant(t) }
+    unknownField(t, field)
+    return 0
+}
+
+// Whether values of a type have a field, which can also be the length or the name of a variant.
+fn givesField(t: Int, field: Int) -> Bool uses workspace {
+    if named(field, "len") && (kind(t) == 1 || t == 3 || t == 4 || isMap(t)) { return true }
+    return kind(t) == 3 && hasField(t, field) || named(field, "name") && enumOf(t) != 0
+}
+
+fn unknownField(t: Int, field: Int) uses workspace, console {
+    var names = emptyList<Text>()
+    if kind(t) == 3 { for i in 0..workGet(t + 2) { names.push(spelling(workGet(workGet(t + 3) + 2 * i))) } }
+    var known = if names.len > 1 { meant(spelling(field), names) } else { "" }
+    if names.len > 0 {
+        known += if known == "" { ", it has " } else { " It has " }
+        known += names.join(", ")
+    }
+    if (kind(t) == 1 || t == 3 || t == 4 || isMap(t)) && (otherWord(spelling(field)) == "len" || meant(spelling(field), ["len", "length"]) != "") { known = ", use len" }
+    if enumOf(t) != 0 { known = ", an enum has only name, take its values apart with match" }
+    if (kind(t) == 2 || kind(t) == 5) && givesField(workGet(t + 1), field) { known = howToOpen(t) }
+    if token(cursor() - 1) == field { workSet(2, cursor() - 1) }
+    stop("E210 unknown field " + spelling(field) + " of " + describeType(t) + known)
+}
+
+fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
+    if t != 4 && kind(t) != 1 {
+        if isMap(t) { stop("E206 for needs a List, Bytes or a range, map.keys() and map.values() make lists") }
+        if t == 3 { stop("E206 for needs a List, Bytes or a range, text.asBytes() makes Bytes") }
+        stop("E206 for needs a List, Bytes or a range, got " + describeType(t) + openForItems(t))
+    }
+    let collection = declare(0, t, false)
+    save(collection)
+    emit("48 8b 00")
+    let limit = declare(0, 1, false)
+    save(limit)
+    immediate(0)
+    let index = declare(0, 1, false)
+    save(index)
+    load(index)
+    compareLimit(limit)
+    emit("0f 8d")
+    let done = reserve()
+    let again = label()
+    load(index)
+    loadInto(1, collection)
+    elementRead(t, true)
+    var item = 1
+    if t != 4 { item = workGet(t + 1) }
+    let floor = locals()
+    let element = declare(id, item, false)
+    // The loop keeps the list and thereby the element, so the variable of the
+    // loop only borrows it.
+    if managed(item) { workSet(element + 2, 2) }
+    save(element)
+    let finish = loopBody(floor)
+    incrementIndex(index)
+    load(index)
+    compareLimit(limit)
+    backLess(again)
+    bind(done)
+    if finish != 0 { bind(finish) }
+    dropLocal(collection)
+    workSet(13, first)
+}
+
+// value / scale as binary64 bits for a value below 2^53, rounded to nearest
+// with ties to even.
+fn binary64(value: Int, scale: Int) -> Int {
+    if value == 0 { return 0 }
+    var q = value / scale
+    var r = value % scale
+    var e = 1077
+    while q < 18014398509481984 {
+        r *= 2
+        q *= 2
+        if r >= scale {
+            r -= scale
+            q += 1
+        }
+        e -= 1
+    }
+    let low = q % 4
+    q = q / 4
+    if low > 2 || low == 2 && (r > 0 || q % 2 == 1) { q += 1 }
+    return (e - 1) * 4503599627370496 + q
+}
+
+// Long numbers in base 10^9 for exact decimals: the count of parts, then the
+// parts. Two of them have room for every literal in the free cells from 3752000.
+fn longSet(p: Int, value: Int) uses workspace {
+    workSet(p, 1)
+    workSet(p + 1, value)
+}
+
+fn longScale(p: Int, factor: Int, add: Int) uses workspace {
+    var carry = add
+    let n = workGet(p)
+    for i in 1..n + 1 {
+        let x = workGet(p + i) * factor + carry
+        workSet(p + i, x % 1000000000)
+        carry = x / 1000000000
+    }
+    if carry != 0 {
+        workSet(p, n + 1)
+        workSet(p + n + 1, carry)
+    }
+}
+
+fn longPower(p: Int, exponent: Int) uses workspace {
+    var left = exponent
+    while left >= 9 {
+        longScale(p, 1000000000, 0)
+        left -= 9
+    }
+    while left > 0 {
+        longScale(p, 10, 0)
+        left -= 1
+    }
+}
+
+fn longLess(a: Int, b: Int) -> Bool uses workspace {
+    var i = workGet(a)
+    if i != workGet(b) { return i < workGet(b) }
+    while i > 0 {
+        if workGet(a + i) != workGet(b + i) { return workGet(a + i) < workGet(b + i) }
+        i -= 1
+    }
+    return false
+}
+
+fn longTake(a: Int, b: Int) uses workspace {
+    var borrow = 0
+    var n = workGet(a)
+    for i in 1..n + 1 {
+        var d = workGet(a + i) - borrow
+        if i <= workGet(b) { d -= workGet(b + i) }
+        borrow = 0
+        if d < 0 {
+            d += 1000000000
+            borrow = 1
+        }
+        workSet(a + i, d)
+    }
+    while n > 1 && workGet(a + n) == 0 { n -= 1 }
+    workSet(a, n)
+}
+
+// The nearest binary64 value of any decimal literal, a half to the even one.
+fn exactDecimal(at: Int) -> Int uses workspace {
+    let a = 3752000
+    let b = 3752800
+    longSet(a, 0)
+    longSet(b, 1)
+    var p = begin(at)
+    var scale = 0
+    var digits = 0
+    var fraction = false
+    var more = false
+    while p < end(at) && source(p) != 101 && source(p) != 69 {
+        let c = source(p)
+        if c == 46 { fraction = true } else if c != 95 {
+            if fraction { scale -= 1 }
+            if digits == 800 {
+                scale += 1
+                if c != 48 { more = true }
+            } else if digits > 0 || c != 48 {
+                longScale(a, 10, c - 48)
+                digits += 1
+            }
+        }
+        p += 1
+    }
+    if p < end(at) {
+        p += 1
+        let minus = source(p) == 45
+        if minus || source(p) == 43 { p += 1 }
+        var power = 0
+        while p < end(at) {
+            if power < 1000000 { power = power * 10 + (source(p) - 48) }
+            p += 1
+        }
+        if minus { scale -= power } else { scale += power }
+    }
+    if digits == 0 || digits + scale < -323 { return 0 }
+    if digits + scale > 309 { return 9218868437227405312 }
+    if scale > 0 { longPower(a, scale) } else { longPower(b, 0 - scale) }
+    // Bring a / b between 1 and 2, or as close as the smallest numbers allow.
+    var exponent = 0
+    while longLess(a, b) && exponent > -1022 {
+        longScale(a, 2, 0)
+        exponent -= 1
+    }
+    if exponent == 0 {
+        while !longLess(a, b) {
+            longScale(b, 2, 0)
+            exponent += 1
+        }
+        longScale(a, 2, 0)
+        exponent -= 1
+    }
+    if exponent > 1023 { return 9218868437227405312 }
+    var bits = 0
+    for i in 0..53 {
+        bits *= 2
+        if !longLess(a, b) {
+            longTake(a, b)
+            bits += 1
+        }
+        longScale(a, 2, 0)
+    }
+    if longLess(b, a) || !longLess(a, b) && (more || bits % 2 != 0) { bits += 1 }
+    return (exponent + 1022) * 4503599627370496 + bits
+}
+
+fn floatConstant(at: Int) -> Int uses workspace {
+    var value = 0
+    var scale = 1
+    var fraction = false
+    var exact = true
+    for i in begin(at)..end(at) {
+        let c = source(i)
+        if c == 46 {
+            fraction = true
+        } else if c != 95 && exact {
+            if c == 101 || c == 69 || value > 900719925474098 || scale > 900719925474099 {
+                exact = false
+            } else {
+                value = value * 10 + (c - 48)
+                if fraction { scale *= 10 }
+            }
+        }
+    }
+    if exact && value < 9007199254740992 { return binary64(value, scale) }
+    // Both passes ask for the same literals.
+    let known = 3753600 + 2 * (at % 200)
+    if workGet(known) != at + 1 {
+        workSet(known + 1, exactDecimal(at))
+        workSet(known, at + 1)
+    }
+    return workGet(known + 1)
+}
+
+fn floatLiteral() uses workspace, console {
+    let at = literalText(cursor())
+    advance()
+    immediate(floatConstant(at))
+}
+
+// An operation on the Floats on the stack and in RAX
+fn floating(op: Int) -> Int uses workspace, console {
+    let rank = precedence(op)
+    emit("66 48 0f 6e c8 58 66 48 0f 6e c0")
+    if rank == 4 {
+        if op == 60 || op == 60 * 256 + 61 { emit("66 0f 2e c8") } else { emit("66 0f 2e c1") }
+        condition(if op == 60 || op == 62 { 151 } else { 147 })
+        return 2
+    }
+    if rank < 4 {
+        emit("66 0f 2e c1 0f")
+        if op == 33 * 256 + 61 { emit("95 c0 0f 9a c2 08 d0") } else { emit("94 c0 0f 9b c2 20 d0") }
+        emit("48 0f b6 c0")
+        return 2
+    }
+    emit("f2 0f")
+    if op == 43 { out(88) } else if op == 45 { out(92) } else if op == 42 { out(89) } else if op == 47 { out(94) } else { stop("E206 Float has the operators +, -, * and / and the comparisons") }
+    emit("c1 66 48 0f 7e c0")
+    return 5
+}
+
+fn fromHttp(name: Text) -> Text { return "E210 the type " + name + " comes from the module http, write use http at the top of the file" }
+fn notOfHttp(name: Text) -> Text { return "E210 " + name + " is not the type of the module http here, choose another name for your own record" }
+
+fn messageType() -> Int uses workspace, console {
+    let t = typeOf(3, symbol("Message"))
+    if workGet(t + 3) == 0 { stop(fromHttp("Message")) }
+    let fields = workGet(t + 3)
+    if !named(workGet(fields + 0), "socket") || !named(workGet(fields + 2), "tag") || !named(workGet(fields + 4), "text") || !named(workGet(fields + 6), "data") || workGet(fields + 1) != 1 || workGet(fields + 3) != 3 || workGet(fields + 5) != 2 || workGet(fields + 7) != 4 {
+        stop(notOfHttp("Message"))
+    }
+    return t
+}
+
+fn httpType(request: Bool) -> Int uses workspace, console {
+    let name = if request { "Request" } else { "Response" }
+    let t = typeOf(3, symbol(name))
+    if workGet(t + 3) == 0 { stop(fromHttp(name)) }
+    let fields = workGet(t + 3)
+    if request {
+        if !named(workGet(fields + 0), "method") || !named(workGet(fields + 2), "path") || !named(workGet(fields + 4), "body") || workGet(fields + 1) != 3 || workGet(fields + 3) != 3 || workGet(fields + 5) != 4 {
+            stop(notOfHttp(name))
+        }
+    } else if !named(workGet(fields + 0), "status") || !named(workGet(fields + 2), "contentType") || !named(workGet(fields + 4), "body") || workGet(fields + 1) != 1 || workGet(fields + 3) != 3 || workGet(fields + 5) != 4 {
+        stop(notOfHttp(name))
+    }
+    return t
+}

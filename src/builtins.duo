@@ -1,0 +1,679 @@
+fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, console {
+    if internal() {
+        return primitive(id, sig)
+    }
+    if sig == 44 && named(id, "dot32Rows") {
+        effect(64)
+        runtime("__dotRows")
+        return typeOf(1, 5)
+    }
+    if sig == 44 && named(id, "dot32") {
+        effect(64)
+        runtime("__dotBytes")
+        return 5
+    }
+    if sig == 414 && named(id, "dot32At") {
+        effect(64)
+        runtime("__dotAt")
+        return 5
+    }
+    if sig == 11 && (named(id, "bitAnd") || named(id, "bitOr") || named(id, "bitXor")) {
+        emit("59 58")
+        if named(id, "bitAnd") { emit("48 21 c8") } else if named(id, "bitOr") { emit("48 09 c8") } else { emit("48 31 c8") }
+        return 1
+    }
+    // Shift the 64-bit pattern. Every count outside 0..63 gives zero.
+    if sig == 11 && (named(id, "shiftLeft") || named(id, "shiftRight")) {
+        emit("59 58")
+        if named(id, "shiftLeft") { emit("48 d3 e0") } else { emit("48 d3 e8") }
+        emit("48 83 f9 40 48 19 d2 48 21 d0")
+        return 1
+    }
+    if (named(id, "print") || named(id, "eprint")) && count == 1 {
+        effect(1)
+        if named(id, "print") { emit("6a 01") } else { emit("6a 02") }
+        if sig == 1 {
+            runtime("__printInt")
+        } else if sig == 2 {
+            runtime("__printBool")
+        } else if sig == 5 {
+            runtime("__printFloat")
+        } else if sig == 3 {
+            runtime("__printText")
+        } else {
+            let t = workGet(args)
+            if kind(t) == 2 || kind(t) == 5 { stop("E206 print cannot show " + oneOf(t) + conversion(workGet(t + 1), t)) }
+            if enumOf(workGet(args)) != 0 { stop("E206 print cannot show a value of the enum " + describeType(workGet(args)) + ", value.name is its variant as a Text") }
+            if t == 4 { stop("E206 print cannot show Bytes" + conversion(3, t)) }
+            stop("E206 print requires Int, Bool, Float or Text, got " + describeType(t))
+        }
+        return 0
+    }
+    if named(id, "bytes") && (sig == 1 || sig == 11) {
+        effect(64)
+        if sig == 1 {
+            emit("6a 00")
+        }
+        runtime("__bytes")
+        return 4
+    }
+    if named(id, "take") && sig == 41 {
+        effect(64)
+        runtime("__take")
+        return 4
+    }
+    if named(id, "slice") && sig == 411 {
+        effect(64)
+        runtime("__slice")
+        return 4
+    }
+    if named(id, "len") && (sig == 3 || sig == 4) {
+        runtime("__len")
+        return 1
+    }
+    if named(id, "asText") && sig == 4 {
+        runtime("__utf8")
+        return 3
+    }
+    if named(id, "asBytes") && sig == 3 {
+        out(88)
+        return 4
+    }
+    if named(id, "requestQuery") && sig == 0 {
+        effect(128)
+        runtime("__query")
+        return 3
+    }
+    if named(id, "requestTarget") && sig == 0 {
+        effect(128)
+        runtime("__requestTarget")
+        return 3
+    }
+    if named(id, "listenOn") && sig == 31 {
+        effect(128)
+        runtime("__listenOn")
+        return typeOf(2, 1)
+    }
+    if named(id, "requestAddress") && sig == 0 {
+        effect(128)
+        runtime("__requestAddress")
+        return 3
+    }
+    if named(id, "poolState") && sig == 0 {
+        effect(128)
+        runtime("__poolState")
+        return typeOf(1, 1)
+    }
+    if named(id, "requestHeaders") && sig == 3 {
+        effect(128)
+        runtime("__requestHeaders")
+        return typeOf(1, 4)
+    }
+    if named(id, "requestHeader") && sig == 3 {
+        effect(128)
+        runtime("__requestHeader")
+        return 3
+    }
+    if (sig == 33 || sig == 34) && (named(id, "responseHeader") || named(id, "tryResponseHeader")) {
+        effect(128)
+        if sig == 33 { emit("6a 00") } else { emit("6a 01") }
+        if named(id, "tryResponseHeader") {
+            runtime("__tryResponseHeader")
+            return typeOf(2, 2)
+        }
+        runtime("__responseHeader")
+        return 0
+    }
+    if named(id, "startStream") && sig == 13 {
+        effect(128)
+        runtime("__startStream")
+        return 2
+    }
+    if named(id, "sendPart") && sig == 4 {
+        effect(128)
+        runtime("__sendPart")
+        return 2
+    }
+    if named(id, "addCounter") && sig == 31 {
+        effect(128)
+        runtime("__addCounter")
+        return 2
+    }
+    if named(id, "readCounters") && sig == 0 {
+        effect(128)
+        runtime("__readCounters")
+        return typeOf(1, 3)
+    }
+    if named(id, "startSocket") && sig == 33 {
+        effect(128)
+        runtime("__startSocket")
+        return 2
+    }
+    if named(id, "sendSocket") && (sig == 13 || sig == 14) {
+        effect(128)
+        if sig == 13 { emit("6a 01") } else { emit("6a 02") }
+        runtime("__socketSend")
+        return 2
+    }
+    if named(id, "socketBacklog") && sig == 1 {
+        effect(128)
+        runtime("__socketBacklog")
+        return 1
+    }
+    if named(id, "closeSocket") && sig == 11 {
+        effect(128)
+        runtime("__closeSocket")
+        return 2
+    }
+    if named(id, "sockets") && sig == 3 {
+        effect(128)
+        runtime("__sockets")
+        return typeOf(1, 1)
+    }
+    if named(id, "openConnection") && sig == 4231 {
+        effect(4096)
+        runtime("__openConnection")
+        return typeOf(2, 1)
+    }
+    if named(id, "keptConnection") && sig == 311 {
+        effect(4096)
+        runtime("__keptConnection")
+        return typeOf(2, 1)
+    }
+    if named(id, "keepConnection") && sig == 1 {
+        effect(4096)
+        runtime("__keepConnection")
+        return 2
+    }
+    if named(id, "markConnection") && sig == 111 {
+        effect(4096)
+        runtime("__markConnection")
+        return 2
+    }
+    if named(id, "connectionMark") && sig == 11 {
+        effect(4096)
+        runtime("__connectionMark")
+        return 1
+    }
+    if named(id, "closeConnection") && sig == 1 {
+        effect(4096)
+        runtime("__closeConnection")
+        return 2
+    }
+    if named(id, "sendData") && sig == 141 {
+        effect(4096)
+        runtime("__sendData")
+        return typeOf(2, 2)
+    }
+    if named(id, "sendSome") && sig == 141 {
+        effect(4096)
+        runtime("__sendSome")
+        return typeOf(2, 1)
+    }
+    if named(id, "receiveData") && sig == 111 {
+        effect(4096)
+        runtime("__receiveData")
+        return typeOf(2, 4)
+    }
+    if named(id, "clientGone") && sig == 0 {
+        effect(128)
+        runtime("__clientGone")
+        return 2
+    }
+    if named(id, "bodyLimit") && (sig == 1 || sig == 12) {
+        // Without the second argument the pool answers larger requests itself.
+        if sig == 1 { emit("6a 00") }
+        effect(128)
+        runtime("__bodyLimit")
+        return 0
+    }
+    if named(id, "bufferLimit") && sig == 1 {
+        effect(128)
+        runtime("__bufferLimit")
+        return 0
+    }
+    if named(id, "bodyTooLarge") && sig == 0 {
+        effect(128)
+        runtime("__bodyTooLarge")
+        return 2
+    }
+    if named(id, "fileInfo") && sig == 3 {
+        effect(4)
+        runtime("__fileInfo")
+        return typeOf(2, typeOf(1, 1))
+    }
+    if named(id, "lockFile") && sig == 32 {
+        effect(4)
+        runtime("__lockFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "unlockFile") && sig == 0 {
+        effect(4)
+        runtime("__unlockFile")
+        return 0
+    }
+    if named(id, "listen") && sig == 1 {
+        effect(128)
+        runtime("__listen")
+        return typeOf(2, 1)
+    }
+    if named(id, "intText") && sig == 1 {
+        effect(64)
+        runtime("__intText")
+        return 3
+    }
+    if named(id, "createFile") && sig == 34 {
+        effect(4)
+        runtime("__createFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "writeFile") && sig == 34 {
+        effect(4)
+        runtime("__writeFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "appendFile") && sig == 34 {
+        effect(4)
+        runtime("__appendFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "renameFile") && sig == 33 {
+        effect(4)
+        runtime("__renameFile")
+        return typeOf(2, 2)
+    }
+    if (sig == 3 || sig == 31) && (named(id, "readFile") || named(id, "readText")) {
+        effect(4)
+        if sig == 3 {
+            immediate(1073741824)
+            pushValue()
+        }
+        if named(id, "readText") {
+            runtime("__readText")
+            return typeOf(2, 3)
+        }
+        runtime("__readFile")
+        return typeOf(2, 4)
+    }
+    if named(id, "workingDirectory") && sig == 0 {
+        effect(4)
+        runtime("__workingDir")
+        return 3
+    }
+    if named(id, "appDirectory") && sig == 0 {
+        effect(4)
+        runtime("__appDir")
+        return 3
+    }
+    if named(id, "testFolder") && sig == 0 {
+        effect(4)
+        effect(64)
+        runtime("__testFolder")
+        return 3
+    }
+    if named(id, "exitProgram") && sig == 1 {
+        effect(1)
+        if workGet(24) > 0 {
+            immediate(workGet(21))
+            pushValue()
+            runtime("__report")
+        }
+        runtime("__status")
+        return 0
+    }
+    if named(id, "activateSlot") && sig == 33 {
+        effect(4)
+        runtime("__activateSlot")
+        return typeOf(2, 2)
+    }
+    if named(id, "createDir") && sig == 3 {
+        effect(4)
+        runtime("__createDir")
+        return typeOf(2, 2)
+    }
+    if named(id, "environment") && sig == 3 {
+        effect(512)
+        runtime("__environment")
+        return typeOf(2, 3)
+    }
+    if named(id, "randomBytes") && sig == 1 {
+        effect(1024)
+        runtime("__randomBytes")
+        return typeOf(2, 4)
+    }
+    if named(id, "unixMillis") && sig == 0 {
+        effect(2048)
+        runtime("__unixMillis")
+        return 1
+    }
+    if named(id, "sleepMillis") && sig == 1 {
+        effect(2048)
+        runtime("__sleepMillis")
+        return 0
+    }
+    if named(id, "stopping") && sig == 0 {
+        effect(2048)
+        runtime("__stopping")
+        return 2
+    }
+    if named(id, "wakeOn") && sig == 3 {
+        effect(2048)
+        runtime("__wakeOn")
+        return 0
+    }
+    if named(id, "wake") && sig == 3 {
+        effect(2048)
+        runtime("__wake")
+        return 2
+    }
+    if named(id, "timeLimit") && sig == 1 {
+        effect(2048)
+        runtime("__timeLimit")
+        return 0
+    }
+    if named(id, "monotonicNanos") && sig == 0 {
+        effect(2048)
+        runtime("__nanos")
+        return 1
+    }
+    if named(id, "tryPut") && sig == 411 {
+        effect(64)
+        runtime("__tryPut")
+        return typeOf(2, 4)
+    }
+    if named(id, "tryBytes") && (sig == 1 || sig == 11) {
+        effect(64)
+        if sig == 1 { emit("6a 00") }
+        runtime("__tryBytes")
+        return typeOf(2, 4)
+    }
+    if sig == 11 && (named(id, "tryDiv") || named(id, "tryRem")) {
+        effect(64)
+        if named(id, "tryDiv") { emit("6a 00") } else { emit("6a 01") }
+        runtime("__checkedDivision")
+        return typeOf(2, 1)
+    }
+    if sig == 11 && (named(id, "tryAdd") || named(id, "trySub") || named(id, "tryMul")) {
+        effect(64)
+        emit("59 58")
+        if named(id, "tryAdd") { emit("48 01 c8") }
+        else if named(id, "trySub") { emit("48 29 c8") }
+        else { emit("48 0f af c1") }
+        emit("0f 80")
+        let failed = reserve()
+        pushValue()
+        makeChoice(1, false)
+        let done = jump()
+        bind(failed)
+        runtime("__arithmeticError")
+        bind(done)
+        return typeOf(2, 1)
+    }
+    if named(id, "readLine") && sig == 0 {
+        effect(8)
+        runtime("__readLine")
+        return typeOf(2, typeOf(5, 3))
+    }
+    if named(id, "writeBytes") && sig == 4 {
+        effect(1)
+        runtime("__writeBytes")
+        return 0
+    }
+    if named(id, "tryArg") && sig == 1 {
+        effect(2)
+        runtime("__tryArg")
+        return typeOf(2, 3)
+    }
+    if named(id, "trySlice") && sig == 411 {
+        effect(64)
+        runtime("__trySlice")
+        return typeOf(2, 4)
+    }
+    if named(id, "trySlice") && sig == 311 {
+        effect(64)
+        runtime("__tryTextPart")
+        return typeOf(2, 3)
+    }
+    if named(id, "tryByte") && sig == 41 {
+        effect(64)
+        runtime("__tryByte")
+        return typeOf(2, 1)
+    }
+    if named(id, "readRange") && sig == 311 {
+        effect(4)
+        runtime("__readRange")
+        return typeOf(2, 4)
+    }
+    if named(id, "fileBytes") && (sig == 3 || sig == 311) {
+        if sig == 3 { emit("6a 00 6a ff") }
+        effect(4)
+        effect(64)
+        runtime("__fileBytes")
+        return typeOf(2, 4)
+    }
+    if named(id, "readRangeInto") && sig == 314 {
+        effect(4)
+        runtime("__readRangeInto")
+        return typeOf(2, 4)
+    }
+    if named(id, "slice") && sig == 311 {
+        effect(64)
+        runtime("__textPart")
+        return 3
+    }
+    if named(id, "indexOf") && (sig == 331 || sig == 441) {
+        runtime("__findPart")
+        return 1
+    }
+    if named(id, "indexOf") && sig == 411 {
+        runtime("__indexOf")
+        return 1
+    }
+    if named(id, "listDir") && sig == 3 {
+        effect(4)
+        runtime("__listDir")
+        return typeOf(2, typeOf(1, 3))
+    }
+    if named(id, "deleteDir") && sig == 3 {
+        effect(4)
+        runtime("__deleteDir")
+        return typeOf(2, 2)
+    }
+    if named(id, "deleteFile") && sig == 3 {
+        effect(4)
+        runtime("__deleteFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "inputWaiting") && sig == 0 {
+        effect(8)
+        runtime("__inputWaiting")
+        return 2
+    }
+    if named(id, "readUpTo") && sig == 1 {
+        effect(8)
+        runtime("__readUpTo")
+        return typeOf(2, 4)
+    }
+    if named(id, "readExact") && sig == 1 {
+        effect(8)
+        runtime("__readExact")
+        return typeOf(2, 4)
+    }
+    if named(id, "jsonRaw") && sig == 33 {
+        effect(64)
+        runtime("__jsonRaw")
+        return typeOf(2, 3)
+    }
+    if named(id, "jsonGet") && sig == 33 {
+        effect(64)
+        runtime("__jsonGet")
+        return typeOf(2, 3)
+    }
+    if named(id, "jsonQuote") && sig == 3 {
+        effect(64)
+        runtime("__quote")
+        return 3
+    }
+    if named(id, "quoted") && sig == 3 {
+        effect(64)
+        runtime("__quoted")
+        return 3
+    }
+    if named(id, "dbBackup") && sig == 3 {
+        effect(256)
+        runtime("__dbBackup")
+        return typeOf(2, 4)
+    }
+    if named(id, "dbRecover") && sig == 3 {
+        effect(256)
+        runtime("__dbRecover")
+        return typeOf(2, typeOf(1, 4))
+    }
+    if named(id, "dbGet") && sig == 33 {
+        effect(256)
+        runtime("__dbGet")
+        return typeOf(2, typeOf(5, 3))
+    }
+    if named(id, "dbKeys") && sig == 3331 {
+        effect(256)
+        runtime("__dbKeys")
+        return typeOf(2, typeOf(1, 3))
+    }
+    if named(id, "dbReplace") && sig == 3333 {
+        effect(256)
+        runtime("__dbReplace")
+        return typeOf(2, 2)
+    }
+    if named(id, "dbDelete") && sig == 33 {
+        effect(256)
+        runtime("__dbDelete")
+        return typeOf(2, 2)
+    }
+    if named(id, "dbPut") && sig == 333 {
+        effect(256)
+        runtime("__dbPut")
+        return typeOf(2, 2)
+    }
+    if named(id, "parseFloat") && sig == 3 {
+        effect(64)
+        runtime("__parseFloat")
+        return typeOf(2, 5)
+    }
+    if named(id, "floatText") && sig == 5 {
+        effect(64)
+        runtime("__floatText")
+        return 3
+    }
+    if named(id, "toFloat") && sig == 1 {
+        emit("58 f2 48 0f 2a c0 66 48 0f 7e c0")
+        return 5
+    }
+    if named(id, "tryToInt") && sig == 5 {
+        effect(64)
+        runtime("__tryToInt")
+        return typeOf(2, 1)
+    }
+    if named(id, "parseInt") && sig == 3 {
+        effect(64)
+        runtime("__parseInt")
+        return typeOf(2, 1)
+    }
+    if named(id, "tryText") && sig == 4 {
+        effect(64)
+        runtime("__tryText")
+        return typeOf(2, 3)
+    }
+    if named(id, "argCount") && sig == 0 {
+        effect(2)
+        runtime("__argc")
+        return 1
+    }
+    if named(id, "arg") && sig == 1 {
+        effect(2)
+        runtime("__arg")
+        return 3
+    }
+    if named(id, "forkWait") && sig == 0 {
+        effect(32)
+        runtime("__forkWait")
+        return 1
+    }
+    if named(id, "testImage") && sig == 4 {
+        effect(32)
+        runtime("__testImage")
+        return 1
+    }
+    if named(id, "launchBuild") && sig == 41 {
+        effect(32)
+        runtime("__launch")
+        return 0
+    }
+    if named(id, "writeExecutable") && sig == 34 {
+        effect(32)
+        runtime("__writeExecutable")
+        return typeOf(2, 2)
+    }
+    if named(id, "workGet") && sig == 1 {
+        effect(16)
+        inlineWorkspace(false)
+        return 1
+    }
+    if named(id, "workSet") && sig == 11 {
+        effect(16)
+        inlineWorkspace(true)
+        return 0
+    }
+    if named(id, "shareWork") && sig == 11 {
+        effect(16)
+        runtime("__shareWork")
+        return 0
+    }
+    if named(id, "bundledCode") && sig == 0 {
+        emitRuntime()
+        return 4
+    }
+    if named(id, "bundledCore") && sig == 0 {
+        embedCore()
+        return 4
+    }
+    if named(id, "memoryLive") && sig == 0 {
+        runtime("__live")
+        return 1
+    }
+    if named(id, "memoryPeak") && sig == 0 {
+        runtime("__peak")
+        return 1
+    }
+    if named(id, "memoryCopied") && sig == 0 {
+        runtime("__copied")
+        return 1
+    }
+    if named(id, "memoryShared") && sig == 0 {
+        runtime("__shared")
+        return 1
+    }
+    return cipherCall(id, sig)
+}
+
+// An operation of the language. A Text also stands for Bytes, but not in front
+// of the dot, where its type tells what the call means.
+fn operation(id: Int, sig: Int, args: Int, count: Int, receiver: Bool) -> Int uses workspace, console {
+    let exact = dispatch(id, sig, args, count)
+    if exact >= 0 { return exact }
+    var places = emptyList<Int>()
+    var place = 1
+    for i in 0..count {
+        if sig / place % 10 == 3 && !(receiver && i == count - 1) { places = places.push(place) }
+        place *= 10
+    }
+    if places.len > 0 && places.len < 5 {
+        for choice in 1..shiftLeft(1, places.len) {
+            var other = sig
+            for i in 0..places.len { if bitAnd(choice, shiftLeft(1, i)) != 0 { other += places[i] } }
+            let t = dispatch(id, other, args, count)
+            if t >= 0 { return t }
+        }
+    }
+    unknownCall(id, args, count)
+    return 0
+}

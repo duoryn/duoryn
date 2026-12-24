@@ -1,0 +1,510 @@
+// Typed memory IR. Bindings are distinct even when local slots or names
+// are reused in disjoint scopes. The first walk resolves types, calls and
+// specializations. The second lowers the program using future accesses.
+fn irTable(f: Int) -> Int uses workspace {
+    return workGet(1018) + (f - workGet(1006)) / 64 * 20
+}
+
+fn irSpace(n: Int) -> Int uses workspace, console {
+    let p = workGet(41)
+    if p < workGet(1020) || p + n > workGet(1021) { stop("E408 this function is too long for the compiler, split it into several ones") }
+    workSet(41, p + n)
+    return p
+}
+
+fn binding(p: Int) -> Int uses workspace {
+    return workGet(3762000 + (p - 3700000) / 4)
+}
+
+fn startIR(f: Int) uses workspace {
+    let tab = irTable(f)
+    if workGet(40) == 1 {
+        for i in 0..20 { workSet(tab + i, 0) }
+        workSet(43, tab)
+    } else if workGet(40) == 2 {
+        workSet(43, workGet(tab))
+    }
+    workSet(53, 0)
+    workSet(56, 0)
+    workSet(OPEN_BLOCK, 0)
+    workSet(GONE, 0)
+    workSet(STATEMENT, workGet(f + 1))
+    workSet(CHANGES, 0)
+    if workGet(40) == 2 { workSet(CHANGES, workGet(tab + 17)) }
+}
+
+// Binding fields are next, type, name, first use, last use, declaration,
+// fresh origin, unique argument requirement, parameter number, two for consider,
+// the block of the declaration and the use that readAt has found last.
+fn bindIR(p: Int, t: Int, id: Int) uses workspace, console {
+    if workGet(40) == 0 || !managed(t) || id == 0 { return }
+    let index = (p - 3700000) / 4
+    if workGet(40) == 1 {
+        let node = irSpace(13)
+        for i in 0..13 { workSet(node + i, 0) }
+        workSet(workGet(43), node)
+        workSet(43, node)
+        workSet(node + 1, t)
+        workSet(node + 2, id)
+        workSet(node + 5, cursor())
+        workSet(node + 11, workGet(OPEN_BLOCK))
+        if index < workGet(active() + 3) {
+            workSet(node + 8, index + 1)
+            workSet(irTable(active()) + 1 + index, node)
+        }
+        workSet(3762000 + index, node)
+    } else {
+        let node = workGet(43)
+        assert(workGet(node + 1) == t && workGet(node + 2) == id)
+        workSet(node + 9, 0)
+        workSet(3762000 + index, node)
+        workSet(43, workGet(node))
+    }
+}
+
+// A cell that the first pass fills and the second one reads. It stands among
+// the bindings, which both passes meet in the same order.
+fn noteIR() -> Int uses workspace, console {
+    if workGet(40) == 1 {
+        let fresh = irSpace(3)
+        for i in 0..3 { workSet(fresh + i, 0) }
+        workSet(workGet(43), fresh)
+        workSet(43, fresh)
+        return fresh + 1
+    }
+    let node = workGet(43)
+    workSet(43, workGet(node))
+    return node + 1
+}
+
+// Operations are length, single index, half-open range, record field,
+// typed call, dynamic read, possible escape, assignment and checkpoint, from 1 to
+// 9. Those behind them say what a statement has done, see moves.duo.
+fn useIR(p: Int, at: Int, op: Int, a: Int, b: Int) uses workspace, console {
+    let node = binding(p)
+    let u = irSpace(7)
+    let last = workGet(node + 4)
+    if last == 0 { workSet(node + 3, u) } else { workSet(last, u) }
+    workSet(node + 4, u)
+    workSet(u, 0)
+    workSet(u + 1, at)
+    workSet(u + 2, op)
+    workSet(u + 3, a)
+    workSet(u + 4, b)
+    workSet(u + 5, last * 268435456 + workGet(OPEN_BLOCK))
+    workSet(u + 6, 0)
+}
+
+fn literalAt(at: Int) -> Int uses workspace, console {
+    let saved = cursor()
+    workSet(2, at)
+    let n = number()
+    workSet(2, saved)
+    return n
+}
+
+fn readIR(p: Int, t: Int) uses workspace, console {
+    let at = cursor() - 1
+    let j = cursor()
+    if current() == 46 {
+        let field = token(j + 1)
+        if kind(t) == 3 && workGet(t + 2) <= 62 && token(j + 2) != 40 {
+            var bit = 1
+            for i in 0..workGet(t + 2) {
+                if field == workGet(workGet(t + 3) + 2 * i) {
+                    useIR(p, at, 4, bit, 0)
+                    return
+                }
+                bit *= 2
+            }
+        }
+        if t == 4 && named(field, "len") {
+            useIR(p, at, 1, 0, 0)
+            return
+        }
+        if t == 4 && token(j + 2) == 40 && token(j + 3) == 128 && called(field) == 0 {
+            if named(field, "take") && token(j + 4) == 41 {
+                useIR(p, at, 3, 0, literalAt(j + 3))
+                return
+            }
+            if named(field, "slice") && token(j + 4) == 44 && token(j + 5) == 128 && token(j + 6) == 41 {
+                useIR(p, at, 3, literalAt(j + 3), literalAt(j + 5))
+                return
+            }
+        }
+    }
+    if t == 4 && current() == 91 {
+        if token(j + 1) == 128 && token(j + 2) == 93 {
+            useIR(p, at, 2, literalAt(j + 1), 0)
+            return
+        }
+        if token(j + 1) == workGet(p) && token(j + 2) == 46 && named(token(j + 3), "len") && token(j + 4) == 45 && token(j + 5) == 128 && token(j + 6) == 93 {
+            let offset = literalAt(j + 5)
+            if offset != 0 {
+                useIR(p, at, 2, -offset, 0)
+                return
+            }
+        }
+        if token(j + 2) == 93 && token(j + 1) >= 1120000 {
+            let index = lookup(token(j + 1))
+            if index != 0 && workGet(index + 1) == 1 && workGet(index + 2) == 0 {
+                useIR(p, at, 6, index, workGet(3760000 + (index - 3700000) / 4))
+                return
+            }
+        }
+        useIR(p, at, 6, 0, 0)
+        return
+    }
+    useIR(p, at, 7, 0, 0)
+}
+
+fn freshBytes(lo: Int, hi: Int) -> Bool uses workspace {
+    if !named(token(lo), "bytes") || token(lo + 1) != 40 || token(hi - 1) != 41 { return false }
+    var depth = 1
+    for i in lo + 2..hi - 1 {
+        if token(i) == 40 { depth += 1 }
+        if token(i) == 41 { depth -= 1 }
+        if depth == 0 { return false }
+    }
+    return depth == 1
+}
+
+// Any prior escaping use invalidates the proof. Scalar-returning calls
+// have no store through which the argument can survive their return.
+fn exclusive(node: Int, at: Int) -> Bool uses workspace {
+    if workGet(node + 6) == 0 && workGet(node + 8) == 0 { return false }
+    var u = workGet(node + 3)
+    while u != 0 && workGet(u + 1) < at {
+        let op = workGet(u + 2)
+        if op == 7 || op == 8 || op == 3 { return false }
+        // Earlier arguments stay alive until the enclosing call returns.
+        if op == 5 && (workGet(u + 4) / 16 > at || managed(workGet(workGet(u + 3) + 4))) { return false }
+        u = workGet(u)
+    }
+    return true
+}
+
+// Record the origin of direct actual arguments. A negative entry is a
+// fresh constructor or a proven transfer, verified when the call resolves.
+fn argumentIR(lo: Int, t: Int, hi: Int) -> Int uses workspace {
+    if workGet(40) == 0 || t != 4 { return 0 }
+    if lo + 1 == hi {
+        let p = lookup(token(lo))
+        if p != 0 {
+            let node = binding(p)
+            if workGet(40) == 2 {
+                let given = workGet(28) == pc() && workGet(LENDER) == p && workGet(GIVEN) != 0
+                if given && workGet(node + 6) != 0 && exclusive(node, lo) { return -1 }
+                return 0
+            }
+            return workGet(node + 4)
+        }
+    }
+    if freshBytes(lo, hi) { return -1 }
+    return 0
+}
+
+fn resolveArgs(f: Int, origins: Int, n: Int) uses workspace, console {
+    if workGet(40) == 0 { return }
+    for i in 0..n {
+        if workGet(f + 17 + i * 2) == 4 {
+            let u = workGet(origins + i)
+            if workGet(40) == 1 && u > 0 {
+                workSet(u + 2, 5)
+                workSet(u + 3, f)
+                workSet(u + 4, cursor() * 16 + i)
+            } else if workGet(40) == 2 && u != -1 {
+                let param = workGet(irTable(f) + 1 + i)
+                if param != 0 && workGet(param + 7) == 1 {
+                    stop("E304 " + spelling(workGet(f)) + " keeps only a part of these Bytes, so this has to be the last use of the only variable that holds them, or a new value")
+                }
+            }
+        }
+    }
+}
+
+// A checkpoint collects up to 64 distinct byte positions. This is a
+// compile-time set. Large or unknown sets keep the ordinary full view.
+fn requirePosition(i: Int) -> Bool uses workspace {
+    let count = workGet(44)
+    for k in 0..count {
+        if workGet(500 + k) == i { return true }
+    }
+    if count >= 64 { return false }
+    workSet(500 + count, i)
+    workSet(44, count + 1)
+    return true
+}
+
+fn collect(node: Int, from: Int, skipLo: Int, skipHi: Int, depth: Int) -> Int uses workspace {
+    if node == 0 || depth > 8 || workGet(46) == 0 { return 5 }
+    workSet(46, workGet(46) - 1)
+    var u = workGet(node + 3)
+    while u != 0 {
+        let at = workGet(u + 1)
+        if at >= from && (at < skipLo || at >= skipHi) {
+            let op = workGet(u + 2)
+            let a = workGet(u + 3)
+            let b = workGet(u + 4)
+            if op == 2 {
+                if !requirePosition(a) { return 3 }
+            } else if op == 3 {
+                if b < a || b - a > 64 { return 3 }
+                for j in a..b {
+                    if !requirePosition(j) { return 3 }
+                }
+            } else if op == 4 {
+                if !has(workGet(45), a) { workSet(45, workGet(45) + a) }
+            } else if op == 5 {
+                let reason = collect(workGet(irTable(a) + 1 + b % 16), 0, 0, 0, depth + 1)
+                if reason != 0 { return reason }
+            } else if op == 6 { return 1 }
+            else if op == 7 { return 2 }
+            else if op == 8 { return 4 }
+        }
+        u = workGet(u)
+    }
+    return 0
+}
+
+// Persist decisions only for an explanation. A zero reason means a
+// successful projection, a nonzero reason describes a full-view fallback.
+fn decision(node: Int, at: Int, reason: Int, explicit: Bool) uses workspace, console {
+    if workGet(47) == 0 { return }
+    let n = workGet(44)
+    let e = workGet(42)
+    if e + 7 + n > workGet(1023) { stop("E409 the program is too large for memory --explain") }
+    workSet(e, active())
+    workSet(e + 1, node)
+    workSet(e + 2, line(at))
+    workSet(e + 3, reason)
+    workSet(e + 4, n)
+    workSet(e + 5, workGet(45))
+    workSet(e + 6, 0)
+    if explicit { workSet(e + 6, 1) }
+    for j in 0..n { workSet(e + 7 + j, workGet(500 + j)) }
+    workSet(42, e + 7 + n)
+}
+
+// Only narrow to an already initialized let in the same lexical lifetime.
+// Slots are reused across scopes. Match the declaration token too. Calls,
+// loops over the buffer, multiple indexes and unknown uses keep all bytes.
+fn runtimeIndex(node: Int, from: Int, lo: Int, hi: Int) -> Int uses workspace {
+    var index = 0
+    var u = workGet(node + 3)
+    while u != 0 {
+        let at = workGet(u + 1)
+        if at >= from && (at < lo || at >= hi) {
+            let op = workGet(u + 2)
+            if op == 6 {
+                let slot = workGet(u + 3)
+                let init = workGet(u + 4)
+                if slot < local(0) || slot >= local(locals()) || init == 0 || init > from { return 0 }
+                if workGet(3760000 + (slot - 3700000) / 4) != init || workGet(slot + 3) != 1 { return 0 }
+                if index != 0 && index != slot { return 0 }
+                index = slot
+            } else if op != 1 && op < NEW_VALUE { return 0 }
+        }
+        u = workGet(u)
+    }
+    return index
+}
+
+// Whether a record has fields with owners besides those that later lines need.
+fn losesFields(t: Int, needed: Int) -> Bool uses workspace {
+    var rest = needed
+    for i in 0..workGet(t + 2) {
+        if rest % 2 == 0 && managed(workGet(workGet(t + 3) + 2 * i + 1)) { return true }
+        rest /= 2
+    }
+    return false
+}
+
+fn reduce(p: Int, from: Int, lo: Int, hi: Int, limit: Int) uses workspace, console {
+    let node = binding(p)
+    let explicit = limit >= 0
+    if borrowed(p) && !explicit { return }
+    workSet(44, 0)
+    workSet(45, 0)
+    workSet(46, 512)
+    let reason = collect(node, from, lo, hi, 0)
+    let count = workGet(44)
+    if explicit {
+        let saved = cursor()
+        workSet(2, from - 1)
+        if p < local(workGet(56)) { stop("E304 the next round of this loop still needs all of these Bytes, write retains behind the loop") }
+        if !exclusive(node, from) { stop("E304 another variable may hold the same Bytes, so nothing of them can go, write retains in front of the second name") }
+        if reason != 0 || count > limit {
+            let bound = workGet(3750000 + (p - 3700000) / 4)
+            if bound >= 0 && bound <= limit && workGet(node + 6) != 0 {
+                workSet(2, saved)
+                decision(node, from - 1, 6, true)
+                return
+            }
+            stop("E304 the lines behind this one may read more than " + intText(limit) + " different bytes, or places that only the running program knows")
+        }
+        workSet(2, saved)
+    }
+    if reason == 0 && !explicit && workGet(p + 1) == 4 && (workGet(active() + 8) == 1 || workGet(active() + 7) == 0) {
+        decision(node, from - 1, 7, false)
+        return
+    }
+    if reason == 1 && !explicit && workGet(p + 1) == 4 && workGet(active() + 8) == 0 && workGet(active() + 7) != 0 {
+        let index = runtimeIndex(node, from, lo, hi)
+        if index != 0 {
+            workSet(44, 0)
+            workSet(45, workGet(index))
+            decision(node, from - 1, 8, false)
+            effect(64)
+            load(p)
+            pushValue()
+            load(index)
+            pushValue()
+            runtime("__retainOne")
+            save(p)
+            return
+        }
+    }
+    decision(node, from - 1, reason, explicit)
+    if reason != 0 { return }
+    if kind(workGet(p + 1)) == 3 {
+        if transparentRecord(workGet(p + 1)) || !losesFields(workGet(p + 1), workGet(45)) { return }
+        load(p)
+        pushValue()
+        immediate(workGet(45))
+        pushValue()
+        runtime("__trimFields")
+        save(p)
+        return
+    }
+    effect(64)
+    load(p)
+    pushValue()
+    let header = beginData()
+    for j in 0..count { bits(workGet(500 + j), 8) }
+    finishData(header)
+    pushValue()
+    if explicit { emit("6a 01") } else { emit("6a 00") }
+    runtime("__retain")
+    save(p)
+}
+
+// Never narrow an outer loop variable using only the loop tail. A loop is
+// a single statement in its parent, where the exit has no back edge.
+fn consider(first: Int, before: Int, armEnd: Int, after: Int) uses workspace, console {
+    if workGet(40) != 2 { return }
+    for i in first..locals() {
+        let p = local(i)
+        let t = workGet(p + 1)
+        if workGet(p + 3) == 1 && workGet(p) != 0 && (t == 4 || kind(t) == 3) {
+            let node = binding(p)
+            var useful = armEnd > 0
+            var u = workGet(node + 3)
+            while !useful && u != 0 && workGet(u + 1) < cursor() {
+                if workGet(u + 1) >= before {
+                    let op = workGet(u + 2)
+                    if op == 4 || op == 5 || op == 6 || op == 7 { useful = true }
+                }
+                u = workGet(u)
+            }
+            // Consecutive allocation checkpoints with no intervening read
+            // in this block have exactly the same future. Never reuse a
+            // decision across an arm, a loop, or a use of this binding.
+            if useful && armEnd == before && after == before {
+                let previous = workGet(node + 9)
+                if previous > 0 && workGet(node + 10) == workGet(15) && previous >= workGet(node + 5) {
+                    var changed = false
+                    var event = workGet(node + 3)
+                    while event != 0 && workGet(event + 1) < before {
+                        if workGet(event + 1) >= previous { changed = true }
+                        event = workGet(event)
+                    }
+                    if !changed { useful = false }
+                }
+                workSet(node + 9, before)
+                workSet(node + 10, workGet(15))
+            }
+            if useful { reduce(p, cursor(), armEnd, after, -1) }
+        }
+    }
+}
+
+fn checkpoint() uses workspace, console {
+    let at = cursor()
+    let p = lookup(identifier())
+    if p == 0 || workGet(p + 1) != 4 { stop("E304 retains needs a variable with Bytes in front of <=") }
+    changesHere(p, at)
+    want(60 * 256 + 61)
+    let limit = byteLimit()
+    if workGet(40) == 1 {
+        useIR(p, at, 9, limit, 0)
+        if workGet(binding(p) + 8) != 0 { workSet(binding(p) + 7, 1) }
+    } else if workGet(40) == 2 {
+        reduce(p, cursor(), 0, 0, limit)
+    }
+}
+
+fn describeParams(f: Int) uses workspace, console {
+    workSet(7, f)
+    for i in 0..workGet(f + 3) {
+        let t = workGet(f + 17 + 2 * i)
+        if t == 4 || kind(t) == 3 {
+            let node = workGet(irTable(f) + 1 + i)
+            workSet(44, 0)
+            workSet(45, 0)
+            workSet(46, 512)
+            let reason = collect(node, 0, 0, 0, 0)
+            let e = workGet(42)
+            decision(node, workGet(f + 15), reason, false)
+            workSet(e + 6, 2)
+        }
+    }
+}
+
+fn compileUser(first: Int) uses workspace, console {
+    workSet(41, workGet(1020))
+    workSet(42, workGet(1022))
+    let start = pc()
+    let edges = workGet(10)
+    workSet(40, 1)
+    placeCells()
+    // Known constants first, so that the functions can use their values.
+    for i in first..workGet(6) {
+        let f = func(i)
+        if workGet(f + 48) == 2 && !unneeded(f) {
+            compileFunction(f)
+            workSet(irTable(f) + 18, workGet(f + 62))
+        }
+    }
+    // A compiled function may need others of a standard module, also before it.
+    var more = true
+    while more {
+        more = false
+        var i = first
+        while i < workGet(6) {
+            let f = func(i)
+            if (workGet(f + 50) == 0 || workGet(f + 59) != 0) && workGet(f + 13) == 0 && !unneeded(f) {
+                compileFunction(f)
+                workSet(irTable(f) + 18, workGet(f + 62))
+                more = true
+            }
+            i += 1
+        }
+    }
+    for j in first..workGet(6) {
+        let f = func(j)
+        if (workGet(f + 50) == 0 || workGet(f + 59) != 0) && !unneeded(f) { planMoves(f) }
+    }
+    placeLiterals()
+    workSet(9, start)
+    workSet(10, edges)
+    workSet(40, 2)
+    for j in first..workGet(6) {
+        let f = func(j)
+        if (workGet(f + 50) == 0 || workGet(f + 59) != 0) && !unneeded(f) {
+            if workGet(47) == 1 { describeParams(f) }
+            compileFunction(f)
+        }
+    }
+    workSet(40, 0)
+}
