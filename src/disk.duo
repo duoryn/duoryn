@@ -1,7 +1,7 @@
 // What the commands do with files. A failure ends the command with its reason.
 
 fn failure(message: Text) uses console {
-    eprint(message)
+    eprint(shown(message))
     exitProgram(1)
 }
 

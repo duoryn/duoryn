@@ -176,7 +176,7 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `readRange(path: Text, offset: Int, count: Int) -> Result<Bytes> uses files` | A part of a file, shorter at its end |
 | `fileBytes(path: Text) -> Result<Bytes> uses files`, `fileBytes(path: Text, offset: Int, count: Int) -> Result<Bytes> uses files` | The same bytes, which stay in the file until something reads them. As the `body` of a `Response` they go to the client without taking memory, however large the file and however slow the client is. |
 | `readRangeInto(path: Text, offset: Int, buffer: Bytes) -> Result<Bytes> uses files` | As many bytes as the buffer has. It uses the memory of the buffer again when nothing else needs it. |
-| `writeFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Replaces the whole file or creates it, readable for its owner only. Readers and a crash of the machine leave either the old or the new contents, never a part. An existing file keeps its permissions and, where the system allows it, its owner. |
+| `writeFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Replaces the whole file or creates it, readable for its owner only. Readers and a crash of the machine leave either the old or the new contents, never a part. An existing file keeps its permissions and, where the system allows it, its owner. A program that is killed in the middle leaves an unfinished file beside it whose name begins with `.duoryn-`. A server deletes those of its workers. |
 | `createFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Creates a file, readable for its owner only, and refuses an existing one |
 | `appendFile(path: Text, data: Bytes) -> Result<Bool> uses files` | Adds to the end of a file and creates it when it is missing. The parts of several processes do not mix. |
 | `renameFile(from: Text, to: Text) -> Result<Bool> uses files` | Gives a file or a folder another name on the same file system. An existing file `to` is replaced. |
@@ -237,7 +237,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `startSocket(key: Text, tag: Text) -> Bool uses net` | The last step of `openSocket`, which checks the request first |
 | `addCounter(name: Text, n: Int) -> Bool uses net` | Adds to a total that all workers share. Up to 16,384 names of up to 240 bytes stay until the end, so no part of a name should come from a request. `false` for a name that found no place. |
 | `readCounters() -> List<Text> uses net` | Lines of the form `name total` |
-| `poolState() -> List<Int> uses net` | Twelve numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, and clients that lost their connection because they took nothing for ten seconds or because too much waited for slow clients |
+| `poolState() -> List<Int> uses net` | Thirteen numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, and clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping |
 
 ## Outgoing connections
 

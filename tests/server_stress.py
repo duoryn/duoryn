@@ -66,7 +66,7 @@ class Client:
         self.socket.connect(("127.0.0.1", run.port))
         self.socket.setblocking(False)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.last = time.monotonic()
+        self.born = self.sent = self.last = time.monotonic()
 
     def pieces(self, data):
         """Cut data into random segments, from single bytes to one whole."""
@@ -92,7 +92,9 @@ class Client:
         self.finish()
 
     def fail(self, why):
-        self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1])}, the server says {self.run.told()[:9]}")
+        now = time.monotonic()
+        why += f", {now - self.born:.1f} s old, sent its last bytes {now - self.sent:.1f} s ago, the test looked away for up to {self.run.longest:.1f} s"
+        self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1])}, {self.run.cut()}, the server says {self.run.told()[:9]}")
         self.finish()
 
     def write(self):
@@ -108,6 +110,8 @@ class Client:
         self.out[0] = self.out[0][sent:]
         if not self.out[0]:
             self.out.pop(0)
+        if sent > 0:
+            self.sent = time.monotonic()
         return sent > 0
 
     def read(self):
@@ -210,8 +214,12 @@ class Http(Client):
         if self.kind == "vanish" and not self.out:
             self.count["clients that vanished"] += 1
             self.finish(self.rng.random() < .5)
-        elif self.kind == "slow" and self.rng.random() < .7:
-            return True
+        elif self.kind == "slow":
+            if self.closes and self.wanted and not self.out and self.rng.random() < .02:
+                # What follows the last request must not cost it a part of the answer.
+                self.count["bytes behind the last request"] += 1
+                self.out.append(b"x")
+            return self.rng.random() < .7
         return self.done
 
     def parse(self):
@@ -497,14 +505,18 @@ class Run:
     def __init__(self, options, build, folder):
         self.rng, self.kill, self.count = random.Random(options.seed), options.kill, collections.Counter()
         self.problems, self.stored, self.confirmed, self.round, self.folder = [], [], 0, 0, folder
-        self.mark, self.ticks = f"9{os.getpid()}", 0
+        self.mark, self.ticks, self.longest = f"9{os.getpid()}", 0, 0
         # A process that ends between opening a file and noting it leaves the file open.
         self.leaks = 2 if options.pauses else 30
         app = build / "stress"
         subprocess.run([options.compiler, "build", ROOT / "tests/server_stress.duo", "-o", app], check=True, stdout=subprocess.DEVNULL)
-        self.log = open(build / "log", "w+")
+        # A file opened twice, because the server and a reader of one open file would share the place in it.
+        log = options.log or build / "log"
+        written = open(log, "w")
+        self.log = open(log)
         slow = [options.pauses] if options.pauses else []
-        self.server = subprocess.Popen([app, "0", str(options.workers), folder / "round", self.mark, *slow], stdout=subprocess.PIPE, stderr=self.log)
+        self.server = subprocess.Popen([app, "0", str(options.workers), folder / "round", self.mark, *slow], stdout=subprocess.PIPE, stderr=written)
+        written.close()
         self.port = int(self.server.stdout.readline())
         time.sleep(.3)
         self.descriptors, self.memory = self.usage()
@@ -587,7 +599,7 @@ class Run:
 
     def traffic(self, seconds):
         end, live = time.monotonic() + seconds, []
-        next_kill = time.monotonic()
+        next_kill = before = time.monotonic()
         while (time.monotonic() < end or live) and not self.problems:
             while len(live) < 60 and time.monotonic() < end:
                 kind = self.rng.choices([Http, WebSocket, Room], [66, 33, 1])[0]
@@ -595,6 +607,7 @@ class Run:
             for client in self.rng.sample(live, len(live)):
                 client.step()
             live = [client for client in live if not client.done]
+            self.longest, before = max(self.longest, time.monotonic() - before), time.monotonic()
             if self.kill and next_kill < time.monotonic() < end:
                 next_kill = time.monotonic() + self.rng.random() * .3
                 with contextlib.suppress(ProcessLookupError, IndexError):
@@ -611,6 +624,14 @@ class Run:
             head = words(table, 135168 // 8)
             stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(512))
             return sum(owner != 0 for owner in words(table + 135168, 16 * (head[4] + 1))[::16]), stored
+
+    def cut(self):
+        """How many clients the server has dropped for which reason. Those that take nothing are among them."""
+        with open(f"/proc/{self.server.pid}/mem", "rb", 0) as memory:
+            memory.seek(268438912)
+            memory.seek(struct.unpack("<q", memory.read(8))[0] + 1040)
+            slow, waiting, _, _, silent = struct.unpack("<5q", memory.read(40))
+        return f"dropped so far: {slow} took nothing, {waiting} had too much waiting, {silent} gave no answer to a ping"
 
     def told(self):
         """What the server has written since the last look, without the crashes that belong to the test."""
@@ -668,6 +689,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=DUO, help="another compiler than the one of this folder")
     parser.add_argument("--pauses", metavar="PLACES", help="the runtime of this compiler comes from server_pauses.py, and these places are slow")
     parser.add_argument("--status", type=Path)
+    parser.add_argument("--log", type=Path, help="keep here what the server writes to standard error")
     parser.add_argument("--folder", default="/dev/shm" if os.access("/dev/shm", os.W_OK) else None)
     options = parser.parse_args()
     start = time.monotonic()
@@ -684,7 +706,7 @@ def main():
                 report = {"state": "running", "seed": options.seed, "elapsed_s": round(time.monotonic()-start),
                           "compiler_sha256": hashlib.sha256(options.compiler.read_bytes()).hexdigest(), **run.count,
                           "confirmed writes": run.confirmed, "descriptors": descriptors,
-                          "memory_kib": [run.memory, memory], "job runs": run.ticks, "process": run.server.pid, "problems": run.problems[:20]}
+                          "memory_kib": [run.memory, memory], "job runs": run.ticks, "longest round in s": round(run.longest, 1), "process": run.server.pid, "problems": run.problems[:20]}
                 if options.status:
                     options.status.write_text(json.dumps(report, indent=2) + "\n")
         finally:

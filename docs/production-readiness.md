@@ -1,12 +1,12 @@
-# Production readiness of 0.5.2
+# Production readiness of 0.6.0
 
-Checked on 25 December 2026 with the compiler of the release, SHA-256 `e19662295c95585bb53edb3c425c2323d71f6c7a4ba1998be8917e624027649e`, on Linux x86-64 with 4 KiB pages.
+Checked on 25 December 2026 with the compiler of the release, SHA-256 `36711312b7532f4a3791cf9cb1c3ed8254e3694524ffe9c2638dd9461ce22dcc`, on Linux x86-64 with 4 KiB pages.
 
 ## Decision
 
-**Duoryn 0.5.2 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** This version repairs every fault of memory and of the TLS client that we know of. Version 0.6.0 follows with more protection for servers that are flooded with connections. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
+**Duoryn 0.6.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
 
-| Use | With 0.5.2 |
+| Use | With 0.6.0 |
 | --- | --- |
 | Command-line tools and jobs on Linux x86-64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |
@@ -19,11 +19,11 @@ Checked on 25 December 2026 with the compiler of the release, SHA-256 `e19662295
 
 | Question | How it was tested | What it does not show |
 | --- | --- | --- |
-| Does the compiler reproduce itself? | Three builds in a row give the same bytes as the file in the repository. GitHub repeats this for every change. | Whether the first compiler can be trusted |
-| Does it translate correctly? | 204 application tests, and nineteen random testers that compare programs, numbers, texts and stores with models in Python. In the last full run, with 0.5.1, 87,473 random programs, 355,440 JSON texts, 323,189 patterns and 5.7 million numbers gave no wrong result. Three changed compilers repeat all of it: one checks each conclusion of the optimizer while the program runs, one has hardly any registers, and one runs on memory full of junk. | Programs unlike those that the testers write |
+| Does the compiler reproduce itself? | Three builds in a row give the same bytes as the file in the repository. The released compiler of an older version makes the same bytes from the sources. GitHub repeats this for every change. | Whether the older compiler [can be trusted](releases.md#check-the-compiler) |
+| Does it translate correctly? | 225 application tests, and twenty-one random testers that compare programs, numbers, texts and stores with models in Python. In the last run 14,756 random programs, 52,920 JSON texts, 45,512 patterns and 1.2 million numbers gave no wrong result. Three changed compilers repeat all of it: one checks each conclusion of the optimizer while the program runs, one has hardly any registers, and one runs on memory full of junk. | Programs unlike those that the testers write |
 | Does it refuse what it should? | Fifteen typical mistakes, see [the comparison](comparison.md#what-happens-to-a-mistake). Testers damage real programs at random and compare all commands and the language server with each other. | Wrong formulas, endless loops and lists that grow forever |
-| Does a server keep answering? | A server with the compiler of 0.5.1 answered 24.2 million requests in 5.5 hours. Then the test stopped, because one slow WebSocket client lost its connection without a close frame. 0.6.0 repairs this. A second server lost its workers all the time and gave no wrong answer. 0.5.2 changes only what its changelog names, and ran under the same load for minutes, not for a day. Every answer is checked. Requests are split, damaged, slow or broken off, and workers are killed at random. | A public network, and services with real users |
-| Does a store keep what it has confirmed? | 223,849 confirmed writes in a server of which 39,622 workers were killed, none lost. The cleaning of a store was interrupted or failed at each of 62 system calls, 171 times in all. 7,886 random stores were compared with a model after each of 377,781 steps. | A power failure, and disks that report errors |
+| Does a server keep answering? | Two servers with the compiler of this release run under load, one of them with workers that are killed all the time. In the first 7 hours they answered 74.5 million requests and lost 158,434 workers without a problem. This test goes on until it has run for 24 hours, and a fault that it finds is repaired in the next version. In 0.5.1 it found one after 5.5 hours, which this release repairs. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows how far it has come. Every answer is checked. Requests are split, damaged, slow or broken off, and workers are killed at random. | A public network, and services with real users |
+| Does a store keep what it has confirmed? | 1,037,625 confirmed writes in a server of which 158,434 workers were killed, none lost. The cleaning of a store was interrupted or failed at each of 62 system calls, 171 times in all. 7,886 random stores were compared with a model after each of 377,781 steps. | A power failure, and disks that report errors |
 | Do jobs run, and run again after a crash? | Processes, whole servers and PostgreSQL were killed at random. A log proves that no job was lost, came back after its end or ran twice at the same time. | Several machines with clocks that differ |
 | Is the connection to other servers safe? | Published vectors for every cipher and curve, random inputs compared with Python and OpenSSL, 4,950 altered handshakes and 348,000 altered chains of certificates in the last run, and trials with OpenSSL, nginx and PostgreSQL 18. | Nobody outside of the project has reviewed the TLS client and its machine code. |
 | Is it fast enough? | [The comparison](comparison.md) with C, C++, Rust and Zig on one machine | Other processors, and your program |

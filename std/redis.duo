@@ -1,0 +1,628 @@
+use client
+use crypto
+use tls
+
+/// How to reach a Redis or Valkey server. redisAt() reads it from a URL. At
+/// most `connections` are open at once in all workers together, and a command
+/// waits for a free one. The time limit covers one whole call, and `maxBytes`
+/// all answers of that call, where each value of a list counts 32 bytes more.
+/// With `secure` the connection uses TLS 1.3, and `roots` is a PEM file with the
+/// authorities to trust, or empty for those of the system. `protocol` 2 suits
+/// every server, 3 asks for RESP3.
+record Redis {
+    host: Text
+    port: Int = 6379
+    user: Text = ""
+    password: Text = ""
+    database: Int = 0
+    connections: Int = 16
+    timeoutMillis: Int = 10000
+    maxBytes: Int = 67108864
+    secure: Bool = false
+    roots: Text = ""
+    protocol: Int = 2
+}
+
+/// The answer to one command. Nothing stands for a missing value, Data for a
+/// text or bytes of any kind, also a status such as "OK" or a number with
+/// decimals, and Items for a list or a set. A map is a list too, with each name
+/// in front of its value. An error of the server is Refused with its text, such
+/// as "WRONGTYPE Operation against a key holding the wrong kind of value".
+enum RedisAnswer {
+    Nothing
+    Number(value: Int)
+    Data(value: Bytes)
+    Items(items: List<RedisAnswer>)
+    Refused(reason: Text)
+}
+
+/// What redisReceive() returns.
+record RedisMessage {
+    channel: Bytes
+    data: Bytes
+}
+
+/// Read "redis://user:password@host:6379/0", where the user, the password, the
+/// port and the number of the database can be left out. "rediss://" stands for
+/// TLS, and the server then has to prove its name with a certificate. Add
+/// `?roots=/path/ca.pem` for an authority of your own. A local socket is
+/// "unix:///run/redis.sock?db=0", with "user:password@" in front of the path if
+/// needed. Write other characters than letters and digits in a password as
+/// `%2F`. The remaining fields are changed afterwards, such as
+/// `db.timeoutMillis = 500`.
+fn redisAt(url: Text) -> Result<Redis> {
+    let data = url.asBytes()
+    let from = if url.startsWith("redis://") { 8 } else if url.startsWith("rediss://") { 9 } else if url.startsWith("unix://") { 7 } else { 0 }
+    if from == 0 { return Err("expected a URL that starts with redis://, rediss:// or unix://, found " + urlStart(url)) }
+    var db = Redis { host: "", secure: from == 9 }
+    let mark = data.indexOf(63, from)
+    let slash = data.take(mark).indexOf(47, from)
+    // Whatever stands in the wrong place may be a password, so no message repeats it.
+    var at = from - 1
+    for i in from..slash { if data[i] == 64 { at = i } }
+    if at < from && data.indexOf(64, slash) < data.len { return Err("the redis URL has a / or ? in front of its @, write them as %2F and %3F in a password") }
+    if at >= from {
+        let colon = data.take(at).indexOf(58, from)
+        if colon == at { return Err("the redis URL has a user without a password, expected redis://user:password@host or redis://:password@host") }
+        db.user = clientDecoded(data.slice(from, colon), "redis")?
+        db.password = clientDecoded(data.slice(colon + 1, at), "redis")?
+        if db.password == "" { return Err("the password in the redis URL is empty, leave out everything up to the @ for a server without one") }
+    }
+    let path = clientDecoded(data.slice(slash, mark), "redis")?
+    if from == 7 {
+        if at + 1 < slash && at >= from || at < from && slash > from || path.len < 2 { return Err("expected the path of a local socket such as unix:///run/redis.sock in the redis URL") }
+        db.host = "unix:" + path
+    } else {
+        match hostAndPort(data.slice(at + 1, slash).asText(), 6379) {
+            Ok(place) {
+                db.host = place.host
+                db.port = place.port
+            }
+            Err(_reason) { return Err("expected a host, or a host with a port from 1 to 65535 in the redis URL, such as redis://127.0.0.1:6379") }
+        }
+        if path.len > 1 { db.database = redisNumbered(path.slice(1))? }
+    }
+    if mark < data.len {
+        for part in url.slice(mark + 1).split("&") {
+            let equal = part.indexOf("=")
+            if equal == part.len { return Err("an option of the redis URL has no value, expected name=value") }
+            let value = clientDecoded(part.slice(equal + 1), "redis")?
+            match part.slice(0, equal) {
+                "db" { db.database = redisNumbered(value)? }
+                "roots" { db.roots = value }
+                "protocol" { db.protocol = parseInt(value).getOr(0) }
+                else { return Err("unknown option " + quoted(part.slice(0, equal)) + " in the redis URL, there are db, roots and protocol") }
+            }
+        }
+    }
+    if db.roots != "" && !db.secure { return Err("roots in the redis URL needs TLS, start it with rediss://") }
+    let fault = redisFault(db)
+    if fault != "" { return Err(fault) }
+    return Ok(db)
+}
+
+private fn redisNumbered(value: Text) -> Result<Int> {
+    let n = parseInt(value).getOr(-1)
+    if n < 0 { return Err("expected the number of a database such as 0 in the redis URL, found something else") }
+    return Ok(n)
+}
+
+// What is wrong with the fields, which a program can change.
+private fn redisFault(db: Redis) -> Text {
+    if db.connections < 1 { return "expected at least 1 in connections, found " + intText(db.connections) }
+    if db.maxBytes < 1 || db.maxBytes > 1073741824 { return "expected maxBytes from 1 to 1073741824, found " + intText(db.maxBytes) }
+    if db.protocol != 2 && db.protocol != 3 { return "expected the protocol 2 or 3, found " + intText(db.protocol) }
+    if db.database < 0 { return "expected the number of a database from 0, found " + intText(db.database) }
+    if db.user != "" && db.password == "" { return "the user of a Redis server needs a password" }
+    if db.secure && db.host.startsWith("unix:") { return "a local socket has no TLS, leave out secure" }
+    return ""
+}
+
+/// Send one command with its values, such as `["HGET", "cart/7", "tea"]`. Each
+/// word is a Text or Bytes and arrives as it is, so a value can never become
+/// another command. An error of the server is the answer Refused. The reason of
+/// an Err ends with the server, and after one such as a time-out the command has
+/// run or not. No command is sent twice, unless the server has certainly not seen
+/// all of it. Commands that would change the connection for the next
+/// one, such as SELECT, are an error. Give a command that waits, such as BLPOP, a
+/// time below `timeoutMillis`.
+fn redisCommand(db: Redis, words: List<Bytes>) -> Result<RedisAnswer> uses connect, files, clock, random {
+    let answers = redisTalk(db, [words], false)
+    return answers[0]
+}
+
+/// Send several commands in one round trip on one connection. The server works on
+/// them one after another, and others may come between them. The answers stand in
+/// the order of the commands. One that fails leaves the others alone. When the
+/// connection breaks or the time is over, the remaining ones are an Err and have
+/// run or not. When one of the commands is not allowed here, none is sent.
+fn redisAll(db: Redis, commands: List<List<Bytes>>) -> List<Result<RedisAnswer>> uses connect, files, clock, random {
+    if commands.len == 0 { return [] }
+    return redisTalk(db, commands, false)
+}
+
+/// Run several commands in one round trip with nobody between them (MULTI and
+/// EXEC). When the server does not accept one of them, none runs, and its
+/// reason is the Err. One that fails while it runs is Refused in the list, and
+/// the others keep what they have done, since the server does not roll back. A step
+/// that depends on a value read before needs a script with EVAL.
+fn redisTransaction(db: Redis, commands: List<List<Bytes>>) -> Result<List<RedisAnswer>> uses connect, files, clock, random {
+    if commands.len == 0 { return Ok([]) }
+    let answers = redisTalk(db, commands, true)
+    var problem = ""
+    for i in 0..commands.len + 1 {
+        // Without this answer the connection broke, and the last one is missing as well.
+        match answers[i]? {
+            Refused(reason) {
+                if problem == "" { problem = if i == 0 { "the server refused MULTI, so the commands may have run one by one, " + reason } else { reason } }
+            }
+            else {}
+        }
+    }
+    match answers[commands.len + 1]? {
+        Items(items) { if problem == "" && items.len == commands.len { return Ok(items) } }
+        Refused(reason) { if problem == "" { problem = reason } }
+        else {}
+    }
+    if problem == "" { problem = "expected " + intText(commands.len) + " answers to EXEC, found something else" }
+    return Err(redisPlace(db, problem))
+}
+
+/// The value of a key, or None without one.
+fn redisGet(db: Redis, key: Bytes) -> Result<Option<Bytes>> uses connect, files, clock, random {
+    match redisCommand(db, ["GET", key])? {
+        Data(value) { return Ok(Some(value)) }
+        Nothing { return Ok(None) }
+        Refused(reason) { return Err(redisPlace(db, reason)) }
+        else { return Err(redisPlace(db, REDIS_INVALID)) }
+    }
+}
+
+/// Store a value in place of whatever the key holds. It disappears after
+/// `expireMillis`, or stays with 0.
+fn redisSet(db: Redis, key: Bytes, value: Bytes, expireMillis: Int) -> Result<Bool> uses connect, files, clock, random {
+    return redisStored(db, ["SET", key, value], expireMillis)
+}
+
+/// Store a value only if the key has none. The result is false if it has one.
+/// Of several callers at the same time only one gets true.
+fn redisSetNew(db: Redis, key: Bytes, value: Bytes, expireMillis: Int) -> Result<Bool> uses connect, files, clock, random {
+    return redisStored(db, ["SET", key, value, "NX"], expireMillis)
+}
+
+private fn redisStored(db: Redis, words: List<Bytes>, expireMillis: Int) -> Result<Bool> uses connect, files, clock, random {
+    if expireMillis < 0 { return Err("expected expireMillis from 1, or 0 to keep the value, found " + intText(expireMillis)) }
+    var all = words
+    if expireMillis > 0 { all += ["PX", intText(expireMillis)] }
+    match redisCommand(db, all)? {
+        Data(_status) { return Ok(true) }
+        Nothing { return Ok(false) }
+        Refused(reason) { return Err(redisPlace(db, reason)) }
+        else { return Err(redisPlace(db, REDIS_INVALID)) }
+    }
+}
+
+/// Delete a key with everything in it. The result is false if there was none.
+fn redisDelete(db: Redis, key: Bytes) -> Result<Bool> uses connect, files, clock, random { return Ok(redisCounted(db, ["DEL", key])? == 1) }
+
+/// Add a number, which can be negative, to the one in a key and return the sum. A
+/// missing key counts as 0.
+fn redisIncrement(db: Redis, key: Bytes, by: Int) -> Result<Int> uses connect, files, clock, random { return redisCounted(db, ["INCRBY", key, intText(by)]) }
+
+/// Let a key disappear after this time, counted from now. The result is false if
+/// there is no such key.
+fn redisExpire(db: Redis, key: Bytes, millis: Int) -> Result<Bool> uses connect, files, clock, random {
+    if millis < 1 { return Err("expected at least 1 millisecond, found " + intText(millis) + ", use redisDelete() for now") }
+    return Ok(redisCounted(db, ["PEXPIRE", key, intText(millis)])? == 1)
+}
+
+/// Send a message to all who listen to a channel right now, and return how many
+/// there are on this server. Nobody gets it later.
+fn redisPublish(db: Redis, channel: Bytes, data: Bytes) -> Result<Int> uses connect, files, clock, random { return redisCounted(db, ["PUBLISH", channel, data]) }
+
+private fn redisCounted(db: Redis, words: List<Bytes>) -> Result<Int> uses connect, files, clock, random {
+    match redisCommand(db, words)? {
+        Number(value) { return Ok(value) }
+        Refused(reason) { return Err(redisPlace(db, reason)) }
+        else { return Err(redisPlace(db, REDIS_INVALID)) }
+    }
+}
+
+/// Listen to channels on a connection of its own, which does not count among
+/// `connections`. redisReceive() takes the messages, and closeConnection(id)
+/// ends it. Messages from the time before or between two connections are lost.
+fn redisSubscribe(db: Redis, channels: List<Bytes>) -> Result<Int> uses connect, files, clock, random {
+    if channels.len == 0 { return Err("expected at least one channel, found an empty list") }
+    let end = clientEnd(db.timeoutMillis)?
+    var plain = db
+    plain.protocol = 2
+    let id = redisOpen(plain, "", end)?
+    var words = ["SUBSCRIBE".asBytes()]
+    words += channels
+    var message = redisPacked(words)
+    var problem = ""
+    for _ in channels {
+        // Nothing beyond a confirmation is read, since messages may follow at
+        // once. An error stands for all channels.
+        if problem == "" {
+            let turn = redisReads(id, message, 0, 1, db.maxBytes, true, end)
+            message = bytes(0)
+            problem = turn.problem
+            if problem == "" { match turn.answers[0] { Refused(reason) { problem = reason } Items(_channel) {} else { problem = REDIS_INVALID } } }
+        }
+    }
+    if problem != "" {
+        closeConnection(id)
+        return Err(redisLate(db, problem))
+    }
+    markConnection(id, 1, monotonicNanos())
+    return Ok(id)
+}
+
+/// The next message of a subscription, or None when none came within this time.
+/// 0 only takes what is there. After an Err the connection is closed and needs
+/// a new redisSubscribe(). A server that is silent for longer than
+/// `timeoutMillis` is asked for a sign of life, so a dead one becomes an Err as
+/// well.
+fn redisReceive(id: Int, db: Redis, millis: Int) -> Result<Option<RedisMessage>> uses connect, clock {
+    if millis < 0 || millis > 3600000 { return Err("expected a time from 0 to 3600000 milliseconds, found " + intText(millis)) }
+    let until = monotonicNanos() + millis * 1000000
+    let patience = db.timeoutMillis * 1000000
+    while true {
+        let now = monotonicNanos()
+        // Place 1 holds the time of the last sign of life, place 2 that of a question.
+        let asked = connectionMark(id, 2)
+        let next = if asked > 0 { asked + patience } else { connectionMark(id, 1) + patience }
+        let wait = max(0, (min(until, next) - now + 999999) / 1000000)
+        if waitConnections([id], [], wait).len == 0 {
+            if monotonicNanos() >= next {
+                if asked > 0 {
+                    closeConnection(id)
+                    return Err(redisPlace(db, "no sign of life from the server for " + intText(db.timeoutMillis) + " ms"))
+                }
+                match sendData(id, redisPacked(["PING"]), clientTime(clientEnd(db.timeoutMillis)?)) {
+                    Ok(_sent) { markConnection(id, 2, monotonicNanos()) }
+                    Err(reason) {
+                        closeConnection(id)
+                        return Err(redisPlace(db, reason))
+                    }
+                }
+            }
+        } else {
+            // Take one message and no byte of the next, which nobody would keep.
+            let turn = redisReads(id, bytes(0), 0, 1, db.maxBytes, true, clientEnd(db.timeoutMillis)?)
+            var problem = turn.problem
+            if problem == "" {
+                markConnection(id, 1, monotonicNanos())
+                markConnection(id, 2, 0)
+                match redisMessage(turn.answers[0]) {
+                    Ok(found) { if found != None { return Ok(found) } }
+                    Err(reason) { problem = reason }
+                }
+            }
+            if problem != "" {
+                closeConnection(id)
+                return Err(redisLate(db, problem))
+            }
+        }
+        if monotonicNanos() >= until { return Ok(None) }
+    }
+}
+
+private fn redisMessage(answer: RedisAnswer) -> Result<Option<RedisMessage>> {
+    match answer {
+        Items(items) {
+            if items.len == 2 && items[0] == RedisAnswer.Data("pong") { return Ok(None) }
+            if items.len == 3 && items[0] == RedisAnswer.Data("message") {
+                match items[1] {
+                    Data(channel) { match items[2] { Data(data) { return Ok(Some(RedisMessage { channel: channel, data: data })) } else {} } }
+                    else {}
+                }
+            }
+        }
+        Refused(reason) { return Err(reason) }
+        else {}
+    }
+    return Err(REDIS_INVALID)
+}
+
+private const REDIS_INVALID = "invalid answer of the server"
+
+private const REDIS_LATE = "timed out"
+
+// A reason with the server that it is about.
+private fn redisPlace(db: Redis, reason: Text) -> Text { return reason + ": " + placeText(db.host, db.port) }
+
+private fn redisLate(db: Redis, reason: Text) -> Text {
+    if reason != REDIS_LATE { return redisPlace(db, reason) }
+    return redisPlace(db, "timed out after " + intText(db.timeoutMillis) + " ms without the whole answer")
+}
+
+// Commands after which the next one would find another connection than it
+// expects, or whose answer is not one.
+private const REDIS_OWN: List<Text> = ["SELECT", "AUTH", "HELLO", "RESET", "QUIT", "MULTI", "EXEC", "DISCARD", "WATCH", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR", "SYNC", "PSYNC", "REPLCONF", "ASKING", "READONLY", "READWRITE"]
+
+private fn redisRefusal(words: List<Bytes>) -> Text {
+    if words.len == 0 { return "expected a command such as GET with its values, found an empty list" }
+    if words[0].len > 12 { return "" }
+    let name = redisShown(words[0]).upper()
+    if REDIS_OWN.contains(name) { return name + " changes a connection that other commands use as well, so expected the user and the database in redisAt(), redisTransaction() or redisSubscribe() instead" }
+    let second = if words.len > 1 { redisShown(words[1].take(20)).upper() } else { "" }
+    if name == "CLIENT" && second == "REPLY" { return "CLIENT REPLY leaves commands without an answer, so expected another command" }
+    if name == "SCRIPT" && second == "DEBUG" { return "SCRIPT DEBUG changes a connection that other commands use as well, so expected another command" }
+    return ""
+}
+
+// Any bytes as a text for a message.
+private fn redisShown(data: Bytes) -> Text {
+    match tryText(data) {
+        Ok(text) { return text }
+        Err(_reason) {
+            var out = data
+            for i in 0..out.len { if out[i] > 126 { out[i] = 63 } }
+            return out.asText()
+        }
+    }
+}
+
+// A command as a list of texts with their lengths.
+private fn redisPacked(words: List<Bytes>) -> Bytes {
+    var out = ("*" + intText(words.len) + "\r\n").asBytes()
+    for word in words {
+        out += "$" + intText(word.len) + "\r\n"
+        out += word
+        out += "\r\n"
+    }
+    return out
+}
+
+// Send commands and return one answer for each, in a transaction also those
+// of MULTI in front and of EXEC at the end.
+private fn redisTalk(db: Redis, commands: List<List<Bytes>>, together: Bool) -> List<Result<RedisAnswer>> uses connect, files, clock, random {
+    let count = commands.len + if together { 2 } else { 0 }
+    var fault = redisFault(db)
+    var message = if together { redisPacked(["MULTI"]) } else { bytes(0) }
+    // CLIENT can change a connection as well, but mostly it only asks something.
+    var keep = true
+    for words in commands {
+        if fault == "" { fault = redisRefusal(words) }
+        if fault == "" {
+            message += redisPacked(words)
+            if words[0].len == 6 && redisShown(words[0]).upper() == "CLIENT" { keep = false }
+        }
+    }
+    if together { message += redisPacked(["EXEC"]) }
+    if fault != "" { return filledList(count, Err<RedisAnswer>(fault)) }
+    let end = match clientEnd(db.timeoutMillis) { Ok(moment) { moment } Err(reason) { return filledList(count, Err<RedisAnswer>(reason)) } }
+    // The password stays out of the shared table.
+    let name = "redis " + hexText(sha256(toJson([db.host, intText(db.port), db.user, db.password, intText(db.database), toJson(db.secure), db.roots, intText(db.protocol)])).take(16))
+    var id = 0
+    var sent = -1
+    while sent < 0 {
+        var fresh = false
+        match keptConnection(name, db.connections, clientTime(end)) {
+            Ok(kept) { id = kept }
+            Err(_none) { return filledList(count, Err<RedisAnswer>(redisPlace(db, "no free connection within " + intText(db.timeoutMillis) + " ms, " + intText(db.connections) + " in use"))) }
+        }
+        if id == 0 {
+            fresh = true
+            match redisOpen(db, name, end) { Ok(opened) { id = opened } Err(reason) { return filledList(count, Err<RedisAnswer>(reason)) } }
+        }
+        match sendSome(id, message, 0) {
+            Ok(position) { sent = position }
+            Err(reason) {
+                closeConnection(id)
+                // The end of the message has not left. The server runs neither a
+                // command nor a transaction without its end, so another connection
+                // may take it. Of several commands the first ones may have run.
+                if fresh || commands.len > 1 && !together { return filledList(count, Err<RedisAnswer>(redisPlace(db, reason))) }
+            }
+        }
+    }
+    let turn = redisReads(id, message, sent, count, db.maxBytes, false, end)
+    for answer in turn.answers {
+        // This server was the main one before. Its name may lead to another one now.
+        match answer { Refused(reason) { if reason.startsWith("READONLY") { keep = false } } else {} }
+    }
+    // Without its EXEC a transaction would still be open.
+    if together && turn.answers.len == count { match turn.answers[count - 1] { Items(_items) {} else { keep = false } } }
+    // Whoever borrows the connection next must never get an answer to this call.
+    if keep && turn.clean { keepConnection(id) } else { closeConnection(id) }
+    var results = emptyList<Result<RedisAnswer>>()
+    for answer in turn.answers { results.push(Ok(answer)) }
+    while results.len < count { results.push(Err<RedisAnswer>(redisLate(db, turn.problem))) }
+    return results
+}
+
+// A new connection that is ready for commands.
+private fn redisOpen(db: Redis, name: Text, end: Int) -> Result<Int> uses connect, files, clock, random {
+    let fault = redisFault(db)
+    if fault != "" { return Err(fault) }
+    let id = dial(db.host, db.port, name, end)?
+    match redisGreeted(id, db, end) {
+        Ok(_done) { return Ok(id) }
+        Err(reason) {
+            closeConnection(id)
+            // A server that does not know AUTH or HELLO repeats their values.
+            return Err(redisLate(db, clientHidden(reason, [db.password])))
+        }
+    }
+}
+
+private fn redisGreeted(id: Int, db: Redis, end: Int) -> Result<Bool> uses connect, files, clock, random {
+    if db.secure { tlsStart(id, db.host, "", db.roots, end)? }
+    var message = bytes(0)
+    var count = 0
+    if db.protocol == 3 {
+        var hello = ["HELLO".asBytes(), "3"]
+        if db.password != "" { hello += ["AUTH", if db.user == "" { "default" } else { db.user }, db.password] }
+        message += redisPacked(hello)
+        count += 1
+    } else if db.password != "" {
+        message += if db.user == "" { redisPacked(["AUTH", db.password]) } else { redisPacked(["AUTH", db.user, db.password]) }
+        count += 1
+    }
+    if db.database > 0 {
+        message += redisPacked(["SELECT", intText(db.database)])
+        count += 1
+    }
+    if count == 0 { return Ok(true) }
+    let turn = redisReads(id, message, 0, count, 1048576, false, end)
+    for answer in turn.answers { match answer { Refused(reason) { return Err(reason) } else {} } }
+    if turn.problem != "" { return Err(turn.problem) }
+    if !turn.clean { return Err(REDIS_INVALID) }
+    return Ok(true)
+}
+
+// The answers up to a problem. A clean connection has nothing left to send or
+// to read.
+private record RedisTurn {
+    answers: List<RedisAnswer>
+    problem: Text
+    clean: Bool
+}
+
+// Send the message from a position on and take as many answers. A server
+// can send whatever it wants: a list grows only with what has arrived, lists
+// lie in each other up to 32 deep, and `limit` bounds everything together. With
+// `exact` no byte is taken beyond the last answer.
+private fn redisReads(id: Int, message: Bytes, from: Int, count: Int, limit: Int, exact: Bool, end: Int) -> RedisTurn uses connect, clock {
+    var answers = emptyList<RedisAnswer>()
+    // The lists that are not complete, the outer ones first: their values, how
+    // many are missing, and whether they count as an answer.
+    var lists = emptyList<List<RedisAnswer>>()
+    var missing = emptyList<Int>()
+    var counts = emptyList<Bool>()
+    var raw = bytes(0)
+    var at = 0
+    var sent = from
+    var left = limit
+    var problem = ""
+    let large = "the answer is larger than " + intText(limit) + " bytes, which maxBytes allows"
+    while true {
+        // Take every complete value, then wait for as many bytes as are missing.
+        var need = 0
+        while need == 0 {
+            if answers.len == count { return RedisTurn { answers: answers, problem: "", clean: at == raw.len && sent == message.len } }
+            let stop = if raw.len - at < 3 { raw.len } else { raw.indexOf(13, at + 1) }
+            if stop + 1 >= raw.len {
+                need = max(3 - raw.len + at, stop + 2 - raw.len)
+                if raw.len - at > 65536 { return RedisTurn { answers: answers, problem: REDIS_INVALID, clean: false } }
+            } else {
+                let kind = raw[at]
+                var next = stop + 2
+                var value = RedisAnswer.Nothing
+                var whole = true
+                if raw[stop + 1] != 10 || stop - at > 65536 { problem = redisStrange(raw, at) }
+                match kind {
+                    36, 33, 61 {
+                        let n = redisCount(raw, at + 1, stop)
+                        if n > left { problem = large } else if n >= 0 {
+                            next = stop + n + 4
+                            if next > raw.len { need = next - raw.len } else if raw[next - 2] != 13 || raw[next - 1] != 10 || kind == 61 && n < 4 { problem = REDIS_INVALID } else if kind == 33 { value = RedisAnswer.Refused(redisShown(raw.slice(stop + 2, next - 2))) } else {
+                                // RESP3 can put a format such as "txt:" in front of a text.
+                                value = RedisAnswer.Data(raw.slice(stop + if kind == 61 { 6 } else { 2 }, next - 2))
+                            }
+                        } else if n < -1 || kind != 36 { problem = redisStrange(raw, at) }
+                    }
+                    42, 126, 37, 62, 124 {
+                        var n = redisCount(raw, at + 1, stop)
+                        if n < -1 || n < 0 && kind != 42 { problem = redisStrange(raw, at) }
+                        if kind == 37 || kind == 124 { n *= 2 }
+                        // The shortest value has three bytes.
+                        if n > left / 35 { problem = large }
+                        if n >= 0 {
+                            if lists.len == 32 { problem = "the answer has more than 32 lists in each other" }
+                            // Announcements and remarks are not the answer to anything.
+                            lists.push([])
+                            missing.push(n)
+                            counts.push(kind != 62 && kind != 124)
+                            whole = false
+                        }
+                    }
+                    58 { match redisInt(raw, at + 1, stop) { Ok(n) { value = RedisAnswer.Number(n) } Err(_reason) { problem = redisStrange(raw, at) } } }
+                    43, 44, 40 { value = RedisAnswer.Data(raw.slice(at + 1, stop)) }
+                    45 { value = RedisAnswer.Refused(redisShown(raw.slice(at + 1, stop))) }
+                    95 { if stop > at + 1 { problem = redisStrange(raw, at) } }
+                    35 {
+                        if stop != at + 2 || raw[at + 1] != 116 && raw[at + 1] != 102 { problem = redisStrange(raw, at) }
+                        value = RedisAnswer.Number(if raw[at + 1] == 116 { 1 } else { 0 })
+                    }
+                    else { problem = redisStrange(raw, at) }
+                }
+                if problem == "" && need == 0 {
+                    left -= next - at
+                    if lists.len > 0 { left -= 32 }
+                    at = next
+                    if left < 0 { problem = large } else if whole { if lists.len == 0 { answers.push(value) } else {
+                        lists[lists.len - 1].push(value)
+                        missing[lists.len - 1] -= 1
+                    } }
+                    // A list that is complete is a value of the one around it.
+                    while problem == "" && lists.len > 0 && missing[lists.len - 1] == 0 {
+                        let last = lists.len - 1
+                        let items = lists[last]
+                        let real = counts[last]
+                        lists.dropLast()
+                        missing.dropLast()
+                        counts.dropLast()
+                        if real { if last == 0 { answers.push(RedisAnswer.Items(items)) } else {
+                            lists[last - 1].push(RedisAnswer.Items(items))
+                            missing[last - 1] -= 1
+                        } }
+                    }
+                }
+                if problem != "" { return RedisTurn { answers: answers, problem: problem, clean: false } }
+            }
+        }
+        if at > 0 {
+            raw = raw.slice(at)
+            at = 0
+        }
+        if monotonicNanos() >= end { return RedisTurn { answers: answers, problem: REDIS_LATE, clean: false } }
+        var wait = clientTime(end)
+        if sent < message.len {
+            // The server takes no more commands while nobody takes its answers,
+            // so go on with both.
+            if waitConnections([id], [id], wait).len == 0 { return RedisTurn { answers: answers, problem: REDIS_LATE, clean: false } }
+            match sendSome(id, message, sent) {
+                Ok(position) { sent = position }
+                // The reason may have arrived already.
+                Err(_reason) { sent = message.len + 1 }
+            }
+            if sent <= message.len { wait = 0 }
+        }
+        match receiveData(id, if exact { min(need, 1048576) } else { 1048576 }, wait) {
+            Ok(part) {
+                if part.len == 0 { return RedisTurn { answers: answers, problem: "connection closed by the server", clean: false } }
+                raw += part
+            }
+            Err(reason) { if reason != "timed out" || wait > 0 { return RedisTurn { answers: answers, problem: reason, clean: false } } }
+        }
+    }
+}
+
+// What stands where an answer should begin, which is mostly another service.
+private fn redisStrange(raw: Bytes, at: Int) -> Text {
+    let stop = min(raw.indexOf(13, at), at + 40)
+    return "expected an answer of a Redis server, found " + quoted(redisShown(raw.slice(at, stop)))
+}
+
+// A length of up to nine digits, -1 for a missing value and -2 for anything else.
+private fn redisCount(raw: Bytes, from: Int, to: Int) -> Int {
+    if to == from + 2 && raw[from] == 45 && raw[from + 1] == 49 { return -1 }
+    if to == from || to > from + 10 { return -2 }
+    var n = 0
+    for i in from..to {
+        let c = raw[i]
+        if c < 48 || c > 57 { return -2 }
+        n = 10 * n + c - 48
+    }
+    return n
+}
+
+private fn redisInt(raw: Bytes, from: Int, to: Int) -> Result<Int> {
+    let n = redisCount(raw, from, to)
+    if n >= 0 { return Ok(n) }
+    return parseInt(tryText(raw.slice(from, to))?)
+}

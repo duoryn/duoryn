@@ -136,7 +136,8 @@ class Plan:
         if kind == "stranger":
             self.host, good = "127.0.0.2", {'TLS: certificate is not for this host, only for "localhost", 127.0.0.1'}
         if self.method == "HEAD" and kind not in ("refused", "cut", "torn", "garbage", "late", "greeting", "stranger"):
-            good, self.body = None, b""
+            # No body comes, so the length may be larger than any limit.
+            good, self.body, self.most = None, b"", rng.choice([self.most, 1])
         self.good = good
         cuts = sorted(rng.randrange(len(self.data) + 1) for _ in range(rng.choice([0, 0, 1, 2, 5])))
         self.pieces = [self.data[a:b] for a, b in zip([0, *cuts], [*cuts, len(self.data)])]

@@ -1,7 +1,8 @@
 // Built-in functions for outgoing TLS and the machine code beneath them.
 fn cipherName(id: Int) -> Bool uses workspace {
-    if named(id, "digest") || named(id, "keyedDigest") || named(id, "stretchedKey") || named(id, "sealBytes") || named(id, "openBytes") { return true }
+    if named(id, "digest") || named(id, "sponge") || named(id, "keyedDigest") || named(id, "stretchedKey") || named(id, "sealBytes") || named(id, "openBytes") { return true }
     if named(id, "curveKey") || named(id, "curveShared") || named(id, "curveVerify") || named(id, "rsaPower") || named(id, "pemBlocks") { return true }
+    if named(id, "curveSign") || named(id, "edwardsKey") || named(id, "edwardsSum") || named(id, "edwardsVerify") || named(id, "rsaSecretPower") { return true }
     return named(id, "cipherSuites") || named(id, "secureConnection") || named(id, "alertConnection")
 }
 
@@ -10,6 +11,11 @@ fn cipherCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "digest") && sig == 14 {
         effect(64)
         runtime("__digest")
+        return 4
+    }
+    if named(id, "sponge") && sig == 1141 {
+        effect(64)
+        runtime("__sponge")
         return 4
     }
     if named(id, "keyedDigest") && sig == 144 {
@@ -50,6 +56,31 @@ fn cipherCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "rsaPower") && sig == 444 {
         effect(64)
         runtime("__rsaPower")
+        return typeOf(2, 4)
+    }
+    if named(id, "curveSign") && sig == 1444 {
+        effect(64)
+        runtime("__curveSign")
+        return typeOf(2, 4)
+    }
+    if named(id, "edwardsKey") && sig == 4 {
+        effect(64)
+        runtime("__edwardsKey")
+        return 4
+    }
+    if named(id, "edwardsSum") && sig == 444 {
+        effect(64)
+        runtime("__edwardsSum")
+        return 4
+    }
+    if named(id, "edwardsVerify") && sig == 444 {
+        effect(64)
+        runtime("__edwardsVerify")
+        return 2
+    }
+    if named(id, "rsaSecretPower") && sig == 444 {
+        effect(64)
+        runtime("__rsaSecretPower")
         return typeOf(2, 4)
     }
     if named(id, "pemBlocks") && sig == 43 {
@@ -422,6 +453,58 @@ fn cipherPrimitive(id: Int, signature: Int) -> Int uses workspace, console {
         emit("00d966410f6fe0660f3800e2660fdbdc66410f64df660fd7cb85c9753d660f6fd866410f74dc660ffcd966410f6fe266")
         emit("0f3800e3660ffcc466410f3804c566410ff5c666410f3800c3f30f7f074883c70c4883c010e979ffffff")
         return 1
+    }
+    // The permutation of SHA-3 with 24 rounds. __keccak(state) changes 25 words of
+    // 64 bits. Every second round writes to the stack, which is cleared at the end.
+    if named(id, "__keccak") {
+        checkType(signature, 1)
+        emit("0f1f8400710814015f535541544155415641574881ecc80000004c8d3d0f0000004d8db7c0000000e9c30000000f1f00")
+        emit("010000000000000082800000000000008a8000000000008000800080000000808b800000000000000100008000000000")
+        emit("818000800000008009800000000000808a00000000000000880000000000000009800080000000000a00008000000000")
+        emit("8b800080000000008b000000000000808980000000000080038000000000008002800000000000808000000000000080")
+        emit("0a800000000000000a000080000000808180008000000080808000000000008001000080000000000880008000000080")
+        emit("488b07483347284833475048334778483387a0000000488b5f0848335f3048335f5848339f8000000048339fa8000000")
+        emit("488b4f1048334f3848334f6048338f8800000048338fb0000000488b5718483357404833576848339790000000483397")
+        emit("b8000000488b6f2048336f4848336f704833af980000004833afc00000004989d849d1c04931e84989c949d1c14931c1")
+        emit("4989d249d1c24931da4989eb49d1c34931cb4989c449d1c44931d4488b074c31c048c1c000488b5f304c31cb48c1c32c")
+        emit("488b4f604c31d148c1c12b488b97900000004c31da48c1c215488bafc00000004c31e548c1c50e4989dd49f7d54921cd")
+        emit("4931c54c892c244989cd49f7d54921d54931dd4c896c24084989d549f7d54921ed4931cd4c896c24104989ed49f7d549")
+        emit("21c54931d54c896c24184989c549f7d54921dd4931ed4c896c24204d8b2f4c312c244983c708488b47184c31d848c1c0")
+        emit("1c488b5f484c31e348c1c314488b4f504c31c148c1c103488b97800000004c31ca48c1c22d488bafb00000004c31d548")
+        emit("c1c53d4989dd49f7d54921cd4931c54c896c24284989cd49f7d54921d54931dd4c896c24304989d549f7d54921ed4931")
+        emit("cd4c896c24384989ed49f7d54921c54931d54c896c24404989c549f7d54921dd4931ed4c896c2448488b47084c31c848")
+        emit("d1c0488b5f384c31d348c1c306488b4f684c31d948c1c119488b97980000004c31e248c1c208488bafa00000004c31c5")
+        emit("48c1c5124989dd49f7d54921cd4931c54c896c24504989cd49f7d54921d54931dd4c896c24584989d549f7d54921ed49")
+        emit("31cd4c896c24604989ed49f7d54921c54931d54c896c24684989c549f7d54921dd4931ed4c896c2470488b47204c31e0")
+        emit("48c1c01b488b5f284c31c348c1c324488b4f584c31c948c1c10a488b97880000004c31d248c1c20f488bafb80000004c")
+        emit("31dd48c1c5384989dd49f7d54921cd4931c54c896c24784989cd49f7d54921d54931dd4c89ac24800000004989d549f7")
+        emit("d54921ed4931cd4c89ac24880000004989ed49f7d54921c54931d54c89ac24900000004989c549f7d54921dd4931ed4c")
+        emit("89ac2498000000488b47104c31d048c1c03e488b5f404c31db48c1c337488b4f704c31e148c1c127488b57784c31c248")
+        emit("c1c229488bafa80000004c31cd48c1c5024989dd49f7d54921cd4931c54c89ac24a00000004989cd49f7d54921d54931")
+        emit("dd4c89ac24a80000004989d549f7d54921ed4931cd4c89ac24b00000004989ed49f7d54921c54931d54c89ac24b80000")
+        emit("004989c549f7d54921dd4931ed4c89ac24c0000000488b042448334424284833442450483344247848338424a0000000")
+        emit("488b5c240848335c243048335c245848339c248000000048339c24a8000000488b4c241048334c243848334c24604833")
+        emit("8c248800000048338c24b0000000488b54241848335424404833542468483394249000000048339424b8000000488b6c")
+        emit("242048336c244848336c24704833ac24980000004833ac24c00000004989d849d1c04931e84989c949d1c14931c14989")
+        emit("d249d1c24931da4989eb49d1c34931cb4989c449d1c44931d4488b04244c31c048c1c000488b5c24304c31cb48c1c32c")
+        emit("488b4c24604c31d148c1c12b488b9424900000004c31da48c1c215488bac24c00000004c31e548c1c50e4989dd49f7d5")
+        emit("4921cd4931c54c892f4989cd49f7d54921d54931dd4c896f084989d549f7d54921ed4931cd4c896f104989ed49f7d549")
+        emit("21c54931d54c896f184989c549f7d54921dd4931ed4c896f204d8b2f4c312f4983c708488b4424184c31d848c1c01c48")
+        emit("8b5c24484c31e348c1c314488b4c24504c31c148c1c103488b9424800000004c31ca48c1c22d488bac24b00000004c31")
+        emit("d548c1c53d4989dd49f7d54921cd4931c54c896f284989cd49f7d54921d54931dd4c896f304989d549f7d54921ed4931")
+        emit("cd4c896f384989ed49f7d54921c54931d54c896f404989c549f7d54921dd4931ed4c896f48488b4424084c31c848d1c0")
+        emit("488b5c24384c31d348c1c306488b4c24684c31d948c1c119488b9424980000004c31e248c1c208488bac24a00000004c")
+        emit("31c548c1c5124989dd49f7d54921cd4931c54c896f504989cd49f7d54921d54931dd4c896f584989d549f7d54921ed49")
+        emit("31cd4c896f604989ed49f7d54921c54931d54c896f684989c549f7d54921dd4931ed4c896f70488b4424204c31e048c1")
+        emit("c01b488b5c24284c31c348c1c324488b4c24584c31c948c1c10a488b9424880000004c31d248c1c20f488bac24b80000")
+        emit("004c31dd48c1c5384989dd49f7d54921cd4931c54c896f784989cd49f7d54921d54931dd4c89af800000004989d549f7")
+        emit("d54921ed4931cd4c89af880000004989ed49f7d54921c54931d54c89af900000004989c549f7d54921dd4931ed4c89af")
+        emit("98000000488b4424104c31d048c1c03e488b5c24404c31db48c1c337488b4c24704c31e148c1c127488b5424784c31c2")
+        emit("48c1c229488bac24a80000004c31cd48c1c5024989dd49f7d54921cd4931c54c89afa00000004989cd49f7d54921d549")
+        emit("31dd4c89afa80000004989d549f7d54921ed4931cd4c89afb00000004989ed49f7d54921c54931d54c89afb800000049")
+        emit("89c549f7d54921dd4931ed4c89afc00000004d39f70f8595f8ffff4889e7b91900000031c0f348ab4881c4c800000041")
+        emit("5f415e415d415c5d5b")
+        return 0
     }
     // Generated code ends here.
     return -1

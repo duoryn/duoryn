@@ -594,6 +594,11 @@ private fn answerHead(before: Answer, stop: Int, r: FetchRequest, reused: Bool) 
         }
     }
     if chunked && length >= 0 { return answerFails(a, "invalid response: Content-Length and Transfer-Encoding exclude each other") }
+    // These have no body, and the length is that of another answer.
+    if r.method == "HEAD" || a.status == 204 || a.status == 304 || length == 0 {
+        a.state = 6
+        return a
+    }
     if length > r.maxBytes { return answerFails(a, clientLarge(r)) }
     a.state = 5
     if length >= 0 {
@@ -601,7 +606,6 @@ private fn answerHead(before: Answer, stop: Int, r: FetchRequest, reused: Bool) 
         a.left = length
     }
     if chunked { a.state = 2 }
-    if r.method == "HEAD" || a.status == 204 || a.status == 304 || length == 0 { a.state = 6 }
     return a
 }
 
@@ -692,6 +696,30 @@ fn clientHex(line: Bytes) -> Int {
     return size
 }
 
+/// For other modules: a part of an address with each %2F as its byte. `kind`
+/// names the address in the reason.
+fn clientDecoded(data: Bytes, kind: Text) -> Result<Text> {
+    var out = bytes(data.len)
+    var n = 0
+    var i = 0
+    while i < data.len {
+        out[n] = data[i]
+        if data[i] == 37 {
+            let high = clientHex(data.slice(min(i + 1, data.len), min(i + 2, data.len)))
+            let low = clientHex(data.slice(min(i + 2, data.len), min(i + 3, data.len)))
+            if high < 0 || low < 0 { return Err("a % in the " + kind + " URL stands in front of two hexadecimal digits, write %25 for the character itself") }
+            out[n] = 16 * high + low
+            i += 2
+        }
+        n += 1
+        i += 1
+    }
+    match tryText(out.take(n)) {
+        Ok(text) { return Ok(text) }
+        Err(_reason) { return Err("a part of the " + kind + " URL is not UTF-8") }
+    }
+}
+
 private fn clientLower(value: Text) -> Text {
     var out = value.asBytes()
     for i in 0..out.len { if out[i] >= 65 && out[i] <= 90 { out[i] = out[i] + 32 } }
@@ -741,6 +769,34 @@ fn urlStart(url: Text) -> Text {
     let colon = data.take(20).indexOf(58)
     if colon < data.len && colon < 20 { return quoted(url.slice(0, colon + 1)) }
     return "something else"
+}
+
+/// For other modules: words of a server without these secrets. Some servers
+/// repeat what they do not understand and cut it somewhere, so eight bytes of a
+/// secret are enough to find it.
+fn clientHidden(words: Text, secrets: List<Text>) -> Text {
+    var data = words.asBytes()
+    for secret in secrets {
+        let key = secret.asBytes()
+        let start = key.take(8)
+        var at = if key.len == 0 { data.len } else { data.indexOf(start) }
+        if at < data.len {
+            var out = bytes(0)
+            var from = 0
+            while at < data.len {
+                out += data.slice(from, at)
+                out += "***"
+                from = at + start.len
+                while from < data.len && from - at < key.len && data[from] == key[from - at] { from += 1 }
+                // The last character may only begin like that of the secret.
+                while from < data.len && data[from] > 127 && data[from] < 192 { from += 1 }
+                at = data.indexOf(start, from)
+            }
+            out += data.slice(from)
+            data = out
+        }
+    }
+    return data.asText()
 }
 
 private fn clientUrl(url: Text) -> Result<ClientUrl> {

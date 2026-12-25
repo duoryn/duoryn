@@ -1,5 +1,6 @@
 use client
 use crypto
+use quantum
 use time
 
 // A client for TLS 1.3 (RFC 8446). This module does the handshake and checks
@@ -51,6 +52,8 @@ fn tlsFailure(id: Int, task: TlsTask, problem: Text) -> Text uses connect {
 
 // The alert that fits to a problem.
 private fn tlsCode(reason: Text) -> Int {
+    // Canceled, for a reason that has nothing to do with what the server sent.
+    if reason == "timed out" { return 90 }
     if reason == "unexpected message" { return 10 }
     if reason == "malformed message" { return 50 }
     if reason == "unsupported extension" { return 110 }
@@ -105,13 +108,13 @@ record TlsTask {
 }
 
 /// For the module client: no handshake at all.
-const TLS_NOTHING: TlsTask = TlsTask { host: "", protocol: "", roots: "", named: true, stage: 0, random: bytes(0), group: 29, secret: bytes(0), suite: 0, log: bytes(0), data: bytes(0), reply: bytes(0), keys: TlsKeys { mine: bytes(0), theirs: bytes(0), main: bytes(0) }, asked: false, leaf: [], binding: bytes(0) }
+const TLS_NOTHING: TlsTask = TlsTask { host: "", protocol: "", roots: "", named: true, stage: 0, random: bytes(0), group: 4588, secret: bytes(0), suite: 0, log: bytes(0), data: bytes(0), reply: bytes(0), keys: TlsKeys { mine: bytes(0), theirs: bytes(0), main: bytes(0) }, asked: false, leaf: [], binding: bytes(0) }
 
 /// For the module client: begin a handshake on an open connection. The caller
 /// sends the reply in the task.
 fn tlsOpen(id: Int, host: Text, protocol: Text, roots: Text, named: Bool) -> Result<TlsTask> uses connect, random {
     if !secureConnection(id, 0, 0, bytes(0), bytes(0)) { return Err("connection is not open") }
-    let noise = randomBytes(96)?
+    let noise = randomBytes(160)?
     var t = TLS_NOTHING
     t.host = host
     t.protocol = protocol
@@ -119,9 +122,8 @@ fn tlsOpen(id: Int, host: Text, protocol: Text, roots: Text, named: Bool) -> Res
     t.named = named
     t.stage = 1
     t.random = noise.slice(0, 64)
-    t.secret = noise.slice(64, 96)
-    let share = curveKey(25519, t.secret)?
-    t.reply = tlsHello(t.random, cipherSuites(), host, protocol, t.group, share, bytes(0))
+    t.secret = noise.slice(64, 160)
+    t.reply = tlsHello(t.random, cipherSuites(), host, protocol, tlsShares(t)?, bytes(0))
     t.log = t.reply
     return Ok(t)
 }
@@ -159,23 +161,22 @@ private fn tlsAnswered(id: Int, task: TlsTask, message: Bytes) -> Result<TlsTask
     if answer.retry {
         // The server asks for a key on the other curve or for its cookie.
         if t.stage == 2 || t.data.len > 0 { return Err("unexpected message") }
-        if answer.group == 29 || answer.group != 0 && answer.group != 23 || answer.group == 0 && answer.cookie.len == 0 { return Err("invalid answer of the server") }
+        if answer.group != 0 && answer.group != 23 || answer.group == 0 && answer.cookie.len == 0 { return Err("invalid answer of the server") }
         if answer.group == 23 {
             t.group = 23
             let more = randomBytes(32)?
             t.secret = more
         }
-        let share = curveKey(tlsCurve(t.group), t.secret)?
-        t.reply = tlsHello(t.random, cipherSuites(), t.host, t.protocol, t.group, share, answer.cookie)
+        t.reply = tlsHello(t.random, cipherSuites(), t.host, t.protocol, tlsShares(t)?, answer.cookie)
         t.log = tlsMessage(254, digest(bits, t.log)) + message + t.reply
         t.suite = answer.suite
         t.stage = 2
         return Ok(t)
     }
-    if t.stage == 2 && answer.suite != t.suite || answer.group != t.group { return Err("invalid answer of the server") }
+    if t.stage == 2 && answer.suite != t.suite || answer.group != t.group && !(t.group == 4588 && answer.group == 29) { return Err("invalid answer of the server") }
     if t.data.len > 0 { return Err("unexpected message") }
     t.log = t.log + message
-    let shared = curveShared(tlsCurve(t.group), t.secret, answer.key)?
+    let shared = tlsShared(t.secret, answer.group, answer.key)?
     t.suite = answer.suite
     t.keys = tlsKeys(bits, shared, t.log)
     t.stage = 3
@@ -183,9 +184,21 @@ private fn tlsAnswered(id: Int, task: TlsTask, message: Bytes) -> Result<TlsTask
     return Ok(t)
 }
 
-private fn tlsCurve(group: Int) -> Int {
-    if group == 23 { return 256 }
-    return 25519
+// The keys that go to the server. The first is ML-KEM-768 together with X25519,
+// so that somebody who records the connection now cannot read it with a quantum
+// computer later. The second is X25519 alone, for servers without the first.
+// Group 23 is P-256, and only for servers that ask for it.
+private fn tlsShares(t: TlsTask) -> Result<Bytes> {
+    if t.group == 23 { return Ok(tlsHex("0017") + tlsSized(2, curveKey(256, t.secret)?)) }
+    let short = curveKey(25519, t.secret.take(32))?
+    return Ok(tlsHex("11ec") + tlsSized(2, mlkemKey(t.secret.slice(32, 96))? + short) + tlsHex("001d") + tlsSized(2, short))
+}
+
+private fn tlsShared(secret: Bytes, group: Int, key: Bytes) -> Result<Bytes> {
+    if group == 23 { return curveShared(256, secret, key) }
+    if group == 29 { return curveShared(25519, secret.take(32), key) }
+    if key.len != 1120 { return Err("invalid key") }
+    return Ok(mlkemOpen(secret.slice(32, 96), key.take(1088))? + curveShared(25519, secret.take(32), key.slice(1088, 1120))?)
 }
 
 // The messages behind the first answer.
@@ -291,18 +304,17 @@ private fn tlsExpand(bits: Int, secret: Bytes, label: Text, context: Bytes) -> B
     return keyedDigest(bits, secret, size + tlsSized(1, "tls13 " + label) + tlsSized(1, context) + bytes(1, 1))
 }
 
-private fn tlsHello(random: Bytes, suites: Bytes, host: Text, protocol: Text, group: Int, share: Bytes, cookie: Bytes) -> Bytes {
+private fn tlsHello(random: Bytes, suites: Bytes, host: Text, protocol: Text, shares: Bytes, cookie: Bytes) -> Bytes {
     var more = bytes(0)
     let name = certHost(host)
     if certAddress(host).len == 0 { more = bytes(2) + tlsSized(2, tlsSized(2, bytes(1) + tlsSized(2, name))) }
-    // Groups x25519 and secp256r1, then the signatures, the last three of them
-    // only within certificates.
-    more = more + tlsHex("000a00060004001d0017") + tlsHex("000d0012001004030503080408050806040105010601")
+    // Groups X25519MLKEM768, x25519 and secp256r1, then the signatures, the last
+    // three of them only within certificates.
+    more = more + tlsHex("000a0008000611ec001d0017") + tlsHex("000d0012001004030503080408050806040105010601")
     if protocol != "" { more = more + tlsHex("0010") + tlsSized(2, tlsSized(2, tlsSized(1, protocol))) }
     more = more + tlsHex("002b0003020304")
     if cookie.len > 0 { more = more + tlsHex("002c") + tlsSized(2, cookie) }
-    let entry = bytes(1) + bytes(1, group) + tlsSized(2, share)
-    more = more + tlsHex("0033") + tlsSized(2, tlsSized(2, entry))
+    more = more + tlsHex("0033") + tlsSized(2, tlsSized(2, shares))
     let body = tlsHex("0303") + random.slice(0, 32) + tlsSized(1, random.slice(32, 64)) + tlsSized(2, suites) + tlsHex("0100") + tlsSized(2, more)
     return tlsMessage(1, body)
 }

@@ -1,8 +1,8 @@
-# Duoryn 0.5.2
+# Duoryn 0.6.0
 
 [Website](https://www.duoryn.com/) · [Get started](https://www.duoryn.com/get-started) · [Learn](https://www.duoryn.com/learn) · [Documentation](https://www.duoryn.com/docs) · [Playground](https://www.duoryn.com/playground) · [Duoryn, C, C++, Rust and Zig](docs/comparison.md) · [For AI assistants](docs/ai-guide.md)
 
-Duoryn is a typed programming language for small services and command-line tools on Linux. It compiles in hundredths of a second to one small file without dependencies. There is no garbage collector, and there are no lifetimes in the source. A forgotten case, an ignored failure or a file access that a function does not declare is an error of the compiler.
+Duoryn is a general-purpose, memory-safe programming language. It compiles in hundredths of a second to one small and fast program without dependencies. There is no garbage collector, and there are no lifetimes in the source. A forgotten case, an ignored failure or a file access that a function does not declare is an error of the compiler. Today it is at home on Linux x86-64, with servers, tools, jobs and data. Console programs also run on Windows, macOS and Linux on ARM64.
 
 ```duoryn
 use http
@@ -39,11 +39,11 @@ test "an item without a count counts once" {
 
 The compiler, its code generator, the runtime and the standard library are written in Duoryn. The compiler builds itself in less than a second.
 
-**0.5.2 is an experimental release.** Use it for internal services, tools and experiments. It is not ready for payments or personal data, because nobody outside of the project has reviewed it yet. [Production readiness](docs/production-readiness.md) says what has been tested, and [the open points](PENDING.md) say what is missing.
+**0.6.0 is an experimental release.** Use it for internal services, tools and experiments. It is not ready for payments or personal data, because nobody outside of the project has reviewed it yet. [Production readiness](docs/production-readiness.md) says what has been tested, and [the open points](PENDING.md) say what is missing.
 
 ## Why Duoryn
 
-Duoryn is for small services and tools on Linux that should be safe, small and easy to check. The same JSON service in four languages, with the same answers on the same machine:
+Duoryn is for programs that should be safe, fast, small and easy to check, whether a person or an AI assistant writes them. The same JSON service in four languages, with the same answers on the same machine:
 
 | | Duoryn | C++, Drogon | Rust, axum | Zig, httpz |
 | --- | ---: | ---: | ---: | ---: |
@@ -54,36 +54,36 @@ Duoryn is for small services and tools on Linux that should be safe, small and e
 | From a change to a finished program | 0.02 s | 7.0 s | 1.9 s | 19.8 s |
 | Size of the program | 0.13 MB | 0.15 MB and 25 MB of libraries | 0.87 MB | 0.58 MB |
 
-Programs for hardware, other systems than Linux x86-64 and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
+For now, programs for hardware, native programs for other systems than Linux x86-64 and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
 
 ## Download
 
-[Duoryn 0.5.2 on GitHub Releases](https://github.com/duoryn/duoryn/releases/tag/v0.5.2) · [Checksums](https://github.com/duoryn/duoryn/releases/download/v0.5.2/SHA256SUMS) · [What is new](CHANGELOG.md)
+[Duoryn 0.6.0 on GitHub Releases](https://github.com/duoryn/duoryn/releases/tag/v0.6.0) · [Checksums](https://github.com/duoryn/duoryn/releases/download/v0.6.0/SHA256SUMS) · [What is new](CHANGELOG.md)
 
 | Operating system | CPU | Edition |
 | --- | --- | --- |
-| Linux | x86-64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-linux-x86_64.tar.gz) |
-| Linux | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-linux-arm64.tar.gz) |
-| macOS | Apple silicon | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-macos-arm64.tar.gz) |
-| macOS | Intel | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-macos-x86_64.tar.gz) |
-| Windows | x64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-windows-x86_64.zip) |
-| Windows | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-windows-arm64.zip) |
+| Linux | x86-64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-linux-x86_64.tar.gz) |
+| Linux | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-linux-arm64.tar.gz) |
+| macOS | Apple silicon | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-macos-arm64.tar.gz) |
+| macOS | Intel | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-macos-x86_64.tar.gz) |
+| Windows | x64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-windows-x86_64.zip) |
+| Windows | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-windows-arm64.zip) |
 
-Servers, files, databases, workers and native executables need the edition for Linux x86-64. It also runs in WSL and in containers. The [portable edition](portable/README.md) brings its own Node.js runtime and runs console programs of one file through WebAssembly. With Node.js 24 the [single module](https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-portable.mjs) is enough.
+Servers, files, databases, workers and native executables need the edition for Linux x86-64. It also runs in WSL and in containers. The [portable edition](portable/README.md) brings its own Node.js runtime and runs console programs of one file through WebAssembly. With Node.js 24 the [single module](https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-portable.mjs) is enough.
 
 ```sh
-curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-linux-x86_64.tar.gz
-curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.5.2/duoryn-0.5.2-linux-x86_64.tar.gz.sha256
-sha256sum -c duoryn-0.5.2-linux-x86_64.tar.gz.sha256
-tar -xzf duoryn-0.5.2-linux-x86_64.tar.gz
-cd duoryn-0.5.2-linux-x86_64
+curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.6.0/duoryn-0.6.0-linux-x86_64.tar.gz.sha256
+sha256sum -c duoryn-0.6.0-linux-x86_64.tar.gz.sha256
+tar -xzf duoryn-0.6.0-linux-x86_64.tar.gz
+cd duoryn-0.6.0-linux-x86_64
 ./duoryn run examples/hello.duo
 ./duoryn install "$HOME/.duoryn"
 ```
 
 The last line copies the compiler to `$HOME/.duoryn/current`. Add this folder to your `PATH`. Every file of a release has an [attestation](docs/releases.md#verify-the-release-identity) that tells which revision and which workflow built it. Use trusted programs only.
 
-VS Code gets errors, completion, renaming and more from the [extension](editors/vscode/README.md), which is `duoryn-0.5.2.vsix` in the release. Other editors use the same [language server](docs/language.md#using-tools-from-an-editor-or-ai-agent), `duoryn lsp`.
+VS Code gets errors, completion, renaming and more from the [extension](editors/vscode/README.md), which is `duoryn-0.6.0.vsix` in the release. Other editors use the same [language server](docs/language.md#using-tools-from-an-editor-or-ai-agent), `duoryn lsp`.
 
 ## Start a project
 
@@ -112,6 +112,7 @@ The program starts in `demo/src/main.duo`. The compiler carries the [standard mo
 | --- | --- |
 | `./duoryn run examples/service.duo` | The service from the top of this page |
 | `./duoryn run examples/notes.duo -- 8080 notes.db` | A JSON service with a store |
+| `./duoryn run examples/login.duo -- login.db 8080` | A login with sessions, after `-- login.db add NAME` with the password as input |
 | `./duoryn run examples/jobs.duo -- 8080 outbox.db http://127.0.0.1:9000/hook` | Events that reach another service even after a restart |
 | `./duoryn run examples/server.duo -- 8080` | A small server with four workers and tests |
 | `./duoryn run examples/orders.duo` | Every state of an order as an `enum`, and a `match` that handles all of them |

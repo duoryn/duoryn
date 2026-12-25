@@ -10,6 +10,8 @@ import tarfile
 import tempfile
 import zipfile
 
+from reproduce import reproduce
+
 ROOT = Path(__file__).resolve().parents[1]
 NODE = "v24.24.0"
 # Published hashes for the exact upstream archives from nodejs.org/dist/v24.24.0/SHASUMS256.txt.
@@ -42,10 +44,10 @@ def pack(folder, out, windows=False):
                     archive.writestr(item, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     else:
         dest = out / (folder.name + ".tar.gz")
-        # The same bytes every time, so the order, the owner and the time of the files are fixed.
+        # The same bytes every time, so the order, the owner, the time and the rights of the files are fixed.
         with tempfile.NamedTemporaryFile() as raw:
             subprocess.run(["tar", "--format=gnu", "--sort=name", "--mtime=@0", "--numeric-owner",
-                            "--owner=0", "--group=0", "-cf", raw.name, folder.name],
+                            "--owner=0", "--group=0", "--mode=u=rwX,go=rX", "-cf", raw.name, folder.name],
                            cwd=folder.parent, check=True)
             with dest.open("xb") as stream:
                 subprocess.run(["gzip", "-9nc", raw.name], stdout=stream, check=True)
@@ -108,6 +110,8 @@ def build(tag, output, preview=False):
         compiler = source / "duoryn"
         if run(compiler, "--version", cwd=source).decode().split()[1] != version:
             raise ValueError("Mismatch between tag and embedded compiler version")
+        # Nobody can read the compiler. What an older release makes of the same sources tells whether it belongs to them.
+        reproduce(source)
         run(sys.executable, "scripts/package.py", work / "native", cwd=source)
         archive = output / (source.name + ".tar.gz")
         shutil.copyfile(work / "native" / archive.name, archive)

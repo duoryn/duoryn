@@ -1,0 +1,144 @@
+// A page behind a login, with accounts and sessions in a store.
+// Add an account, the password comes from the input:
+//   duoryn run examples/login.duo -- login.db add ada
+// Then start the server and open http://localhost:8080
+//   duoryn run examples/login.duo -- login.db 8080
+use crypto
+use http
+use web
+
+record Session { name: Text, until: Int }
+record Tries { count: Int = 0, until: Int = 0 }
+
+const DAYS = 30
+
+fn now() -> Int uses clock { return unixMillis() / 1000 }
+
+// Ten attempts in fifteen minutes, counted before the password is checked, so that
+// many at once do not get more. Strangers can invent names, so names share 65,536
+// counters. A proxy has to limit the attempts of one address: each costs 65 ms.
+fn mayTry(store: Text, name: Text) -> Result<Bool> uses database, clock {
+    let key = "tries/" + hexText(sha256(name).take(2))
+    for _i in 0..50 {
+        let old = dbGet(store, key)?
+        var tries = match old { Some(text) { fromJson<Tries>(text)? } None { Tries {} } }
+        if tries.until < now() { tries = Tries { until: now() + 900 } }
+        if tries.count == 10 { return Ok(false) }
+        tries.count += 1
+        if dbChange(store, key, old, [key], [Some(toJson(tries))])? { return Ok(true) }
+    }
+    return Ok(false)
+}
+
+// The token of a new session, or None. A stranger cannot tell a wrong password from
+// an unknown name, not even by the time that the answer takes. The store only has a
+// digest of the token, so a stolen copy of the store opens no session.
+fn enter(store: Text, name: Text, password: Text) -> Result<Option<Text>> uses database, clock, random {
+    if name.len > 100 || password.len > 1000 || !mayTry(store, name)? { return Ok(None) }
+    let known = dbGet(store, "account/" + name)?
+    if !passwordMatches(password, known.getOr("")) { return Ok(None) }
+    let token = base64Url(randomBytes(32)?)
+    dbPut(store, sessionKey(token), toJson(Session { name: name, until: now() + 86400 * DAYS }))?
+    return Ok(Some(token))
+}
+
+fn sessionKey(token: Text) -> Text { return "session/" + hexText(sha256(token)) }
+
+// Who sends this request.
+fn visitor(store: Text) -> Result<Option<Text>> uses net, database, clock {
+    match cookie("__Host-session") {
+        Some(token) {
+            match dbGet(store, sessionKey(token))? {
+                Some(text) {
+                    let session = fromJson<Session>(text)?
+                    return Ok(if session.until > now() { Some(session.name) } else { None })
+                }
+                None { return Ok(None) }
+            }
+        }
+        None { return Ok(None) }
+    }
+}
+
+fn page(status: Int, body: Text) -> Response uses net {
+    responseHeader("Cache-Control", "no-store")
+    return Response { status: status, contentType: "text/html; charset=utf-8", body: "<!doctype html><title>Login</title>" + body }
+}
+
+// Show the start page next. A reload does not send the form again.
+fn home() -> Response uses net {
+    responseHeader("Location", "/")
+    return Response { status: 303 }
+}
+
+fn answer(req: Request) -> Result<Response> uses net, database, clock, random, args {
+    let store = arg(0)
+    if req.method == "GET" && req.path == "/" {
+        match visitor(store)? {
+            Some(name) { return Ok(page(200, "<p>Hello " + escapeHtml(name) + "<form method=post action=/logout><button>Log out</button></form>")) }
+            None { return Ok(page(200, "<form method=post action=/login><input name=name><input name=password type=password><button>Log in</button></form>")) }
+        }
+    }
+    if req.method != "POST" { return Ok(page(404, "<p>There is no such page.")) }
+    // Other sites can send forms too.
+    if !sameOrigin() { return Ok(page(403, "<p>This form belongs to another site.")) }
+    if req.path == "/login" {
+        let form = formFields(tryText(req.body)?)
+        match enter(store, form.get("name").getOr(""), form.get("password").getOr(""))? {
+            Some(token) {
+                setCookie("__Host-session", token, 86400 * DAYS)
+                return Ok(home())
+            }
+            None { return Ok(page(401, "<p>The name or the password is wrong, or there were too many attempts. Try again later.")) }
+        }
+    }
+    if req.path == "/logout" {
+        match cookie("__Host-session") { Some(token) { dbDelete(store, sessionKey(token))? } None {} }
+        setCookie("__Host-session", "", -1)
+        return Ok(home())
+    }
+    return Ok(page(404, "<p>There is no such page."))
+}
+
+fn handle(req: Request) -> Response uses net, database, clock, random, args, console {
+    match answer(req) {
+        Ok(response) { return response }
+        Err(reason) {
+            eprint(reason)
+            return page(500, "<p>Something went wrong. Try again later.")
+        }
+    }
+}
+
+// Delete what is over.
+fn clean() uses database, clock, args, console {
+    match cleaned(arg(0)) { Ok(_count) {} Err(reason) { eprint(reason) } }
+}
+
+fn cleaned(store: Text) -> Result<Int> uses database, clock {
+    var count = 0
+    for kind in ["session/", "tries/"] {
+        var keys = dbKeys(store, kind, "", 1000)?
+        while keys.len > 0 {
+            for key in keys {
+                let text = dbGet(store, key)?.getOr("")
+                // Another worker can have changed it in the meantime.
+                if text != "" && parseInt(jsonGet(text, "/until")?)? < now() && dbChange(store, key, Some(text), [key], [None])? { count += 1 }
+            }
+            keys = dbKeys(store, kind, keys[keys.len - 1], 1000)?
+        }
+    }
+    return Ok(count)
+}
+
+fn main() uses net, database, clock, random, args, console, input {
+    if arg(1) == "add" {
+        let password = readLine()?.getOr("")
+        assert(password.len >= 8, "a password has at least 8 characters")
+        dbPut(arg(0), "account/" + arg(2), passwordHash(password)?)?
+        return
+    }
+    print("http://localhost:" + intText(listen(parseInt(arg(1))?)?))
+    runEvery(3600000, clean)
+    serveHttp(handle, 8)
+}

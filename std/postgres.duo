@@ -69,20 +69,20 @@ fn postgresAt(url: Text) -> Result<Postgres> {
         return Err("the postgres URL names no user, expected postgres://user:password@host:5432/database")
     }
     let colon = data.slice(0, at).indexOf(58, from)
-    var db = Postgres { host: data.slice(at + 1, slash).asText(), user: pgDecoded(data.slice(from, colon))?, database: "" }
-    if colon < at { db.password = pgDecoded(data.slice(colon + 1, at))? }
+    var db = Postgres { host: data.slice(at + 1, slash).asText(), user: clientDecoded(data.slice(from, colon), "postgres")?, database: "" }
+    if colon < at { db.password = clientDecoded(data.slice(colon + 1, at), "postgres")? }
     if db.host != "" {
         let place = hostAndPort(db.host, 5432)?
         db.host = place.host
         db.port = place.port
     }
     db.database = db.user
-    if slash + 1 < mark { db.database = pgDecoded(data.slice(slash + 1, mark))? }
+    if slash + 1 < mark { db.database = clientDecoded(data.slice(slash + 1, mark), "postgres")? }
     if mark < data.len {
         for part in url.slice(mark + 1).split("&") {
             let equal = part.indexOf("=")
             if equal == part.len { return Err("the option " + quoted(part) + " of the postgres URL has no value, expected name=value") }
-            let value = pgDecoded(part.slice(equal + 1))?
+            let value = clientDecoded(part.slice(equal + 1), "postgres")?
             match part.slice(0, equal) {
                 "host" { db.host = value }
                 "port" {
@@ -833,7 +833,8 @@ private fn pgPacket(kind: Int, body: Bytes) -> Bytes {
 
 // "23505 duplicate key value violates unique constraint". The place in the
 // statement and the hint of the server follow. Its details stay out, since they
-// can have values of a row.
+// can have values of a row. A message can repeat a value, so its control
+// characters become spaces, or a value could add lines to a log.
 private fn pgProblem(fields: Bytes) -> Text {
     var code = "XX000"
     var message = "unknown error"
@@ -853,25 +854,9 @@ private fn pgProblem(fields: Bytes) -> Text {
         }
         i = stop + 1
     }
-    return code + " " + message + place + hint
-}
-
-private fn pgDecoded(data: Bytes) -> Result<Text> {
-    var out = bytes(data.len)
-    var n = 0
-    var i = 0
-    while i < data.len {
-        var c = data[i]
-        if c == 37 {
-            if i + 2 < data.len { c = clientHex(data.slice(i + 1, i + 3)) } else { c = -1 }
-            if c < 0 { return Err<Text>("a % in the postgres URL stands in front of two hexadecimal digits, write %25 for the character itself") }
-            i += 2
-        }
-        out[n] = c
-        n += 1
-        i += 1
-    }
-    return tryText(out.take(n))
+    var line = (code + " " + message + place + hint).asBytes()
+    for k in 0..line.len { if line[k] < 32 || line[k] == 127 { line[k] = 32 } }
+    return line.asText()
 }
 
 // Start a session and prove the password without sending it. The server

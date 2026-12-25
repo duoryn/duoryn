@@ -107,6 +107,27 @@ fn sha1(data: Bytes) -> Bytes {
 /// Keyed digest for signed cookies, tokens and webhook signatures.
 fn hmacSha256(key: Bytes, message: Bytes) -> Bytes { return keyedDigest(256, key, message) }
 
+/// The digest SHA-512 with 64 bytes.
+fn sha512(data: Bytes) -> Bytes { return digest(512, data) }
+
+/// Like hmacSha256, with 64 bytes.
+fn hmacSha512(key: Bytes, message: Bytes) -> Bytes { return keyedDigest(512, key, message) }
+
+/// Derive a key of up to 8,160 bytes from a strong secret (HKDF with SHA-256).
+/// `info` names the purpose, so that one secret gives independent keys. This is
+/// not for passwords, which need passwordHash or pbkdf2Sha256.
+fn hkdfSha256(secret: Bytes, salt: Bytes, info: Text, size: Int) -> Result<Bytes> {
+    if size < 1 || size > 8160 { return Err("a derived key has 1 to 8160 bytes, asked for " + intText(size)) }
+    let start = keyedDigest(256, if salt.len == 0 { bytes(32) } else { salt }, secret)
+    var part = bytes(0)
+    var out = bytes(0)
+    for i in 0..(size + 31) / 32 {
+        part = keyedDigest(256, start, part + info.asBytes() + bytes(1, i + 1))
+        out = out + part
+    }
+    return Ok(out.take(size))
+}
+
 /// Encrypt data with a key of 32 random bytes so that nobody can read or alter
 /// it unnoticed. A random nonce stands in front, then follow ChaCha20 text and
 /// its Poly1305 tag. Use one key for at most four billion messages.
@@ -255,8 +276,10 @@ fn signToken(payload: Text, key: Bytes) -> Text {
 
 /// The payload of a JSON web token. A wrong signature, another algorithm and
 /// a time before `nbf` or after `exp` are errors. Give the current time in
-/// seconds, unixMillis() / 1000. A token without `exp` never ends.
+/// seconds, unixMillis() / 1000. A token without `exp` never ends. An empty key
+/// is an error, because everybody could sign with it.
 fn tokenPayload(token: Text, key: Bytes, now: Int) -> Result<Text> {
+    if key.len == 0 { return Err("the key for the tokens is empty") }
     let parts = token.split(".")
     if parts.len != 3 { return Err("expected a token with three parts between dots, found " + intText(parts.len)) }
     let given = fromBase64Url(parts[2])?
@@ -265,10 +288,7 @@ fn tokenPayload(token: Text, key: Bytes, now: Int) -> Result<Text> {
     let head = tryText(headBytes)?
     let algorithm = jsonGet(head, "/alg")?
     if algorithm != "HS256" { return Err("expected the algorithm HS256, found " + quoted(algorithm)) }
-    match jsonGet(head, "/crit") {
-        Ok(value) { return Err("token has an unknown extension") }
-        Err(reason) {}
-    }
+    if tokenField(head, "/crit")? != None { return Err("token has an unknown extension") }
     let data = fromBase64Url(parts[1])?
     let payload = tryText(data)?
     let end = tokenTime(payload, "/exp", now + 1)?
@@ -282,14 +302,24 @@ private fn tokenAgo(seconds: Float, word: Text) -> Text { return " " + seconds.f
 
 // A time in the payload, or the usual value when it is missing.
 private fn tokenTime(payload: Text, name: Text, usual: Int) -> Result<Float> {
-    match jsonRaw(payload, name) {
-        Ok(value) { return parseFloat(value) }
-        Err(reason) {}
+    match tokenField(payload, name)? {
+        Some(value) { return parseFloat(value) }
+        None { return Ok(toFloat(usual)) }
     }
-    // Tell a missing name from a payload that is not a JSON object.
-    let whole = jsonRaw(payload, "")?
-    if !whole.startsWith("{") { return Err("expected an object as payload") }
-    return Ok(toFloat(usual))
+}
+
+// A value of a token, or None if the name is missing. A name that stands there
+// twice is an error, since two programs could read different values.
+private fn tokenField(text: Text, name: Text) -> Result<Option<Text>> {
+    match jsonRaw(text, name) {
+        Ok(value) { return Ok(Some(value)) }
+        Err(reason) {
+            // Tell a missing name from a payload that is not a JSON object.
+            let whole = jsonRaw(text, "")?
+            if !whole.startsWith("{") { return Err("expected an object as payload") }
+            return if reason == "no value at " + name { Ok(None) } else { Err(reason) }
+        }
+    }
 }
 
 /// What a token has to say besides its signature. `issuer` is the `iss` of the
@@ -303,8 +333,8 @@ record TokenRules {
     anyAudience: Bool = false
 }
 
-/// The payload of a JSON web token that somebody else has signed with RS256 or
-/// ES256, such as the login of an OpenID provider. `keys` is the text of the
+/// The payload of a JSON web token that somebody else has signed with RS256,
+/// ES256 or EdDSA, such as the login of an OpenID provider. `keys` is the text of the
 /// JWKS document of the provider. The signature, the issuer and the audience
 /// have to be right, and the time `exp` must not have passed. Give the current
 /// time in seconds, unixMillis() / 1000. The reason starts with "unknown key"
@@ -318,19 +348,16 @@ fn verifyToken(token: Text, keys: Text, rules: TokenRules, now: Int) -> Result<T
     let headBytes = fromBase64Url(parts[0])?
     let headText = tryText(headBytes)?
     let head = fromJson<TokenHead>(headText)?
-    if head.alg != "RS256" && head.alg != "ES256" { return Err("expected the algorithm RS256 or ES256, found " + quoted(head.alg)) }
-    match jsonRaw(headText, "/crit") {
-        Ok(_value) { return Err("token has an unknown extension") }
-        Err(_missing) {}
-    }
+    if !["RS256", "ES256", "EdDSA"].contains(head.alg) { return Err("expected the algorithm RS256, ES256 or EdDSA, found " + quoted(head.alg)) }
+    if tokenField(headText, "/crit")? != None { return Err("token has an unknown extension") }
     let known = tokenKeys(keys)?
     let fitting = known.filter(key => tokenFits(key, head))
     let name = match head.kid { Some(id) { quoted(id) } None { "the token names none" } }
     if fitting.len == 0 { return Err("unknown key: " + name) }
     let sound = fitting.filter(key => tokenSound(key))
     if sound.len == 0 { return Err("weak or damaged key: " + name) }
-    let hash = digest(256, parts[0] + "." + parts[1])
-    if !sound.any(key => tokenSigned(key, hash, seal)) { return Err("signature is wrong") }
+    let signed = parts[0] + "." + parts[1]
+    if !sound.any(key => tokenSigned(key, signed.asBytes(), seal)) { return Err("signature is wrong") }
     let data = fromBase64Url(parts[1])?
     let payload = tryText(data)?
     let claims = fromJson<TokenClaims>(payload)?
@@ -349,19 +376,23 @@ fn rsaSigned(modulus: Bytes, exponent: Bytes, hash: Bytes, seal: Bytes) -> Bool 
     match rsaPower(modulus, exponent, seal) {
         Ok(block) {
             // Build the only right block and compare, instead of reading this one.
-            let at = block.len - hash.len - 20
-            if at < 10 { return false }
-            var want = bytes(at, 255) + bytes(20) + hash
-            want[0] = 0
-            want[1] = 1
-            for i in 0..19 { want[at + 1 + i] = RSA_DIGEST[i] }
-            want[at + 2] = 17 + hash.len
-            want[at + 15] = hash.len / 16 - 1
-            want[at + 19] = hash.len
-            return block == want
+            return block.len >= hash.len + 30 && block == rsaBlock(block.len, hash)
         }
         Err(_reason) { return false }
     }
+}
+
+// The block of so many bytes that an RSA key signs for a digest.
+private fn rsaBlock(size: Int, hash: Bytes) -> Bytes {
+    let at = size - hash.len - 20
+    var block = bytes(at, 255) + bytes(20) + hash
+    block[0] = 0
+    block[1] = 1
+    for i in 0..19 { block[at + 1 + i] = RSA_DIGEST[i] }
+    block[at + 2] = 17 + hash.len
+    block[at + 15] = hash.len / 16 - 1
+    block[at + 19] = hash.len
+    return block
 }
 
 /// Whether the modulus of an RSA key has 2048 bits or more.
@@ -443,19 +474,21 @@ private fn tokenFits(key: TokenKey, head: TokenHead) -> Bool {
     if head.kid != None && key.kid != head.kid { return false }
     if key.purpose.getOr("sig") != "sig" || key.alg.getOr(head.alg) != head.alg { return false }
     if key.operations != None && !key.operations.getOr([]).contains("verify") { return false }
+    if head.alg == "EdDSA" { return key.kty == "OKP" && key.crv == "Ed25519" }
     return if head.alg == "RS256" { key.kty == "RSA" } else { key.kty == "EC" && key.crv == "P-256" }
 }
 
 // Whether the numbers of a key can be read and are large enough.
 private fn tokenSound(key: TokenKey) -> Bool {
     if key.kty == "RSA" { return rsaStrong(tokenNumber(key.n)) && tokenNumber(key.e).len > 0 }
-    return fromBase64Url(key.x).getOr(bytes(0)).len == 32 && fromBase64Url(key.y).getOr(bytes(0)).len == 32
+    return fromBase64Url(key.x).getOr(bytes(0)).len == 32 && (key.kty == "OKP" || fromBase64Url(key.y).getOr(bytes(0)).len == 32)
 }
 
-private fn tokenSigned(key: TokenKey, hash: Bytes, seal: Bytes) -> Bool {
-    if key.kty == "RSA" { return rsaSigned(tokenNumber(key.n), tokenNumber(key.e), hash, seal) }
-    let point = bytes(1, 4) + fromBase64Url(key.x).getOr(bytes(0)) + fromBase64Url(key.y).getOr(bytes(0))
-    return seal.len == 64 && curveVerify(256, point, hash, seal)
+private fn tokenSigned(key: TokenKey, message: Bytes, seal: Bytes) -> Bool {
+    if key.kty == "RSA" { return rsaSigned(tokenNumber(key.n), tokenNumber(key.e), sha256(message), seal) }
+    let first = fromBase64Url(key.x).getOr(bytes(0))
+    if key.kty == "OKP" { return ed25519Signed(first, message, seal) }
+    return p256Signed(bytes(1, 4) + first + fromBase64Url(key.y).getOr(bytes(0)), message, seal)
 }
 
 // A positive number without the zeros that some programs write before it.
@@ -464,4 +497,307 @@ private fn tokenNumber(value: Text) -> Bytes {
     var from = 0
     while from < data.len && data[from] == 0 { from += 1 }
     return data.slice(from, data.len)
+}
+
+/// The public X25519 key for a secret of 32 random bytes. Two sides send each
+/// other these keys, and sharedSecret gives both the same bytes.
+fn exchangeKey(secret: Bytes) -> Result<Bytes> {
+    if secret.len != 32 { return Err("a secret for X25519 has 32 bytes, found " + intText(secret.len)) }
+    return curveKey(25519, secret)
+}
+
+/// What the owner of `secret` and the owner of the secret behind `theirs` have in
+/// common. Give it to hkdfSha256 to get a key. It says nothing about who the
+/// other side is, so their key has to come from a source that you trust.
+fn sharedSecret(secret: Bytes, theirs: Bytes) -> Result<Bytes> {
+    if secret.len != 32 || theirs.len != 32 { return Err("the keys of X25519 have 32 bytes, found " + intText(secret.len) + " and " + intText(theirs.len)) }
+    return curveShared(25519, secret, theirs)
+}
+
+/// The public Ed25519 key for a secret of 32 random bytes.
+fn ed25519Key(secret: Bytes) -> Result<Bytes> {
+    if secret.len != 32 { return Err("a secret for Ed25519 has 32 bytes, found " + intText(secret.len)) }
+    return Ok(edwardsKey(ed25519Number(digest(512, secret))))
+}
+
+/// A signature of 64 bytes that everybody can check with the public key.
+fn ed25519Sign(secret: Bytes, message: Bytes) -> Result<Bytes> {
+    let key = ed25519Key(secret)?
+    let both = digest(512, secret)
+    let number = ed25519Number(both)
+    let once = digest(512, both.slice(32, 64) + message)
+    let point = edwardsKey(once)
+    return Ok(point + edwardsSum(once, digest(512, point + key + message), number))
+}
+
+/// Whether the owner of this public key has signed the message.
+fn ed25519Signed(key: Bytes, message: Bytes, seal: Bytes) -> Bool {
+    return key.len == 32 && seal.len == 64 && edwardsVerify(key, digest(512, seal.take(32) + key + message), seal)
+}
+
+private fn ed25519Number(both: Bytes) -> Bytes {
+    var number = both.take(32)
+    number[0] = number[0] / 8 * 8
+    number[31] = number[31] % 64 + 64
+    return number
+}
+
+/// The public key for a secret of 32 random bytes on the curve P-256, as 65
+/// bytes that start with 4.
+fn p256Key(secret: Bytes) -> Result<Bytes> {
+    if secret.len != 32 { return Err("a secret for P-256 has 32 bytes, found " + intText(secret.len)) }
+    return curveKey(256, secret)
+}
+
+/// Sign the SHA-256 digest of a message with ECDSA. The 64 bytes hold the two
+/// numbers of the signature. The same message always gives the same ones.
+fn p256Sign(secret: Bytes, message: Bytes) -> Result<Bytes> {
+    let _key = p256Key(secret)?
+    let hash = sha256(message)
+    // The second secret number comes from the first and the digest (RFC 6979).
+    let known = secret + p256Reduced(hash)
+    var key = keyedDigest(256, bytes(32), bytes(32, 1) + bytes(1) + known)
+    var value = keyedDigest(256, key, bytes(32, 1))
+    key = keyedDigest(256, key, value + bytes(1, 1) + known)
+    value = keyedDigest(256, key, value)
+    while true {
+        value = keyedDigest(256, key, value)
+        match curveSign(256, secret, value, hash) {
+            Ok(seal) { return Ok(seal) }
+            Err(_unfit) {
+                key = keyedDigest(256, key, value + bytes(1))
+                value = keyedDigest(256, key, value)
+            }
+        }
+    }
+}
+
+/// Whether the owner of this public key has signed the message.
+fn p256Signed(key: Bytes, message: Bytes, seal: Bytes) -> Bool {
+    return key.len == 65 && seal.len == 64 && curveVerify(256, key, sha256(message), seal)
+}
+
+// The order of P-256, which says how many different secrets there are.
+private const P256_ORDER: List<Int> = [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+    188, 230, 250, 173, 167, 23, 158, 132, 243, 185, 202, 194, 252, 99, 37, 81]
+
+// A digest modulo the order. It is public, so the time may depend on it.
+private fn p256Reduced(hash: Bytes) -> Bytes {
+    var less = hash
+    var borrow = 0
+    for back in 0..32 {
+        let i = 31 - back
+        let rest = hash[i] - P256_ORDER[i] - borrow
+        borrow = if rest < 0 { 1 } else { 0 }
+        less[i] = rest + 256 * borrow
+    }
+    return if borrow == 1 { hash } else { less }
+}
+
+/// A secret key from a file, see privateKey. `algorithm` is the name that signed
+/// tokens use for it: RS256, ES256 or EdDSA.
+record PrivateKey {
+    algorithm: Text
+    secret: Bytes
+    modulus: Bytes = bytes(0)
+    exponent: Bytes = bytes(0)
+}
+
+/// Read a private key in PEM form, as openssl and cloud services write it: RSA
+/// with 2048 bits or more, P-256 or Ed25519. The text comes from a file or a
+/// variable. The reason of a failure never shows a part of the key.
+fn privateKey(pem: Text) -> Result<PrivateKey> {
+    let data = pem.asBytes()
+    for block in pemBlocks(data, "PRIVATE KEY") { return keyFromFile(block) }
+    for block in pemBlocks(data, "RSA PRIVATE KEY") { return keyFromRsa(block) }
+    for block in pemBlocks(data, "EC PRIVATE KEY") { return keyFromCurve(block, "") }
+    if pem.contains("ENCRYPTED") { return Err("this private key is encrypted, decrypt it first with openssl pkey") }
+    return Err("expected a private key that starts with -----BEGIN PRIVATE KEY-----")
+}
+
+/// Sign a message with a private key: 64 bytes for ES256 and EdDSA, and as many as
+/// the key has for RS256.
+fn signWith(key: PrivateKey, message: Bytes) -> Result<Bytes> {
+    if key.algorithm == "EdDSA" { return ed25519Sign(key.secret, message) }
+    if key.algorithm == "ES256" { return p256Sign(key.secret, message) }
+    if key.algorithm != "RS256" { return Err("expected the algorithm RS256, ES256 or EdDSA, found " + quoted(key.algorithm)) }
+    let hash = sha256(message)
+    let seal = rsaSecretPower(key.modulus, key.secret, rsaBlock(max(key.modulus.len, 62), hash))?
+    // A fault of the processor in this step could give the key away.
+    if !rsaSigned(key.modulus, key.exponent, hash, seal) { return Err("the numbers of this RSA key do not belong together") }
+    return Ok(seal)
+}
+
+/// The public half as a JSON web key, for the list of keys that others read.
+fn publicJson(key: PrivateKey, kid: Text) -> Result<Text> {
+    let start = "{\"kid\":" + jsonQuote(kid) + ",\"use\":\"sig\",\"alg\":\"" + key.algorithm + "\",\"kty\":"
+    if key.algorithm == "EdDSA" { return Ok(start + "\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + base64Url(ed25519Key(key.secret)?) + "\"}") }
+    if key.algorithm == "RS256" { return Ok(start + "\"RSA\",\"n\":\"" + base64Url(key.modulus) + "\",\"e\":\"" + base64Url(key.exponent) + "\"}") }
+    let point = p256Key(key.secret)?
+    return Ok(start + "\"EC\",\"crv\":\"P-256\",\"x\":\"" + base64Url(point.slice(1, 33)) + "\",\"y\":\"" + base64Url(point.slice(33, 65)) + "\"}")
+}
+
+/// A JSON web token that others check with the public half of the key, as cloud
+/// services want it for a login. `payload` is a JSON object with claims such as
+/// iss, aud and exp. An empty `kid` leaves the name of the key out. For tokens
+/// that only your own service reads, signToken is enough.
+fn signTokenWith(payload: Text, key: PrivateKey, kid: Text) -> Result<Text> {
+    let name = if kid == "" { "" } else { ",\"kid\":" + jsonQuote(kid) }
+    let text = base64Url(("{\"alg\":\"" + key.algorithm + "\",\"typ\":\"JWT\"" + name + "}").asBytes()) + "." + base64Url(payload.asBytes())
+    return Ok(text + "." + base64Url(signWith(key, text.asBytes())?))
+}
+
+// One value of a key file: its kind, and where its contents begin and end.
+private record KeyPart {
+    tag: Int
+    from: Int
+    to: Int
+}
+
+private fn keyPart(d: Bytes, at: Int, end: Int) -> Result<KeyPart> {
+    if at + 2 > end { return Err(KEY_DAMAGED) }
+    var from = at + 2
+    var size = d[at + 1]
+    if size > 127 {
+        let digits = size - 128
+        if digits < 1 || digits > 3 || from + digits > end { return Err(KEY_DAMAGED) }
+        size = 0
+        for i in 0..digits { size = 256 * size + d[from + i] }
+        from += digits
+    }
+    if size > end - from { return Err(KEY_DAMAGED) }
+    return Ok(KeyPart { tag: d[at], from: from, to: from + size })
+}
+
+private const KEY_DAMAGED = "the private key is damaged"
+
+// The next value, which has to be of this kind.
+private fn keyNext(d: Bytes, at: Int, end: Int, tag: Int) -> Result<KeyPart> {
+    let part = keyPart(d, at, end)?
+    if part.tag != tag { return Err(KEY_DAMAGED) }
+    return Ok(part)
+}
+
+// PKCS #8: a version, the kind of the key and the key itself.
+private fn keyFromFile(d: Bytes) -> Result<PrivateKey> {
+    let all = keyNext(d, 0, d.len, 48)?
+    let version = keyNext(d, all.from, all.to, 2)?
+    let kind = keyNext(d, version.to, all.to, 48)?
+    let name = keyNext(d, kind.from, kind.to, 6)?
+    let inner = keyNext(d, kind.to, all.to, 4)?
+    let data = d.slice(inner.from, inner.to)
+    let id = hexText(d.slice(name.from, name.to))
+    if id == "2a864886f70d010101" { return keyFromRsa(data) }
+    if id == "2a8648ce3d0201" {
+        let curve = keyNext(d, name.to, kind.to, 6)?
+        return keyFromCurve(data, hexText(d.slice(curve.from, curve.to)))
+    }
+    if id == "2b6570" {
+        let seed = keyNext(data, 0, data.len, 4)?
+        if seed.to - seed.from != 32 { return Err(KEY_DAMAGED) }
+        return Ok(PrivateKey { algorithm: "EdDSA", secret: data.slice(seed.from, seed.to) })
+    }
+    return Err("expected an RSA, P-256 or Ed25519 key, found one of another kind")
+}
+
+// PKCS #1: a version, the modulus and both exponents. The rest only serves speed.
+private fn keyFromRsa(d: Bytes) -> Result<PrivateKey> {
+    let all = keyNext(d, 0, d.len, 48)?
+    let version = keyNext(d, all.from, all.to, 2)?
+    let first = keyNext(d, version.to, all.to, 2)?
+    let second = keyNext(d, first.to, all.to, 2)?
+    let third = keyNext(d, second.to, all.to, 2)?
+    let modulus = keyNumber(d, first)
+    let secret = keyNumber(d, third)
+    if !rsaStrong(modulus) { return Err("an RSA key needs 2048 bits or more, found " + intText(8 * modulus.len)) }
+    if modulus.len > 1024 || modulus.len % 8 != 0 { return Err("an RSA key can have up to 8192 bits, in steps of 64, found " + intText(8 * modulus.len)) }
+    if secret.len > modulus.len { return Err(KEY_DAMAGED) }
+    return Ok(PrivateKey { algorithm: "RS256", secret: bytes(modulus.len - secret.len) + secret, modulus: modulus, exponent: keyNumber(d, second) })
+}
+
+// SEC 1: a version, the secret and perhaps the curve and the public key.
+private fn keyFromCurve(d: Bytes, known: Text) -> Result<PrivateKey> {
+    let all = keyNext(d, 0, d.len, 48)?
+    let version = keyNext(d, all.from, all.to, 2)?
+    let secret = keyNext(d, version.to, all.to, 4)?
+    var curve = known
+    if curve == "" && secret.to < all.to {
+        let outer = keyNext(d, secret.to, all.to, 160)?
+        let name = keyNext(d, outer.from, outer.to, 6)?
+        curve = hexText(d.slice(name.from, name.to))
+    }
+    if curve != "2a8648ce3d030107" { return Err("expected a key of the curve P-256, found one of another curve") }
+    if secret.to - secret.from != 32 { return Err(KEY_DAMAGED) }
+    return Ok(PrivateKey { algorithm: "ES256", secret: d.slice(secret.from, secret.to) })
+}
+
+// The bytes of a positive number without zeros in front.
+private fn keyNumber(d: Bytes, part: KeyPart) -> Bytes {
+    var from = part.from
+    while from < part.to && d[from] == 0 { from += 1 }
+    return d.slice(from, part.to)
+}
+
+/// The code of six digits that an authenticator app shows at this time in
+/// seconds. `secret` has 20 random bytes, and the app gets it as base32 text in
+/// an address such as otpauth://totp/Shop:ada?secret=...&issuer=Shop.
+fn loginCode(secret: Bytes, seconds: Int) -> Text {
+    var count = seconds / 30
+    var turn = bytes(8)
+    for back in 0..8 {
+        turn[7 - back] = count % 256
+        count /= 256
+    }
+    let hash = hmacSha1(secret, turn)
+    let at = hash[19] % 16
+    let number = (hash[at] % 128) * 16777216 + hash[at + 1] * 65536 + hash[at + 2] * 256 + hash[at + 3]
+    return intText(number % 1000000).padStart(6, "0")
+}
+
+/// The number of the half minute whose code a person has typed, or None for a wrong
+/// code. The one just before or after counts too, for clocks that differ. Store the
+/// number and pass it as `last` at the next login, and 0 at the first one. A code
+/// that is not newer than `last` is wrong, so that nobody can use one again. Count
+/// the wrong ones, a code has only six digits. A secret needs 10 bytes or more.
+fn loginCodeStep(secret: Bytes, code: Text, seconds: Int, last: Int) -> Option<Int> {
+    if secret.len < 10 { return None }
+    var found = max(last, 0)
+    let used = found
+    for step in seconds / 30 - 1..seconds / 30 + 2 { if step > used && sameSecret(loginCode(secret, 30 * step).asBytes(), code.asBytes()) { found = step } }
+    return if found > used { Some(found) } else { None }
+}
+
+private fn hmacSha1(key: Bytes, message: Bytes) -> Bytes {
+    let short = if key.len > 64 { sha1(key) } else { key }
+    var inner = short + bytes(64 - short.len)
+    var outer = inner
+    for i in 0..64 {
+        inner[i] = bitXor(inner[i], 54)
+        outer[i] = bitXor(outer[i], 92)
+    }
+    return sha1(outer + sha1(inner + message))
+}
+
+/// Text of capital letters and the digits 2 to 7, for people and authenticator
+/// apps, without the signs = at the end.
+fn base32(data: Bytes) -> Text {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    var out = ""
+    var held = 0
+    var bits = 0
+    for i in 0..data.len {
+        held = held * 256 + data[i]
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let at = shiftRight(held, bits)
+            held -= shiftLeft(at, bits)
+            out += letters.slice(at, at + 1)
+        }
+    }
+    if bits > 0 {
+        let last = shiftLeft(held, 5 - bits)
+        out += letters.slice(last, last + 1)
+    }
+    return out
 }

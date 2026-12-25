@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-NAMES = ["update", "path", "data", "map", "arithmetic", "json", "enum", "names", "expression", "pattern", "store", "result", "number", "text", "math", "parts", "program", "buffer", "flow"]
+NAMES = ["update", "path", "data", "map", "arithmetic", "json", "enum", "names", "expression", "pattern", "store", "result", "number", "text", "math", "parts", "program", "buffer", "flow", "memory", "bounds"]
 
 
 def run(name, seconds, seed):

@@ -19,9 +19,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
+      - name: Build the compiler with an older released one, before it says anything about itself
+        run: python3 -B scripts/reproduce.py
+      - name: Install Bun from its release and check its bytes
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fsSL --max-time 180 --retry 3 -o bun.zip \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+          echo "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e  bun.zip" | sha256sum --check
+          unzip -q bun.zip
+          echo "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
       - name: Verify CLI and portable translations
         run: |
           ./duoryn fmt tests/applications.duo --check
@@ -56,8 +63,9 @@ jobs:
       - name: Verify deterministic packaging
         run: |
           python3 scripts/package.py build/first
-          python3 scripts/package.py build/second
+          (umask 0077; python3 scripts/package.py build/second)
           diff -r build/first build/second
+          python3 -B scripts/test_release.py --packing
           cd build/first
           sha256sum --check SHA256SUMS
           tar -xzf duoryn-*.tar.gz
@@ -83,10 +91,24 @@ jobs:
           python3 -c "import cryptography" || sudo apt-get install --yes python3-cryptography
           python3 -B tests/tls_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/token_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/sign_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/quantum_fuzz.py --seconds 30 --seed "$SEED"
+          python3 -B tests/secret_steps.py --seed "$SEED"
       - name: Send many requests at once to servers that misbehave
         run: |
           python3 -B tests/client_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/postgres_fuzz.py --seconds 40 --seed "$SEED"
+      - name: Talk to servers of Redis, WebSocket, mail and object stores, real ones and hostile ones
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes redis-server
+          python3 -m pip install --quiet --require-hashes --only-binary :all: --target "$RUNNER_TEMP/python" -r tests/requirements.txt
+          export PYTHONPATH="$RUNNER_TEMP/python"
+          sudo systemctl stop redis-server || true
+          python3 -B tests/redis_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/websocket_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/mail_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/s3_fuzz.py --seconds 40 --seed "$SEED"
       - name: Check queues of jobs step by step, then kill their processes
         run: |
           python3 -B tests/jobs_fuzz.py --seconds 60 --seed "$SEED"

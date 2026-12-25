@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.0
+
+Released on 25 December 2026.
+
+- **Clients for other services.** The new modules `redis`, `websocket`, `mail` and `s3` speak to Redis, to WebSocket servers, to mail servers and to stores with the S3 protocol, all of them also over TLS 1.3. Each was tested against a real server and against a server that answers wrongly on purpose.
+- **Signatures.** `crypto` signs with Ed25519, P-256 and RSA, reads private keys from PEM files, and makes tokens with RS256, ES256 and EdDSA for cloud services and for others who check them. `verifyToken` accepts EdDSA too.
+- **Ready for quantum computers.** `fetch`, `postgres` and all other clients agree on their keys with ML-KEM-768 and X25519 together when the server can. The new module `quantum` has ML-KEM-768 for keys and ML-DSA-65 for signatures, FIPS 203 and 204.
+- **More for logins and keys.** `loginCode` and `loginCodeStep` for authenticator apps, `hkdfSha256`, `exchangeKey` and `sharedSecret`, `sha512`, `hmacSha512` and `base32`.
+- **`tokenPayload` refuses three more tokens.** One with `exp`, `nbf` or `crit` twice counted as one without that name before, so it never ended. An empty key is an error, because everybody could sign with it.
+- **`HEAD` works for files of any size.** `fetch` refused the answer when the file was larger than `maxBytes`, although its bytes do not come.
+- **A slow WebSocket client that still takes its messages stays.** The server asked a client for a sign of life while up to 4 MB in front of this ping were still on their way, and dropped it 10 seconds later although it could not have seen the ping. Now the time for the answer begins when the client has taken what came before. The day under load found this.
+- **A slow client gets the end of its last answer.** The server closed a connection up to two seconds after the last answer. When the client still had to take a part of it and sent anything, such as the rest of a refused upload, a pong or a next request, the system threw that part away. This happened to answers with `Connection: close`, streams, errors such as 413, 500 and 504, the last message and the close frame of a WebSocket, and when the server stopped. Now the connection stays as long as the client takes at least 4 KiB in 10 seconds, and what it sends meanwhile is thrown away.
+- **The server counts WebSocket clients that did not answer a ping.** They are the thirteenth number of `poolState()` and `http_clients_cut_total{reason="silent"}` in `metricsText()`. Until now such a client went without a trace.
+- **A broken `%4;` in the address of a PostgreSQL server is an error.** It became a wrong character before.
+- **A compiler that others can check.** `python3 scripts/reproduce.py` builds the compiler with the released one of an older version and compares the bytes. GitHub does this for every change. The packages of a release have the same bytes on every machine, whatever its `umask` is.
+- **A full server stays open for others.** Many clients that began a request and never ended it, or many WebSockets, could use up all descriptors, and everybody else got a 503. Now the client goes whose request has been coming in for the longest time, and WebSockets leave room for others.
+- **Of many new clients the oldest makes room.** When a full server got hundreds of silent connections within half a second, it closed the newest, so an honest client had little chance. Connections and what waits for them could also use up all descriptors, and then a handler could not open a file. Now a sixteenth of them stays free for that.
+- **Announced bodies take no space.** A few short requests that announced large bodies could end the uploads of others with a 503. Now only bytes count that have come in.
+- **A lock is always given back.** When the time limit ended a worker that was reading four or more files, its `lockFile` stayed until the server ended.
+- **No client waits for a dead worker.** When a worker was killed at the very moment in which it took in the client with the highest number so far, nobody closed this connection.
+- **Clients write no lines into the log.** A line end in the tag of a WebSocket or in a message of PostgreSQL started a new line there.
+- **Stricter requests.** A `Host` with characters that no name has, and control characters in a path, get the status 400. `cookie(name)` reads every `Cookie` header, also when there are several.
+- **Slow readers make room.** Many clients that take next to nothing of a large answer could use up all descriptors, and four readers of streams all of four workers. Now the slowest one goes when others find no room or no worker.
+- **`sameOrigin()` knows links from other sites.** It said yes to a request without `Origin`, such as a link or a picture on another page. Now it asks `Sec-Fetch-Site` first, which also works behind a proxy that changes `Host`.
+- **Cookies that browsers ignore are errors.** `sendCookie` sent them without a word, for example `SameSite=None` without `Secure` or more than 4,096 bytes. One damaged cookie also hid all others from `cookie(name)`.
+- **No half files.** A worker that was ended within `writeFile` left its unfinished file on the disk.
+- **An example for logins** with sessions, a limit for attempts and forms that other sites cannot send: `examples/login.duo`.
+- **`parallelMap` reads items that are still in their file.** With parts of `fileBytes` as items every worker failed with "error 9", because it had closed the file.
+- **No hidden source code.** The compiler refuses signs that turn the direction of the text around, a carriage return inside of a line and other control characters in comments. With them an editor or a terminal could show another program, with other permissions, than the compiler read. Its messages show control characters in names of files as `?`.
+- **Less surprise with extreme input.** A slice of a list from a number near the smallest Int names the slice in its message and not an overflow. A record with more than 6,000 default values ends with a message, and one with 20,000 no longer with a failed check inside of the compiler. A generic function that calls itself with two other types each time ends at once, not after minutes, and lists with 100,000 items in brackets compile more than twice as fast.
+- **A program that you build belongs to whom you say.** Its file follows the umask, so with 077 nobody else can read or start it. It was open to everybody before.
+
 ## 0.5.2
 
 Released on 25 December 2026. It repairs faults of security in 0.5.1 and 0.5.0. The language has not changed. **Please update, and build again every program that asks other servers with `fetch` or `postgres`.** A program contains the runtime of the compiler that built it.

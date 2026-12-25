@@ -445,7 +445,7 @@ fn renderSource(input: Bytes, verify: Bool) -> Bytes uses workspace, console {
 
 fn scaffold(path: Text) uses console, files {
     done(newProject(path))
-    print("Created " + path)
+    print("Created " + shown(path))
 }
 
 fn newProject(path: Text) -> Result<Bool> uses files {

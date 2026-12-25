@@ -119,7 +119,7 @@ fn printModules(json: Bool) uses workspace, console {
     var names = ""
     while p < workGet(22) {
         let path = pathOf(p)
-        if json { names = listEntry(names, jsonQuote(path)) } else { print(path) }
+        if json { names = listEntry(names, jsonQuote(path)) } else { print(shown(path)) }
         p = nextFile(p)
     }
     if json { print("{\"modules\":[" + names + "]}") }

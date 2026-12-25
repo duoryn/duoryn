@@ -91,6 +91,6 @@ fn prepareRuntime() -> Int uses workspace, console {
     return n
 }
 
-fn runtimeImage() -> Bytes {
+fn runtimeImage() -> Bytes uses workspace {
     return bundledCode()
 }

@@ -4,7 +4,7 @@ Use Linux x86-64 with 4 KiB pages. Start with a failing example or an independen
 
 1. Keep a copy of the known-good compiler outside the files you edit.
 2. After changing a standard module, run `python3 scripts/embed_std.py`. The generated source is versioned so normal builds need no Python. After changing `scripts/ciphers.s`, run `python3 scripts/ciphers.py`, which needs GNU binutils.
-3. Follow the [bootstrap instructions](docs/architecture.md). Repeat the build with fresh paths until successive compiler images compare byte for byte. Replace the local seed only after checking the comparison.
+3. Follow the [bootstrap instructions](docs/architecture.md). Repeat the build with fresh paths until successive compiler images compare byte for byte. Replace the local seed only after checking the comparison. `python3 scripts/reproduce.py` has to pass with the new seed. When the sources need more than the release in this script knows, name a newer release there.
 4. Run `./duoryn verify --production` and `python3 -B tests/application_checks.py`. After a change to the compiler or the runtime also run `python3 -B tests/fuzz.py --seconds 60`, `python3 -B tests/junk_memory.py --seconds 60`, `python3 -B tests/checked_conclusions.py --seconds 60`, `python3 -B tests/few_registers.py --seconds 60`, `bun portable/check.ts` and `python3 -B portable/instructions.py`. After a change to `src/machine.s` run `python3 scripts/machine.py`. Use the independent benchmark repository before proposing a release.
 5. Document changes to language behavior, commands, diagnostics or performance. Include the hardware, compiler digest and raw samples for performance claims.
 

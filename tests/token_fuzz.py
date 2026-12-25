@@ -23,7 +23,7 @@ import time
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 
 SOURCE = '''use crypto
@@ -66,8 +66,11 @@ def number(n, size=0): return n.to_bytes(max(size, (n.bit_length() + 7) // 8), "
 class Key:
     def __init__(self, name, secret):
         self.name, self.secret, self.rsa = name, secret, isinstance(secret, rsa.RSAPrivateKey)
+        self.edwards = isinstance(secret, ed25519.Ed25519PrivateKey)
+        self.alg = "RS256" if self.rsa else "EdDSA" if self.edwards else "ES256"
         public = secret.public_key()
-        if self.rsa:
+        if self.edwards: self.jwk = {"kty": "OKP", "crv": "Ed25519", "x": b64(public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))}
+        elif self.rsa:
             n = public.public_numbers()
             self.jwk = {"kty": "RSA", "n": b64(number(n.n)), "e": b64(number(n.e))}
         else:
@@ -79,6 +82,7 @@ class Key:
 
     def sign(self, data):
         if self.rsa: return self.secret.sign(data, padding.PKCS1v15(), hashes.SHA256())
+        if self.edwards: return self.secret.sign(data)
         size = (self.secret.curve.key_size + 7) // 8
         r, s = decode_dss_signature(self.secret.sign(data, ec.ECDSA(hashes.SHA256())))
         return number(r, size) + number(s, size)
@@ -93,6 +97,7 @@ def make_keys(r):
     weak = [Key(f"r{bits}", rsa.generate_private_key(65537, bits)) for bits in (1024, 2047)]
     good = [Key(f"r{i}", rsa.generate_private_key(e, bits)) for i, (e, bits) in enumerate([(65537, 2048), (65537, 2048), (3, 2048), (65537, 3072)])]
     curves = [Key(f"e{i}", ec.generate_private_key(ec.SECP256R1())) for i in range(3)]
+    curves += [Key(f"d{i}", ed25519.Ed25519PrivateKey.generate()) for i in range(3)]
     other = [Key("p384", ec.generate_private_key(ec.SECP384R1())), Key("k1", ec.generate_private_key(ec.SECP256K1()))]
     return good * 3 + curves * 4 + weak + other
 
@@ -126,6 +131,7 @@ def sound(key):
     """Whether the numbers of a JWK are readable and large enough."""
     try:
         if key["kty"] == "RSA": return int.from_bytes(decoded(key.get("n", "")), "big").bit_length() >= 2048 and any(decoded(key.get("e", "")))
+        if key["kty"] == "OKP": return len(decoded(key.get("x", ""))) == 32
         return len(decoded(key.get("x", ""))) == 32 == len(decoded(key.get("y", "")))
     except No: return False
 
@@ -137,6 +143,10 @@ def right(key, data, seal):
             n, e = (int.from_bytes(decoded(key[x]), "big") for x in "ne")
             if n % 2 == 0 or e < 3 or e % 2 == 0 or len(seal) != (n.bit_length() + 7) // 8: return False
             rsa.RSAPublicNumbers(e, n).public_key().verify(seal, data, padding.PKCS1v15(), hashes.SHA256())
+            return True
+        if key["kty"] == "OKP":
+            if int.from_bytes(decoded(key["x"]), "little") % 2**255 >= 2**255 - 19: return False
+            ed25519.Ed25519PublicKey.from_public_bytes(decoded(key["x"])).verify(seal, data)
             return True
         x, y = decoded(key["x"]), decoded(key["y"])
         if len(seal) != 64: return False
@@ -159,10 +169,10 @@ def model(q):
     seal, head = decoded(parts[2]), decoded(parts[0])
     try: head = loaded(head.decode())
     except UnicodeDecodeError: raise No("head")
-    if not isinstance(head, dict) or head.get("alg") not in ("RS256", "ES256") or not typed(head.get("kid"), [str, None]) or "crit" in head: raise No("head")
+    if not isinstance(head, dict) or head.get("alg") not in ("RS256", "ES256", "EdDSA") or not typed(head.get("kid"), [str, None]) or "crit" in head: raise No("head")
     keys = loaded(q["keys"])
     if not isinstance(keys, dict) or not isinstance(keys.get("keys"), list): raise No("keys")
-    kind = {"RS256": ("RSA", None), "ES256": ("EC", "P-256")}[head["alg"]]
+    kind = {"RS256": ("RSA", None), "ES256": ("EC", "P-256"), "EdDSA": ("OKP", "Ed25519")}[head["alg"]]
     fitting = [k for k in keys["keys"] if usable(k) and (head.get("kid") is None or k.get("kid") == head["kid"]) and k.get("use") in (None, "sig")
                and k.get("alg") in (None, head["alg"]) and (k.get("key_ops") is None or "verify" in k["key_ops"]) and k["kty"] == kind[0] and kind[1] in (None, k.get("crv"))]
     if not fitting: raise No("unknown key")
@@ -193,14 +203,16 @@ def question(r, keys):
     if r.random() < .02: payload = r.choice([b"[]", b"5", b"", b'"text"', b"{", b"\xff\xfe", b'{"iss":"https://a.example","iss":"https://a.example","aud":"shop","exp":1900000000}'])
 
     kid = key.name if r.random() < .85 else None
-    head = {"alg": pick("RS256" if key.rsa else "ES256", "none", "HS256", "HS512", "RS384", "RS512", "PS256", "ES384", "ES256K", "rs256", "RS256", "ES256", "", None, 5)}
+    head = {"alg": pick(key.alg, "EdDSA", "none", "HS256", "HS512", "RS384", "RS512", "PS256", "ES384", "ES256K", "rs256", "RS256", "ES256", "", None, 5)}
     if kid or r.random() < .2: head["kid"] = pick(kid, "nobody", 5, "", None)
     if r.random() < .5: head["typ"] = r.choice(["JWT", "at+jwt", 5])
     if r.random() < .03: head["crit"] = r.choice([["exp"], [], None, ["b64"]])
     thief = r.choice(keys)
     if r.random() < .05: head.update(jwk=thief.jwk, jku="https://thief.example/keys")
     if r.random() < .01: del head["alg"]
-    text = b64(json.dumps(head).encode()) + "." + b64(payload)
+    head = json.dumps(head)
+    if r.random() < .02: head = head[:-1] + r.choice([',"crit":["x"],"crit":["x"]}', ',"alg":"RS256"}'])
+    text = b64(head.encode()) + "." + b64(payload)
     data = text.encode()
 
     kind = r.random()
@@ -222,7 +234,7 @@ def question(r, keys):
             elif trick == 9: seal = key.secret.sign(data, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256())
             elif trick == 10: seal = key.secret.sign(data, padding.PKCS1v15(), hashes.SHA384())
             else: n = key.secret.public_key().public_numbers().n; seal = number(int.from_bytes(seal, "big") + n, size)[:size]
-        elif not key.rsa and size == 64:
+        elif not key.rsa and not key.edwards and size == 64:
             one, two = int.from_bytes(seal[:32], "big"), int.from_bytes(seal[32:], "big")
             if trick < 7: seal = number(one, 32) + number((ORDER - two) % ORDER, 32)
             elif trick == 7: seal = encode_dss_signature(one, two)
@@ -240,13 +252,13 @@ def question(r, keys):
         jwk = dict(one.jwk)
         if r.random() < .9: jwk["kid"] = pick(one.name, "nobody", key.name, 5, None)
         if r.random() < .6: jwk["use"] = pick("sig", "enc", "", None, 1)
-        if r.random() < .6: jwk["alg"] = pick("RS256" if one.rsa else "ES256", "RS512", "ES256", "RSA-OAEP", None, [])
+        if r.random() < .6: jwk["alg"] = pick(one.alg, "EdDSA", "RS512", "ES256", "RSA-OAEP", None, [])
         if r.random() < .1: jwk["key_ops"] = r.choice([["verify"], ["verify"], ["sign", "verify"], ["encrypt"], [], "verify", None, [5]])
         if r.random() < .3: jwk["x5c"] = [base64.b64encode(r.randbytes(300)).decode()]
         if r.random() < .06:
             name = r.choice([x for x in ("n", "e", "x", "y", "kty", "crv") if x in jwk])
             value = jwk[name]
-            jwk[name] = r.choice([value + "=", b64(b"\0" + decoded(value)) if name in "ne" else value[:-1], value[:-1], value[:5] + "A" + value[6:], "", None, 5, {"RSA": "EC", "EC": "RSA"}.get(value, "A" + value)])
+            jwk[name] = r.choice([value + "=", b64(b"\0" + decoded(value)) if name in "ne" else value[:-1], value[:-1], value[:5] + "A" + value[6:], "", None, 5, {"RSA": "EC", "EC": "OKP", "OKP": "EC"}.get(value, "A" + value)])
             if r.random() < .1: del jwk[name]
         entries.append(jwk)
     if r.random() < .08: entries.append(r.choice([{"kty": "oct", "k": "AAAA", "kid": key.name}, {"kty": "OKP", "crv": "Ed25519", "x": "AAAA"}, {}, 5, None, "key", [], {"kty": 5}]))

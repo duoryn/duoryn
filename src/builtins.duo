@@ -629,10 +629,12 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         return 0
     }
     if named(id, "bundledCode") && sig == 0 {
+        effect(16)
         emitRuntime()
         return 4
     }
     if named(id, "bundledCore") && sig == 0 {
+        effect(16)
         embedCore()
         return 4
     }

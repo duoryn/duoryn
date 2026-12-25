@@ -136,6 +136,8 @@ const WRITTEN = 3700024
 const WRITTEN_COUNT = 3700025
 const NOW = 3700026
 const KNOWN = 3700027
+// A table of what is known has this many lists and one more, more of them for a longer function.
+const LAST_BUCKET = 3700088
 const DEFINED = 3700028
 const DEFINED_ROOM = 3700029
 const DEFINED_COUNT = 3700030
@@ -470,7 +472,7 @@ fn makePhi(b: Int, v: Int) -> Int uses workspace, console {
 
 // The node of a constant. There is only one for each number.
 fn known(k: Int) -> Int uses workspace, console {
-    let head = workGet(KNOWN) + bitAnd(bitXor(k, shiftRight(k, 9)), 255)
+    let head = workGet(KNOWN) + bitAnd(bitXor(k, shiftRight(k, 9)), workGet(LAST_BUCKET))
     var n = workGet(head)
     while n != 0 && workGet(n + 5) != k { n = workGet(n + 7) }
     if n == 0 {
@@ -670,7 +672,8 @@ fn readValues(f: Int, start: Int, size: Int) uses workspace, console {
     workSet(DEFINED, cleared(2 * room))
     workSet(DEFINED_ROOM, room)
     workSet(DEFINED_COUNT, 0)
-    workSet(KNOWN, cleared(256))
+    workSet(LAST_BUCKET, max(256, room / 16) - 1)
+    workSet(KNOWN, cleared(workGet(LAST_BUCKET) + 1))
     workSet(UNDEFINED, newNode(UNKNOWN, 0, 0))
     workSet(FRAME_NODE, newNode(FRAME, 0, 0))
     workSet(PARAMETERS, irSpace(workGet(f + 3)))

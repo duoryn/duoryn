@@ -1,0 +1,58 @@
+"""Build the compiler from its sources with the released compiler of an older version, and compare it with ./duoryn.
+
+`./duoryn verify` asks the compiler about itself, and a changed one could say
+anything. This asks an older one that is public already. Nobody can read the
+file `duoryn`, so every change of it has to pass here.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+# The compiler to begin with. A newer release takes its place when the sources need more than it knows.
+SEED = "0.5.1"
+SEED_SHA256 = "495bf76878ab4ac86ec7c33d66bc7a356fe4351d4f5b34ea91947b3eaa677a08"
+ARCHIVE = f"duoryn-{SEED}-linux-x86_64.tar.gz"
+ADDRESS = f"https://github.com/duoryn/duoryn/releases/download/v{SEED}/{ARCHIVE}"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def reproduce(sources=ROOT, archive=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        if archive is None:
+            archive = work / ARCHIVE
+            subprocess.run(["curl", "--proto", "=https", "-fsSL", "--max-time", "180", "--retry", "3", ADDRESS, "-o", archive], check=True)
+        if digest(archive.read_bytes()) != SEED_SHA256:
+            raise SystemExit(f"{archive} is not the released {ARCHIVE}")
+        with tarfile.open(archive, "r:gz") as package:
+            for name in ("duoryn", "src/core.duo"):
+                (work / Path(name).name).write_bytes(package.extractfile(f"{ARCHIVE.removesuffix('.tar.gz')}/{name}").read())
+        seed = work / "duoryn"
+        seed.chmod(0o755)
+
+        def build(builder, core, name):
+            subprocess.run([builder, "bootstrap", "src/compiler.duo", core, "-o", work / name], cwd=sources, check=True, stdout=subprocess.DEVNULL, timeout=300)
+            return work / name
+
+        # The old compiler only knows the machine operations of its own runtime, so that one comes first.
+        first = build(seed, work / "core.duo", "first")
+        second = build(first, "src/core.duo", "second")
+        made, given = digest(second.read_bytes()), digest((sources / "duoryn").read_bytes())
+    if made != given:
+        raise SystemExit(f"{sources / 'duoryn'} is not what Duoryn {SEED} makes of these sources\nexpected {made}\nfound    {given}")
+    print(f"Duoryn {SEED} makes the same compiler from these sources: {made}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--seed", type=Path, help=f"{ARCHIVE} instead of a download")
+    parser.add_argument("sources", type=Path, nargs="?", default=ROOT, help="The folder with duoryn and src/, by default this one")
+    args = parser.parse_args()
+    reproduce(args.sources.resolve(), args.seed)
