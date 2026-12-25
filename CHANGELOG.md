@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0
+
+Released on 25 December 2026.
+
+- **Exact numbers for money.** The new module `decimal` has numbers with as many digits as they need. Sums and products are exact, a quotient or a root is rounded once in one of seven ways, and `shares` splits an amount so that no cent is lost. [Money and other exact numbers](docs/language.md#money-and-other-exact-numbers) shows how.
+- **Tests with random values.** A test can have parameters, such as `test "sorting keeps all items" (items: List<Int>)`. It runs 100 times with different values of every type that has a JSON form, and a failure shows the simplest values that cause it. `--runs` and `--seed` choose more and others.
+- **Packages get only what you allow.** A package from `duoryn.toml` can compute and print. Files, the network and everything else stand on its line, such as `prices = { path = "../prices", uses = ["files"] }`. Otherwise the program does not compile, also when an update of the package begins to use more.
+- **A server inside a test.** `testServer(handler)` starts a handler on a free port beside the test and gives its address. So a test asks it with `fetch` over a real connection, or lets a small handler stand in for a service of somebody else.
+- **A test has its own world.** `testClock` gives it a clock that stands still, so `sleepMillis` does not wait. `testRandom`, `testArgs` and `testEnvironment` replace the random numbers, the arguments and the environment. The code under test needs no change for that.
+- **A server speaks TLS itself.** `useCertificate(chain, key)` from the new module `https` before `serveHttp` is all that `https` and `wss` need: TLS 1.3 with keys that also withstand quantum computers, several certificates chosen by name, and new certificates without a restart. [A server with https](docs/language.md#a-server-with-https) has the details and the limits. Nobody outside of the project has reviewed it yet.
+- **JavaScript calls Duoryn.** The portable edition builds a library from the public functions of a file, with `build prices.duo --library -o prices.js`. The result runs in browsers, in Cloudflare Workers, in Node.js, Bun and Deno, with types for TypeScript. [Calls from JavaScript](docs/language.md#calls-from-javascript) has an example.
+- **The portable edition reads whole projects**, with their own modules, folders and packages. Before, it took one file of at most 256 KiB. It also builds the program for Linux x86-64 on macOS and Windows, the same file that Duoryn on Linux makes.
+- **`doc FILE --json` describes the types**, not only the functions, so that other tools can call them.
+- **A server on a local socket.** `listenOn("unix:/run/app/app.sock", 0)` serves only programs on the same machine, without a port. The file of a server that was killed does not stand in the way of the next one.
+- **A greeting of TLS on a port for plain HTTP gets a clear answer.** It says that this port speaks plain HTTP. Before, it was a bad request like any other.
+- **Signatures with P-256 take a third of the time**, 0.11 instead of 0.33 milliseconds. The first one in a program takes 0.9 milliseconds, because it prepares a table.
+- **The server no longer says that a file became shorter when its client has left.**
+- **A program built inside a strict sandbox can be started.** Where the sandbox refuses the system call `umask`, 0.6.0 built a file without any permission and reported success.
+
 ## 0.6.0
 
 Released on 25 December 2026.

@@ -176,6 +176,7 @@ fn loadModule(file: Int, at: Int) -> Int uses workspace, files, console {
         word = moduleWord(i)
     }
     workSet(2, at + 1)
+    workSet(EDGE_USES, EVERYTHING)
     let target = moduleFile(file, id, path)
     let known = moduleHere(file, word)
     if target == 0 { return skipUse(at) }
@@ -185,7 +186,8 @@ fn loadModule(file: Int, at: Int) -> Int uses workspace, files, console {
         return skipUse(at)
     }
     if known == 0 {
-        let load = noteSpace(4)
+        let load = noteSpace(5)
+        workSet(load + 4, workGet(EDGE_USES))
         workSet(load, workGet(file + 3))
         workSet(load + 1, word)
         workSet(load + 2, target)
@@ -257,6 +259,55 @@ fn moduleFile(file: Int, id: Int, path: Text) -> Int uses workspace, files, cons
     return 0
 }
 
+// What the package on the last line with use may use.
+const EDGE_USES = 488
+
+// The mask of all permissions, for a file of the program.
+const EVERYTHING = 1048575
+
+// What each file may use: all for the program, and for a package what its line in
+// duoryn.toml allows, but never more than the file that loads it. When several files load
+// one, all of that together counts.
+fn fileLimits() -> Map<Int, Int> uses workspace {
+    var limits = emptyMap<Int, Int>()
+    var file = workGet(1012)
+    while file < workGet(22) {
+        var load = workGet(file + 3)
+        while load != 0 {
+            limits[workGet(load + 2)] = 0
+            load = workGet(load)
+        }
+        file = nextFile(file)
+    }
+    // Nobody loads the file of the program.
+    file = workGet(1012)
+    while file < workGet(22) {
+        if !limits.has(file) || file == workGet(1012) { limits[file] = EVERYTHING }
+        file = nextFile(file)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        file = workGet(1012)
+        while file < workGet(22) {
+            let own = limits.getOr(file, 0)
+            var load = workGet(file + 3)
+            while load != 0 {
+                let target = workGet(load + 2)
+                let old = limits.getOr(target, 0)
+                let new = bitOr(old, bitAnd(own, workGet(load + 4)))
+                if new != old {
+                    limits[target] = new
+                    changed = true
+                }
+                load = workGet(load)
+            }
+            file = nextFile(file)
+        }
+    }
+    return limits
+}
+
 // A local path from the section dependencies of duoryn.toml, 0 when none of
 // them has this name, or -1 after a message about it.
 fn dependencyFile(id: Int, here: Text, path: Text) -> Int uses workspace, files, console {
@@ -269,6 +320,7 @@ fn dependencyFile(id: Int, here: Text, path: Text) -> Int uses workspace, files,
                 if known.fault != "" { problem("E110 " + base + known.fault) return -1 }
                 for item in known.items {
                     if item.name == path {
+                        workSet(EDGE_USES, item.uses)
                         let file = tryModule(id, plainPath(base + item.path))
                         if file != 0 { return file }
                         let entry = tryModule(id, plainPath(base + item.path + "/src/lib.duo"))

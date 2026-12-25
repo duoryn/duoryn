@@ -37,6 +37,7 @@ jobs:
           python3 -B portable/instructions.py --seconds 20
           mkdir -p build/portable
           bun portable/build.ts . candidate build/portable
+          bun portable/projects.mjs build/portable/duoryn.mjs
       - name: Run random programs with the portable edition
         run: |
           printf '#!/bin/sh\nexec bun "%s/build/portable/duoryn.mjs" "$@"\n' "$PWD" > build/portable/duoryn
@@ -90,6 +91,7 @@ jobs:
           ./duoryn run tests/ciphers.duo
           python3 -c "import cryptography" || sudo apt-get install --yes python3-cryptography
           python3 -B tests/tls_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/tls_server_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/token_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/sign_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/quantum_fuzz.py --seconds 30 --seed "$SEED"
@@ -121,6 +123,7 @@ jobs:
       - name: Compare all time zones and cron expressions with Python and the C library
         run: |
           python3 -B tests/zone_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/decimal_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/cron_fuzz.py --seconds 40 --seed "$SEED"
       - name: Fail and kill the cleaning of a store at every system call
         run: |
@@ -131,7 +134,10 @@ jobs:
           command -v nginx || sudo apt-get install --yes nginx
           python3 -B tests/proxy.py
       - name: Serve random traffic while workers are killed
-        run: python3 -B tests/server_stress.py --seconds 120 --kill --seed "$SEED"
+        run: |
+          python3 -B tests/server_stress.py --seconds 120 --kill --seed "$SEED"
+          python3 -B tests/server_stress.py --seconds 60 --kill --tls --seed "$SEED"
+          python3 -B tests/server_stress.py --seconds 60 --kill --local --seed "$SEED"
       - name: Hold up the processes of servers between any two steps
         run: python3 -B tests/server_pauses.py --seconds 120 --servers 6 --seed "$SEED"
 
@@ -167,3 +173,6 @@ jobs:
       - name: Exercise interactive CLI on this host
         shell: bash
         run: python3 -B scripts/test_release.py --console duoryn.mjs
+      - name: Build programs with several files and a library on this host
+        shell: bash
+        run: node portable/projects.mjs duoryn.mjs

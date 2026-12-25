@@ -16,7 +16,7 @@ CLI = ROOT / "duoryn"
 def contents():
     """The names of all files of a package. A new kind of file needs a decision."""
     files = ["duoryn", "LICENSE", "README.md", "PENDING.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"]
-    kinds = {"docs": "md", "editors": "json js md py", "examples": "duo conf service", "portable": "md py ts", "scripts": "py s sh",
+    kinds = {"docs": "md", "editors": "json js md py", "examples": "duo conf service", "portable": "md mjs py ts", "scripts": "py s sh",
              "src": "duo s", "std": "duo", "tests": "duo py txt"}
     for folder, endings in kinds.items():
         for path in (ROOT / folder).rglob("*"):

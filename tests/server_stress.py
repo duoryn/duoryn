@@ -10,7 +10,12 @@ the database index. A worker killed inside open() can leave one descriptor
 behind.
 
     python3 -B tests/server_stress.py --seconds 30 --kill
+    python3 -B tests/server_stress.py --seconds 30 --kill --tls
     python3 -B tests/server_stress.py --seconds 86400 --kill --status day.json
+
+With --tls everything goes through TLS, cut at any byte. The clients ask for new
+keys now and then, and some leave without a word of goodbye. This needs the Python
+package `cryptography`.
 
 The store lies in memory, so that a busy disk does not count as a mistake of the
 server. Name a folder with --folder to include the disk.
@@ -32,6 +37,7 @@ import random
 import re
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -54,18 +60,93 @@ INVALID_REQUESTS = [
 ]
 
 
+class Secure:
+    """A socket behind TLS that looks like a plain one and cuts the records anywhere."""
+
+    def __init__(self, run, plain):
+        self.plain, self.rng, self.held, self.ready = plain, run.rng, b"", False
+        self.come, self.go = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.inner = run.context.wrap_bio(self.come, self.go, server_hostname="localhost")
+        self.setblocking, self.setsockopt, self.getsockname = plain.setblocking, plain.setsockopt, plain.getsockname
+
+    def flush(self):
+        """Send what is ready. True when nothing waits any more."""
+        self.held += self.go.read()
+        while self.held:
+            size = self.rng.choice([1, 5, 6, 100, len(self.held), len(self.held)])
+            try:
+                self.held = self.held[self.plain.send(self.held[:size]):]
+            except BlockingIOError:
+                return False
+        return True
+
+    def pull(self):
+        data = self.plain.recv(65536)
+        if data:
+            self.come.write(data)
+        else:
+            self.come.write_eof()
+
+    def begin(self):
+        if self.ready:
+            return
+        while True:
+            try:
+                self.inner.do_handshake()
+                self.ready = True
+                return
+            except ssl.SSLWantReadError:
+                self.flush()
+                self.pull()
+
+    def send(self, data):
+        if not self.flush():
+            raise BlockingIOError
+        self.begin()
+        sent = self.inner.write(data[:self.rng.choice([1, 100, 16384, 1 << 20])] if self.rng.random() < .2 else data)
+        self.flush()
+        return sent
+
+    def recv(self, size):
+        try:
+            self.flush()
+        except OSError:
+            if not self.ready:
+                raise
+            # The server has closed. What it has sent before that is still there to be read.
+            self.held = b""
+        self.begin()
+        while True:
+            try:
+                return self.inner.read(size)
+            except ssl.SSLWantReadError:
+                self.pull()
+            except ssl.SSLZeroReturnError:
+                return b""
+
+    def close(self):
+        if self.ready and self.rng.random() < .7:
+            with contextlib.suppress(OSError):
+                self.inner.unwrap()
+            with contextlib.suppress(OSError):
+                self.flush()
+        self.plain.close()
+
+
 class Client:
     """One connection. Subclasses fill `out`, `parse` answers and set `done`."""
 
     def __init__(self, run, receive_buffer=None):
         self.run, self.rng, self.count = run, run.rng, run.count
-        self.received, self.done = b"", False
-        self.socket = socket.socket()
+        self.received, self.done, self.end = b"", False, ""
+        self.socket = socket.socket(run.family)
         if receive_buffer:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
-        self.socket.connect(("127.0.0.1", run.port))
+        self.socket.connect(run.address)
         self.socket.setblocking(False)
-        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if run.port: self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if run.context:
+            self.socket = Secure(run, self.socket)
         self.born = self.sent = self.last = time.monotonic()
 
     def pieces(self, data):
@@ -94,7 +175,7 @@ class Client:
     def fail(self, why):
         now = time.monotonic()
         why += f", {now - self.born:.1f} s old, sent its last bytes {now - self.sent:.1f} s ago, the test looked away for up to {self.run.longest:.1f} s"
-        self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1])}, {self.run.cut()}, the server says {self.run.told()[:9]}")
+        self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1] if self.run.port else -1)}, {self.run.cut()}, the server says {self.run.told()[:9]}")
         self.finish()
 
     def write(self):
@@ -119,8 +200,11 @@ class Client:
             data = self.socket.recv(self.rng.choice([1, 100, 65536, 1 << 20]))
         except BlockingIOError:
             return False
-        except OSError:
-            data = b""
+        except OSError as reason:
+            if not self.run.kill and isinstance(reason, ssl.SSLEOFError):
+                self.fail("ended without close_notify")
+                return True
+            data, self.end = b"", f" by {reason!r}"
         self.received += data
         self.count["bytes"] += len(data)
         self.parse()
@@ -257,7 +341,7 @@ class Http(Client):
 
     def ended(self):
         if self.wanted:
-            return self.lose() if self.run.kill else self.fail(f"closed with {len(self.wanted)} answers missing")
+            return self.lose() if self.run.kill else self.fail(f"closed with {len(self.wanted)} answers missing{self.end}")
         if self.received or not self.closes:
             return self.fail(f"closed an idle connection or sent extra bytes {self.received[:60]}")
         self.finish()
@@ -508,6 +592,14 @@ class Run:
         self.mark, self.ticks, self.longest = f"9{os.getpid()}", 0, 0
         # A process that ends between opening a file and noting it leaves the file open.
         self.leaks = 2 if options.pauses else 30
+        self.context, files = None, []
+        if options.tls:
+            from tls_fuzz import Issued
+            issued = Issued("localhost")
+            files = [build / "chain.pem", build / "key.pem"]
+            files[0].write_bytes(issued.pem)
+            files[1].write_bytes(issued.secret())
+            self.context = ssl.create_default_context(cadata=issued.pem.decode())
         app = build / "stress"
         subprocess.run([options.compiler, "build", ROOT / "tests/server_stress.duo", "-o", app], check=True, stdout=subprocess.DEVNULL)
         # A file opened twice, because the server and a reader of one open file would share the place in it.
@@ -515,9 +607,10 @@ class Run:
         written = open(log, "w")
         self.log = open(log)
         slow = [options.pauses] if options.pauses else []
-        self.server = subprocess.Popen([app, "0", str(options.workers), folder / "round", self.mark, *slow], stdout=subprocess.PIPE, stderr=written)
+        self.server = subprocess.Popen([app, f"unix:{folder}/socket" if options.local else "0", str(options.workers), folder / "round", self.mark, *files, *slow], stdout=subprocess.PIPE, stderr=written)
         written.close()
         self.port = int(self.server.stdout.readline())
+        self.family, self.address = (socket.AF_UNIX, f"{folder}/socket") if options.local else (socket.AF_INET, ("127.0.0.1", self.port))
         time.sleep(.3)
         self.descriptors, self.memory = self.usage()
         self.start = self.own
@@ -531,18 +624,18 @@ class Run:
         """What the server and the system know about the connection of the client with this port."""
         return self.present(port) + self.past(port)
 
-    def past(self, port):
-        """The notes that a server of server_pauses.py makes about each connection."""
+    def past(self, port, left=None):
+        """The notes that a server of server_pauses.py makes about each connection, or those of one descriptor."""
         found = []
         with contextlib.suppress(OSError), open(f"/proc/{self.server.pid}/mem", "rb", 0) as memory:
             def at(place, n):
                 memory.seek(place)
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
-            table, start = at(268438912, 1)[0], at(268500632, 1)[0]
+            table, start = at(268438912, 1)[0], at(268500696, 1)[0]
             for fd in range(at(table + 32, 1)[0] + 1 if start else 0):
                 notes = at(table + start + 1024 * fd + 16, 126)
-                found += [(when >> 16, fd, note) for note, when in zip(notes[::2], notes[1::2]) if when % 65536 == port]
-        return "".join(f"\n    {when % 10**9 / 1000:.3f} ms descriptor {fd} process {note >> 25} phase {note >> 20 & 7} last {note >> 23 & 3} line {note % 2**20}"
+                found += [(when >> 16, fd, note) for note, when in zip(notes[::2], notes[1::2]) if (when % 65536 == port if left is None else when and fd == left)]
+        return "".join(f"\n    {when % 10**9 / 1000:.3f} ms descriptor {fd} process {note >> 26} phase {note >> 20 & 15} last {note >> 24 & 3} line {note % 2**20}"
                        for when, fd, note in sorted(found))
 
     def present(self, port):
@@ -561,9 +654,20 @@ class Run:
                         table = at(268438912, 1)[0]
                         head = at(table, 14)
                         capacity = head[5]
-                        return (f"{known}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * capacity + 64 * fd, 8)}, "
+                        return (f"{known}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * capacity + 128 * fd, 16)}, "
                                 f"lock {at(table + 135168 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(table + 4096 + 256 * i, 5) for i in range(head[10])]}")
         return ", unknown to the server"
+
+    def left(self):
+        """The records of the connections that nobody uses any more."""
+        with open(f"/proc/{self.server.pid}/mem", "rb", 0) as memory:
+            def at(place, n):
+                memory.seek(place)
+                return struct.unpack(f"<{n}q", memory.read(8 * n))
+            table = at(268438912, 1)[0]
+            head = at(table, 6)
+            found = [fd for fd in range(head[4] + 1) if at(table + 135168 + 128 * fd, 1)[0]]
+            return "".join(f"\n  descriptor {fd}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
 
     def standing(self):
         """Which system call each process of the server is in, for a server that hangs."""
@@ -593,7 +697,11 @@ class Run:
         return len(list(Path(f"/proc/{self.server.pid}/fd").iterdir())), sum(self.each)
 
     def ask(self, path):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as client:
+        with socket.socket(self.family) as client:
+            client.settimeout(10)
+            client.connect(self.address)
+            if self.context:
+                client = self.context.wrap_socket(client, server_hostname="localhost")
             client.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
             return client.makefile("rb").read().split(b"\r\n\r\n", 1)[1]
 
@@ -658,6 +766,8 @@ class Run:
         before, self.ticks = self.ticks, int(self.ask("/ticks").split()[1])
         if self.ticks - before < seconds / 10:
             self.problems.append(f"the job ran {self.ticks - before} times in {seconds:.0f} seconds")
+        # With TLS a client is done at the goodbye, before the server has closed its end.
+        time.sleep(.5)
         descriptors, memory = self.usage()
         extra = [name for link, name in self.names().items() if self.known.get(link) != name]
         self.count["descriptors left by killed workers"] = len(extra)
@@ -666,7 +776,7 @@ class Run:
         if lines := self.told():
             self.problems.append(f"the server says: {lines[:9]}")
         if any(counts := self.shared()):
-            self.problems.append("the server counts %d open connections and %d stored bytes" % counts)
+            self.problems.append("the server counts %d open connections and %d stored bytes" % counts + self.left())
         if memory > self.memory + 512 * len(self.workers()):
             self.problems.append(f"memory grew from {self.memory} to {memory} KiB, in each process {self.each}")
         if self.own > self.start + 128:
@@ -686,6 +796,8 @@ def main():
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(10**6))
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--kill", action="store_true")
+    parser.add_argument("--tls", action="store_true")
+    parser.add_argument("--local", action="store_true", help="a local socket instead of a port")
     parser.add_argument("--compiler", type=Path, default=DUO, help="another compiler than the one of this folder")
     parser.add_argument("--pauses", metavar="PLACES", help="the runtime of this compiler comes from server_pauses.py, and these places are slow")
     parser.add_argument("--status", type=Path)

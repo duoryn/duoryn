@@ -512,6 +512,10 @@ fn enterWith(name: Text) uses workspace, console {
     failsAt(name)
 }
 
+// How often a test with parameters runs, and the number that its values start from.
+const TEST_RUNS = 486
+const TEST_SEED = 487
+
 fn elfStart() uses workspace, console {
     // ELF64, ET_EXEC, EM_X86_64. Three program headers and no sections.
     emit("7f 45 4c 46 02 01 01 00")
@@ -554,13 +558,17 @@ fn elfStart() uses workspace, console {
     }
     if workGet(24) == 2 { runtime("__profileStart") }
     if workGet(17) == 1 {
+        immediate(workGet(TEST_RUNS))
+        enterWith("__planRuns")
+        immediate(workGet(TEST_SEED))
+        enterWith("__planSeed")
         for i in 0..workGet(6) {
             if workGet(func(i) + 48) == 1 {
                 let saved = cursor()
                 workSet(2, workGet(func(i) + 15) + 1)
                 stringLiteral()
                 workSet(2, saved)
-                enterWith("__beginTest")
+                enterWith(if workGet(func(i) + 51) > 0 { "__beginRuns" } else { "__beginTest" })
                 let parent = branch(false)
                 invoke(func(i))
                 runtime("__finishTest")

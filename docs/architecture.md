@@ -114,6 +114,8 @@ Each fixed-address ELF has a read-only executable segment, a zero-initialized wr
 
 Windows, macOS and ARM64 run the same compiler in WebAssembly, and so does the playground on the website. `portable/translate.ts` translates the finished machine code of a program, function by function. It follows all ways through a function from its start, finds out which registers go in and come out of each function, and turns the registers into local variables. Conditions are worked out from the operands where a jump asks for them, so no flags are kept. The addresses stay the same, moved into one linear memory. `portable/host.ts` answers the system calls for memory, texts on the terminal, the clock and random numbers. It names every other one as something that needs Linux.
 
+`build --library` writes a part of its own behind the text of the file. This part is Duoryn source as well: a `main` that reads the name of a function and one line of JSON for each parameter, and answers with one line. The same program therefore runs on Linux and as WebAssembly. `portable/library.ts` keeps an instance alive between two calls and starts `main` again for each one, which takes microseconds instead of milliseconds. After a failure nobody has released what the program had, so the next call gets a new instance.
+
 The translator refuses any instruction that the compiler does not use. Both editions make the same executable from the same source, byte for byte. [Its page](../portable/README.md) tells how this is tested.
 
 ## Offline deployment and rollback
@@ -126,7 +128,7 @@ After writing the files the installer checks the compiler bytes and marks the sl
 
 - Target Linux x86-64 with 4 KiB pages. The compiler uses fixed workspace regions with bounds checks, listed in [tables.duo](../src/tables.duo). They take memory only as far as a program fills them. The source of a program and all its modules can have 16 MiB. Further limits are 8,000,000 tokens, 100,000 functions, 5,000 versions of one generic function, 100,000 composite types, 1,700,000 record fields across a compilation, 64 MB of native output, 16 parameters and 1,024 simultaneous locals per function. On a system without overcommitted memory and in the portable edition the compiler has 128 MiB for everything. The source then can have 2 MB, with 525,000 tokens, 18,000 different names, 4,600 functions, 8,000 composite types, 24,000 record fields and 2.5 MB of native output.
 - A buffer request can allocate at most 1 GiB. Range reads require seekable inputs. Regular reads support bounded streams. Compiled functions check stack headroom. Iterative aggregate cleanup avoids recursive destruction. The compiler and runtime are experimental and have no formal safety proof.
-- The listener defaults to loopback. An explicit `listenOn` accepts numeric IPv4 for private container networks. The server speaks HTTP/1.1 and HTTP/1.0 with connections that stay open, pipelining, streams and WebSocket. It accepts up to 16 KiB of headers and 1 MiB of fixed-length or chunked body. `bodyLimit(bytes)` sets another limit for bodies. Use origin-form requests. Trailers and TLS for incoming connections remain unsupported. See [the server](#the-server).
+- The listener defaults to loopback. An explicit `listenOn` accepts numeric IPv4 for private container networks, or the path of a local socket. The server speaks HTTP/1.1 and HTTP/1.0 with connections that stay open, pipelining, streams and WebSocket. It accepts up to 16 KiB of headers and 1 MiB of fixed-length or chunked body. `bodyLimit(bytes)` sets another limit for bodies. Use origin-form requests. Trailers remain unsupported. The module `https` adds TLS 1.3 to a server. See [the server](#the-server).
 - Each pool worker handles one request at a time. Waiting clients occupy no worker. Workers have separate heaps. Shared application state needs a store, shared counters or another service. The example uses four workers.
 - Treat data and request bytes as untrusted input. Use recoverable operations for conversions, validate list indexes and cap file reads. The release assumes trusted program and runtime sources. It has no general sandbox for executing arbitrary user code.
 
@@ -134,7 +136,7 @@ After writing the files the installer checks the compiler bytes and marks the sl
 
 `serveHttp(handler, workers[, seconds[, messageHandler]])` starts 1–512 worker processes. They share one descriptor table and one readiness queue, so any free worker can continue with any connection. A connection waits in the queue while its client is slow. Its unfinished input or output then lies in an anonymous memory file. All of them together hold at most 64 MiB, or four times the body limit when that is more, or what `bufferLimit(bytes)` says. Above that the client with the most bytes loses its connection. A request that has not arrived completely gets a 503 first. Only bytes that have come in count, not the length that a request announces.
 
-Every connection needs a descriptor, and a slow one a second for its memory file. When they run short, the connection that has been idle for the longest time is closed. If none has been idle for a second, the slowest client goes: the one that has been silent, or whose request has been coming in, for the longest time, with a 503 if it began a request, or the one that has not taken 64 KiB of its answer for the longest time, in the middle of it. Of many that came at the same moment the newest goes last. Connections take at most seven eighths of the descriptors, and together with their memory files a sixteenth stays free for the files of handlers. An upload has a second more for each 64 KiB that have come in. WebSockets take at most about three quarters of the descriptors, and `openSocket` gives false above that. While there is room, a client that takes a long answer slowly keeps its place as long as it takes 4 KiB in 10 seconds. Set the limit high enough for the clients that you expect, with `LimitNOFILE` in systemd or `ulimit -n`.
+Every connection needs a descriptor, and a slow one a second for its memory file. When they run short, the connection that has been idle for the longest time is closed. If none has been idle for a second, the slowest client goes: the one that has been silent, or whose handshake or request has been coming in, for the longest time, with a 503 if it began a request, or the one that has not taken 64 KiB of its answer for the longest time, in the middle of it. Of many that came at the same moment the newest goes last. Connections take at most seven eighths of the descriptors, and together with their memory files a sixteenth stays free for the files of handlers. An upload has a second more for each 64 KiB that have come in. WebSockets take at most about three quarters of the descriptors, and `openSocket` gives false above that. While there is room, a client that takes a long answer slowly keeps its place as long as it takes 4 KiB in 10 seconds. Set the limit high enough for the clients that you expect, with `LimitNOFILE` in systemd or `ulimit -n`.
 
 The server knows no limits for one address or one user: it does not count connections, requests or wrong passwords of a client. A proxy does that, for example nginx with `limit_conn` and `limit_req`, and a program can count failed logins in its store.
 
@@ -176,9 +178,28 @@ Outgoing connections use the same table. A kept connection waits under its name,
 
 The module `tls` performs the handshake and checks certificates. The runtime then encrypts and decrypts the records, and `sendData` and `receiveData` keep working with plain data. Suite, keys and record numbers lie in shared memory beside the table, so a kept connection can move to another worker. A sender stores the next record number before the bytes leave, and nobody continues a connection whose worker died. No number is therefore used twice with one key. The client replaces its key after four million records and follows when the server changes its own. The kernel could take over this work, but its module `tls` is often missing and an unprivileged program cannot load it.
 
+### TLS for clients of the server
+
+Safe code in the module `https` answers a greeting: it reads the message, agrees on the keys, chooses the certificate and signs. The runtime calls it like a handler, with the same limit of time, and does the rest: records, their limits, the last message of the client, and the change of keys. The handshake is phase 8 of a connection, before the first request. A worker does one step of it and is free again.
+
+Suite, record numbers and keys of a connection lie in the shared table, so any worker goes on with any connection. Whatever waits for a slow client in a memory file is encrypted already. A record number is stored before its bytes leave, and a worker that dies in the middle of a record ends the connection, so no number is used twice and no client reads half a record as a whole one. The start of a record that has not arrived completely lies in a memory file of its own and counts as waiting bytes. Only whole records leave the socket. What is left of an opened record, such as the next request behind an upload, is used in the same step or dropped with its connection.
+
+Files go through the worker, which encrypts 64 KiB at a time. The kernel could do this with its module `tls`, but that is often missing, an unprivileged program cannot load it, and in our measurements it was hardly faster.
+
+| Limit | Value |
+| --- | --- |
+| Whole handshake | 10 seconds |
+| Greeting of a client | 16 KiB, 64 extensions, 16 key shares |
+| Records of a handshake, and records without data in a row | 64 |
+| Unfinished handshakes | a quarter of the places for connections, then the oldest ends |
+| Certificates of one chain | 32 KiB |
+| Records with one key | 4,194,304, then the server changes its own |
+
+The keys of a connection are wiped when it ends. When a worker dies, the supervisor does it. The secrets that the module hands over are wiped as well. The private keys of the certificates stay in the memory of the supervisor and all workers. Results in between, such as the temporary key for one handshake, stay in freed memory of the worker until something else takes their place. Whoever can read the memory of a worker can read what its clients send anyway.
+
 The machine code for digests, ciphers and big numbers comes from `scripts/ciphers.s`. `python3 scripts/ciphers.py` assembles it into `src/ciphers.duo`, and `--check` compares both. A program looks for the instructions for AES, carry-less products, SHA and wide products when it first needs them. Without them it takes a slower way, and ChaCha20-Poly1305 instead of AES. Operations on secret keys run the same instructions on the same addresses for every value. Used secrets are not wiped from the heap of a worker, apart from the record keys.
 
-A worker killed by a signal inside `open()`, or while it makes a memory file, can leave one descriptor behind until the pool restarts. The supervisor deletes the unfinished file of a worker that ends within `writeFile`.
+A worker killed by a signal inside `open()`, or while it makes or closes a memory file, can leave one descriptor behind until the pool restarts. The supervisor deletes the unfinished file of a worker that ends within `writeFile`.
 
 ### Jobs in a store
 

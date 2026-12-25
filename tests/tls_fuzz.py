@@ -27,7 +27,7 @@ import time
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
 import mlkem
@@ -52,7 +52,7 @@ def extension(kind, body):
 class Issued:
     """A certificate with its key."""
     def __init__(self, name, by=None, kind="p256", names=("localhost",), authority=False, depth=None, limits=None):
-        self.key = (rsa.generate_private_key(65537, 2048) if kind == "rsa" else
+        self.key = (rsa.generate_private_key(65537, 2048) if kind == "rsa" else ed25519.Ed25519PrivateKey.generate() if kind == "ed25519" else
                     ec.generate_private_key(ec.SECP384R1() if kind == "p384" else ec.SECP256R1()))
         subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
         now, day = datetime.datetime.now(datetime.timezone.utc), datetime.timedelta(days=1)
@@ -71,6 +71,10 @@ class Issued:
         self.issued = new.sign((by or self).key, hashes.SHA256())
         self.der = self.issued.public_bytes(serialization.Encoding.DER)
         self.pem = self.issued.public_bytes(serialization.Encoding.PEM)
+
+    def secret(self):
+        """The private key as a PEM file."""
+        return self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
 
 
 class Closed(Exception):

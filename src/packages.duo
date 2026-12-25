@@ -3,6 +3,8 @@
 record Package {
     name: Text
     path: Text
+    // What it may use, as a mask.
+    uses: Int
     from: Int
     to: Int
 }
@@ -34,20 +36,70 @@ fn readPackages(manifest: Bytes) -> Packages {
             if inside && all.section >= 0 { all.fault = place + "[dependencies] stands twice" return all }
             if inside { all.section = next }
         } else if inside && line != "" && !line.startsWith("#") {
-            let parts = line.split("\"")
-            let head = parts[0].trim()
-            let rest = if parts.len == 3 { parts[2].trim() } else { "?" }
-            if !head.endsWith("=") || rest != "" && !rest.startsWith("#") || parts[1] == "" {
-                all.fault = place + "expected a line such as prices = \"../prices\", found " + quoted(line)
+            let equals = line.asBytes().indexOf("=", 0)
+            let value = splitValue(line.slice(max(equals, 0), line.len))
+            let limits = "\"".repeat(value.words.len - 1).chars().join(",")
+            if equals < 0 || value.words[0] == "" || value.form != "=\"" && value.form != "={path=\"}" && value.form != "={path=\",uses=[" + limits + "]}" {
+                all.fault = place + "expected a line such as prices = \"../prices\" or prices = { path = \"../prices\", uses = [\"files\"] }, found " + quoted(line)
                 return all
             }
-            let name = head.slice(0, head.len - 1).trim()
+            let name = line.slice(0, equals).trim()
             if packageProblem(name) != "" { all.fault = place + packageProblem(name) return all }
+            // Like a function without uses it may print.
+            var uses = 1
+            for word in value.words.slice(1, value.words.len) {
+                let bit = permissionBit(word)
+                if bit == 0 { all.fault = place + "there is no permission " + quoted(word) + meant(word, permissionWords()) + " The words are " + permissionWords().filter(item => item != "").join(", ") return all }
+                uses = bitOr(uses, bit)
+            }
             for item in all.items { if item.name == name { all.fault = place + name + " stands twice in [dependencies]" return all } }
-            all.items.push(Package { name: name, path: parts[1], from: from, to: next })
+            all.items.push(Package { name: name, path: value.words[0], uses: uses, from: from, to: next })
         }
     }
     return all
+}
+
+// A value of the manifest: its form without blanks and comments, where a quote stands
+// for each text, and these texts.
+record ManifestValue {
+    form: Text
+    words: List<Text>
+}
+
+fn splitValue(text: Text) -> ManifestValue {
+    var form = ""
+    var words = emptyList<Text>()
+    let parts = text.split("\"")
+    var i = 0
+    while i < parts.len {
+        let plain = parts[i].split("#")
+        form += plain[0].replace(" ", "").replace("\t", "")
+        if plain.len > 1 || i + 1 == parts.len { i = parts.len } else {
+            form += "\""
+            words.push(parts[i + 1])
+            // Without its second quote it is no text.
+            if i + 2 == parts.len { form += "?" }
+            i += 2
+        }
+    }
+    if words.len == 0 { words.push("") }
+    return ManifestValue { form: form, words: words }
+}
+
+// The bit of a permission in a mask, or 0 for another word.
+fn permissionBit(word: Text) -> Int {
+    var bit = 1
+    for name in permissionWords() {
+        if name == word && word != "" { return bit }
+        bit *= 2
+    }
+    return 0
+}
+
+// The line for a package.
+fn packageLine(name: Text, path: Text, uses: List<Text>) -> Text {
+    if uses.len == 0 { return name + " = \"" + path + "\"" }
+    return name + " = { path = \"" + path + "\", uses = [" + uses.map(word => "\"" + word + "\"").join(", ") + "] }"
 }
 
 // Why a module cannot have this name, or an empty text.
@@ -72,7 +124,7 @@ fn hasModule(path: Text) -> Bool uses files {
 }
 
 fn changePackage(remove: Bool) uses files, console, args {
-    if remove && argCount() != 2 || !remove && argCount() != 3 {
+    if remove && argCount() != 2 || !remove && argCount() < 3 {
         wrongUse(arg(0))
     }
     let name = arg(1)
@@ -86,7 +138,12 @@ fn changePackage(remove: Bool) uses files, console, args {
             if ch < 32 || ch == 34 || ch == 92 || ch == 127 { failure("this path contains a quote, a backslash or a control character: " + path) }
         }
         if !hasModule(path + "/src/lib.duo") && !hasModule(path) { failure("there is no module at " + path + ", neither a file of this name nor src/lib.duo in such a folder") }
-        addition = name + " = \"" + path + "\"\n"
+        var uses = emptyList<Text>()
+        for i in 3..argCount() {
+            if permissionBit(arg(i)) == 0 { failure("there is no permission " + quoted(arg(i)) + meant(arg(i), permissionWords()) + " The words are " + permissionWords().filter(word => word != "").join(", ")) }
+            uses.push(arg(i))
+        }
+        addition = packageLine(name, path, uses) + "\n"
     }
     let manifest = "duoryn.toml"
     var data = bytes(0)

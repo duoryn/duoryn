@@ -453,6 +453,8 @@ fn rename(db: Postgres, id: Int, name: Text) -> Result<Bool> uses connect, files
 }
 ```
 
+`use https` and `useCertificate("chain.pem", "key.pem")?` in `main` before `serveHttp` make a server answer `https` and `wss` itself, with TLS 1.3. One port speaks one protocol. `main` then needs `uses files, clock, random` as well. New files count without a restart, so never write code for that.
+
 `postgresAt("postgres://user:password@host:5432/database")` returns the `Postgres` value. Values always travel apart from the statement. Never join them into the SQL text. `pgSelect<T>` fills each field of the record from the column of its name: integers fit `Int`, floating point fits `Float`, boolean fits `Bool`, json fits a record or a list, and everything else is `Text`, also dates and `numeric`. Use `Option` for a column that can be NULL and a cast such as `total::int8` for another type. For a transaction call `pgBegin`, `pgQueryOn` with `"begin"` and `"commit"`, and `pgFinish` in every case. See [PostgreSQL](language.md#postgresql). A request takes at most ten seconds. `FetchRequest { method: "POST", url: url, body: bytes, headers: ["Accept: text/plain"], timeoutMillis: 800 }` shows the other fields. Send independent requests with `fetchAll([a, b, c])`, which takes as long as the slowest one and returns a `List<Result<FetchResponse>>` in the same order. Every reason names the step, the limit and the server, such as `timed out after 800 ms without a response: shop.internal:443`, so return or log it as it is. `fetch` does not follow redirects, and `reason.contains("timed out")` recognises a time-out. An `https` address uses TLS 1.3 with the authorities of the system. For PostgreSQL add `?sslmode=verify-full`. Name an own authority with `request.roots = "ca.pem"` or `&sslrootcert=ca.pem`. See [encrypted connections](language.md#encrypted-connections).
 
 ## Library
@@ -483,6 +485,7 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | `process` | `outputOf(program, arguments)?` gives the output as a Text, `runCommand(command)?` a result with `status`, `output` and `errors`. A `Command` has the fields `program`, `arguments`, `input`, `folder`, `variables`, `timeoutMillis` and `maxBytes`. |
 | `compress` | `compress("gzip", bytes)` or `compress("br", bytes)`, `crc32(bytes)` |
 | `pattern` | `pattern("\\d+")` for a pattern in the program, prepared once, `tryPattern(text)?` for one from outside, `matches(p, text)`, `firstMatch(p, text)` as an `Option` with `start`, `end` and `groups`, `allMatches(p, text)`, `replaceMatches(p, text, "$1")`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. The usual syntax without look around and `\\1`. Every search takes linear time. |
+| `decimal` | Exact numbers for money: `decimal("12.50")?`, `decimalOf(3)`, `a.plus(b)`, `a.minus(b)`, `a.times(b)`, `a.dividedBy(b, 2, Rounding.HalfEven)`, `a.rounded(2, Rounding.HalfUp)`, `a.compared(b) < 0`, `a.decimalText()`, `a.decimalFixed(2, Rounding.HalfEven)`, `amount.shares([1, 1, 1], 2)`. Never use a `Float` for money. |
 | `math` | `exp`, `ln`, `log2`, `log10`, `pow(x, y)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pi()`, `mean(list)`, `clamp(x, low, high)`, `dot(a, b)`, `argmax(list)`, `randomInt(low, high)` with both ends included |
 
 Available without `use`: everything above, `intText`, `parseInt`, `floatText`, `parseFloat`, `toFloat`, `x.toInt()`, `jsonQuote(text)`, `bytes(n)`, `filledList(n, value)`, `items.parallelMap(work)`. The [reference](reference.md) lists all operations with their types.
@@ -505,11 +508,11 @@ test "a missing folder is an error" uses files {
 fn main() {}
 ```
 
-`duoryn test notes.duo` runs every test in a process of its own, so one that stops harms no other. A test names its permissions like a function, and a `?` with a failure ends it with the reason. `testFolder()` gives an empty folder that disappears after the test. Call the handler of a server directly: `assert(answer(Request { path: "/orders" }).status == 200)`.
+`duoryn test notes.duo` runs every test in a process of its own, so one that stops harms no other. A test names its permissions like a function, and a `?` with a failure ends it with the reason. `testFolder()` gives an empty folder that disappears after the test. `testClock(millis)` gives the test a clock that stands still, so `sleepMillis` does not wait, and `testRandom(seed)`, `testArgs(words)` and `testEnvironment(variables)` replace the other things that change. `testServer(handler)` starts a server beside the test and gives its address for `fetch`. A test with parameters, `test "sorting keeps all items" (items: List<Int>) { ... }`, runs with 100 random values and shows the simplest ones that fail. Call the handler of a server directly: `assert(answer(Request { path: "/orders" }).status == 200)`.
 
 ## Limits
 
-- Native programs run on Linux x86-64. The [portable edition](../portable/README.md) runs console programs on other systems.
+- Native programs run on Linux x86-64. The [portable edition](../portable/README.md) runs console programs on other systems. There `build FILE --library -o NAME.js` makes the public functions of a file without `main` callable from JavaScript, with types for TypeScript. Their values travel as JSON.
 - A request body has at most 1 MiB. `bodyLimit(bytes)` before `serveHttp` changes that, and a larger request gets the status 413. What waits for slow clients has at most 64 MiB, which `bufferLimit(bytes)` changes. Bodies from `staticFile` and `fileBytes` do not count.
 - An answer of `fetch` has at most 8 MiB unless `maxBytes` says otherwise, and one of PostgreSQL 64 MiB. A store has at most 240 MiB of current data, and a function at most 16 parameters.
 - There are no closures, no threads with shared memory and no debugger yet.

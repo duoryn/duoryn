@@ -311,6 +311,16 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         runtime("__testFolder")
         return 3
     }
+    if named(id, "testClock") && sig == 1 {
+        effect(2048)
+        runtime("__testClock")
+        return 0
+    }
+    if named(id, "testRandom") && sig == 1 {
+        effect(1024)
+        runtime("__testRandom")
+        return 0
+    }
     if named(id, "exitProgram") && sig == 1 {
         effect(1)
         if workGet(24) > 0 {
@@ -338,17 +348,17 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     }
     if named(id, "randomBytes") && sig == 1 {
         effect(1024)
-        runtime("__randomBytes")
+        if workGet(17) == 1 { runtime("__testBytes") } else { runtime("__randomBytes") }
         return typeOf(2, 4)
     }
     if named(id, "unixMillis") && sig == 0 {
         effect(2048)
-        runtime("__unixMillis")
+        if workGet(17) == 1 { runtime("__testMillis") } else { runtime("__unixMillis") }
         return 1
     }
     if named(id, "sleepMillis") && sig == 1 {
         effect(2048)
-        runtime("__sleepMillis")
+        if workGet(17) == 1 { runtime("__testSleep") } else { runtime("__sleepMillis") }
         return 0
     }
     if named(id, "stopping") && sig == 0 {
@@ -373,7 +383,7 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     }
     if named(id, "monotonicNanos") && sig == 0 {
         effect(2048)
-        runtime("__nanos")
+        if workGet(17) == 1 { runtime("__testNanos") } else { runtime("__nanos") }
         return 1
     }
     if named(id, "tryPut") && sig == 411 {

@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DUO = ROOT / "duoryn"
 # The functions that share something with other processes.
-SHARED = r"fn (__(?:http|socket|outbox|link|close|open|program|endProgram|putEnd|follow|memoryFile|atomicAdd|sendFile|saveAt|wake|counter)\w*)\("
+SHARED = r"fn (__(?:http|tls|client|socket|outbox|link|close|open|program|endProgram|putEnd|follow|memoryFile|atomicAdd|sendFile|saveAt|wake|counter)\w*)\("
 SHARE = 48
 PAUSES = """
 // The last argument of the server has a 1 for each place that is slow.
@@ -32,12 +32,12 @@ fn __late(place: Int) {
     let start = __word(268435456)
     if __byte(__word(start + 8 * __word(start)) + place) != 49 { return }
     let now = __nanos()
-    if now % 13 != 0 || now < __word(268500616) { return }
+    if now % 13 != 0 || now < __word(268500680) { return }
     // Half of the time every process goes on, or a loop over all connections takes minutes.
-    __store(268500600, 0)
-    __store(268500608, now / 13 % 60000000)
-    __store(268500616, now + 2 * __word(268500608))
-    __sys(35, 268500600, 0, 0, 0, 0, 0)
+    __store(268500664, 0)
+    __store(268500672, now / 13 % 60000000)
+    __store(268500680, now + 2 * __word(268500672))
+    __sys(35, 268500664, 0, 0, 0, 0, 0)
 }
 fn __lateCas(place: Int, p: Int, old: Int, new: Int) -> Bool { __late(place) return __cas(p, old, new) }
 fn __lateStore(place: Int, p: Int, value: Int) { __late(place) __store(p, value) }
@@ -49,18 +49,18 @@ fn __trace(fd: Int, e: Int, line: Int) {
     let table = __word(268438912)
     if table == 0 { return }
     let start = __tableSize(__word(table + 40)) - 1024 * __word(table + 40)
-    __store(268500632, start)
+    __store(268500696, start)
     let ring = table + start + 1024 * fd
     if e == 0 {
-        __store(268500640, 0)
-        __store(268500656, 16)
-        __sys(52, fd, 268500640, 268500656, 0, 0, 0)
-        __store(ring + 8, 256 * __byte(268500642) + __byte(268500643))
+        __store(268500704, 0)
+        __store(268500720, 16)
+        __sys(52, fd, 268500704, 268500720, 0, 0, 0)
+        __store(ring + 8, 256 * __byte(268500706) + __byte(268500707))
     }
     __atomicAdd(ring, 1)
     let note = ring + 16 + 16 * (__word(ring) % 63)
     let record = __recordAt(table, fd)
-    __store(note, line + 1048576 * (__word(record + 24) + 8 * (__word(record + 88) % 4) + 32 * __word(268438928)))
+    __store(note, line + 1048576 * (__word(record + 24) + 16 * (__word(record + 88) % 4) + 64 * __word(268438928)))
     __store(note + 8, __word(ring + 8) + 65536 * (__nanos() / 1000))
 }
 """
@@ -80,7 +80,7 @@ def slow(source):
         if name:
             # Call 56 starts a child on the stack of its parent, so no function may return around it.
             lines[number - 1] = re.sub(r"\b__(cas|store|sys)\((?!56,)", later, line)
-        if re.match(r"fn __(http|socket)\w*\(fd: Int, e: Int.*\{$", line):
+        if re.match(r"fn __(http|tls|client|socket)\w*\(fd: Int, e: Int.*\{$", line):
             lines[number - 1] += f" __trace(fd, e, {number})"
         if line.startswith("fn __httpAdmit("):
             lines[number - 1] += f" __trace(fd, 0, {number})"
@@ -117,7 +117,7 @@ def main():
                     chosen = [int(word) for word in options.at.split(",")]
                 slept.update(chosen)
                 command = [sys.executable, "-B", ROOT / "tests/server_stress.py", "--compiler", compiler, "--seconds", str(options.each), "--seed", str(seed),
-                           "--pauses", "".join("01"[i in chosen] for i in range(len(places)))] + ["--kill"] * (i % 4 > 0)
+                           "--pauses", "".join("01"[i in chosen] for i in range(len(places)))] + ["--kill"] * (i % 4 > 0) + ["--tls"] * (i % 2)
                 runs.append((seed, chosen, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
                 seed += 1
             for number, chosen, run in runs:

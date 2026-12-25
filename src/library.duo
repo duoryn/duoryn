@@ -1,0 +1,149 @@
+// duoryn build FILE --library makes a program that answers calls. The public
+// functions of the file are what others may call. The compiler writes the part
+// that reads a call, as Duoryn source behind the text of the file: the name of
+// the function in one line, then one line of JSON for each parameter. An answer
+// starts a new line with = and the result as JSON, or with ! and the reason of
+// an error. The portable edition makes a module for JavaScript of this program.
+use tables
+use scanner
+use constants
+use commands
+use enums
+use json
+use linker
+use modules
+use names
+
+// A function of the file itself that is not private.
+fn offered(f: Int) -> Bool uses workspace {
+    return workGet(f + 48) == 0 && workGet(f + 59) == 0 && (exported(f) || generic(f)) && fileAt(begin(workGet(f + 15))) == workGet(1012) && !privateEntry(workGet(f)) && spelling(workGet(f)) != "main"
+}
+
+fn offeredFunctions() -> List<Int> uses workspace {
+    var all = emptyList<Int>()
+    for i in 0..workGet(6) { if offered(func(i)) { all.push(func(i)) } }
+    return all
+}
+
+// Values travel as JSON, so every type needs that form.
+fn travels(f: Int, t: Int, what: Text) uses workspace, console {
+    for inner in typesWithin(t) {
+        if jsonShape(inner) == 0 {
+            workSet(2, workGet(f + 15) + 1)
+            var advice = ", or write private before fn"
+            if inner == 4 { advice = ", use a Text such as base64(data) from crypto" + advice }
+            stop("E206 " + what + " is " + describeType(t) + ", which has no JSON form for calls from outside" + advice)
+        }
+    }
+}
+
+// The source of the part that answers calls.
+fn answeringSource() -> Text uses workspace, console {
+    let all = offeredFunctions()
+    if workGet(8) != 0 {
+        workSet(2, workGet(workGet(8) + 15) + 1)
+        stop("E113 a library has no fn main(), other programs call its functions")
+    }
+    if all.len == 0 {
+        workSet(2, 0)
+        stop("E113 this library has no function that others can call, write one without private")
+    }
+    var needed = 0
+    var calls = ""
+    for f in all {
+        let name = spelling(workGet(f))
+        workSet(2, workGet(f + 15) + 1)
+        if workGet(f + 50) != 0 { stop("E206 " + name + " has a type parameter, so nobody can call it from outside, write private before fn") }
+        needed = bitOr(needed, workGet(f + 6))
+        var given = emptyList<Text>()
+        for i in 0..workGet(f + 3) {
+            let own = spelling(workGet(f + 16 + 2 * i))
+            let t = workGet(f + 17 + 2 * i)
+            travels(f, t, "the parameter " + own + " of " + name)
+            given.push("givenFromOutside<" + describeType(t) + ">(\"" + own + "\")?")
+        }
+        var call = name + "(" + given.join(", ") + ")"
+        var result = workGet(f + 4)
+        if result != 0 && kind(result) == 2 {
+            result = workGet(result + 1)
+            call += "?"
+        }
+        if result == 0 { call += "\n return Ok(\"null\")" } else {
+            travels(f, result, "the result of " + name)
+            call = "return Ok(toJson(" + call + "))"
+        }
+        calls += "if name == \"" + name + "\" { " + call + " }\n"
+    }
+    // Every program may print. The answers need input as well.
+    var words = "console, input"
+    let others = permissionNames(needed, 9)
+    if others != "" { words += ", " + others }
+    return "\nprivate fn givenFromOutside<T>(name: Text) -> Result<T> uses input {\n"
+        + "match readLine()? {\nSome(line) { match fromJson<T>(line) { Ok(value) { return Ok(value) } Err(reason) { return Err(name + \": \" + reason) } } }\n"
+        + "None { return Err(\"the value of \" + name + \" is missing\") }\n}\n}\n"
+        + "private fn calledFromOutside(name: Text) -> Result<Text> uses " + words + " {\n" + calls
+        + "return Err(\"this library has no function \" + name)\n}\n"
+        + "fn main() uses " + words + " {\nwhile true {\nmatch readLine() {\nOk(call) { match call {\n"
+        + "Some(name) { match calledFromOutside(name) { Ok(text) { print(\"\\n=\" + text) } Err(reason) { print(\"\\n!\" + toJson(reason)) } } }\n"
+        + "None { return }\n} }\nErr(reason) { print(\"\\n!\" + toJson(reason)) return }\n}\n}\n}\n"
+}
+
+// What a program in another language needs to know about the functions, for
+// duoryn doc FILE --json.
+fn parameterList(f: Int) -> Text uses workspace {
+    var all = ""
+    for i in 0..workGet(f + 3) {
+        all = listEntry(all, "{\"name\":" + jsonQuote(spelling(workGet(f + 16 + 2 * i))) + ",\"type\":" + jsonQuote(describeType(workGet(f + 17 + 2 * i))) + "}")
+    }
+    return "[" + all + "]"
+}
+
+// The fields of a record, or the values of a variant. A field that may be
+// missing in JSON is optional.
+fn fieldList(p: Int, n: Int, start: Int, defaults: Int) -> Text uses workspace, console {
+    let own = jsonNames(p, n, start, "one type")
+    var all = ""
+    for i in 0..n {
+        let t = workGet(p + 1 + 2 * i)
+        let optional = kind(t) == 5 || defaults != 0 && defaultOf(defaults, i) != 0
+        all = listEntry(all, "{\"name\":" + jsonQuote(spelling(workGet(p + 2 * i))) + ",\"json\":\"" + own[i] + "\",\"type\":" + jsonQuote(describeType(t)) + ",\"optional\":" + boolText(optional) + "}")
+    }
+    return "[" + all + "]"
+}
+
+fn boolText(value: Bool) -> Text { return if value { "true" } else { "false" } }
+
+fn typeEntry(t: Int) -> Text uses workspace, console {
+    let shape = jsonShape(t)
+    let name = "{\"name\":" + jsonQuote(describeType(t))
+    if shape == 8 { return name + ",\"kind\":\"record\",\"fields\":" + fieldList(workGet(t + 3), workGet(t + 2), workGet(workGet(t + 3) - 1), t) + "}" }
+    let e = enumOf(t)
+    var variants = ""
+    for v in 0..workGet(e + 2) {
+        let p = variantValues(e, v)
+        let fields = if workGet(p) == 0 { "[]" } else { fieldList(p + 1, workGet(p), workGet(workGet(e + 3) + 3 * v + 2), 0) }
+        variants = listEntry(variants, "{\"name\":" + jsonQuote(spelling(variantName(e, v))) + ",\"json\":\"" + variantJsonName(e, v) + "\",\"fields\":" + fields + "}")
+    }
+    // An enum without values is a text in JSON, any other an object.
+    let tag = if shape == 12 { "\"" + enumTag(e) + "\"" } else { "null" }
+    return name + ",\"kind\":\"enum\",\"tag\":" + tag + ",\"variants\":[" + variants + "]}"
+}
+
+fn apiJson() -> Text uses workspace, console {
+    var functions = ""
+    var types = emptyList<Int>()
+    for f in offeredFunctions() {
+        if !generic(f) {
+            for i in 0..workGet(f + 3) { for t in typesWithin(workGet(f + 17 + 2 * i)) { types = withType(types, t) } }
+            let result = workGet(f + 4)
+            if result != 0 {
+                for t in typesWithin(if kind(result) == 2 { workGet(result + 1) } else { result }) { types = withType(types, t) }
+            }
+            let shown = if result == 0 { "null" } else { jsonQuote(describeType(result)) }
+            functions = listEntry(functions, "{\"name\":" + jsonQuote(spelling(workGet(f))) + ",\"signature\":" + jsonQuote(declaration(f)) + ",\"parameters\":" + parameterList(f) + ",\"result\":" + shown + ",\"effects\":" + effectList(workGet(f + 7)) + ",\"line\":" + intText(line(workGet(f + 15))) + "}")
+        }
+    }
+    var described = ""
+    for t in types { if jsonShape(t) == 8 || jsonShape(t) > 10 { described = listEntry(described, typeEntry(t)) } }
+    return "{\"ok\":true,\"functions\":[" + functions + "],\"types\":[" + described + "]}"
+}

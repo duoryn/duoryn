@@ -1,0 +1,523 @@
+/// An exact decimal number of any size, for money, rates and measured values.
+/// Two equal numbers have equal fields, so 1.5 == 1.50. `Decimal {}` is zero.
+/// The fields can change with a later version: use the functions of this module.
+record Decimal {
+    negative: Bool = false
+    // Groups of nine digits, the lowest first. `behind` of them stand behind the
+    // point. The highest group is never zero, and neither is the lowest one behind
+    // the point.
+    parts: List<Int> = emptyList<Int>()
+    behind: Int = 0
+}
+
+/// Where a number goes that has more digits than the result.
+enum Rounding {
+    /// To the nearest one, a half to the even digit: 2.5 gives 2 and 3.5 gives 4.
+    /// Errors do not add up over many amounts, so banks often use it.
+    HalfEven
+    /// To the nearest one, a half away from zero: 2.5 gives 3 and -2.5 gives -3.
+    HalfUp
+    /// To the nearest one, a half towards zero.
+    HalfDown
+    /// Away from zero.
+    Up
+    /// Towards zero, which cuts the digits off.
+    Down
+    /// To the larger number.
+    Ceiling
+    /// To the smaller number.
+    Floor
+}
+
+private const DECIMAL_BASE = 1000000000
+
+// Nobody needs more digits in a text from outside, and the time for a product or
+// a quotient grows with their square.
+private const DECIMAL_DIGITS = 10000
+
+private const DECIMAL_PLACES = 100000
+
+private fn decimalFrom(negative: Bool, parts: List<Int>, behind: Int) -> Decimal {
+    var low = 0
+    while low < behind && low < parts.len && parts[low] == 0 { low += 1 }
+    var high = parts.len
+    while high > low && parts[high - 1] == 0 { high -= 1 }
+    if low == high { return Decimal {} }
+    if low == 0 && high == parts.len { return Decimal { negative: negative, parts: parts, behind: behind } }
+    return Decimal { negative: negative, parts: parts.slice(low, high), behind: behind - low }
+}
+
+private fn decimalTen(n: Int) -> Int {
+    var value = 1
+    for i in 0..n { value *= 10 }
+    return value
+}
+
+/// Read a number such as 12.50, -3 or 1.5e-7, with up to 10,000 digits on each
+/// side of the point.
+fn decimal(text: Text) -> Result<Decimal> {
+    let data = text.asBytes()
+    var at = 0
+    var end = data.len
+    let negative = end > 0 && data[0] == 45
+    if negative { at = 1 }
+    let start = at
+    while at < end && decimalDigit(data[at]) { at += 1 }
+    let point = at
+    var scale = 0
+    var fine = at > start
+    if at < end && data[at] == 46 {
+        at += 1
+        while at < end && decimalDigit(data[at]) { at += 1 }
+        scale = at - point - 1
+        fine = fine && scale > 0
+    }
+    let last = at
+    if fine && at < end && (data[at] == 101 || data[at] == 69) {
+        at += 1
+        let down = at < end && data[at] == 45
+        if at < end && (down || data[at] == 43) { at += 1 }
+        let first = at
+        var power = 0
+        while at < end && decimalDigit(data[at]) {
+            power = min(10 * power + data[at] - 48, 1000000000)
+            at += 1
+        }
+        fine = at > first
+        if down { scale += power } else { scale -= power }
+    }
+    if !fine || at < end { return Err("expected a decimal number such as 12.50, found " + quoted(text)) }
+    // Zeros in front do not count.
+    var from = start
+    while from < last && (data[from] == 48 || data[from] == 46) { from += 1 }
+    if from == last { return Ok(Decimal {}) }
+    var digits = last - from
+    if from < point && last > point { digits -= 1 }
+    if scale > DECIMAL_DIGITS || digits - scale > DECIMAL_DIGITS { return Err("a decimal number has up to 10000 digits on each side of the point, found " + quoted(text)) }
+    let behind = (max(scale, 0) + 8) / 9
+    // The lowest digit belongs to this power of ten, counted from the lowest group.
+    var place = 9 * behind - scale
+    var parts = filledList((place + digits + 8) / 9, 0)
+    var unit = decimalTen(place % 9)
+    end = last
+    while end > from {
+        end -= 1
+        if end != point {
+            parts[place / 9] += unit * (data[end] - 48)
+            place += 1
+            unit = if place % 9 == 0 { 1 } else { 10 * unit }
+        }
+    }
+    return Ok(decimalFrom(negative, parts, behind))
+}
+
+private fn decimalDigit(c: Int) -> Bool noalloc uses none { return c >= 48 && c <= 57 }
+
+/// The Decimal of an Int.
+fn decimalOf(n: Int) -> Decimal {
+    var parts = emptyList<Int>()
+    var rest = n
+    while rest != 0 {
+        // The smallest Int has no positive counterpart, its digits have one.
+        parts.push(abs(rest % DECIMAL_BASE))
+        rest /= DECIMAL_BASE
+    }
+    return Decimal { negative: n < 0, parts: parts }
+}
+
+/// All digits without an exponent and without zeros at the end, such as -12.5.
+fn decimalText(a: Decimal) -> Text {
+    var out = emptyList<Text>()
+    if a.negative { out.push("-") }
+    let whole = a.parts.len - a.behind
+    if whole <= 0 { out.push("0") }
+    for i in 0..whole {
+        let part = intText(a.parts[a.parts.len - 1 - i])
+        out.push(if i == 0 { part } else { part.padStart(9, "0") })
+    }
+    if a.behind > 0 {
+        out.push(".")
+        for i in 0..a.behind {
+            let at = a.behind - 1 - i
+            var part = (if at < a.parts.len { intText(a.parts[at]) } else { "" }).padStart(9, "0")
+            if at == 0 {
+                while part.endsWith("0") { part = part.slice(0, part.len - 1) }
+            }
+            out.push(part)
+        }
+    }
+    return out.join("")
+}
+
+/// Rounded and with exactly so many digits behind the point, such as 12.50.
+fn decimalFixed(a: Decimal, places: Int, rounding: Rounding) -> Text {
+    assert(places >= 0, "expected 0 or more digits behind the point")
+    let text = decimalText(rounded(a, places, rounding))
+    if places == 0 { return text }
+    let point = text.indexOf(".")
+    if point == text.len { return text + "." + "0".repeat(places) }
+    return text + "0".repeat(places - (text.len - point - 1))
+}
+
+/// The value as an Int. A fraction or a number outside of the range is an error.
+fn decimalInt(a: Decimal) -> Result<Int> {
+    if a.behind > 0 { return Err("expected a whole number, found " + quoted(decimalText(a))) }
+    return parseInt(decimalText(a))
+}
+
+/// A text that sorts like the number: `items.sortedBy(item => item.price.decimalOrder())`.
+fn decimalOrder(a: Decimal) -> Text {
+    if a.parts.len == 0 { return "1" }
+    // The size comes first, then the digits. For a negative number all of it counts
+    // the other way round.
+    let size = 500000000 + a.parts.len - a.behind
+    var out = [if a.negative { "0" } else { "2" }, intText(if a.negative { DECIMAL_BASE - 1 - size } else { size })]
+    for i in 0..a.parts.len {
+        let part = a.parts[a.parts.len - 1 - i]
+        out.push(intText(if a.negative { DECIMAL_BASE - 1 - part } else { part }).padStart(9, "0"))
+    }
+    if a.negative { out.push("~") }
+    return out.join("")
+}
+
+/// The same number with the other sign.
+fn negated(a: Decimal) -> Decimal { return Decimal { negative: !a.negative && a.parts.len > 0, parts: a.parts, behind: a.behind } }
+
+/// -1, 0 or 1 when a is smaller than b, equal to it or larger.
+fn compared(a: Decimal, b: Decimal) -> Int uses none {
+    if a.negative != b.negative { return if a.negative { -1 } else { 1 } }
+    let order = decimalSize(a, b)
+    return if a.negative { -order } else { order }
+}
+
+// The same without the signs.
+private fn decimalSize(a: Decimal, b: Decimal) -> Int uses none {
+    if a.parts.len == 0 || b.parts.len == 0 { return min(a.parts.len, 1) - min(b.parts.len, 1) }
+    let top = a.parts.len - a.behind
+    let other = b.parts.len - b.behind
+    if top != other { return if top < other { -1 } else { 1 } }
+    for i in 0..max(a.parts.len, b.parts.len) {
+        // The one with fewer groups ends here, and the lowest group of the other is not zero.
+        if i >= a.parts.len || i >= b.parts.len { return if a.parts.len < b.parts.len { -1 } else { 1 } }
+        let x = a.parts[a.parts.len - 1 - i]
+        let y = b.parts[b.parts.len - 1 - i]
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    return 0
+}
+
+/// The exact sum.
+fn plus(a: Decimal, b: Decimal) -> Decimal {
+    if a.negative == b.negative { return decimalJoined(a, b, 1) }
+    if decimalSize(a, b) < 0 { return decimalJoined(b, a, -1) }
+    return decimalJoined(a, b, -1)
+}
+
+/// The exact difference.
+fn minus(a: Decimal, b: Decimal) -> Decimal { return plus(a, negated(b)) }
+
+// The digits of a plus or minus those of b, with the sign of a. For minus, b is
+// not larger than a.
+private fn decimalJoined(a: Decimal, b: Decimal, sign: Int) -> Decimal {
+    let behind = max(a.behind, b.behind)
+    let count = behind + max(a.parts.len - a.behind, b.parts.len - b.behind)
+    var out = emptyList<Int>()
+    var carry = 0
+    for i in 0..count {
+        let x = i - behind + a.behind
+        let y = i - behind + b.behind
+        var part = carry
+        if x >= 0 && x < a.parts.len { part += a.parts[x] }
+        if y >= 0 && y < b.parts.len { part += sign * b.parts[y] }
+        carry = 0
+        if part >= DECIMAL_BASE {
+            part -= DECIMAL_BASE
+            carry = 1
+        } else if part < 0 {
+            part += DECIMAL_BASE
+            carry = -1
+        }
+        out.push(part)
+    }
+    if carry > 0 { out.push(carry) }
+    return decimalFrom(a.negative, out, behind)
+}
+
+/// The sum of a list, zero for an empty one.
+fn decimalSum(items: List<Decimal>) -> Decimal {
+    var total = Decimal {}
+    for item in items { total = plus(total, item) }
+    return total
+}
+
+/// The exact product.
+fn times(a: Decimal, b: Decimal) -> Decimal { return decimalFrom(a.negative != b.negative, decimalProduct(a.parts, b.parts), a.behind + b.behind) }
+
+private fn decimalProduct(a: List<Int>, b: List<Int>) -> List<Int> {
+    var out = filledList(a.len + b.len, 0)
+    for i in 0..a.len {
+        let x = a[i]
+        var carry = 0
+        for j in 0..b.len {
+            let part = out[i + j] + x * b[j] + carry
+            carry = part / DECIMAL_BASE
+            out[i + j] = part - carry * DECIMAL_BASE
+        }
+        out[i + b.len] = carry
+    }
+    return out
+}
+
+/// The exact power for n from 0, such as 1.05 to the power 30. The result has up
+/// to n times as many digits, so round it.
+fn raised(a: Decimal, n: Int) -> Decimal {
+    assert(n >= 0, "expected a power of 0 or more, found " + intText(n))
+    assert(a.parts.len == 0 || n <= DECIMAL_PLACES / a.parts.len, "the power " + intText(n) + " has too many digits")
+    var result = decimalOf(1)
+    var square = a
+    var rest = n
+    while rest > 0 {
+        if rest % 2 == 1 { result = times(result, square) }
+        rest /= 2
+        if rest > 0 { square = times(square, square) }
+    }
+    return result
+}
+
+/// The nearest number with so many digits behind the point. With -3 it is a
+/// multiple of 1000.
+fn rounded(a: Decimal, places: Int, rounding: Rounding) -> Decimal { return decimalRounded(a.negative, a.parts, a.behind, places, rounding, false) }
+
+// `more` tells that further digits follow behind the lowest group. That group then
+// stands below the last digit of the result.
+private fn decimalRounded(negative: Bool, parts: List<Int>, behind: Int, places: Int, rounding: Rounding, more: Bool) -> Decimal {
+    assert(places >= -DECIMAL_PLACES && places <= DECIMAL_PLACES, "expected up to 100000 places, found " + intText(places))
+    // The last digit that stays: its group and its value in there.
+    let groups = if places > 0 { (places + 8) / 9 } else { places / 9 }
+    let at = behind - groups
+    if at < 0 { return decimalFrom(negative, parts, behind) }
+    let unit = decimalTen(9 * groups - places)
+    var out = parts
+    while out.len <= at { out.push(0) }
+    var rest = out[at] % unit
+    out[at] = out[at] - rest
+    var half = unit / 2
+    var low = at
+    if unit == 1 && at > 0 {
+        low = at - 1
+        rest = out[low]
+        half = DECIMAL_BASE / 2
+    }
+    var others = more
+    for i in 0..low { others = others || out[i] != 0 }
+    for i in 0..at { out[i] = 0 }
+    if rest == 0 && !others { return decimalFrom(negative, out, behind) }
+    // Less than a half, exactly a half or more
+    let size = if rest != half { rest - half } else if others { 1 } else { 0 }
+    let odd = out[at] / unit % 2 == 1
+    let away = match rounding {
+        HalfEven { size > 0 || size == 0 && odd }
+        HalfUp { size >= 0 }
+        HalfDown { size > 0 }
+        Up { true }
+        Down { false }
+        Ceiling { !negative }
+        Floor { negative }
+    }
+    if away {
+        out[at] = out[at] + unit
+        var i = at
+        while out[i] >= DECIMAL_BASE {
+            out[i] = out[i] - DECIMAL_BASE
+            i += 1
+            if i == out.len { out.push(0) }
+            out[i] = out[i] + 1
+        }
+    }
+    return decimalFrom(negative, out, behind)
+}
+
+private record DecimalQuotient { parts: List<Int>, rest: List<Int> }
+
+private fn decimalTrimmed(parts: List<Int>) -> List<Int> {
+    var n = parts.len
+    while n > 0 && parts[n - 1] == 0 { n -= 1 }
+    return if n == parts.len { parts } else { parts.slice(0, n) }
+}
+
+private fn decimalScaled(parts: List<Int>, factor: Int) -> List<Int> {
+    var out = emptyList<Int>()
+    var carry = 0
+    for part in parts {
+        let value = part * factor + carry
+        carry = value / DECIMAL_BASE
+        out.push(value - carry * DECIMAL_BASE)
+    }
+    out.push(carry)
+    return out
+}
+
+private fn decimalShort(parts: List<Int>, by: Int) -> DecimalQuotient {
+    var out = parts
+    var rest = 0
+    for i in 0..parts.len {
+        let at = parts.len - 1 - i
+        let value = rest * DECIMAL_BASE + parts[at]
+        out[at] = value / by
+        rest = value % by
+    }
+    return DecimalQuotient { parts: out, rest: decimalTrimmed([rest]) }
+}
+
+// Long division of whole numbers, one group at a time. The highest group of b is not zero.
+private fn decimalDivided(a: List<Int>, b: List<Int>) -> DecimalQuotient {
+    let n = b.len
+    if n == 1 { return decimalShort(a, b[0]) }
+    if a.len < n { return DecimalQuotient { parts: emptyList<Int>(), rest: decimalTrimmed(a) } }
+    // With a large first group in b, the estimate from two groups is at most two too high.
+    let factor = DECIMAL_BASE / (b[n - 1] + 1)
+    var rest = decimalScaled(a, factor)
+    let by = decimalScaled(b, factor)
+    let high = by[n - 1]
+    let next = by[n - 2]
+    var out = filledList(a.len - n + 1, 0)
+    for step in 0..out.len {
+        let j = out.len - 1 - step
+        let two = rest[j + n] * DECIMAL_BASE + rest[j + n - 1]
+        var digit = two / high
+        var left = two - digit * high
+        while left < DECIMAL_BASE && (digit >= DECIMAL_BASE || digit * next > left * DECIMAL_BASE + rest[j + n - 2]) {
+            digit -= 1
+            left += high
+        }
+        var borrow = 0
+        for i in 0..n {
+            var part = rest[i + j] - digit * by[i] - borrow
+            // How many groups to borrow, so that a part from 0 on stays.
+            borrow = if part < 0 { (DECIMAL_BASE - 1 - part) / DECIMAL_BASE } else { 0 }
+            rest[i + j] = part + borrow * DECIMAL_BASE
+        }
+        rest[j + n] = rest[j + n] - borrow
+        if rest[j + n] < 0 {
+            // One too high, which is rare: add b once.
+            digit -= 1
+            var carry = 0
+            for i in 0..n {
+                let part = rest[i + j] + by[i] + carry
+                carry = if part >= DECIMAL_BASE { 1 } else { 0 }
+                rest[i + j] = part - carry * DECIMAL_BASE
+            }
+            rest[j + n] = rest[j + n] + carry
+        }
+        out[j] = digit
+    }
+    return DecimalQuotient { parts: out, rest: decimalTrimmed(decimalShort(rest, factor).parts) }
+}
+
+// The groups times 1000000000 to the power n. Below 0 the lowest ones go.
+private fn decimalMoved(parts: List<Int>, n: Int) -> List<Int> {
+    if n < 0 { return parts.slice(min(-n, parts.len)) }
+    return filledList(n, 0) + parts
+}
+
+private fn decimalLoses(parts: List<Int>, n: Int) -> Bool {
+    for i in 0..min(-n, parts.len) { if parts[i] != 0 { return true } }
+    return false
+}
+
+/// The quotient with up to so many digits behind the point. A division by zero
+/// stops the program.
+fn dividedBy(a: Decimal, b: Decimal, places: Int, rounding: Rounding) -> Decimal {
+    assert(b.parts.len > 0, "division by zero")
+    assert(places >= -DECIMAL_PLACES && places <= DECIMAL_PLACES, "expected up to 100000 places, found " + intText(places))
+    let behind = max(places, 0) / 9 + 2
+    let move = b.behind - a.behind + behind
+    let q = decimalDivided(decimalMoved(a.parts, move), b.parts)
+    return decimalRounded(a.negative != b.negative, q.parts, behind, places, rounding, q.rest.len > 0 || decimalLoses(a.parts, move))
+}
+
+/// What is left after the whole part of a / b, with the sign of a like `%`.
+fn remainder(a: Decimal, b: Decimal) -> Decimal {
+    assert(b.parts.len > 0, "division by zero")
+    let behind = max(a.behind, b.behind)
+    let q = decimalDivided(decimalMoved(a.parts, behind - a.behind), decimalMoved(b.parts, behind - b.behind))
+    return decimalFrom(a.negative, q.rest, behind)
+}
+
+/// The square root with up to so many digits behind the point. One of a negative
+/// number stops the program.
+fn squareRoot(a: Decimal, places: Int, rounding: Rounding) -> Decimal {
+    assert(!a.negative, "a negative number has no square root")
+    assert(places >= -DECIMAL_PLACES && places <= DECIMAL_PLACES, "expected up to 100000 places, found " + intText(places))
+    let behind = max(places, 0) / 9 + 2
+    let move = 2 * behind - a.behind
+    let whole = decimalTrimmed(decimalMoved(a.parts, move))
+    let root = decimalRoot(whole)
+    let more = decimalLoses(a.parts, move) || decimalTrimmed(decimalProduct(root, root)) != whole
+    return decimalRounded(false, root, behind, places, rounding, more)
+}
+
+// The whole part of the square root, with Newton's method. It starts above the root,
+// from the two highest groups, and falls until it stands still.
+private fn decimalRoot(n: List<Int>) -> List<Int> {
+    if n.len == 0 { return n }
+    var first = toFloat(n[n.len - 1])
+    var zeros = 0
+    if n.len > 1 {
+        first = first * 1e9 + toFloat(n[n.len - 2])
+        zeros = (n.len - 2) / 2
+    }
+    var start = (first.sqrt() + 2.0)
+    if n.len > 1 && n.len % 2 == 1 { start = start * 31622.776601683795 + 2.0 }
+    let whole = start.toInt()
+    var x = decimalTrimmed(filledList(zeros, 0) + [whole % DECIMAL_BASE, whole / DECIMAL_BASE % DECIMAL_BASE])
+    while true {
+        let q = decimalDivided(n, x)
+        let sum = plus(Decimal { parts: x }, Decimal { parts: decimalTrimmed(q.parts) })
+        let next = decimalTrimmed(decimalShort(sum.parts, 2).parts)
+        if decimalSize(Decimal { parts: next }, Decimal { parts: x }) >= 0 { return x }
+        x = next
+    }
+    return x
+}
+
+/// Share an amount by weights, such as [1, 1, 1] or [50, 30, 20], without losing or
+/// adding anything: 100.00 in three parts is 33.34, 33.33 and 33.33. What is left
+/// goes to those whose share was cut the most, the first one of equals. An amount
+/// with more digits behind the point than `places` stops the program.
+fn shares(amount: Decimal, weights: List<Int>, places: Int) -> List<Decimal> {
+    assert(rounded(amount, places, Rounding.Down) == amount, "expected an amount with up to " + intText(places) + " digits behind the point, found " + quoted(decimalText(amount)))
+    assert(weights.all(w => w >= 0), "a weight is below 0")
+    let total = weights.sum()
+    assert(total > 0, "expected a weight above 0")
+    let unit = decimalPower(-places)
+    let units = times(amount, decimalPower(places)).parts
+    var left = units
+    var out = emptyList<List<Int>>()
+    var cut = emptyList<DecimalCut>()
+    for i in 0..weights.len {
+        let q = decimalDivided(decimalProduct(units, decimalOf(weights[i]).parts), decimalOf(total).parts)
+        let part = decimalTrimmed(q.parts)
+        out.push(part)
+        left = minus(Decimal { parts: left }, Decimal { parts: part }).parts
+        cut.push(DecimalCut { rest: decimalSmall(q.rest), at: i })
+    }
+    let extra = decimalSmall(left)
+    for one in cut.sortedBy(c => -c.rest).slice(0, extra) { out[one.at] = plus(Decimal { parts: out[one.at] }, decimalOf(1)).parts }
+    return out.map(part => times(Decimal { negative: amount.negative && part.len > 0, parts: part }, unit))
+}
+
+// Whole groups that make an Int
+private fn decimalSmall(parts: List<Int>) -> Int uses none {
+    var value = 0
+    for i in 0..parts.len { value = value * DECIMAL_BASE + parts[parts.len - 1 - i] }
+    return value
+}
+
+private record DecimalCut { rest: Int, at: Int }
+
+// Ten to the power n, which can be below 0.
+private fn decimalPower(n: Int) -> Decimal {
+    if n < 0 { return decimalFrom(false, [decimalTen((9 - -n % 9) % 9)], (8 - n) / 9) }
+    return Decimal { parts: filledList(n / 9, 0) + [decimalTen(n % 9)] }
+}
