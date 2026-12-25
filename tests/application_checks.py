@@ -1486,6 +1486,33 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
                 proc.terminate()
                 self.assertEqual(proc.wait(timeout=12), 0)
 
+    def clock(self, memory):
+        """A function that reads words of the memory of a pool, and one that moves its clock."""
+        def words(place, n):
+            memory.seek(place)
+            return struct.unpack(f"<{n}q", memory.read(8 * n))
+        def later(seconds):
+            """The clock counts half seconds. Wait until the pool has looked at every client."""
+            table = words(268438912, 1)[0]
+            now = words(table + 16, 1)[0] + 2 * seconds
+            memory.seek(table + 16)
+            memory.write(struct.pack("<q", now))
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
+                if all(entries[i] == 0 or entries[i] == 1 and entries[i + 2] > now for i in range(0, len(entries), 16)):
+                    return
+                time.sleep(.01)
+            self.fail("the server does not look at its clients")
+        return words, later
+
+    @staticmethod
+    def known(port, client):
+        """Whether the server still has its descriptor for this client. Without one the inode is 0."""
+        ports = f":{port:04X}", f":{client.getsockname()[1]:04X}"
+        lines = [line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+        return any(w[1].endswith(ports[0]) and w[2].endswith(ports[1]) and w[9] != "0" for w in lines)
+
     @staticmethod
     def descriptors(proc):
         return len(list(Path(f"/proc/{proc.pid}/fd").iterdir()))
@@ -3120,6 +3147,34 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             dumb.close()
             good.close()
 
+    def test_death_while_a_client_comes_in(self):
+        """A worker that dies while it takes in the client with the highest number leaves no connection behind."""
+        root = Path(DUO).parent
+        core = (root / "src/core.duo").read_text()
+        begin = core.index("fn __httpAdmit(")
+        at = core.index("two owners", begin)
+        at = core.index("\n", at) + 1
+        self.assertLess(at, core.index("\n}\n", begin))
+        folder = Path(self.dir)
+        # In this runtime a worker rests for a moment as soon as it owns the connection.
+        (folder / "core.duo").write_text(core[:at] + "    __pause(500000000)\n" + core[at:])
+        subprocess.run([DUO, "bootstrap", "src/compiler.duo", folder / "core.duo", "-o", folder / "duo"], cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        (folder / "app.duo").write_text('''use http
+fn handle(req: Request) -> Response { return Response { status: 200, contentType: "", body: "x" } }
+fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 2) }''')
+        subprocess.run([folder / "duo", "build", folder / "app.duo", "-o", folder / "app"], check=True, stdout=subprocess.DEVNULL, timeout=60)
+        with subprocess.Popen([folder / "app", "0"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            port = int(proc.stdout.readline())
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                time.sleep(.2)
+                for pid in self.workers(proc): os.kill(pid, signal.SIGKILL)
+                with contextlib.suppress(ConnectionError): self.assertEqual(client.recv(100), b"")
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as client:
+                client.request("GET", "/")
+                self.assertEqual(client.getresponse().read(), b"x")
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=12), 0)
+
     def test_ping_behind_what_waits(self):
         """A ping can stand behind much that a slow client still takes. The time for the answer begins behind it."""
         code = '''use http
@@ -3132,27 +3187,8 @@ fn message(m: Message) uses net { sendSocket(m.socket, bytes(parseInt(m.data.asT
 fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 2, 5, message) }'''
         size = 200000
         with self.serving(code) as (port, proc), open(f"/proc/{proc.pid}/mem", "r+b", 0) as memory:
-            def words(place, n):
-                memory.seek(place)
-                return struct.unpack(f"<{n}q", memory.read(8 * n))
-            def later(seconds):
-                """Move the clock of the pool, which counts half seconds, and wait until it has looked at every client."""
-                table = words(268438912, 1)[0]
-                now = words(table + 16, 1)[0] + 2 * seconds
-                memory.seek(table + 16)
-                memory.write(struct.pack("<q", now))
-                end = time.monotonic() + 10
-                while time.monotonic() < end:
-                    entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
-                    if all(entries[i] == 0 or entries[i] == 1 and entries[i + 2] > now for i in range(0, len(entries), 16)):
-                        return
-                    time.sleep(.01)
-                self.fail("the server does not look at its clients")
-            def known(client):
-                """Whether the server still has this connection open."""
-                ports = f":{port:04X}", f":{client.getsockname()[1]:04X}"
-                lines = [line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]]
-                return any(w[1].endswith(ports[0]) and w[2].endswith(ports[1]) and w[3] == "01" for w in lines)
+            words, later = self.clock(memory)
+            known = lambda client: self.known(port, client)
             steady, dumb, stuck = clients = [self.join(port, "a", buffer=4096)[:2] for _ in range(3)]
             def take(n):
                 """Both read in turns, so that neither of them stands still for long when the machine is busy."""
@@ -3184,6 +3220,178 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             # When half a minute has passed until here, the next ping is there already.
             answer = self.next_frame(steady[1])
             self.assertEqual(self.next_frame(steady[1]) if answer == (9, b"") else answer, (2, b"aaaaa"))
+
+    def test_slow_clients_get_the_end(self):
+        """The last answer reaches a client that takes it slowly and goes on sending meanwhile."""
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net, clock {
+    if req.path == "/ws" && openSocket(req, "a") { return Response { body: "" } }
+    if req.path == "/crash" { assert(false) }
+    if req.path == "/sleep" { sleepMillis(9000) }
+    if req.path == "/wrong" { return Response { status: 1000 } }
+    if req.path == "/stream" { startStream(200, "text/plain") }
+    return Response { contentType: "text/plain", body: bytes(parseInt(requestQuery()).getOr(0), 97) }
+}
+fn message(m: Message) uses net {
+    sendSocket(m.socket, bytes(300000, 98))
+    closeSocket(m.socket, 4001)
+}
+fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 4, 1, message) }'''
+        get = lambda path, *more: "\r\n".join([f"GET {path} HTTP/1.1", "Host: a", *more, "", ""]).encode()
+        body = b"a" * 300000
+        upgrade = get("/ws", "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
+        cases = {
+            "last answer": (get("/?300000", "Connection: close"), body),
+            "stream": (b"GET /stream?300000 HTTP/1.0\r\n\r\n", body),
+            "refused body": (get("/?300000") + b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5000000\r\n\r\n", b"Payload Too Large"),
+            "broken request": (get("/?300000") + b"nothing\r\n\r\n", b"Bad Request"),
+            "worker over its time": (get("/?300000") + get("/sleep"), b"Gateway Timeout"),
+            "worker with a mistake": (get("/?300000") + get("/crash"), b"Internal Server Error"),
+            "wrong answer": (get("/?300000") + get("/wrong"), b"Internal Server Error"),
+            "closed WebSocket": (upgrade + self.frame(1, b"x"), b"b" * 300000 + b"\x88\x02" + struct.pack(">H", 4001)),
+        }
+        def slowly(port, first, stop=None):
+            """Take 100 KB in a second and send a byte three times meanwhile."""
+            with socket.socket() as client:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                client.settimeout(10)
+                client.connect(("127.0.0.1", port))
+                client.sendall(first)
+                got, sent = b"", time.monotonic()
+                try:
+                    while data := client.recv(2000):
+                        got += data
+                        time.sleep(.02)
+                        if time.monotonic() - sent > .3:
+                            sent = time.monotonic()
+                            client.sendall(b"\x89\x80abcd" if first.startswith(b"GET /ws") else b"x")
+                        if stop and len(got) > 20000:
+                            stop = stop()
+                except OSError as reason: return f"{len(got)} bytes and then {reason}"
+                return got
+        with self.serving(code) as (port, proc):
+            time.sleep(.2)
+            before = self.descriptors(proc)
+            with concurrent.futures.ThreadPoolExecutor(8) as many:
+                results = {name: many.submit(slowly, port, first) for name, (first, _) in cases.items()}
+            lost = {}
+            for name, (_, end) in cases.items():
+                got = results[name].result()
+                if isinstance(got, str) or not got.endswith(end): lost[name] = got if isinstance(got, str) else f"{len(got)} bytes, the last ones {got[-30:]}"
+            # Who sends a whole refused body before it reads must get its answer, too.
+            with socket.create_connection(("127.0.0.1", port), 10) as client:
+                try:
+                    client.sendall(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 50000000\r\n\r\n" + bytes(50000000))
+                    if b"413 Payload" not in client.recv(1000): lost["upload"] = "another answer"
+                except OSError as reason: lost["upload"] = str(reason)
+            end = time.monotonic() + 8
+            while self.descriptors(proc) > before and time.monotonic() < end: time.sleep(.1)
+            self.assertEqual(self.descriptors(proc), before)
+            # A server that stops lets them finish, although they are idle for it.
+            got = slowly(port, get("/?300000"), proc.terminate)
+            if isinstance(got, str) or not got.endswith(body): lost["stop"] = got if isinstance(got, str) else f"{len(got)} bytes"
+        self.assertFalse(lost, "\n".join(f"{name}: {what}" for name, what in lost.items()))
+
+    def test_refused_upload_with_busy_workers(self):
+        """While no worker has time, a client that still sends its refused body does not lose the answer."""
+        code = '''use http
+fn handle(req: Request) -> Response uses clock {
+    sleepMillis(5000)
+    return Response { body: "slept" }
+}
+fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 1) }'''
+        with self.serving(code) as (port, _), socket.create_connection(("127.0.0.1", port), 10) as upload, \
+             socket.create_connection(("127.0.0.1", port), 10) as other:
+            upload.sendall(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9000000\r\n\r\n")
+            time.sleep(.2)
+            other.sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            for _ in range(40):
+                time.sleep(.1)
+                upload.sendall(b"x" * 1000)
+            self.assertTrue(upload.recv(1000).endswith(b"Payload Too Large"))
+            self.assertTrue(other.recv(1000).endswith(b"slept"))
+
+    def test_end_of_slow_clients_has_limits(self):
+        """Behind the last answer a client stays as long as it takes something, but it cannot stay by sending or by waiting."""
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net {
+    if req.path == "/ws" && openSocket(req, requestQuery()) { return Response { body: "" } }
+    return Response { body: bytes(parseInt(requestQuery()).getOr(0), 97) }
+}
+fn message(m: Message) uses net {
+    for s in sockets("quiet") {
+        sendSocket(s, bytes(200000, 98))
+        closeSocket(s, 4001)
+    }
+}
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 5, message) }'''
+        ask = lambda size, more="": f"GET /?{size} HTTP/1.1\r\nHost: a\r\n{more}\r\n".encode()
+        with self.serving(code) as (port, proc), open(f"/proc/{proc.pid}/mem", "r+b", 0) as memory:
+            words, later = self.clock(memory)
+            def client(data):
+                one = socket.socket()
+                self.addCleanup(one.close)
+                one.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                one.settimeout(10)
+                one.connect(("127.0.0.1", port))
+                one.sendall(data)
+                return one
+            def take(one, size):
+                got = b""
+                while len(got) < size and (data := one.recv(size - len(got))): got += data
+                return got
+            last = "Connection: close\r\n"
+            steady, stuck, done, idle = [client(ask(size, more)) for size, more in ((200000, last), (200000, last), (5, last), (200000, ""))]
+            quiet, stream, _ = self.join(port, "quiet", buffer=4096)
+            other, answers, _ = self.join(port, "other")
+            for one, frames in (quiet, stream), (other, answers):
+                one.sendall(self.frame(9, b"here"))
+                self.assertEqual(self.next_frame(frames), (10, b"here"))
+            other.sendall(self.frame(1, b"close the quiet one"))
+            time.sleep(.3)
+            later(3)
+            # The answer has arrived and nothing follows, so it is of no use that the client keeps the connection.
+            self.assertEqual([self.known(port, one) for one in (steady, stuck, done, idle, quiet)], [True, True, False, True, True])
+            # Smaller steps than the limit of 10 seconds, because a busy machine needs time of its own.
+            for part in range(5):
+                self.assertEqual((len(take(steady, 12000)), len(stream.read(12000))), (12000, 12000))
+                steady.sendall(b"x")
+                if part == 0: stuck.sendall(b"x")
+                time.sleep(.2)
+                later(5)
+            self.assertEqual((self.known(port, steady), self.known(port, stuck)), (True, False))
+            self.assertEqual(words(words(268438912, 1)[0] + 1040, 1), (1,))
+            self.assertTrue(take(steady, 300000).endswith(b"a" * 1000))
+            # The time of a closed WebSocket is over now, and later that of an idle client. Both have not taken all yet.
+            def sends(one):
+                self.assertTrue(self.known(port, one))
+                for _ in range(2):
+                    one.sendall(b"\x89\x80abcd")
+                    time.sleep(.1)
+            sends(quiet)
+            self.assertTrue(stream.read().endswith(b"b" * 1000 + b"\x88\x02" + struct.pack(">H", 4001)))
+            later(45)
+            sends(idle)
+            self.assertTrue(take(idle, 300000).endswith(b"a" * 1000))
+            # Sending alone keeps nobody here for more than ten seconds, and nobody has to go before that.
+            flood = client(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9000000\r\n\r\n")
+            def send():
+                with contextlib.suppress(OSError):
+                    while True:
+                        flood.sendall(b"x" * 100)
+                        time.sleep(.01)
+            many = threading.Thread(target=send)
+            many.start()
+            time.sleep(.3)
+            tick = lambda: words(words(268438912, 1)[0] + 16, 1)[0]
+            start = before = tick()
+            while self.known(port, flood) and before < start + 60:
+                before = tick()
+                later(1)
+            many.join()
+            self.assertIn(before - start, range(14, 30))
 
     def test_http_websocket(self):
         code = '''use http

@@ -140,6 +140,8 @@ The server knows no limits for one address or one user: it does not count connec
 
 A body from `fileBytes` or `staticFile` needs no space at all. The kernel sends it from the file with `sendfile`, 2 MiB in one turn, so one large download does not keep a worker from the others.
 
+A connection does not end while the client still has to take a part of its last answer or its last message. A plain close would throw this part away as soon as the client sends another byte. So the server says that nothing more follows, throws away what still comes in and closes when the client has everything. One that has everything and goes on sending has 10 seconds from the answer on, because many clients read only after they have sent a whole body. While the server stops, a client has to take 4 KiB in 2.5 seconds, and after 10 seconds all connections end.
+
 The server tells what it has done. Its own answers with 400, 408, 413, 500, 503 and 504 are counted, and so are clients that were cut off because they took nothing, because too much waited or because they did not answer a ping. `poolState()` returns these numbers and `metricsText()` publishes them. When clients are cut off or refused for lack of space, a line on standard error names the reason and the limit, at most every five seconds.
 
 A supervisor process runs no application code. It counts time in half-second ticks, ends overdue connections, answers 504 for a handler past its deadline and 500 for a worker that died, starts replacements and closes what they had open. A process can end at any step, also between two changes that belong together. It therefore writes down in the shared table what it is about to do, and the supervisor completes that step or finds out that nothing has happened. No total is guessed or corrected later. A handler has 30 seconds unless `seconds` says otherwise, from 1 through 3,600.
@@ -154,6 +156,7 @@ A function that waits for a name sleeps on a number in the memory that all proce
 | Complete request | 60 seconds, and one more for each 64 KiB |
 | Idle connection | 75 seconds |
 | Response or message of which the client takes less than 4 KiB | 10 seconds |
+| Client that has its last answer and still sends | 10 seconds |
 | Headers that the handler adds to an answer | 8 KiB |
 | WebSocket message, incoming and outgoing | 1 MiB and 16 MiB |
 | Waiting messages of a WebSocket client, above which nothing more is read from it | 1 MiB |

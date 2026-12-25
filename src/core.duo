@@ -5350,7 +5350,7 @@ fn __endStream(response: Int) -> Bool {
 //
 // Owner 0 is free and 1 waits for an event. 2 + 2i belongs to worker i, and
 // 3 + 2i is about to wait. Phases are 0 idle, 1 header, 2 body, 3 chunked
-// body, 4 writing, 5 discarding input after an error, 6 WebSocket and
+// body, 4 writing, 5 discarding input behind the last answer, 6 WebSocket and
 // 7 outgoing.
 fn __httpEntry(fd: Int) -> Int { return __recordAt(__word(268438912), fd) }
 fn __httpSlot(index: Int) -> Int { return __word(268438912) + 4096 + 256 * index }
@@ -5420,13 +5420,15 @@ fn __httpClaim(e: Int) -> Bool {
 
 fn __httpAdmit(fd: Int) -> Int {
     let pool = __word(268438912)
+    // The number comes first. The supervisor looks at no higher ones for what a dead
+    // worker has left behind, and its client would wait for ever.
+    var top = __word(pool + 32)
+    while fd > top && !__cas(pool + 32, top, fd) { top = __word(pool + 32) }
     let e = __httpEntry(fd)
     if !__cas(e, 0, __word(268438928)) { __fail("a connection has two owners\n") }
     let generation = __word(e + 8) % 1073741823 + 1
     for i in 2..16 { __store(e + 8 * i, 0) }
     __store(e + 8, generation)
-    var top = __word(pool + 32)
-    while fd > top && !__cas(pool + 32, top, fd) { top = __word(pool + 32) }
     if __word(pool + 48) == 0 { __sys(62, __word(pool + 56), 17, 0, 0, 0, 0) }
     return e
 }
@@ -5779,35 +5781,80 @@ fn __httpDue(fd: Int, due: Bool) {
     if due { __store(slot + 16, fd + 1) } else if __word(slot + 16) == fd + 1 { __store(slot + 16, 0) }
 }
 
-// Finish with an error. Half-close and keep reading for a moment, or a
-// reset caused by unread input could overtake the response.
+// Finish with an error. Half-close and keep reading, or a reset caused by unread
+// input could overtake the response.
 fn __httpReject(fd: Int, e: Int, reason: Int) {
     __httpTell(fd, reason, false)
     __httpLeave(fd, e)
 }
 
+// The client can still have megabytes to take, and a close at this moment would
+// throw them away as soon as it sends another byte. So its connection stays until it
+// has taken all of them, and what it sends is thrown away. The record has the tick
+// of the last input (+40) and of the last progress (+48), and how much was left then
+// (+80), -1 before the first look.
 fn __httpLeave(fd: Int, e: Int) {
+    let tick = __word(__word(268438912) + 16)
     __sys(48, fd, 1, 0, 0, 0, 0)
     __httpDiscard(e)
     __store(e + 24, 5)
-    __store(e + 40, 0)
-    __store(e + 104, __word(__word(268438912) + 16))
+    __store(e + 40, tick)
+    __store(e + 48, tick)
+    __store(e + 80, -1)
+    __httpGives(fd, e)
+    __store(e + 16, tick + __httpPause())
     __httpLinger(fd, e)
 }
 
+// How many ticks to the next look at a client that takes the last bytes.
+fn __httpPause() -> Int {
+    if __word(__word(268438912)) != 0 { return 1 }
+    return 4
+}
+
+// Throw away up to 2 MiB of what has come, then others have their turn. The kernel
+// drops the bytes without a copy.
 fn __httpLinger(fd: Int, e: Int) {
-    var seen = __word(e + 40)
+    let tick = __word(__word(268438912) + 16)
+    var seen = 0
     while seen < 2097152 {
-        let n = __sys(45, fd, __word(268438936), 16384, 64, 0, 0)
-        if n > 0 { seen += n } else if n == -11 {
-            __store(e + 40, seen)
-            var patience = 4
-            if __word(__word(268438912)) != 0 { patience = 1 }
-            __httpWait(fd, e, __word(e + 104) + patience)
-            return
-        } else if n != -4 { seen = 2097152 }
+        let n = __sys(45, fd, __word(268438936), 16384, 96, 0, 0)
+        if n == -11 { break }
+        if n == 0 || n < 0 && n != -4 { __httpClose(fd, e) return }
+        if n > 0 {
+            seen += n
+            __store(e + 40, tick)
+        }
     }
-    __httpClose(fd, e)
+    if __word(e + 16) <= tick { __httpLook(fd, e) } else { __httpWait(fd, e, __word(e + 16)) }
+}
+
+// Whether a client that has got its last answer may stay. It has to take 4 KiB in 10
+// seconds, or in 2.5 seconds while the server stops. Once nothing is left, it has one
+// more pause to read it. One that is still sending gets up to 10 seconds from the
+// answer or its last 64 KiB on, because many read only after they have sent everything.
+fn __httpLook(fd: Int, e: Int) {
+    let tick = __word(__word(268438912) + 16)
+    let pause = __httpPause()
+    let before = __word(e + 80)
+    let left = __httpLeft(fd)
+    __httpGiven(fd, e)
+    var stays = tick < __word(e + 48) + 5 * pause
+    if left == 0 && before <= 0 { stays = tick < __word(e + 40) + pause && tick < __word(e + 104) + 20 } else if before < 0 || left == 0 || left + 4096 <= before {
+        __store(e + 80, left)
+        __store(e + 48, tick)
+        stays = true
+    }
+    if stays { __httpWait(fd, e, tick + pause) } else {
+        if left > 0 { __atomicAdd(__word(268438912) + 1040, 1) }
+        __httpClose(fd, e)
+    }
+}
+
+// Close a connection behind its last answer. Usually the client has it already and
+// sends nothing more.
+fn __httpFinish(fd: Int, e: Int) {
+    if __httpLeft(fd) > 0 || __httpReady(fd, 5) { __httpLeave(fd, e) } else { __httpClose(fd, e) }
 }
 
 // Read until one request is complete. Returns zero after handing the
@@ -6214,9 +6261,9 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             __httpWait(fd, e, __word(pool + 16) + 2)
             return
         }
-        if sent < 0 { __httpClose(fd, e) return }
+        if sent < 0 { __httpFinish(fd, e) return }
         if !keep {
-            if ready > 0 { __httpLeave(fd, e) } else { __httpClose(fd, e) }
+            if ready > 0 { __httpLeave(fd, e) } else { __httpFinish(fd, e) }
             return
         }
         if ready == 0 { __httpIdle(fd, e) return }
@@ -6228,7 +6275,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             __store(e + 56, 0)
             __store(e + 72, ready)
             __store(e + 96, 1)
-            if !(__httpKeepBytes(e, ready) && __httpSave(e, input + from, ready, 0)) { __httpClose(fd, e) return }
+            if !(__httpKeepBytes(e, ready) && __httpSave(e, input + from, ready, 0)) { __httpFinish(fd, e) return }
             __store(e + 24, 4)
             __httpWait(fd, e, __word(pool + 16) + 20)
             return
@@ -6519,7 +6566,10 @@ fn __httpSweep(stopped: Int) {
         if __word(e) == 1 && (__word(e + 16) <= tick || stopped > 0 && (__word(e + 24) < 4 || __word(e + 24) > 5)) && __cas(e, 1, __word(268438928)) {
             let phase = __word(e + 24)
             let until = __word(e + 16)
-            if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 6 { __socketSweep(fd, e, stopped) } else if __httpReady(fd, phase) {
+            if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 6 { __socketSweep(fd, e, stopped) } else if phase == 5 {
+                // Busy workers may have left input there, and a close would turn it into a reset.
+                __httpLinger(fd, e)
+            } else if __httpReady(fd, phase) {
                 __httpWait(fd, e, __httpLater(until, tick + 2))
             } else if until > tick && (stopped == 0 || phase > 3 || phase > 0 && tick < stopped + 6 || phase == 0 && __word(e + 120) < 2 && tick < stopped + 2) {
                 __httpWait(fd, e, until)
@@ -6529,8 +6579,10 @@ fn __httpSweep(stopped: Int) {
             } else if phase > 0 && phase < 4 {
                 __httpReject(fd, e, __httpLate())
             } else {
-                if phase == 4 { __atomicAdd(pool + 1040, 1) }
-                __httpClose(fd, e)
+                if phase == 4 {
+                    __atomicAdd(pool + 1040, 1)
+                    __httpClose(fd, e)
+                } else { __httpFinish(fd, e) }
             }
         }
     }
@@ -6669,7 +6721,7 @@ fn __httpBury(index: Int, late: Int) -> Bool {
         let owner = __word(e)
         if owner == tag && __word(e + 24) == 7 { __linkDrop(__word(268438912), fd, e) } else if owner == tag && __word(e + 24) == 6 { __socketBury(fd, e) } else if owner == tag {
             if __word(slot + 16) == fd + 1 { __httpTell(fd, __httpBroken(), __word(slot + 24) > 4294967296) }
-            __httpClose(fd, e)
+            __httpFinish(fd, e)
         } else if owner == 1 || owner == tag + 1 { __httpAsk(fd, e, owner) } else if owner % 2 == 1 {
             // Another process is just giving this one back. Look again when it has.
             __writeByte(late + fd, 1)
@@ -7630,6 +7682,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
     let waits = __outboxWaits(box)
     var next = until
     var ended = false
+    var over = false
     if waits && __word(box + 24) + __outboxPatience(box) <= tick {
         // A pool that is too busy to send is not the fault of the client.
         ended = !__httpReady(fd, 4) && !__httpTakes(fd, box + 48)
@@ -7638,7 +7691,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
     if !ended {
         if last > 0 && waits { next = tick + 20 } else if last == 3 && __httpReady(fd, 4) || last < 2 && __httpReady(fd, 6) {
             next = soon
-        } else if last > 0 { ended = until <= tick } else if stopped > 0 {
+        } else if last == 3 { ended = until <= tick } else if last > 0 { over = until <= tick } else if stopped > 0 {
             __socketLast(fd, e, 1001)
             next = tick + 4
         } else if waits { next = tick + 60 } else if until <= tick {
@@ -7653,8 +7706,14 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
         }
     }
     if ended { __socketDrop(fd, e) return }
+    if over {
+        // Its last frame is out, but perhaps not taken yet. From phase 5 on nobody sends.
+        __store(e + 88, 1)
+        __outboxClear(box)
+        __store(e + 24, 5)
+    }
     __cas(__socketTag(fd), 1026, 0)
-    __httpWait(fd, e, next)
+    if over { __httpLeave(fd, e) } else { __httpWait(fd, e, next) }
 }
 
 // A worker died while it handled a message of this client. The next one tells

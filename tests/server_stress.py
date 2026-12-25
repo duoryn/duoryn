@@ -214,8 +214,12 @@ class Http(Client):
         if self.kind == "vanish" and not self.out:
             self.count["clients that vanished"] += 1
             self.finish(self.rng.random() < .5)
-        elif self.kind == "slow" and self.rng.random() < .7:
-            return True
+        elif self.kind == "slow":
+            if self.closes and self.wanted and not self.out and self.rng.random() < .02:
+                # What follows the last request must not cost it a part of the answer.
+                self.count["bytes behind the last request"] += 1
+                self.out.append(b"x")
+            return self.rng.random() < .7
         return self.done
 
     def parse(self):
@@ -507,8 +511,9 @@ class Run:
         app = build / "stress"
         subprocess.run([options.compiler, "build", ROOT / "tests/server_stress.duo", "-o", app], check=True, stdout=subprocess.DEVNULL)
         # A file opened twice, because the server and a reader of one open file would share the place in it.
-        written = open(build / "log", "w")
-        self.log = open(build / "log")
+        log = options.log or build / "log"
+        written = open(log, "w")
+        self.log = open(log)
         slow = [options.pauses] if options.pauses else []
         self.server = subprocess.Popen([app, "0", str(options.workers), folder / "round", self.mark, *slow], stdout=subprocess.PIPE, stderr=written)
         written.close()
@@ -684,6 +689,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=DUO, help="another compiler than the one of this folder")
     parser.add_argument("--pauses", metavar="PLACES", help="the runtime of this compiler comes from server_pauses.py, and these places are slow")
     parser.add_argument("--status", type=Path)
+    parser.add_argument("--log", type=Path, help="keep here what the server writes to standard error")
     parser.add_argument("--folder", default="/dev/shm" if os.access("/dev/shm", os.W_OK) else None)
     options = parser.parse_args()
     start = time.monotonic()
