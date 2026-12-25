@@ -341,7 +341,7 @@ def tickets_in_pieces(s, peer):
 
 @case("end 3")
 def empty_records(s, peer):
-    s.client.sendall(b"".join(s.seal(23, b"") for _ in range(5000)) + s.seal(23, b"abc"))
+    s.client.sendall(b"".join(s.seal(23, b"") for _ in range(900)) + s.seal(23, b"abc"))
     peer.expect(b"abc")
     goodbye(s)
 
@@ -378,6 +378,7 @@ def swapped(s):
 
 
 UNEXPECTED, UNREADABLE, DAMAGED = ("TLS: " + t for t in ("unexpected message", "cannot decode message", "damaged record"))
+sends("too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)))
 sends("goodbye and more", "end 3", lambda s: s.seal(23, b"abc") + s.seal(21, b"\1\0") + s.seal(23, b"later"))
 sends("altered text", "send: connection lost", lambda s: s.seal(23, b"abc") + altered(s.seal(23, b"def"), 7))
 sends("altered tag", "after 0: " + DAMAGED, lambda s: altered(s.seal(23, b"def"), -1))

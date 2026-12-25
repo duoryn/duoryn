@@ -1147,7 +1147,17 @@ private fn lookupGoesOn(lookup: Lookup, end: Int) -> Result<Lookup> uses connect
     } else {
         while problem == "" && (l.replies[0].len == 0 || l.replies[1].len == 0) {
             match receiveData(l.id, 65535, 0) {
-                Ok(reply) { for i in 0..2 { if l.replies[i].len == 0 && dnsMatches(reply, l.asked[i]) { l.replies[i] = reply } } }
+                Ok(reply) {
+                    var fits = false
+                    for i in 0..2 {
+                        if l.replies[i].len == 0 && dnsMatches(reply, l.asked[i]) {
+                            l.replies[i] = reply
+                            fits = true
+                        }
+                    }
+                    // Others can send so much that there is always something to read.
+                    if !fits && monotonicNanos() >= l.until { problem = "timed out" }
+                }
                 Err(reason) { problem = reason }
             }
         }

@@ -24,6 +24,7 @@ import queue
 import random
 import re
 import resource
+import shutil
 import signal
 import socket
 import ssl
@@ -1046,6 +1047,59 @@ for i in 0..80000 {""" + expr + "} print(" + ("s.items.len" if expr.startswith("
         manifest.mkdir()
         done = subprocess.run([DUO, "check", "main.duo"], cwd=app, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.stderr, f"main.duo:1:5  E110  expected a file, found a folder: {manifest}\n")
+
+    def test_death_while_a_program_starts(self):
+        """A worker that is killed while it starts a program closes no file of another worker and leaves none behind."""
+        (self.dir / "note").write_text("still open")
+        app = self.build('''use http
+use process
+fn handle(r: Request) -> Response uses net, files, process, clock {
+    for i in 0..200 {
+        if r.path == "/run" { let _ = outputOf("/bin/true", []) } else {
+            match fileBytes("note") {
+                Ok(file) { for j in 0..60 { if file.slice(6, 10).asText() != "open" { return Response { body: "wrong" } } } }
+                Err(reason) { return Response { status: 500, body: reason } }
+            }
+        }
+    }
+    return Response { body: "still open" }
+}
+fn main() uses net, files, process, clock, console {
+    print(listen(0)?)
+    serveHttp(handle, 12)
+}''')
+        with subprocess.Popen([app], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            port, stop, wrong, whole = int(proc.stdout.readline()), time.monotonic() + 8, [], []
+            def ask(path):
+                while time.monotonic() < stop:
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), 5) as s:
+                            s.sendall(f"GET /{path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                            got = s.makefile("rb").read()
+                    except OSError: continue
+                    if path == "hold" and got.startswith(b"HTTP/1.1 200"): (whole if got.endswith(b"still open") else wrong).append(got)
+            said = []
+            threads = [threading.Thread(target=ask, args=[path]) for path in 8 * ["run"] + 4 * ["hold"]] + [threading.Thread(target=lambda: said.append(proc.stderr.read()))]
+            for t in threads: t.start()
+            children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+            while time.monotonic() < stop:
+                time.sleep(.002)
+                workers = children.read_text().split()
+                if workers:
+                    with contextlib.suppress(ProcessLookupError): os.kill(int(random.choice(workers)), signal.SIGKILL)
+            for t in threads[:-1]: t.join()
+            # A handler whose client has given up can still run programs for a while. Behind that nobody needs their descriptors.
+            left, end = [None], time.monotonic() + 15
+            while left and time.monotonic() < end:
+                time.sleep(.1)
+                left = [name for name in map(os.readlink, Path(f"/proc/{proc.pid}/fd").iterdir()) if "pidfd" in name]
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=15), 0)
+            threads[-1].join()
+        self.assertNotIn(b"error 9", said[0])
+        self.assertLess(len(left), 3)
+        self.assertEqual(wrong, [])
+        self.assertGreater(len(whole), 0)
 
     def test_messages_of_typical_mistakes(self):
         """tests/messages.txt has programs with one mistake each, and behind each the whole message."""
@@ -4669,6 +4723,83 @@ fn main() uses args, console, connect, files, clock, random {
         self.assertEqual(ask(good, "/5", roots="absent"), [f"TLS: cannot read trusted authorities: no such file or folder: {self.dir}/absent.pem"])
         (self.dir / "empty.pem").write_text("nothing")
         self.assertEqual(ask(good, "/5", roots="empty"), [f"TLS: no trusted authorities in the file {self.dir}/empty.pem, expected certificates in PEM"])
+
+    def test_tls_more_than_a_goodbye(self):
+        """A megabyte behind the goodbye of a server goes nowhere."""
+        self.certificate("root", section="authority")
+        context = self.certificate("good", "root")
+        app = self.build('''use client
+fn main() uses args, console, connect, files, clock, random {
+    var r = fetchRequest("GET", arg(0), bytes(0))
+    r.roots = arg(1)
+    r.timeoutMillis = 5000
+    for i in 0..4 {
+        match fetch(r) { Ok(a) { print(a.body.asText()) } Err(e) { print(e) } }
+        // What the client has freed by now has to be whole.
+        var parts = emptyList<Bytes>()
+        for j in 0..100 { parts.push(bytes(3000, 7)) }
+        for p in parts { if p != bytes(3000, 7) { print("changed") } }
+    }
+}''')
+        def talk(client):
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            secure = context.wrap_bio(incoming, outgoing, server_side=True)
+            def until(step):
+                while True:
+                    try:
+                        return step()
+                    except ssl.SSLWantReadError:
+                        client.sendall(outgoing.read())
+                        incoming.write(client.recv(65536))
+            until(secure.do_handshake)
+            until(lambda: secure.read(65536))
+            secure.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
+            with contextlib.suppress(ssl.SSLWantReadError):
+                secure.unwrap()
+            with contextlib.suppress(OSError):
+                client.sendall(outgoing.read() + b"A" * 1000000)
+        with self.listening(talk) as port:
+            lines = self.run_app(app, f"https://localhost:{port}/", self.dir / "root.pem")
+        self.assertEqual(lines, 4 * [f"connection closed within the response: localhost:{port}"])
+
+    def test_flood_of_wrong_name_answers(self):
+        """Somebody who sends wrong answers without end does not keep a lookup beyond its limit."""
+        ways = [["unshare", "-rnm"], *[["sudo", "-n", "unshare", "-nm"]] * ("CI" in os.environ)]
+        way = next((w for w in ways if shutil.which(w[0]) and subprocess.run([*w, "true"], capture_output=True).returncode == 0), None)
+        if way is None: self.skipTest("no network of its own here, its name server needs port 53")
+        app = self.build('''use client
+fn main() uses console, connect, files, clock, random {
+    print(fetch(FetchRequest { url: "http://shop.example/", timeoutMillis: 1000 }).isErr())
+}''')
+        (self.dir / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+        flood = self.dir / "flood.py"
+        flood.write_text('''import os, socket, subprocess, sys, time
+server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+server.bind(("127.0.0.1", 53))
+start = time.monotonic()
+app = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, text=True)
+_, client = server.recvfrom(4096)
+senders = []
+for _ in range(8):
+    senders.append(os.fork())
+    if senders[-1] == 0:
+        server.connect(client)
+        while time.monotonic() < start + 8:
+            try: server.send(b"x")
+            except OSError: pass
+        os._exit(0)
+said = app.communicate(timeout=20)[0].strip()
+print(said, time.monotonic() - start)
+for pid in senders:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+''')
+        done = subprocess.run([*way, "sh", "-c", 'ip link set lo up && mount --bind "$1" "$(realpath /etc/resolv.conf)" && exec "$2" -B "$3" "$4"', "sh",
+                               self.dir / "resolv.conf", sys.executable, flood, app], capture_output=True, text=True, timeout=40)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        failed, took = done.stdout.split()
+        self.assertEqual(failed, "true")
+        self.assertLess(float(took), 5)
 
     def test_tls_between_workers(self):
         """Workers pass encrypted connections on, also when some are killed."""

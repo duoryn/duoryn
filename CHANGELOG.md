@@ -15,7 +15,6 @@ Not released yet.
 - **The server counts WebSocket clients that did not answer a ping.** They are the thirteenth number of `poolState()` and `http_clients_cut_total{reason="silent"}` in `metricsText()`. Until now such a client went without a trace.
 - **A broken `%4;` in the address of a PostgreSQL server is an error.** It became a wrong character before.
 - **A compiler that others can check.** `python3 scripts/reproduce.py` builds the compiler with the released one of an older version and compares the bytes. GitHub does this for every change. The packages of a release have the same bytes on every machine, whatever its `umask` is.
-- **The extension for VS Code never starts a program of the open folder.** Before, it did when the `PATH` had an entry such as `.` and the window was opened from that folder.
 - **A full server stays open for others.** Many clients that began a request and never ended it, or many WebSockets, could use up all descriptors, and everybody else got a 503. Now the client goes whose request has been coming in for the longest time, and WebSockets leave room for others.
 - **Of many new clients the oldest makes room.** When a full server got hundreds of silent connections within half a second, it closed the newest, so an honest client had little chance. Connections and what waits for them could also use up all descriptors, and then a handler could not open a file. Now a sixteenth of them stays free for that.
 - **Announced bodies take no space.** A few short requests that announced large bodies could end the uploads of others with a 503. Now only bytes count that have come in.
@@ -28,11 +27,20 @@ Not released yet.
 - **Cookies that browsers ignore are errors.** `sendCookie` sent them without a word, for example `SameSite=None` without `Secure` or more than 4,096 bytes. One damaged cookie also hid all others from `cookie(name)`.
 - **No half files.** A worker that was ended within `writeFile` left its unfinished file on the disk.
 - **An example for logins** with sessions, a limit for attempts and forms that other sites cannot send: `examples/login.duo`.
-- **A check that was left out wrongly.** A file with holes can say that it has almost 8 EiB. `fileBytes` took this length, although the optimizer relies on no length above 1 EiB, so `list[data.len * 2]` could read or change memory in front of the list. Such a file is an error now, and parts of up to 1 EiB still work.
 - **`parallelMap` reads items that are still in their file.** With parts of `fileBytes` as items every worker failed with "error 9", because it had closed the file.
 - **No hidden source code.** The compiler refuses signs that turn the direction of the text around, a carriage return inside of a line and other control characters in comments. With them an editor or a terminal could show another program, with other permissions, than the compiler read. Its messages show control characters in names of files as `?`.
 - **Less surprise with extreme input.** A slice of a list from a number near the smallest Int names the slice in its message and not an overflow. A record with more than 6,000 default values ends with a message, and one with 20,000 no longer with a failed check inside of the compiler. A generic function that calls itself with two other types each time ends at once, not after minutes, and lists with 100,000 items in brackets compile more than twice as fast.
 - **A program that you build belongs to whom you say.** Its file follows the umask, so with 077 nobody else can read or start it. It was open to everybody before.
+
+## 0.5.2
+
+Released on 25 December 2026. It repairs faults of security in 0.5.1 and 0.5.0. The language has not changed. **Please update, and build again every program that asks other servers with `fetch` or `postgres`.** A program contains the runtime of the compiler that built it.
+
+- **A server cannot change the memory of its client.** When a server with an accepted certificate ended its TLS connection and sent much more in the same moment, the client wrote these bytes over other values of the program. This concerns `fetch` and connections to PostgreSQL with TLS. Now nothing behind the end is kept.
+- **Floods do not stretch time limits.** A server that sent only records without data, or somebody who sent wrong answers of a name server without a pause, could keep a request longer than its `timeoutMillis`.
+- **The end of a worker closes no file of another one.** When a worker was killed at the very moment in which it started a program, the server closed a descriptor that the system had already given to somebody else. So another client could lose its connection, or another handler its file.
+- **A check that was left out wrongly.** A file with holes can say that it has almost 8 EiB. `fileBytes` took this length, although the optimizer relies on no length above 1 EiB, so `list[data.len * 2]` could read or change memory in front of the list. Such a file is an error now, and parts of up to 1 EiB still work.
+- **The extension for VS Code never starts a program of the open folder.** Before, it did when the `PATH` had an entry such as `.` and the window was opened from that folder.
 
 ## 0.5.1
 
