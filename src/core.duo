@@ -6471,7 +6471,15 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     let tag = 2 + 2 * index
     __httpHeldOn(slot)
     __cas(__word(268438912) + 72, tag, 0)
-    __endProgram(__programEnds(slot))
+    // The process of a program writes its pid as the first thing it does. That can be
+    // a moment after the end of the worker that has started it.
+    let ends = __programEnds(slot)
+    var looks = 0
+    while __word(ends + 32) != 0 && __number32(ends + 28) == 4294967295 && __number32(ends + 24) != 4294967295 && looks < 20 {
+        __pause(250000)
+        looks += 1
+    }
+    __endProgram(ends)
     __store(__word(268438912) + 104, 0)
     for i in 5..8 {
         let fd = __word(slot + 8 * i) - 1
@@ -10560,10 +10568,10 @@ fn __programEnds(slot: Int) -> Int {
 fn __endProgram(ends: Int) {
     if __word(ends + 32) == 0 { return }
     let pid = __number32(ends + 28)
-    // Without a pid the program has never started. The kernel writes the number of the
-    // descriptor for it before that. When the start then fails, or this process is killed
-    // within it, the kernel takes the descriptor back but leaves the number here, and
-    // another worker can have it already.
+    // The kernel writes the number of the descriptor first and starts the program then.
+    // When that fails, or this process is killed within it, the kernel takes the
+    // descriptor back but leaves the number here, and another worker can have it already.
+    // The pid proves that the program has started.
     if pid == 4294967295 { __putEnd(ends, 6, 4294967295) } else if pid != 0 { __sys(62, -pid, 9, 0, 0, 0, 0) }
     __putEnd(ends, 7, 0)
     for i in 0..7 { __closeEnd(ends, i) }
