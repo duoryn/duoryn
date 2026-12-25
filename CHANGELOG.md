@@ -16,6 +16,8 @@ Released on 26 December 2026.
 - **`duoryn profile` names the functions** that take the time, with their share and their line, over all processes of a program. `--json` has the same for other programs.
 - **`duoryn test FILE PART`** runs only the tests with this text in their name.
 - **Steps that no other process can divide.** `workAdd` and `workSwap` change a shared number, and `workWait` sleeps until it changes.
+- **Every read of a shared cell counts.** After `shareWork`, two reads of a cell could become one, and a read could move behind the next one. So who looked at a number before and after the data did not always notice a change by another process. Now each read happens where it stands.
+- **Items far behind in a long list.** In a list of more than 69 million items, a loop could use an item as it was before the line above changed it.
 
 ## 0.7.0
 

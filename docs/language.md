@@ -1422,6 +1422,7 @@ An address or a header with a line break is an error, so nobody can add recipien
 record Guest { arrived: Bytes, leaving: Bytes }
 
 const LONGEST: Int = 65536
+const MOST_GUESTS: Int = 900
 
 fn answers(guest: Guest, data: Bytes) -> Guest {
     var arrived = guest.arrived + data
@@ -1459,7 +1460,7 @@ fn main() uses net, connect, console {
     print(listenerPort(door))
     var guests = emptyMap<Int, Guest>()
     while true {
-        var receiving = [door]
+        var receiving = if guests.len < MOST_GUESTS { [door] } else { [] }
         var sending = emptyList<Int>()
         for id in guests.keys() { if guests[id].leaving.len > 0 { sending.push(id) } else { receiving.push(id) } }
         for id in waitConnections(receiving, sending, 60000) {
@@ -1482,7 +1483,7 @@ fn main() uses net, connect, console {
 }
 ```
 
-A guest who does not fetch the answers gets no new ones, so nobody can fill the memory. A real protocol also ends connections on which nothing has happened for a while. A process can have about 1,000 connections of this kind. For a local socket, write `openListener("unix:/run/app/app.sock", 0)`. Who may use it is decided by the rights of its folder.
+A guest who does not fetch the answers gets no new ones, so nobody can fill the memory. A process can have about 1,000 connections of this kind, and `acceptConnection` fails when there are more. So the door is left alone while 900 guests are there, and nobody can end the program by coming too often. A real protocol also ends connections on which nothing has happened for a while. For a local socket, write `openListener("unix:/run/app/app.sock", 0)`. Who may use it is decided by the rights of its folder.
 
 ## Your own data files
 

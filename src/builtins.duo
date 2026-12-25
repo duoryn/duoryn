@@ -737,6 +737,7 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     }
     if named(id, "shareWork") && sig == 11 {
         effect(16)
+        workSet(SHARES, 1)
         runtime("__shareWork")
         return 0
     }
@@ -752,6 +753,7 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     }
     if named(id, "shareMemory") && sig == 1 {
         effect(16)
+        workSet(SHARES, 1)
         runtime("__shareMemory")
         return typeOf(2, 2)
     }

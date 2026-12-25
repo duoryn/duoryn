@@ -1075,6 +1075,29 @@ fn main() uses console, args {
     print(match receiveData(two, 5, 0) { Ok(_) { "?" } Err(e) { e } })
 }"""), "x"), ["true", "0", "true", "true", "true", "0", "listener is not open", "connection lost"])
 
+    def test_door_with_too_many_guests(self):
+        """The same example with room for few. Who comes too often waits outside, nobody ends the server, and it does not spin."""
+        text = (ROOT / "docs/language.md").read_text()
+        code = re.search(r"## Servers with their own protocol.*?```duoryn\n(.*?)```", text, re.S)[1].replace("MOST_GUESTS: Int = 900", "MOST_GUESTS: Int = 80")
+        server = subprocess.Popen([self.build(code)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100)))
+        try:
+            port = int(server.stdout.readline())
+            guests = [socket.create_connection(("127.0.0.1", port), timeout=20) for _ in range(150)]
+            for s in guests[:80]:
+                s.sendall(b"abc\n")
+                self.assertEqual(s.recv(2, socket.MSG_WAITALL), b"3\n")
+            guests[149].sendall(b"abcd\n")
+            time.sleep(.3)
+            self.assertIsNone(server.poll())
+            self.assertLess(sum(map(int, Path(f"/proc/{server.pid}/stat").read_text().split()[13:15])), 20)
+            for s in guests[:80]: s.close()
+            self.assertEqual(guests[149].recv(2, socket.MSG_WAITALL), b"4\n")
+            for s in guests: s.close()
+        finally:
+            server.kill()
+            server.communicate()
+
     def test_choice_of_tests(self):
         source = self.source('use other\nfn main() { print(n()) }\ntest "adds two" { assert(n() == 1) }\ntest "adds three" { assert(n() == 2) }\ntest "a \\"quote" { }')
         self.source('fn n() -> Int { return 1 }\ntest "of the module" { }', "other.duo")
@@ -1748,6 +1771,32 @@ fn main() uses files, console {
                                "no such file or folder: none", "expected a file with places that can be read, not a pipe or a folder: .", "a file stands where a folder should be: /dev/zero/x",
                                "32", "32 files are open already, close one before data", "true", "7"])
 
+    def test_items_far_behind(self):
+        """An item more than 512 MiB behind the start of its list changes like any other one."""
+        self.assertEqual(self.run_app(self.build("""fn numbers(j: Int) -> Int {
+    var xs = filledList(80000005, 0)
+    var sum = 0
+    for i in 0..5 {
+        xs[i + 80000000] = 7
+        xs[j] = 5
+        sum = sum * 10 + xs[i + 80000000]
+    }
+    return sum
+}
+fn main() uses console, args { print(numbers(80000002 + argCount())) }""")), ["77577"])
+
+    def test_places_that_no_file_has(self):
+        """A pipe without anybody at its other end does not hold up openFile, and a place too far away is no wrong name."""
+        os.mkfifo(self.dir / "pipe")
+        self.assertEqual(self.run_app(self.build("""fn told(r: Result<Int>) { match r { Ok(x) { print(x) } Err(e) { print(e) } } }
+fn main() uses files, console {
+    told(openFile("pipe", false))
+    told(openFile("pipe", true))
+    let f = openFile("data", true)?
+    match writeAt(f, 9223372036854775807, bytes(9)) { Ok(_) { } Err(e) { print(e) } }
+    told(openSize(f))
+}""")), ["expected a file with places that can be read, not a pipe or a folder: pipe"] * 2 + ["the system does not know this place or cannot do this with open file 1", "0"])
+
     def test_shared_cells(self):
         out = self.run_app(self.build("""fn main() uses workspace, console {
     print(workAdd(3, 5)) print(workAdd(3, -7)) print(workGet(3))
@@ -1849,6 +1898,120 @@ fn main() uses workspace, files, console {
                               *((begin + f"print(sharedInt({at}))", f"8 bytes of shared memory from {at}") for at in range(-8, 0))):
             with self.subTest(code=code):
                 self.assertIn(message, self.cli("run", self.source(f"fn main() uses workspace, console {{ {code} }}"), status=1).stderr.decode())
+
+    def test_shared_number_as_index(self):
+        """A number at the start of the shared memory can be any one, so no check for its use may go."""
+        app = self.build("""fn main() uses workspace, console, args {
+    shareMemory(4096)?
+    setSharedInt(0, parseInt(arg(0))?)
+    var items = [10, 20, 30]
+    let i = sharedInt(0)
+    if argCount() == 1 { print(i + 9) print(i >= 0) print(i % 8) return }
+    if i < items.len { items[i] = 5 }
+    if i < items.len { print(items[i]) } else { print("none") }
+}""")
+        self.assertEqual(self.run_app(app, 1, "x"), ["5"])
+        self.assertEqual(self.run_app(app, 3, "x"), ["none"])
+        self.assertEqual(self.run_app(app, -3), ["6", "false", "-3"])
+        for n in (-1, -3, -5, -10 ** 6, -2 ** 63):
+            done = subprocess.run([app, str(n), "x"], capture_output=True, text=True, timeout=15)
+            self.assertEqual((done.returncode, done.stdout), (1, ""), n)
+            self.assertIn(f"list index {n} outside range", done.stderr)
+        done = subprocess.run([app, str(2 ** 63 - 1)], capture_output=True, text=True, timeout=15)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+
+    def test_reads_of_shared_numbers_keep_their_order(self):
+        """Who sees a new number sees what was written before it, and a second look at a number is one."""
+        app = self.build("""use http
+
+fn writes() uses workspace {
+    var k = 0
+    while true {
+        k += 1
+        setSharedInt(0, 2 * k - 1) setSharedInt(64, k) setSharedInt(128, k) setSharedInt(0, 2 * k) setSharedInt(192, k)
+        workSet(0, 2 * k - 1) workSet(8, k) workSet(16, k) workSet(0, 2 * k) workSet(24, k)
+        for i in 0..20 { workSet(600 + i, k) }
+    }
+}
+
+fn reads() uses workspace, console, clock {
+    while sharedInt(0) == 0 || workGet(0) == 0 { }
+    var late = 0
+    var torn = 0
+    var whole = 0
+    for _ in 0..4000000 {
+        let round = sharedInt(192)
+        let value = sharedInt(64)
+        if value < round { late += 1 }
+        let first = sharedInt(0)
+        let a = sharedInt(64)
+        let b = sharedInt(128)
+        if first % 2 == 0 && sharedInt(0) == first { whole += 1 if a != b { torn += 1 } }
+    }
+    print(intText(late) + " late, " + intText(torn) + " torn, " + if whole > 0 { "some whole" } else { "none whole" })
+    late = 0
+    torn = 0
+    whole = 0
+    for _ in 0..4000000 {
+        let round = workGet(24)
+        let value = workGet(8)
+        if value < round { late += 1 }
+        let first = workGet(0)
+        let a = workGet(8)
+        let b = workGet(16)
+        if first % 2 == 0 && workGet(0) == first { whole += 1 if a != b { torn += 1 } }
+    }
+    print(intText(late) + " late, " + intText(torn) + " torn, " + if whole > 0 { "some whole" } else { "none whole" })
+    sleepMillis(100000)
+}
+
+fn handle(_request: Request) -> Response { return Response { } }
+
+fn main() uses workspace, console, net, clock {
+    shareWork(0, 512)
+    shareMemory(4096)?
+    runEvery(1, writes)
+    runEvery(1, reads)
+    listen(0)?
+    serveHttp(handle, 1)
+}""")
+        server = subprocess.Popen([app], stdout=subprocess.PIPE, text=True)
+        try: self.assertEqual([server.stdout.readline().strip() for _ in range(2)], ["0 late, 0 torn, some whole"] * 2)
+        finally:
+            server.kill()
+            server.wait()
+            server.stdout.close()
+
+    def test_comparing_what_another_process_changes(self):
+        """Parts that are at no moment equal never count as equal, also when a byte changes between two looks at it."""
+        app = self.build("""use http
+
+fn writes() uses workspace { while true { setSharedNumber(0, 1, 97) setSharedNumber(0, 1, 98) } }
+
+fn reads() uses workspace, console, clock {
+    while sharedNumber(0, 1) == 0 { }
+    var same = 0
+    for _ in 0..5000000 { if compareShared(0, 2, "aY".asBytes()) == 0 { same += 1 } }
+    print(same)
+    sleepMillis(100000)
+}
+
+fn handle(_request: Request) -> Response { return Response { } }
+
+fn main() uses workspace, console, net, clock {
+    shareMemory(4096)?
+    setSharedNumber(1, 1, 88)
+    runEvery(1, writes)
+    runEvery(1, reads)
+    listen(0)?
+    serveHttp(handle, 1)
+}""")
+        server = subprocess.Popen([app], stdout=subprocess.PIPE, text=True)
+        try: self.assertEqual(server.stdout.readline(), "0\n")
+        finally:
+            server.kill()
+            server.wait()
+            server.stdout.close()
 
     def test_sealed_parts_of_shared_memory(self):
         """Whatever parts are sealed in whatever order, exactly the writes into them are refused."""

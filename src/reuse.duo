@@ -128,7 +128,10 @@ fn startsObject(n: Int) -> Bool uses workspace {
     if op == CALL { return !givesPlace(n) }
     if op == CHOOSE { return startsObject(workGet(n + 3)) && startsObject(workGet(n + 4)) }
     if op == ADD { return isNameOfVariant(n) }
-    return op == SECOND || op == PARAMETER || op == LITERAL || op == CONSTANT || op == CALL_VALUE || op == UNKNOWN
+    // The few objects at a known place stand in front of this address. What is behind it
+    // are cells and memory that processes share, with nothing but numbers of the program.
+    if op == CONSTANT { return workGet(n + 5) < 268500992 }
+    return op == SECOND || op == PARAMETER || op == LITERAL || op == CALL_VALUE || op == UNKNOWN
 }
 
 // The names of the variants of an enum stand in the program one behind the other, each
@@ -163,7 +166,8 @@ fn findStarts() uses workspace {
 
 // The kind of memory behind an address, or -1 when nobody knows.
 fn kindAt(base: Int, index: Int, factor: Int, offset: Int) -> Int uses workspace {
-    if offset >= 553648128 { return CELL_KIND }
+    // An item far behind in a list has such an offset as well, but also the list as its base.
+    if base == 0 && offset >= 553648128 { return CELL_KIND }
     if base == 0 { return if index == 0 && (offset == 268500400 || offset >= 268500992) { FIXED_KIND } else { -1 } }
     if !startsObject(base) || offset % 8 != 0 { return -1 }
     // list[i + 1] and list[i - 1] have the 8 bytes in the offset.
@@ -527,7 +531,7 @@ fn lookAtLoad(n: Int, b: Int) uses workspace, console {
         return
     }
     let kind = kindOf(n)
-    if kind < 0 { return }
+    if kind < 0 || kind == CELL_KIND && workGet(SHARES) == 1 { return }
     let offset = workGet(n + 5)
     let state = if kind == FIXED_KIND { 0 } else { stateNow(kind) }
     workSet(n + 15, state)

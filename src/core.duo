@@ -2091,8 +2091,9 @@ fn __openDisk(path: Int, write: Bool) -> Int {
     var file = 0
     while file < 32 && __word(268500656 + 8 * file) != 0 { file += 1 }
     if file == 32 { return __error(__join("32 files are open already, close one before ", path)) }
-    var flags = 524288
-    if write { flags = 524354 }
+    // Without waiting for somebody at the other end of a pipe
+    var flags = 526336
+    if write { flags = 526402 }
     let fd = __open(__dup(path), flags)
     if fd < 0 {
         if write { return __createError(path, fd) }
@@ -2132,6 +2133,7 @@ fn __diskOf(file: Int) -> Int {
 fn __diskError(file: Int, code: Int) -> Int {
     if code == -9 && __diskOf(file) < 0 { return __error(__join("no file is open with the number ", __intText(file))) }
     if code == -9 { return __error(__join("this file is open for reading only, number ", __intText(file))) }
+    if code == -22 { return __error(__join("the system does not know this place or cannot do this with open file ", __intText(file))) }
     return __error(__join(__join(__reason(code), ": open file "), __intText(file)))
 }
 
@@ -2843,9 +2845,15 @@ fn __compareShared(at: Int, count: Int, data: Int) -> Int {
     let whole = __solid(data)
     let q = __addr(whole, 0)
     let n = __min(count, __word(whole))
-    let i = __differ(p, q, n)
-    var order = count - __word(whole)
-    if i < n { order = __byte(p + i) - __byte(q + i) }
+    var order = 0
+    var i = 0
+    while i < n && order == 0 {
+        i += __differ(p + i, q + i, n - i)
+        // When another process has made this byte equal by now, the rest decides.
+        if i < n { order = __byte(p + i) - __byte(q + i) }
+        i += 1
+    }
+    if order == 0 { order = count - __word(whole) }
     __drop(whole)
     if order < 0 { return -1 }
     if order > 0 { return 1 }
