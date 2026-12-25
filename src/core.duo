@@ -7376,6 +7376,8 @@ fn __startSocket(key: Int, tag: Int) -> Bool {
         let place = __socketTag(fd)
         for i in 5..10 { __store(e + 8 * i, 0) }
         __store(e + 88, 0)
+        // An earlier answer to this client may have used these words of the outbox.
+        for i in 5..8 { __store(__outboxAt(__word(268438912), fd) + 8 * i, 0) }
         __store(place + 8, n)
         __flatten(place + 16, tag)
         let out = __word(268438952)
