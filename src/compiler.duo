@@ -219,7 +219,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
         if json {
             print(summary(true))
         } else if action == "check" || action == "lint" {
-            print("OK   " + path)
+            print("OK   " + shown(path))
         } else {
             report(action == "doc")
         }
@@ -233,10 +233,10 @@ fn main() uses args, files, console, workspace, executable, database, input {
         }
         link()
         if boot { done(writeExecutable(output, image())) } else { writeBuild(output, image()) }
-        print(output)
+        print(shown(output))
     }
 }
 
-fn standardCore() -> Bytes {
+fn standardCore() -> Bytes uses workspace {
     return bundledCore()
 }

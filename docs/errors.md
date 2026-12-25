@@ -72,6 +72,8 @@ A bracket is never closed, closes another kind, or closes nothing. The place is 
 
 Names consist of the letters a to z and A to Z, digits and `_`. Other letters stand in texts and comments. Quotes and dashes from word processors are the usual cause, `"` and `-` are right.
 
+Some signs can stand nowhere, not even in a comment, because an editor or a terminal would show another program than the compiler reads: control characters, a carriage return inside of a line, and the signs U+202A to U+202E and U+2066 to U+2069, which turn the direction of the text around. In a text they are written as an escape, such as `"\u202e"`.
+
 ## E108 A number is too large
 
 An Int goes from -9223372036854775808 to 9223372036854775807. Larger values need a Float such as `1e20`.

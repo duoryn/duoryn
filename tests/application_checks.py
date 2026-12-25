@@ -1514,6 +1514,17 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
         return any(w[1].endswith(ports[0]) and w[2].endswith(ports[1]) and w[9] != "0" for w in lines)
 
     @staticmethod
+    @contextlib.contextmanager
+    def listener(backlog):
+        """A socket for connections. Its end wakes the thread that waits there, which could otherwise
+        take a connection of a later test whose socket has the same number."""
+        with socket.create_server(("127.0.0.1", 0), backlog=backlog) as server:
+            try:
+                yield server
+            finally:
+                server.shutdown(socket.SHUT_RDWR)
+
+    @staticmethod
     def descriptors(proc):
         return len(list(Path(f"/proc/{proc.pid}/fd").iterdir()))
 
@@ -3590,7 +3601,7 @@ fn main() uses net, args, console, files { print(listen(parseInt(arg(0))?)?) ser
                         return
                     else:
                         client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
-        with socket.create_server(("127.0.0.1", 0), backlog=64) as server:
+        with self.listener(64) as server:
             def accept():
                 with contextlib.suppress(OSError):
                     while True:
@@ -3905,7 +3916,7 @@ fn main() uses net, args, console, connect { print(listen(parseInt(arg(0))?)?) s
             with client:
                 while data := client.recv(100):
                     client.sendall(data)
-        with socket.create_server(("127.0.0.1", 0), backlog=64) as server:
+        with self.listener(64) as server:
             def accept():
                 with contextlib.suppress(OSError):
                     while True:
@@ -4011,7 +4022,7 @@ fn main() uses net, args, console, connect { print(listen(parseInt(arg(0))?)?) s
                         client.sendall(data[:9])
                         time.sleep(.01)
                         client.sendall(data[9:])
-        with socket.create_server(("127.0.0.1", 0), backlog=16) as server:
+        with self.listener(16) as server:
             def accept():
                 with contextlib.suppress(OSError):
                     while True:
@@ -4529,7 +4540,7 @@ fn main() uses net, args, console, connect, files, clock, random {
         def run(client):
             with client, contextlib.suppress(OSError):
                 talk(client)
-        with socket.create_server(("127.0.0.1", 0), backlog=64) as server:
+        with self.listener(64) as server:
             threading.Thread(target=accept, args=(server,), daemon=True).start()
             yield server.getsockname()[1]
 
@@ -9931,6 +9942,179 @@ fn main() {
         old = self.sources("old", {"main.duo": "private fn a() -> Int { return 1 }\nfn b() -> Int { return a() }\nfn main() { print(b()) }\n"})
         new = self.sources("new", {"main.duo": "private fn a(n: Int) -> Int { return n }\nfn b() -> Int { return a(1) }\nfn main() { print(b()) }\n"})
         self.assertEqual(json.loads(self.cli("diff", old, new, "--json").stdout), {"changes": []})
+
+    def test_operations_need_their_permissions(self):
+        """No operation reaches a system call that its permission does not name."""
+        core = re.sub(r"//.*", "", re.sub(r'"(?:[^"\\]|\\.)*"', '""', (ROOT / "src/core.duo").read_text()))
+        parts = {re.match(r"\w+", part)[0]: part for part in re.split(r"^(?:fn|const) ", core, flags=re.M)[1:]}
+        calls = {name: set(re.findall(r"__\w+", part)) & set(parts) for name, part in parts.items()}
+        systems = {name: {int(n) for n in re.findall(r"__sys\((\d+),", part)} for name, part in parts.items()}
+        # Memory, the messages of a failure, its place in the source and the signals of a worker.
+        always = {1, 3, 7, 9, 11, 17, 25, 28, 72, 73, 202, 228}
+        # This one removes the unfinished file of a dead worker, which has the number of this worker in its name.
+        self.assertEqual(systems["__httpScrap"], {87, 89})
+        systems["__httpScrap"] = set()
+        own = {"__beginProgram": {2, 97}, "__parallel": {5, 13, 14, 39, 57, 61, 62, 110, 157, 204, 436}}
+        allowed = {0: always, 1: set(), 2: set(), 8: {0}, 16: set(), 64: set(), 512: set(), 1024: {318}, 2048: {13, 14, 35, 36, 38},
+                   4: {0, 2, 4, 5, 6, 8, 21, 39, 74, 79, 82, 83, 84, 87, 88, 89, 91, 93, 217},
+                   32: {2, 5, 6, 13, 14, 39, 57, 61, 87, 91, 95, 110, 157, 319, 322},
+                   128: {0, 13, 14, 16, 18, 35, 36, 38, 39, 40, 41, 44, 45, 48, 49, 50, 51, 52, 54, 55, 56, 61, 62, 77, 97, 110, 128, 157, 160, 232, 233, 285, 288, 291, 319},
+                   256: {2, 5, 6, 8, 18, 35, 74, 75, 77, 82, 86, 87, 91, 93, 107, 316, 318},
+                   4096: {16, 35, 41, 42, 44, 45, 54, 55, 62, 233},
+                   8192: {0, 4, 13, 14, 21, 33, 39, 56, 59, 61, 62, 80, 109, 110, 157, 289, 293, 436}}
+        seen = set()
+        for source in (ROOT / "src").glob("*.duo"):
+            if source.stem in ("core", "standard", "manual"): continue
+            for block in re.split(r"\n(?:fn |    (?:\} else )?if )", source.read_text()):
+                masks = {0} | {int(n) for n in re.findall(r"effect\((\d+)\)", block)}
+                for name in re.findall(r'(?:runtime|callInstead)\((?:\w+, )?"(__\w+)"\)', block):
+                    reached, todo = {name}, [name]
+                    while todo:
+                        new = calls[todo.pop()] - reached
+                        reached |= new
+                        todo += new
+                    needs = set().union(*(systems[n] for n in reached)) - set().union(own.get(name, set()), *(allowed[n] for n in masks))
+                    self.assertEqual(needs, set(), (source.name, name, masks))
+                    seen.add(name)
+        self.assertGreater(len(seen), 200)
+
+    def test_permissions_have_no_way_around(self):
+        """A function that needs a permission says so on every way to it, and private names stay private."""
+        now = "fn now(n: Int) -> Int uses clock { return unixMillis() + n }\n"
+        late = "record T { a: Int = unixMillis() }\n"
+        for code in ["fn main() { print(unixMillis()) }", "const A: Int = unixMillis()\nfn main() { print(A) }",
+                     "const A: Int = B\nconst B: Int = randomBytes(8).getOr(bytes(0)).len\nfn main() { print(A) }",
+                     late + "fn main() { print(T {}.a) }", late + "record U { t: T = T {} }\nfn main() { print(U {}.t.a) }",
+                     late + 'fn main() { print(fromJson<T>("{}").isOk()) }',
+                     late + 'record U { l: Option<T> }\nfn main() { print(fromJson<List<Map<Text, U>>>("[]").isOk()) }',
+                     late + 'enum E { A(t: T) B }\nfn main() { print(fromJson<E>("{}").isOk()) }',
+                     now + "fn main() { print([1].map(now)[0]) }", now + "fn main() { print([1].map(n => now(n))[0]) }",
+                     now + "fn main() { print([1, 2].sortedBy(now)[0]) }", now + "fn main() { print([1].parallelMap(now).isOk()) }",
+                     "fn main() { print(None<Int>().getOr(unixMillis())) }", "fn main() { assert(1 == 1, intText(unixMillis())) }",
+                     "fn show<T>(x: T) -> Int { return unixMillis() }\nfn main() uses clock, console { print(show(1)) }",
+                     "fn f() -> Int { if false { return unixMillis() } return 1 }\nfn main() { print(f()) }",
+                     "fn f(a: Option<Int>) -> Int { return match a { Some(x) { x } None { unixMillis() } } }\nfn main() { print(f(Some(1))) }",
+                     "fn a(n: Int) -> Int { if n == 0 { return 0 } return b(n - 1) }\nfn b(n: Int) -> Int { if n == 5 { return unixMillis() } return a(n) }\nfn main() { print(a(9)) }",
+                     'fn f() uses none { print(1) }\nfn main() { f() }', "fn main() uses console { print(bundledCode().len) }",
+                     "fn main() uses console { print(bundledCore().len) }"]:
+            self.assertRegex(self.cli("check", self.source(code), status=1).stderr, rb"E30[0-9]", code)
+        for code in ["fn main() { print(__word(4194304)) }", "fn main() { print([4194304].map(__word)[0]) }", "fn main() { print(4194304.__word()) }",
+                     "fn main() { let f = __word print(f(4194304)) }", "fn __word(a: Int) -> Int { return a }\nfn main() { print(__word(1)) }",
+                     "use time\nfn main() { print(time.__word(4194304)) }", 'test "a" { print(__word(4194304)) }\nfn main() {}',
+                     "record R { a: Int = __word(4194304) }\nfn main() { print(R {}.a) }", "const A: Int = __word(4194304)\nfn main() { print(A) }",
+                     "fn f<__T>(a: __T) -> __T { return a }\nfn main() { print(f(1)) }"]:
+            self.cli("check", self.source(code), status=1)
+
+    def test_sources_show_what_they_are(self):
+        """No character makes an editor or a terminal show another program, and messages have none of them."""
+        for code, place in [("fn main() { // \u202e } sesu\n}\n", b"1:16"), ("fn main() { // a \u2066 b \u2069\n}\n", b"1:18"),
+                            ('fn main() {\n    print("a\u202e")\n}\n', b"2:13"), ('fn main() {\n    print("""\n        a\n        \u2067\n        """)\n}\n', b"4:"),
+                            ("fn main() { // a\r    print(1)\n}\n", b"1:17"), ("fn main() {\r    print(1)\r}\r", b"1:12"),
+                            ("fn main() { // \x1b[2K\n}\n", b"1:16"), ("fn main() { // a\b\n}\n", b"1:17"), ("fn main() { // a\x7f\n}\n", b"1:17")]:
+            path = self.dir / "app.duo"
+            path.write_bytes(code.encode())
+            for command in ("check", "fmt"):
+                self.assertRegex(self.cli(command, path, status=1).stderr, b"app.duo:" + place + rb".*  E107  the (sign U\+20..|control character)", code)
+            self.assertEqual(path.read_bytes(), code.encode())
+        path = self.dir / "app.duo"
+        path.write_bytes('fn main() { // \u00e9 \u05d0\r\n    print("\\u202e")\r\n}'.encode())
+        self.cli("check", path)
+        path = self.dir / "e\x1b[31m\n.duo"
+        path.write_text("fn main()  { x }\n")
+        for command in ("check", "lint", "fmt"):
+            done = self.cli(command, path, *(["--check"] if command == "fmt" else []), status=1)
+            self.assertNotRegex(done.stdout + done.stderr, rb"\x1b")
+        self.assertIn(b"e?[31m?.duo:1:14  E205", self.cli("check", path, status=1).stderr)
+        self.assertNotIn(b"\x1b", self.cli("\x1b[2J", status=1).stderr)
+
+    def test_parallel_items_that_stay_in_files(self):
+        """A worker reads bytes of its item that are still in their file, and gets no socket."""
+        (self.dir / "data").write_bytes(bytes(i % 251 for i in range(300000)))
+        self.assertEqual(self.cli("run", self.source("""record Work { part: Bytes, n: Int }
+
+fn add(work: Work) -> Int {
+    var sum = work.n
+    for b in work.part { sum += b }
+    return sum
+}
+
+fn main() uses files, console {
+    let all = fileBytes("data").getOr(bytes(0))
+    var work = emptyList<Work>()
+    for i in 0..6 { work.push(Work { part: all.slice(i * 50000, i * 50000 + 50000), n: i }) }
+    print(toJson(work.parallelMap(add).getOr([])))
+    print(add(work[5]))
+}
+""")).stdout.decode(), "[" + ",".join(str(sum(b % 251 for b in range(i * 50000, i * 50000 + 50000)) + i) for i in range(6)) + "]\n" + str(sum(b % 251 for b in range(250000, 300000)) + 5) + "\n")
+        app = self.build("""fn count(n: Int) -> Int {
+    var sum = 0
+    while true { sum = bitXor(sum * 3 % 1000003, n) }
+    return sum
+}
+
+fn main() uses files, net, console {
+    let kept = fileBytes("data").getOr(bytes(0))
+    let server = listen(0)
+    if server.isOk() { print([1].parallelMap(count).isOk()) }
+    print(createFile("copy", kept).isOk())
+}
+""")
+        with subprocess.Popen([app], cwd=self.dir, stdout=subprocess.DEVNULL) as running:
+            try:
+                for pid, server in ((running.pid, True), (None, False)):
+                    links = []
+                    for _ in range(500):
+                        if pid is None: pid = next(iter(Path(f"/proc/{running.pid}/task/{running.pid}/children").read_text().split()), None)
+                        if pid is not None:
+                            with contextlib.suppress(FileNotFoundError): links = [os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd")]
+                        if str(self.dir / "data") in links and any("socket:" in link for link in links) == server: break
+                        time.sleep(0.01)
+                    self.assertIn(str(self.dir / "data"), links)
+                    self.assertEqual(any("socket:" in link for link in links), server, links)
+            finally:
+                running.kill()
+
+    def test_length_of_a_file_with_holes(self):
+        """No value has a length that the optimizer does not expect, or an index in front of a list would pass."""
+        code = """fn peek(b: Bytes, a: List<Int>) -> Int {
+    let x = b.len * 2
+    if x < a.len { return a[x] }
+    return -5
+}
+
+fn main() uses files, args, console {
+    match fileBytes(arg(0)) {
+        Ok(b) { print(intText(b.len) + " " + intText(peek(b, [1, 2, 3]))) }
+        Err(e) { print(e) }
+    }
+    match fileBytes(arg(0), 0, 1 << 60) { Ok(b) { print(b.len) } Err(e) { print(e) } }
+}
+""".replace("1 << 60", str(2 ** 60))
+        app = self.build(code)
+        with tempfile.NamedTemporaryFile(dir="/dev/shm") as file:
+            for size in (2 ** 63 - 1, 2 ** 60 + 1):
+                os.truncate(file.name, size)
+                self.assertEqual(subprocess.run([app, file.name], capture_output=True, timeout=15).stdout.decode(), f"more than 1 EiB of one file, read it in parts: {file.name}\n{2 ** 60}\n")
+            os.truncate(file.name, 2 ** 60)
+            self.assertEqual(subprocess.run([app, file.name], capture_output=True, timeout=15).stdout.decode(), f"{2 ** 60} -5\n{2 ** 60}\n")
+
+    def test_limits_of_hostile_programs(self):
+        """What no real program does ends with its limit after a short time."""
+        record = "record R { " + ", ".join(f"a{i}: Int = {i}" for i in range(20000)) + " }\nfn main() { print(R {}.a7) }"
+        self.assertIn(b"E413  more than 6000 values of this expression wait", self.cli("check", self.source(record), status=1).stderr)
+        record = "record R { " + ", ".join(f"a{i}: Int = {i}" for i in range(5000)) + " }\nfn main() { print(R {}.a4999) }"
+        self.assertEqual(self.cli("run", self.source(record)).stdout, b"4999\n")
+        for code in ("fn f<T>(x: T, n: Int) -> Int { if n == 0 { return 0 } return f(Some(x), n - 1) + f([x], n - 1) }\nfn main() { print(f(1, 3)) }",):
+            self.assertIn(b"endless versions of f, it calls itself with another type each time", self.cli("check", self.source(code), status=1).stderr)
+        self.assertEqual(self.cli("run", self.source("fn main() { let a = [" + "1," * 100000 + "] print(a.len) }")).stdout, b"100000\n")
+        # The message names the part that was asked for, whatever its numbers are.
+        for first, end in ((-2 ** 63 + 1, 1), (2 ** 63 - 1, -2), (-1, 2 ** 63 - 1)):
+            done = self.cli("run", self.source(f"fn cut(a: List<Int>, i: Int, j: Int) -> Int {{ return a.slice(i, j).len }}\nfn main() {{ print(cut([1, 2], {first}, {end})) }}"), status=1)
+            self.assertIn(b"slice", done.stderr)
+        for mask, mode in ((0o077, 0o700), (0o022, 0o755), (0o002, 0o775)):
+            app = self.dir / f"app{mask}"
+            subprocess.run([DUO, "build", self.source("fn main() { print(1) }"), "-o", app], check=True, stdout=subprocess.DEVNULL, umask=mask)
+            self.assertEqual(app.stat().st_mode & 0o777, mode)
 
 
 if __name__ == "__main__":

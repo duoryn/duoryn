@@ -306,7 +306,7 @@ fn copiedStates() -> Int uses workspace, console {
 
 // A word that a block knows has 8 cells: the next one with the same place in
 // the table, base, index, offset, state, value, block, and kind and factor.
-fn wordBucket(kind: Int, base: Int, index: Int, offset: Int) -> Int uses workspace { return workGet(WORDS_SEEN) + bitAnd(base / 20 * 7 + index / 20 * 13 + offset / 8 + 31 * kind, 255) }
+fn wordBucket(kind: Int, base: Int, index: Int, offset: Int) -> Int uses workspace { return workGet(WORDS_SEEN) + bitAnd(base / 20 * 7 + index / 20 * 13 + offset / 8 + 31 * kind, workGet(LAST_BUCKET)) }
 
 fn noteWord(kind: Int, base: Int, index: Int, factor: Int, offset: Int, state: Int, value: Int, b: Int) uses workspace, console {
     let bucket = wordBucket(kind, base, index, offset)
@@ -1002,7 +1002,7 @@ fn becomeInverse(n: Int, question: Int) uses workspace {
 
 // An equal value that was worked out before, or 0.
 fn seenBefore(n: Int, b: Int) -> Int uses workspace {
-    let bucket = workGet(VALUES_SEEN) + bitAnd(workGet(n + 1) / 20 * 5 + workGet(n + 2) / 20 * 11 + 37 * workGet(n) + workGet(n + 5), 255)
+    let bucket = workGet(VALUES_SEEN) + bitAnd(workGet(n + 1) / 20 * 5 + workGet(n + 2) / 20 * 11 + 37 * workGet(n) + workGet(n + 5), workGet(LAST_BUCKET))
     var other = workGet(bucket)
     while other != 0 {
         if other == n { return 0 }
@@ -1186,10 +1186,10 @@ fn lookAtAll() uses workspace, console {
         }
         findStarts()
         noteMemoryChanges()
-        workSet(WORDS_SEEN, cleared(256))
+        workSet(WORDS_SEEN, cleared(workGet(LAST_BUCKET) + 1))
         workSet(STATES, cleared(KINDS))
     }
-    workSet(VALUES_SEEN, cleared(256))
+    workSet(VALUES_SEEN, cleared(workGet(LAST_BUCKET) + 1))
     workSet(ASKING, irSpace(5 * (MOST_STEPS + 1)))
     workSet(ASKING_COUNT, 0)
     workSet(WAYS_CHANGED, 0)

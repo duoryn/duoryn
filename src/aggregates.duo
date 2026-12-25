@@ -279,6 +279,10 @@ fn typeDepth(t: Int) -> Int uses workspace {
     return n
 }
 
+// One generic function has at most this many versions. One that calls itself with two
+// other types each time would never come to an end.
+const MOST_VERSIONS = 5000
+
 // The version of a generic function for these arguments. Types that the call
 // names already stand behind them. The place of the call can want a type.
 fn specialize(f: Int, args: Int, n: Int, wanted: Int) -> Int uses workspace, console {
@@ -298,7 +302,9 @@ fn specialize(f: Int, args: Int, n: Int, wanted: Int) -> Int uses workspace, con
         }
     }
     var variant = workGet(f + 60)
+    var versions = 0
     while variant != 0 {
+        versions += 1
         var same = true
         for i in 0..n {
             if workGet(variant + 17 + i * 2) != workGet(args + i) {
@@ -315,7 +321,7 @@ fn specialize(f: Int, args: Int, n: Int, wanted: Int) -> Int uses workspace, con
     let p = func(workGet(6))
     if p + 64 > workGet(1007) { tooLarge("E404", "functions and versions of generic ones", 1006, 64) }
     for i in 0..workGet(f + 50) {
-        if typeDepth(workGet(bindings + i)) > 40 { stop("E212 endless versions of " + fullName(workGet(f)) + ", it calls itself with another type each time") }
+        if versions == MOST_VERSIONS || typeDepth(workGet(bindings + i)) > 40 { stop("E212 endless versions of " + fullName(workGet(f)) + ", it calls itself with another type each time") }
     }
     workSet(6, workGet(6) + 1)
     for i in 0..64 {
@@ -378,7 +384,6 @@ fn recordLiteral(t: Int) -> Int uses workspace, console {
         if !eat(44) && current() != 125 { expected("E100 expected a comma or } behind the value of a field") }
     }
     advance()
-    if !transparent { arrived(given.len) }
     var missing = ""
     var word = "field "
     for i in 0..n {
@@ -393,7 +398,7 @@ fn recordLiteral(t: Int) -> Int uses workspace, console {
             } else {
                 defaultValue(f)
                 bound = withPart(bound, workGet(layout + 2 * i + 1))
-                if !transparent { pushValue() }
+                if !transparent { waits(managed(workGet(layout + 2 * i + 1))) }
                 given = given.push(i)
             }
         }
@@ -403,6 +408,7 @@ fn recordLiteral(t: Int) -> Int uses workspace, console {
         stop("E210 missing " + word + missing + " of " + describeType(t))
     }
     if !transparent {
+        arrived(n)
         var slots = emptyList<Int>()
         for i in 0..n {
             slots.push(position(given, i))

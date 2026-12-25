@@ -517,7 +517,7 @@ A program that expects such a case uses the operation with `try` in front, which
 | `workspace` | A range of numbers for compilers and other [tools](reference.md#tools-for-compilers), also shared by the workers of a pool |
 | `executable` | Writing and starting executables. Only trusted code should have this permission. |
 
-A test can also declare permissions, for example `test "configuration" uses files { ... }`. A permission declares the categories of operations a program may perform. It provides no OS isolation, path filtering or user approval.
+A test can also declare permissions, for example `test "configuration" uses files { ... }`. A permission declares the categories of operations a program may perform. It provides no OS isolation, path filtering or user approval. [Security](../SECURITY.md#what-the-language-promises) says what that means.
 
 ## Built-in operations
 

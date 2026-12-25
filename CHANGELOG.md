@@ -27,6 +27,11 @@ Not released yet.
 - **Cookies that browsers ignore are errors.** `sendCookie` sent them without a word, for example `SameSite=None` without `Secure` or more than 4,096 bytes. One damaged cookie also hid all others from `cookie(name)`.
 - **No half files.** A worker that was ended within `writeFile` left its unfinished file on the disk.
 - **An example for logins** with sessions, a limit for attempts and forms that other sites cannot send: `examples/login.duo`.
+- **A check that was left out wrongly.** A file with holes can say that it has almost 8 EiB. `fileBytes` took this length, although the optimizer relies on no length above 1 EiB, so `list[data.len * 2]` could read or change memory in front of the list. Such a file is an error now, and parts of up to 1 EiB still work.
+- **`parallelMap` reads items that are still in their file.** With parts of `fileBytes` as items every worker failed with "error 9", because it had closed the file.
+- **No hidden source code.** The compiler refuses signs that turn the direction of the text around, a carriage return inside of a line and other control characters in comments. With them an editor or a terminal could show another program, with other permissions, than the compiler read. Its messages show control characters in names of files as `?`.
+- **Less surprise with extreme input.** A slice of a list from a number near the smallest Int names the slice in its message and not an overflow. A record with more than 6,000 default values ends with a message, and one with 20,000 no longer with a failed check inside of the compiler. A generic function that calls itself with two other types each time ends at once, not after minutes, and lists with 100,000 items in brackets compile more than twice as fast.
+- **A program that you build belongs to whom you say.** Its file follows the umask, so with 077 nobody else can read or start it. It was open to everybody before.
 
 ## 0.5.1
 

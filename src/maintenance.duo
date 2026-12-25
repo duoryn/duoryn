@@ -8,8 +8,8 @@ fn maintainDatabase() uses database, files, args, console {
         match dbRecover(store) {
             Ok(parts) {
                 done(createFile(arg(3), parts[0]))
-                for i in 1..parts.len { eprint(store + ": " + parts[i].asText()) }
-                print("saved in " + arg(3) + ", compare it with a backup before you use it")
+                for i in 1..parts.len { eprint(shown(store + ": " + parts[i].asText())) }
+                print("saved in " + shown(arg(3)) + ", compare it with a backup before you use it")
             }
             Err(reason) { failure(reason) }
         }
@@ -17,9 +17,9 @@ fn maintainDatabase() uses database, files, args, console {
     }
     match dbBackup(store) {
         Ok(data) {
-            if verify { print("no damage in " + store + ", its current data take " + intText(data.len) + " bytes") return }
+            if verify { print("no damage in " + shown(store) + ", its current data take " + intText(data.len) + " bytes") return }
             done(createFile(arg(3), data))
-            print("saved in " + arg(3) + " with " + intText(data.len) + " bytes")
+            print("saved in " + shown(arg(3)) + " with " + intText(data.len) + " bytes")
         }
         Err(reason) { failure(reason) }
     }
@@ -109,7 +109,7 @@ fn dependencyLock(path: Text, checking: Bool, optional: Bool) uses workspace, fi
         }
         done(if data.len == 0 { createFile(dest, lock) } else { writeFile(dest, lock) })
     }
-    if !optional { print("OK   " + dest) }
+    if !optional { print("OK   " + shown(dest)) }
 }
 
 fn writeBuild(dest: Text, data: Bytes) uses files, console, executable {

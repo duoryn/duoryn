@@ -279,6 +279,7 @@ function launch(
 			return name.length;
 		}
 		if (op === 91 && a === 3) return 0;
+		if (op === 95) return 18;
 		throw Error("The portable compiler does not know the operation " + op + " of the system.");
 	}
 	const instance = new WebAssembly.Instance(module, {

@@ -1769,6 +1769,11 @@ fn __fileBytes(path: Int, start: Int, count: Int) -> Int {
     var n = 0
     if start < size { n = size - start }
     if count >= 0 { n = __min(n, count) }
+    // The optimizer relies on no length above 2^60, and a file with holes can say that it is longer.
+    if n > 1152921504606846976 {
+        __close(fd)
+        return __error(__join("more than 1 EiB of one file, read it in parts: ", path))
+    }
     if n == 0 {
         __close(fd)
         __drop(path)
@@ -1776,11 +1781,15 @@ fn __fileBytes(path: Int, start: Int, count: Int) -> Int {
     }
     let v = __view(n, 24)
     __store(v + 16, -6)
+    __keepsFile(fd)
     __store(v + 32, fd + 1)
     __store(v + 40, start)
     __store(v + 48, path)
     return __success(v, 1)
 }
+
+// Slot 268439336 has the largest descriptor that such a view has ever had.
+fn __keepsFile(fd: Int) { __store(268439336, __max(__word(268439336), fd)) }
 
 // A part of such a view also stays in its file. An empty one needs no file.
 fn __filePart(v: Int, from: Int, n: Int) -> Int {
@@ -1794,6 +1803,7 @@ fn __filePart(v: Int, from: Int, n: Int) -> Int {
         if fd < 0 { __end(__join(__join(__reason(fd), ": "), __word(v + 48))) }
         part = __view(n, 24)
         __store(part + 16, -6)
+        __keepsFile(fd)
         __store(part + 32, fd + 1)
         __store(part + 40, __word(v + 40))
         __store(part + 48, __dup(__word(v + 48)))
@@ -2350,6 +2360,13 @@ fn __tooLong(path: Int, limit: Int) -> Int {
     return __error(__join(__join(__join("longer than the limit of ", __intText(limit)), " bytes: "), path))
 }
 
+// The permissions that the user keeps from new files. Only setting them tells them.
+fn __fileMask() -> Int {
+    let mask = __sys(95, 63, 0, 0, 0, 0, 0)
+    __sys(95, mask, 0, 0, 0, 0, 0)
+    return mask
+}
+
 // Write a program. It becomes executable only when it is complete, and nothing
 // stays of one that does not fit on the disk.
 fn __writeExecutable(path: Int, v: Int) -> Int {
@@ -2359,7 +2376,7 @@ fn __writeExecutable(path: Int, v: Int) -> Int {
     if fd >= 0 {
         __rememberCreated(fd)
         code = __writeWhole(fd, __addr(whole, 0), __word(whole))
-        if code == 0 { code = __sys(91, fd, 493, 0, 0, 0, 0) }
+        if code == 0 { code = __sys(91, fd, 511 - __and(511, __fileMask()), 0, 0, 0, 0) }
         if __close(fd) != 0 && code == 0 { code = -5 }
         if code != 0 {
             __pathAt(268439552, path)
@@ -3149,12 +3166,12 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
     let mine = shared + 4096 + 64 * number
     let n = __word(items)
     __store(268435512, mine)
-    // It belongs to no server, and a copied socket would outlive its connection.
+    // It belongs to no server.
     __store(268438912, 0)
     __store(268438920, 0)
     __store(268438928, 0)
     __store(268439208, 0)
-    __sys(436, 3, 4294967295, 0, 0, 0, 0)
+    __closeCopies()
     // Room for the texts is taken in larger pieces, because all processes wait
     // for the same word there.
     var place = 0
@@ -3186,6 +3203,15 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
     }
     __store(mine, -1)
     __parallelEnd(shared, 0)
+}
+
+// A copied socket would outlive its connection. But an item can have bytes that are still
+// in their file, so regular files stay open as far as there can be one of these.
+fn __closeCopies() {
+    let info = 268447744
+    let last = __word(268439336)
+    for fd in 3..last + 1 { if __sys(5, fd, info, 0, 0, 0, 0) == 0 && __number32(info + 24) / 4096 != 8 { __sys(3, fd, 0, 0, 0, 0, 0) } }
+    __sys(436, __max(3, last + 1), 4294967295, 0, 0, 0, 0)
 }
 
 // Add to a word that several processes change. The result is its old value.
@@ -10409,8 +10435,8 @@ fn __tryListSlice(p: Int, from: Int, to: Int) -> Int {
 }
 
 fn __listSlice(p: Int, from: Int, to: Int) -> Int {
+    if from < 0 || to < from || to > __word(p) { __noSlice(from, to, "the list has ", __word(p), " item") }
     let n = to - from
-    if from < 0 || n < 0 || to > __word(p) { __noSlice(from, to, "the list has ", __word(p), " item") }
     if n == __word(p) { return p }
     let packed = __word(p + 16) == -2
     var q = 0

@@ -20,9 +20,22 @@ When a report is right, the fix comes with a new version, a line in the [changel
 Duoryn is experimental. Nobody outside of the project has reviewed the TLS client, the cryptography and the HTTP server yet. The [production page](docs/production-readiness.md) says what has been tested.
 
 - **Run only programs that you trust.** The permissions behind `uses` tell what a function does. They are checked by the compiler and do not lock up a process.
-- **Isolate a service with the means of the operating system.** Give it a user of its own, a read-only installation, the folders that it may write, limits for memory and processes, and a proxy in front. The [examples](examples/deploy) show a unit for systemd and a proxy. Native programs always use the same addresses, which helps an attacker who finds a fault.
+- **Isolate a service with the means of the operating system.** Give it a user of its own, a read-only installation, the folders that it may write, limits for memory and processes, and a proxy in front. The [examples](examples/deploy) show a unit for systemd and a proxy.
 - **The extension for VS Code** starts the compiler of your user settings or your `PATH`, never one from the open folder. In a folder that you do not trust, it only reads files.
 - **The playground on the website** runs programs in your own browser and sends them nowhere. The website can also run programs on your own computer during its development. Do not open that server to others.
+
+## What the language promises
+
+A program without the permissions `workspace`, `executable` and `process` reads and writes only its own values. An index outside of a list, a number that is too large, a deep recursion and memory that runs out end it with a message. This rests on tests with random programs and with special compilers that check their own conclusions, not on a proof.
+
+The head of a function names what it and everything it calls can reach. These are the limits:
+
+- A permission is a statement about the source, not a fence around the process. `files` means every file that the user of the process can reach. Whoever has `process` or `executable` can start code that no head describes.
+- Memory, processors and time need no permission. Every function can run forever, fill the memory up to the limit of the system, end the program with `exitProgram`, and use all processors with `parallelMap`. With `net` or `connect` it can also wait, and so measure time without `clock`.
+- `duoryn run`, `test` and `simulate` start the program with all rights of the user. `simulate` counts memory and is no sandbox. A program of the portable edition reaches only the console, its arguments, the clock, random numbers and 256 MiB of memory.
+- The compiler has limits for the size of a program, but none for its own time. Give it a time limit and little memory when the source comes from strangers. It reads the modules that a source names, also through links and with `../` outside of the folder.
+
+The code and the global words of a program stand at fixed addresses, only the stack and the heap get places by chance. No page is writable and executable, and the stack is not executable. For a program that keeps the promise above this gives an attacker nothing. But a fault in the compiler or the runtime would be easier to use than with chosen places. The workers of a server share the memory with the state of all connections, so such a fault in one worker could reach the others.
 
 ## Check what you downloaded
 
