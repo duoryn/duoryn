@@ -5363,7 +5363,9 @@ fn __endStream(response: Int) -> Bool {
 // Two dates start at +128. From +192 on, the pool counts its own answers with
 // the statuses from 400 to 504, then at +1040 clients that took too little and
 // at +1048 those that it cut off because too many bytes waited, and at +1072 those
-// that did not answer a ping. The words at +1056 and +1064 belong to __httpSeldom. Worker records of 256 bytes at +4096: process,
+// that did not answer a ping. The words at +1056 and +1064 belong to __httpSeldom, and
+// the one at +1112 has the generation of the newest connection. Worker records of 256
+// bytes at +4096: process,
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
 // half, number of requests, up to three files that it reads, from +64 on the length
 // and the text of what it answers, at +184 the number that __httpMark raises, behind
@@ -5444,6 +5446,14 @@ fn __httpClaim(e: Int) -> Bool {
     return false
 }
 
+// The number of a new connection. No two that stand in one place have the same one, and
+// a higher one came later.
+fn __nextGeneration(table: Int) -> Int {
+    var last = __word(table + 1112)
+    while !__cas(table + 1112, last, last % 1073741823 + 1) { last = __word(table + 1112) }
+    return last % 1073741823 + 1
+}
+
 fn __httpAdmit(fd: Int) -> Int {
     let pool = __word(268438912)
     // The number comes first. The supervisor looks at no higher ones for what a dead
@@ -5452,7 +5462,7 @@ fn __httpAdmit(fd: Int) -> Int {
     while fd > top && !__cas(pool + 32, top, fd) { top = __word(pool + 32) }
     let e = __httpEntry(fd)
     if !__cas(e, 0, __word(268438928)) { __fail("a connection has two owners\n") }
-    let generation = __word(e + 8) % 1073741823 + 1
+    let generation = __nextGeneration(pool)
     for i in 2..16 { __store(e + 8 * i, 0) }
     __store(e + 8, generation)
     if __word(pool + 48) == 0 { __sys(62, __word(pool + 56), 17, 0, 0, 0, 0) }
@@ -5551,10 +5561,25 @@ fn __bufferLimit(limit: Int) {
     __store(268500496, limit)
 }
 
+// A memory file for what waits. A sixteenth of the descriptors and 16 more are not for
+// such files but for those of handlers. When it comes to them, others make room.
 fn __memoryFile() -> Int {
-    let fd = __sys(319, 268439144, 9, 0, 0, 0, 0)
-    if fd != -22 { return fd }
-    return __sys(319, 268439144, 1, 0, 0, 0, 0)
+    let pool = __word(268438912)
+    let end = __word(pool + 40) - __word(pool + 40) / 16 - 16
+    var fd = __sys(319, 268439144, 9, 0, 0, 0, 0)
+    if fd == -22 { fd = __sys(319, 268439144, 1, 0, 0, 0, 0) }
+    if fd > end {
+        var used = 0
+        for i in 0..__word(pool + 32) + 1 {
+            // The connection, its store and its outbox.
+            let e = __httpEntry(i)
+            if __word(e) != 0 { used += 1 }
+            if __word(e + 32) != 0 { used += 1 }
+            if __word(__outboxAt(pool, i)) != 0 { used += 1 }
+        }
+        __httpMakeRoom(used - end)
+    }
+    return fd
 }
 
 // Reserve bytes in the store of a connection. False when there is no room. The
@@ -5644,42 +5669,42 @@ fn __httpTakes(fd: Int, look: Int) -> Bool {
 fn __httpPlaces(pool: Int) -> Int { return __word(pool + 40) - __word(pool + 40) / 8 - 32 }
 
 // Close one connection to make room for a new client. First comes the one that has
-// been idle for the longest time, then the slowest client: its request has been
-// coming in for the longest time, or it has not taken 64 KiB of its answer for the
-// longest time. So nobody keeps others out with many requests or answers that never
-// end. A client that came within the last half second is about to send something and
-// goes last.
+// been idle for the longest time, if that is at least a second. Then comes the slowest
+// client: it has been silent since it came, its request has been coming in for the
+// longest time, or it has not taken 64 KiB of its answer for the longest time.
+// So nobody keeps others out with many requests or answers that never end.
+//
+// Many clients can come within one tick. Among them the generation tells who came first.
 fn __httpEvictOne() -> Bool {
     let pool = __word(268438912)
     let tick = __word(pool + 16)
     var idle = 0
     var slow = 0
-    var idleSince = 0
-    var slowSince = 0
+    var idleAge = 0
+    var slowAge = 0
     for fd in 0..__word(pool + 32) + 1 {
         let e = __httpEntry(fd)
-        if __word(e) == 1 {
-            let phase = __word(e + 24)
-            if phase == 0 || phase == 7 {
-                // The patience of __httpRead, or of __keepConnection
-                var since = __word(e + 16) - 120
-                if phase == 0 { since += 100 if __word(e + 120) >= 2 { since -= 130 } }
-                if idle == 0 || since < idleSince {
+        let phase = __word(e + 24)
+        if __word(e) == 1 && phase != 6 {
+            var since = __word(e + 104)
+            // The patience of __keepConnection, or of __httpRead.
+            if phase == 7 { since = __word(e + 16) - 120 }
+            if phase == 0 { since = __word(e + 16) - 20 if __word(e + 120) >= 2 { since -= 130 } }
+            // An upload has a second more for each 64 KiB that have come in.
+            if phase > 0 && phase < 4 { since += __word(e + 112) / 32768 }
+            let age = since * 1073741824 + __word(e + 8)
+            if (phase == 0 || phase == 7) && since < tick - 1 {
+                if idle == 0 || age < idleAge {
                     idle = fd + 1
-                    idleSince = since
+                    idleAge = age
                 }
-            } else if phase < 6 {
-                // An upload has a second more for each 64 KiB that have come in.
-                var since = __word(e + 104)
-                if phase < 4 { since += __word(e + 112) / 32768 }
-                if slow == 0 || since < slowSince {
-                    slow = fd + 1
-                    slowSince = since
-                }
+            } else if slow == 0 || age < slowAge {
+                slow = fd + 1
+                slowAge = age
             }
         }
     }
-    if idle == 0 || slow != 0 && idleSince > tick - 2 { idle = slow }
+    if idle == 0 { idle = slow }
     if idle == 0 { return false }
     let fd = idle - 1
     let e = __httpEntry(fd)
@@ -5695,6 +5720,16 @@ fn __httpEvictOne() -> Bool {
             if phase > 0 && phase < 4 { __httpTell(fd, __httpBusy(), false) }
             __httpClose(fd, e)
         }
+    }
+    return true
+}
+
+// Close as many as there are too many, up to 16 at once. A new descriptor behind the
+// limit shows that. The next ones get the low numbers of the victims, and nobody looks
+// at those, so one victim each time would not be enough.
+fn __httpMakeRoom(over: Int) -> Bool {
+    for i in 0..__min(16, over) {
+        if !__httpEvictOne() { return i > 0 }
     }
     return true
 }
@@ -6327,7 +6362,7 @@ fn __httpAccept(callback: Int) {
             if held != 0 { __httpWait(held - 1, __httpEntry(held - 1), __word(pool + 16) + 20) }
             held = 0
             // The system always gives the lowest free number.
-            if fd > __httpPlaces(pool) && !__httpEvictOne() {
+            if fd > __httpPlaces(pool) && !__httpMakeRoom(__httpLater(1, __httpOpen() - __httpPlaces(pool))) {
                 if __httpSeldom(pool + 1064) { __eprint(__join(__join("a client was refused with 503, because the server has ", __intText(__httpOpen())), " connections and none of them is idle")) }
                 __httpReject(fd, e, __httpBusy())
             } else { held = fd + 1 }
@@ -7876,7 +7911,7 @@ fn __linkSleep(table: Int, seen: Int, group: Int, end: Int) {
 fn __linkEnter(table: Int, fd: Int, text: Int, n: Int) -> Int {
     let e = __recordAt(table, fd)
     let place = __nameAt(table, fd)
-    let generation = __word(e + 8) % 1073741823 + 1
+    let generation = __nextGeneration(table)
     for i in 2..16 { __store(e + 8 * i, 0) }
     __store(e + 8, generation)
     __store(place + 8, n)
@@ -7895,7 +7930,7 @@ fn __linkClaim(table: Int, fd: Int, text: Int, n: Int) -> Int {
     if __word(e) != 1 || !__linkNamed(table, fd, text, n) || !__cas(e, 1, __linkOwner()) { return 0 }
     if __linkNamed(table, fd, text, n) {
         if __linkQuiet(fd) {
-            let generation = __word(e + 8) % 1073741823 + 1
+            let generation = __nextGeneration(table)
             __store(e + 8, generation)
             __store(268439208, __word(268439208) + 1)
             return fd + generation * 4294967296

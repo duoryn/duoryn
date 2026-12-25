@@ -1652,6 +1652,42 @@ fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 30, message
                 self.assertEqual(answers, [b"200"] * 20)
                 self.assertEqual(upgrades, [b"503" if start == upgrade else b"101"] * 10)
 
+    def test_newest_client_goes_last(self):
+        """Of many clients that came at the same moment, the oldest makes room. The handler still finds descriptors."""
+        (self.dir / "page").write_text("here")
+        app = self.build('''use http
+fn handle(_req: Request) -> Response uses files { return Response { body: if readText("page").isOk() { "here" } else { "no descriptor for a file" } } }
+fn main() uses net, files, console {
+    print(listen(0)?)
+    serveHttp(handle, 3)
+}''')
+        request = b"GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+        # Half a request needs a second descriptor.
+        for start, behind, rounds in ((b"", 120, 5), (request[:30], 50, 12)):
+            with self.subTest(start), contextlib.ExitStack() as clients, subprocess.Popen(
+                    ["/bin/sh", "-c", 'ulimit -n 256 && exec "$0" 0', app], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                def flood(count):
+                    for _ in range(count):
+                        clients.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5)).sendall(start)
+                try:
+                    port = int(proc.stdout.readline())
+                    flood(300)
+                    most = 0
+                    for _ in range(rounds):
+                        raw = clients.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+                        raw.sendall(request[:20])
+                        for _ in range(behind):
+                            flood(1)
+                            most = max(most, self.descriptors(proc))
+                        raw.sendall(request[20:])
+                        got = raw.makefile("rb").read()
+                        self.assertTrue(got.startswith(b"HTTP/1.1 200") and got.endswith(b"here"), got)
+                    # The rest is for the files of handlers.
+                    self.assertLess(most, 254)
+                finally:
+                    proc.terminate()
+                    self.assertEqual(proc.wait(timeout=15), 0)
+
     def test_announced_bytes_cost_nothing(self):
         """Only bytes that have come in count for bufferLimit, or a few short requests end the uploads of others."""
         code = '''use http
