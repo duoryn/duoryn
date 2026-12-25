@@ -8,13 +8,16 @@ branch or a look-up in a table that depends on a secret shows, also one that the
 compiler has made. The secrets include those that a comparison would tell apart
 late, such as numbers just below the order of a curve. Of the many calls of a
 function in OFTEN, only the first, second, fourth, eighth and so on are followed.
+The handshake of a server gets its random numbers from here, so both runs answer the
+same greeting with other secrets. Needs the openssl command for its certificate.
 Run: python3 tests/secret_steps.py --jobs 4
 """
-import argparse, array, base64, bisect, ctypes, hashlib, hmac, json, os, random, re, signal, subprocess, sys, tempfile, time
+import argparse, array, base64, bisect, ctypes, hashlib, hmac, json, os, random, re, signal, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 SOURCE = '''use crypto
+use https
 use quantum
 
 record Question { op: Text, a: Text, b: Text = "", c: Text = "" }
@@ -28,7 +31,7 @@ fn told(r: Result<Bytes>) -> Text {
     }
 }
 
-fn answer(q: Question) -> Text {
+fn answer(q: Question) -> Text uses files, clock, random, net {
     let a = raw(q.a)
     let b = raw(q.b)
     if q.op == "p256-key" { return told(p256Key(a)) }
@@ -47,12 +50,18 @@ fn answer(q: Question) -> Text {
     if q.op == "mldsa-sign" { return told(mldsaSign(a, b)) }
     if q.op == "compare" { return toJson(sameSecret(a, b)) }
     if q.op == "login-code" { return toJson(loginCodeStep(a, "none", 1000000, 0)) }
+    if q.op == "greeting" {
+        match useCertificate(q.c + ".pem", q.c + ".key") {
+            Ok(_done) { return hexText(sha256(httpsAnswer([a, b])[1])) }
+            Err(reason) { return reason }
+        }
+    }
     if q.op == "hkdf" { return told(hkdfSha256(a, b, "purpose", 64)) }
     if q.op == "hmac" { return told(Ok(hmacSha512(a, b))) }
     return "unknown " + q.op
 }
 
-fn main() uses console, input {
+fn main() uses console, input, files, clock, random, net {
     let line = readLine().getOr(None).getOr("")
     match fromJson<Question>(line) {
         Ok(q) { print(answer(q)) }
@@ -86,14 +95,15 @@ def read(program):
     return functions, uses, code
 
 
-def trace(program, question, start, uses, often):
+def trace(program, question, start, uses, often, asks):
     """The instructions from the first call of a function to its return, with what their addresses come from.
-    `often` has the places of the functions that are called often."""
+    `often` has the places of the functions that are called often, and `asks` those that call the system."""
+    random_bytes = random.Random(question[1])
     libc = ctypes.CDLL(None, use_errno=True)
     call = libc.ptrace
     call.argtypes, call.restype = (ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p), ctypes.c_long
     ready, give = os.pipe()
-    os.write(give, question.encode() + b"\n")
+    os.write(give, question[0].encode() + b"\n")
     os.close(give)
     child = os.fork()
     if child == 0:
@@ -139,6 +149,11 @@ def trace(program, question, start, uses, often):
                 continue
         call(9, child, None, None)
         if not os.WIFSTOPPED(os.waitpid(child, 0)[1]): break
+        if at in asks and registers[10] == 318:
+            # Random numbers of the system: put others in their place.
+            with open(f"/proc/{child}/mem", "r+b", 0) as memory:
+                memory.seek(registers[14])
+                memory.write(random_bytes.randbytes(registers[13]))
     os.kill(child, signal.SIGKILL)
     os.waitpid(child, 0)
     return steps, places
@@ -149,7 +164,8 @@ def compared(program, name, function, one, two):
     start = next((at for at, known in functions if known == function), None)
     if start is None: return name, 0, f"there is no function {function}"
     often = [at for at, known in functions if known in OFTEN]
-    (a, pa), (b, pb) = trace(program, one, start, uses, often), trace(program, two, start, uses, often)
+    asks = {at for at, words in code.items() if words.startswith("syscall")}
+    (a, pa), (b, pb) = (trace(program, question, start, uses, often, asks) for question in ((one, 1), (two, 2)))
     if a == b and pa == pb: return name, len(a), ""
     i = next((i for i in range(min(len(a), len(b))) if a[i] != b[i] or pa[i] != pb[i]), min(len(a), len(b)) - 1)
     # Another way begins at the instruction before.
@@ -169,7 +185,16 @@ def second_number(secret, text):
     return mac(key, mac(key, value))
 
 
-def questions(r, ask):
+def greeting(group, suite, share):
+    """What a client of TLS 1.3 sends first."""
+    sized = lambda size, data: len(data).to_bytes(size, "big") + data
+    more = lambda kind, data: struct.pack(">H", kind) + sized(2, data)
+    parts = more(43, b"\2\3\4") + more(10, sized(2, struct.pack(">H", group))) + more(13, sized(2, b"\x08\x07"))
+    parts += more(51, sized(2, struct.pack(">H", group) + sized(2, share)))
+    return b"\1" + sized(3, b"\3\3" + bytes(32) + b"\0" + sized(2, struct.pack(">H", suite)) + b"\1\0" + sized(2, parts))
+
+
+def questions(r, ask, files):
     """A name, the function to follow and both questions."""
     q = lambda op, a, b=b"", c=b"": json.dumps({"op": op, "a": b64(a), "b": b64(b), "c": b64(c)})
     text, few, many = r.randbytes(40), whole(5), whole(ORDER - 5)
@@ -178,6 +203,7 @@ def questions(r, ask):
     far = next(s for s in iter(lambda: whole(r.randrange(1, ORDER)), None) if second_number(s, text)[0] < 200)
     point = bytes.fromhex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
     yield "P-256 key", "__curveSecret", q("p256-key", few), q("p256-key", many)
+    yield "P-256 multiple of the base", "__curveBaseTimes", q("p256-key", few), q("p256-key", whole(r.randrange(1, ORDER)))
     yield "P-256 shared secret", "__curveSecret", q("p256-shared", few, point), q("p256-shared", many, point)
     yield "P-256 signature", "__curveSign", q("p256-sign", close, text), q("p256-sign", far, text)
     yield "Ed25519 multiple", "__edwardsKey", q("ed25519-sign", bytes(32), text), q("ed25519-sign", r.randbytes(32), text)
@@ -190,6 +216,9 @@ def questions(r, ask):
     key, sent = ask("key", seed), ask("sent", seed)
     yield "ML-KEM-768 wrap", "mlkemWrap", q("mlkem-wrap", bytes(32), key), q("mlkem-wrap", r.randbytes(32), key)
     yield "ML-KEM-768 open", "mlkemOpen", q("mlkem-open", sent, seed), q("mlkem-open", r.randbytes(1088), seed)
+    for name, group, suite, share in (("X25519", 29, 0x1301, b"\t" + bytes(31)), ("P-256", 23, 0x1302, point), ("ML-KEM-768 and X25519", 4588, 0x1303, key + b"\t" + bytes(31))):
+        same = json.dumps({"op": "greeting", "a": b64(greeting(group, suite, share)), "b": "", "c": str(files / "server")})
+        yield f"handshake of a server with {name}", "https.httpsTry", same, same
     for function in ("dsaMask", "dsaLargest", "dsaInverse", "dsaProduct"): yield f"ML-DSA-65 {function}", f"quantum.{function}", q("mldsa-sign", bytes(32), text), q("mldsa-sign", seed[:32], text)
     yield "sameSecret", "sameSecret", q("compare", seed, seed), q("compare", seed, bytes(64))
     # The digits of a code come from a place in this digest that the digest names, as the standard wants it.
@@ -227,9 +256,13 @@ def main():
         for name, source in (("app", SOURCE), ("helper", HELPER)):
             (folder / f"{name}.duo").write_text(source)
             subprocess.run([duo, "build", folder / f"{name}.duo", "--symbols", "-o", folder / name], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-keyout", folder / "server.key", "-out", folder / "server.pem",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], check=True, stderr=subprocess.DEVNULL)
+        # The server does not trust the time of new files, and that would be another way.
+        for end in ("key", "pem"): os.utime(folder / f"server.{end}", (1000000000, 1000000000))
         ask = lambda what, seed: base64.b64decode(subprocess.run([folder / "helper"], input=f"{what} {b64(seed)}\n", capture_output=True, text=True, check=True).stdout)
         with ProcessPoolExecutor(options.jobs) as pool:
-            work = [pool.submit(compared, folder / "app", *one) for one in questions(r, ask) if options.only in one[0]]
+            work = [pool.submit(compared, folder / "app", *one) for one in questions(r, ask, folder) if options.only in one[0]]
             for job in work:
                 name, steps, problem = job.result()
                 wrong += problem != ""

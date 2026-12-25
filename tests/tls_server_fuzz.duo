@@ -1,0 +1,25 @@
+use http
+use https
+use web
+
+// The server that tests/tls_server_fuzz.py attacks:
+//   PORT WORKERS CHAIN KEY [CHAIN KEY ...]    without a certificate it speaks plain HTTP
+fn handle(req: Request) -> Response uses net, files, clock {
+    if req.path == "/ws" && openSocket(req, "all") { return Response { body: "welcome" } }
+    if req.path == "/big" { return Response { body: bytes(parseInt(requestQuery()).getOr(0), 97) } }
+    if req.path == "/file" { return Response { body: fileBytes(requestQuery()).getOr(bytes(0)) } }
+    if req.path == "/later" {
+        let body = fileBytes(requestQuery()).getOr(bytes(0))
+        sleepMillis(500)
+        return Response { body: body }
+    }
+    return Response { body: req.method + " " + intText(req.body.len) + " " + req.body.asText() }
+}
+
+fn hear(m: Message) uses net { sendSocket(m.socket, m.data) }
+
+fn main() uses net, args, console, files, clock, random {
+    print(listen(parseInt(arg(0))?)?)
+    for i in 1..argCount() / 2 { useCertificate(arg(2 * i), arg(2 * i + 1))? }
+    serveHttp(handle, parseInt(arg(1))?, 5, hear)
+}

@@ -118,6 +118,32 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         runtime("__serveHttp")
         return 0
     }
+    if named(id, "testServer") && receiver == 0 && called(id) == 0 {
+        let handler = workerAt(id, httpType(true), httpType(false))
+        emit("48 8d 05")
+        fixup(handler)
+        pushValue()
+        if eat(44) {
+            let receive = workerAt(id, messageType(), 0)
+            emit("48 8d 05")
+            fixup(receive)
+        } else { immediate(0) }
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__testServer")
+        return 3
+    }
+    if named(id, "answerHandshakes") && receiver == 0 {
+        let answer = workerAt(id, typeOf(1, 4), typeOf(1, 4))
+        emit("48 8d 05")
+        fixup(answer)
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__answerHandshakes")
+        return 0
+    }
     if named(id, "runEvery") && receiver == 0 {
         typed(1, 1)
         pushValue()
@@ -356,6 +382,17 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         runtime(if several { "__dbChangeAll" } else { "__dbChange" })
         return typeOf(2, 2)
     }
+    if count == 1 && (named(id, "testArgs") || named(id, "testEnvironment")) {
+        checkType(workGet(args), typeOf(1, 3))
+        if named(id, "testArgs") {
+            effect(2)
+            runtime("__testArgs")
+        } else {
+            effect(512)
+            runtime("__testEnvironment")
+        }
+        return 0
+    }
     if count == 3 && named(id, "waitConnections") {
         checkType(workGet(args), typeOf(1, 1))
         checkType(workGet(args + 1), typeOf(1, 1))
@@ -363,6 +400,12 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         effect(4096)
         runtime("__waitConnections")
         return typeOf(1, 1)
+    }
+    if count == 1 && named(id, "keepCertificates") {
+        checkType(workGet(args), typeOf(1, 4))
+        effect(128)
+        runtime("__keepCertificates")
+        return 0
     }
     if count == 6 && named(id, "runProgram") {
         checkType(workGet(args), typeOf(1, 3))
@@ -1241,6 +1284,7 @@ fn compileFunction(f: Int) uses workspace, console {
         runtime("__enterPeak")
         save(declare(0, 1, false))
     }
+    if workGet(f + 48) == 1 && workGet(f + 51) > 0 { testInputs(f) }
     if workGet(f + 48) > 1 { constantBody(f) } else if !block(0) {
         if workGet(f + 4) != 0 && workGet(54) == 0 {
             workSet(2, cursor() - 1)

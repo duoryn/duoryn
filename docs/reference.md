@@ -166,6 +166,11 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `assert(condition: Bool)` | Stops the program when the condition is false. Tests are made of these. A comparison such as `assert(total == 20)` shows both values then. |
 | `assert(condition: Bool, reason: Text)` | The same with a reason in the message, which is worked out only then |
 | `testFolder() -> Text uses files` | A new empty folder for the running test. It disappears with everything in it when the test has ended. |
+| `testClock(millis: Int) uses clock` | From here on the running test has a clock of its own, which shows these milliseconds since 1970 and stands still. `sleepMillis` puts it forward and does not wait. |
+| `testRandom(seed: Int) uses random` | From here on `randomBytes` gives the running test the same bytes for the same number, also through `math` and `crypto` |
+| `testArgs(words: List<Text>) uses args` | From here on these are the arguments of the program for the running test |
+| `testEnvironment(variables: List<Text>) uses env` | From here on these texts `NAME=value` are the whole environment for the running test, also for programs that it starts |
+| `testServer(handler) -> Text uses net`, `testServer(handler, messages) -> Text uses net` | Starts a server beside the running test, on a free port of this machine and with two workers, and gives its address such as `http://127.0.0.1:41873`. `handler` and `messages` are the names of functions as for `serveHttp`. It ends with the test. |
 
 ## Files
 
@@ -211,7 +216,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | Operation | Meaning |
 | --- | --- |
 | `listen(port: Int) -> Result<Int> uses net` | Listens on this port of 127.0.0.1 and gives it back. 0 takes a free one. |
-| `listenOn(host: Text, port: Int) -> Result<Int> uses net` | The same on another IPv4 address, such as `"0.0.0.0"` for all |
+| `listenOn(host: Text, port: Int) -> Result<Int> uses net` | The same on another IPv4 address, such as `"0.0.0.0"` for all. `listenOn("unix:/run/app.sock", 0)` takes a local socket that only programs on this machine reach. |
 | `serveHttp(handler, workers: Int) uses net`, `serveHttp(handler, workers: Int, seconds: Int) uses net`, `serveHttp(handler, workers: Int, seconds: Int, messages) uses net` | Answers requests with 1 to 512 processes until SIGTERM. A request may take 30 seconds or the given time. `messages` is the name of a function `(Message)` for WebSocket. |
 | `runEvery(millis: Int, job) uses net` | Before `serveHttp`: runs the function `job` in a process of its own, at once and then every so many milliseconds. Runs never overlap. |
 | `wakeOn(name: Text) uses clock` | In a function of `runEvery`: the next run starts as soon as somebody calls `wake` with this name. Call it before you look for work, for up to seven names in a run. |
@@ -237,7 +242,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `startSocket(key: Text, tag: Text) -> Bool uses net` | The last step of `openSocket`, which checks the request first |
 | `addCounter(name: Text, n: Int) -> Bool uses net` | Adds to a total that all workers share. Up to 16,384 names of up to 240 bytes stay until the end, so no part of a name should come from a request. `false` for a name that found no place. |
 | `readCounters() -> List<Text> uses net` | Lines of the form `name total` |
-| `poolState() -> List<Int> uses net` | Thirteen numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, and clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping |
+| `poolState() -> List<Int> uses net` | Fifteen numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping, and TLS handshakes that were finished and that failed |
 
 ## Outgoing connections
 

@@ -52,6 +52,8 @@ fn metricsText() -> Text uses net {
         for i in 0..6 { out += "http_pool_answers_total{status=\"" + ["400", "408", "413", "500", "503", "504"][i] + "\"} " + intText(state[4 + i]) + "\n" }
         out += metricPart("http_clients_cut_total", "counter")
         for i in 0..3 { out += "http_clients_cut_total{reason=\"" + ["slow", "memory", "silent"][i] + "\"} " + intText(state[10 + i]) + "\n" }
+        out += metricPart("tls_handshakes_total", "counter")
+        for i in 0..2 { out += "tls_handshakes_total{result=\"" + ["finished", "failed"][i] + "\"} " + intText(state[13 + i]) + "\n" }
     }
     var last = ""
     var stem = ""

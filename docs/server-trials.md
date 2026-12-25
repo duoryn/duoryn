@@ -23,7 +23,8 @@ of its own and starts it again when it stops.
 From the checkout, launch nginx as an unprivileged user in a second terminal.
 The example listens on loopback at 8081 and proxies to port 8080. Allow
 write space for the access log and temporary files. Configure retention
-and disk limits for sustained traffic. Provision TLS separately at the edge.
+and disk limits for sustained traffic. For TLS without a proxy see
+[a server with https](language.md#a-server-with-https).
 
 ```sh
 prefix=$(mktemp -d)
@@ -51,7 +52,8 @@ healthy answers in each group, each within 500 ms.
 ## API choices
 
 - `listen(port)?` binds loopback. `listenOn(host, port)?` accepts a numeric
-  IPv4 address with four decimal octets. Both return the bound port, or an
+  IPv4 address with four decimal octets, or a local socket such as
+  `"unix:/run/app/app.sock"` with the port 0. Both return the bound port, or an
   error such as a port that is in use.
 - `serveHttp(handle, workers, seconds)` accepts 1–512 isolated workers and
   a handler deadline of 1–3,600 seconds, defaulting to 30. On timeout the
@@ -125,7 +127,7 @@ the gateway without TLS.
 - `python3 -B tests/server_stress.py --seconds 60 --kill` mixes valid,
   malformed, slow and aborted requests, streams, uploads, WebSocket and
   store writes, kills workers at random and checks every answer. Use
-  `--seconds 86400` for a full day.
+  `--seconds 86400` for a full day, and `--tls` to send everything through TLS.
 - `python3 -B tests/server_pauses.py --seconds 60` runs the same test on servers
   whose processes stop again and again between two steps of their choice, as on
   a machine that is much too busy. It finds steps in the wrong order that show
@@ -178,9 +180,16 @@ the gateway without TLS.
 - `python3 -B tests/secret_steps.py` runs signatures, key agreements and
   comparisons with two different secrets, one machine instruction at a time.
   Both have to take the same way through the program and use the same
-  addresses. It needs `objdump`.
+  addresses. A server also answers the same greeting twice with other random
+  numbers. It needs `objdump` and the `openssl` command.
 - `python3 -B tests/tls_fuzz.py --seconds 60` alters handshakes, records and
   certificates and compares every accepted certificate with OpenSSL.
+- `python3 -B tests/tls_server_fuzz.py --seconds 60` attacks the TLS of a server.
+  Its own client alters, cuts, repeats and reorders greetings, messages and
+  records, and a model says for each greeting whether the server has to accept it
+  or which alert is right. It also checks clients that stop in the middle, keys
+  that stay in memory, new certificates, killed workers, the `openssl` command,
+  curl and Python.
 
 Run them in a network namespace of their own. Many short connections can
 fill the connection tracking table of the host.

@@ -300,7 +300,7 @@ fn checkAll(path: Text, core: Bytes) uses workspace, files, console, executable,
         workSet(48, 3)
         feed(core)
         workSet(4, workGet(1))
-        loadProgram(path)
+        loadProgram(path, "")
         checkLoaded()
         exitProgram(0)
     }

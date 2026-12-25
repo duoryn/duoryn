@@ -17,7 +17,7 @@ When a report is right, the fix comes with a new version, a line in the [changel
 
 ## What you can rely on, and what not
 
-Duoryn is experimental. Nobody outside of the project has reviewed the TLS client, the cryptography and the HTTP server yet. The [production page](docs/production-readiness.md) says what has been tested.
+Duoryn is experimental. Nobody outside of the project has reviewed TLS, the cryptography and the HTTP server yet. The [production page](docs/production-readiness.md) says what has been tested.
 
 - **Run only programs that you trust.** The permissions behind `uses` tell what a function does. They are checked by the compiler and do not lock up a process.
 - **Isolate a service with the means of the operating system.** Give it a user of its own, a read-only installation, the folders that it may write, limits for memory and processes, and a proxy in front. The [examples](examples/deploy) show a unit for systemd and a proxy.

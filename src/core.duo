@@ -1550,15 +1550,23 @@ fn __bound(v: Int, limit: Int) -> Int {
     return v
 }
 
+// Where the arguments and the environment stand: on the stack, or for a test that has
+// its own at the address in 268438024.
+fn __given() -> Int {
+    let own = __word(268438024)
+    if own != 0 { return own }
+    return __word(268435456)
+}
+
 fn __argc() -> Int {
-    return __word(__word(268435456)) - 1
+    return __word(__given()) - 1
 }
 
 fn __arg(i: Int) -> Int {
     if i < 0 || i >= __argc() {
         __end(__badArg(i))
     }
-    let p = __word(__word(268435456) + 16 + 8 * i)
+    let p = __word(__given() + 16 + 8 * i)
     var n = 0
     while __byte(p + n) != 0 {
         n += 1
@@ -1630,7 +1638,7 @@ fn __readLine() -> Int {
 
 fn __tryArg(i: Int) -> Int {
     if i < 0 || i >= __argc() { return __error(__badArg(i)) }
-    let p = __word(__word(268435456) + 16 + 8 * i)
+    let p = __word(__given() + 16 + 8 * i)
     var n = 0
     while __byte(p + n) != 0 { n += 1 }
     return __tryText(__span(p, n))
@@ -2439,7 +2447,7 @@ fn __launch(v: Int, skip: Int) {
     if skip < 0 || skip > __argc() {
         __fail("invalid argument offset\n")
     }
-    let sp = __word(268435456)
+    let sp = __given()
     let argv = sp + 8 + skip * 8
     let envp = sp + 24 + 8 * __argc()
     let name = 268435600
@@ -4615,7 +4623,7 @@ fn __quoteTo(start: Int, end: Int, out: Int) -> Int {
     return to + 1
 }
 
-// One IPv4 listener per process. The word at 268435520 holds its descriptor
+// One listener per process. The word at 268435520 holds its descriptor
 // plus 1, and the one at 268435528 that of the request in work.
 fn __listen(port: Int) -> Int { return __listenOn("127.0.0.1", port) }
 
@@ -4638,11 +4646,57 @@ fn __hostAt(p: Int, host: Int) -> Bool {
     return cursor == __word(host)
 }
 
+// A local socket is a file that other programs on this machine connect to. A server
+// that has ended leaves its file behind. Nobody answers there any more, so the next one
+// may take its place, but never that of a living server or of another file.
+fn __listenAt(host: Int, port: Int) -> Int {
+    let addr = 268439552
+    let n = __word(host) - 5
+    let path = __slice(__dup(host), 5, n + 5)
+    var problem = 0
+    if port != 0 { problem = __found("a local socket has no port, expected 0", port) }
+    else if n > 107 || !__pathAt(addr + 2, path) { problem = __join("expected a path of 1 to 107 bytes behind unix:, found ", __quote(__excerpt(__dup(path), 0))) }
+    else if __word(268435520) != 0 { problem = "this program listens already" }
+    __drop(path)
+    if problem != 0 {
+        __drop(host)
+        return __error(problem)
+    }
+    __writeByte(addr, 1)
+    __writeByte(addr + 1, 0)
+    let fd = __sys(41, 1, 524289, 0, 0, 0, 0)
+    var code = fd
+    if fd >= 0 { code = __sys(49, fd, addr, n + 3, 0, 0, 0) }
+    if code == -98 {
+        let info = addr + 256
+        if __sys(6, addr + 2, info, 0, 0, 0, 0) == 0 && __number32(info + 24) / 4096 != 12 { problem = "a file that is no socket stands there" } else {
+            let probe = __sys(41, 1, 526337, 0, 0, 0, 0)
+            let answer = __sys(42, probe, addr, n + 3, 0, 0, 0)
+            if probe >= 0 { __sys(3, probe, 0, 0, 0, 0, 0) }
+            if answer == -111 {
+                __sys(87, addr + 2, 0, 0, 0, 0, 0)
+                code = __sys(49, fd, addr, n + 3, 0, 0, 0)
+            }
+        }
+    }
+    if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+    if code != 0 {
+        if problem == 0 && code == -98 { problem = "another program uses this socket" }
+        if problem == 0 { problem = __reason(code) }
+        if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+        return __error(__join(__join(__join("cannot listen on ", host), ": "), problem))
+    }
+    __drop(host)
+    __store(268435520, fd + 1)
+    return __success(0, 0)
+}
+
 fn __listenOn(host: Int, port: Int) -> Int {
+    if __same(__take(__dup(host), 5), "unix:") { return __listenAt(host, port) }
     let addr = 268435968
     __store(addr, 2)
     var problem = 0
-    if !__hostAt(addr + 4, host) { problem = __join("expected an IPv4 address such as 127.0.0.1 or 0.0.0.0, found ", __quote(__excerpt(__dup(host), 0))) }
+    if !__hostAt(addr + 4, host) { problem = __join("expected an IPv4 address such as 127.0.0.1 or 0.0.0.0, or unix:/path, found ", __quote(__excerpt(__dup(host), 0))) }
     else if port < 0 || port > 65535 { problem = __found("expected a port from 0 to 65535", port) }
     else if __word(268435520) != 0 { problem = "this program listens already" }
     if problem != 0 {
@@ -5207,7 +5261,10 @@ fn __httpSeldom(place: Int) -> Bool {
 // client as long as it takes at least 4 KiB in 10 seconds, within the deadline of
 // the handler.
 fn __streamWrite(p: Int, n: Int, flags: Int) -> Bool {
-    let fd = __word(268435528) - 1
+    return __clientPush(__word(268435528) - 1, p, n, flags, true)
+}
+
+fn __streamPush(fd: Int, p: Int, n: Int, flags: Int) -> Bool {
     var done = 0
     var look = -1
     var quiet = 0
@@ -5302,9 +5359,9 @@ fn __sendPart(part: Int) -> Bool {
     if __word(268435528) != 0 && mode != 1 && mode != 2 && mode != 3 { __end("sendPart needs startStream before it") }
     var ok = __word(268435528) != 0 && mode != 3
     if ok && n > 0 && __word(268437576) == 0 {
+        var p = 268439120
         if mode == 1 {
             let hex = "0123456789abcdef"
-            var p = 268439120
             __store(p, 2573)
             var left = n
             while left > 0 {
@@ -5312,17 +5369,27 @@ fn __sendPart(part: Int) -> Bool {
                 __writeByte(p, __byte(hex + 24 + left % 16))
                 left /= 16
             }
-            ok = __streamWrite(p, 268439122 - p, 32768)
         }
-        var done = 0
-        while ok && done < n {
-            let size = __chunk(part, done)
-            var flags = 0
-            if mode == 1 || done + size < n { flags = 32768 }
-            ok = __streamWrite(__addr(part, done), size, flags)
-            done += size
+        if mode == 1 && n <= 32000 {
+            // A small part goes out in one piece with its frame.
+            let out = __word(268438952)
+            let head = 268439122 - p
+            __copy(out, p, head)
+            __flatten(out + head, part)
+            __copy(out + head + n, "\r\n" + 24, 2)
+            ok = __streamWrite(out, head + n + 2, 0)
+        } else {
+            if mode == 1 { ok = __streamWrite(p, 268439122 - p, 32768) }
+            var done = 0
+            while ok && done < n {
+                let size = __chunk(part, done)
+                var flags = 0
+                if mode == 1 || done + size < n { flags = 32768 }
+                ok = __streamWrite(__addr(part, done), size, flags)
+                done += size
+            }
+            if ok && mode == 1 { ok = __streamWrite("\r\n" + 24, 2, 0) }
         }
-        if ok && mode == 1 { ok = __streamWrite("\r\n" + 24, 2, 0) }
         if !ok { __store(268439024, 3) }
     }
     __drop(part)
@@ -5333,6 +5400,11 @@ fn __sendPart(part: Int) -> Bool {
 fn __clientGone() -> Bool {
     let fd = __word(268435528) - 1
     if fd < 0 { return true }
+    if __word(268500592) != 0 {
+        // Its goodbye stands in front of the end.
+        __store(268438256, 35184372088832 + fd)
+        return __sys(7, 268438256, 1, 0, 0, 0, 0) > 0
+    }
     let n = __sys(45, fd, 268439136 - 16, 1, 66, 0, 0)
     return n == 0 || n < 0 && n != -11 && n != -4
 }
@@ -5363,13 +5435,14 @@ fn __endStream(response: Int) -> Bool {
 // Two dates start at +128. From +192 on, the pool counts its own answers with
 // the statuses from 400 to 504, then at +1040 clients that took too little and
 // at +1048 those that it cut off because too many bytes waited, and at +1072 those
-// that did not answer a ping. The words at +1056 and +1064 belong to __httpSeldom, and
-// the one at +1112 has the generation of the newest connection. Worker records of 256
-// bytes at +4096: process,
+// that did not answer a ping. At +1080 stand the unfinished handshakes that the
+// supervisor has accepted, then those that were finished and those that failed. The
+// words at +1056, +1064 and +1104 belong to __httpSeldom, and the one at +1112 has the
+// generation of the newest connection. Worker records of 256 bytes at +4096: process,
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
 // half, number of requests, up to three files that it reads, from +64 on the length
 // and the text of what it answers, at +184 the number that __httpMark raises, behind
-// it the words of __httpHold, and from +232 on up to three files that it writes or
+// it the words of __httpTotal, and from +232 on up to three files that it writes or
 // locks. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +135168: owner,
 // generation, deadline, phase, store, stored
 // bytes, header length, end, four chunk fields, keep, start, reserved bytes
@@ -5378,13 +5451,13 @@ fn __endStream(response: Int) -> Bool {
 //
 // Owner 0 is free and 1 waits for an event. 2 + 2i belongs to worker i, and
 // 3 + 2i is about to wait. Phases are 0 idle, 1 header, 2 body, 3 chunked
-// body, 4 writing, 5 discarding input behind the last answer, 6 WebSocket and
-// 7 outgoing.
+// body, 4 writing, 5 discarding input behind the last answer, 6 WebSocket,
+// 7 outgoing and 8 the handshake of TLS.
 fn __httpEntry(fd: Int) -> Int { return __recordAt(__word(268438912), fd) }
 fn __httpSlot(index: Int) -> Int { return __word(268438912) + 4096 + 256 * index }
 fn __recordAt(table: Int, fd: Int) -> Int { return table + 135168 + 128 * fd }
 fn __nameAt(table: Int, fd: Int) -> Int { return __recordAt(table, __word(table + 40) + fd) }
-fn __outboxAt(table: Int, fd: Int) -> Int { return table + 135168 + 512 * __word(table + 40) + 64 * fd }
+fn __outboxAt(table: Int, fd: Int) -> Int { return table + 135168 + 512 * __word(table + 40) + 128 * fd }
 
 fn __atomicAdd(p: Int, change: Int) {
     var old = __word(p)
@@ -5465,6 +5538,7 @@ fn __httpAdmit(fd: Int) -> Int {
     let generation = __nextGeneration(pool)
     for i in 2..16 { __store(e + 8 * i, 0) }
     __store(e + 8, generation)
+    if __word(268500592) != 0 { __tlsBegin(fd, e) }
     if __word(pool + 48) == 0 { __sys(62, __word(pool + 56), 17, 0, 0, 0, 0) }
     return e
 }
@@ -5475,6 +5549,7 @@ fn __httpClose(fd: Int, e: Int) {
     // The first message can wait before the connection counts as a WebSocket.
     let box = __outboxAt(__word(268438912), fd)
     if __word(box) != 0 { __outboxClear(box) }
+    if __word(268500592) != 0 { __tlsEnd(fd, e) }
     __httpDiscard(e)
     __store(e + 24, 0)
     __httpMark()
@@ -5494,35 +5569,43 @@ fn __httpOpen() -> Int {
 // Set how many bytes wait in one place, a word that only this process may change
 // now. The total of the process, at +216 of its record, changes by the same number.
 // It can die between the two. So it writes down first what both will be.
-fn __httpHold(place: Int, bytes: Int) {
+fn __httpHold(place: Int, bytes: Int) { __httpTotal(place, bytes, 0) }
+
+// The same for both totals: 0 for bytes that wait, and 1 for unfinished handshakes,
+// at +224. The number goes into the lowest bits of the place, so that one write
+// starts it all.
+fn __httpTotal(place: Int, value: Int, kind: Int) {
     let slot = __word(268438920)
     if slot == 0 {
         // The supervisor. When it ends, everything does.
-        let own = __word(268438912) + 24
-        __store(own, __word(own) + bytes - __word(place))
-        __store(place, bytes)
+        let sum = __word(268438912) + 24 + 1056 * kind
+        __store(sum, __word(sum) + value - __word(place))
+        __store(place, value)
         return
     }
-    __store(slot + 200, bytes)
-    __store(slot + 208, __word(slot + 216) + bytes - __word(place))
-    __store(slot + 192, place)
+    __store(slot + 200, value)
+    __store(slot + 208, __word(slot + 216 + 8 * kind) + value - __word(place))
+    __store(slot + 192, place + kind)
     __httpHeldOn(slot)
 }
 
 // The second half. After a sudden end the supervisor repeats it, and that is right
 // however far it has come.
 fn __httpHeldOn(slot: Int) {
-    if __word(slot + 192) == 0 { return }
-    __store(__word(slot + 192), __word(slot + 200))
-    __store(slot + 216, __word(slot + 208))
+    let place = __word(slot + 192)
+    if place == 0 { return }
+    __store(place - place % 8, __word(slot + 200))
+    __store(slot + 216 + 8 * (place % 8), __word(slot + 208))
     __store(slot + 192, 0)
 }
 
 // How many bytes wait for slow clients in the whole pool.
-fn __httpStored() -> Int {
+fn __httpStored() -> Int { return __httpSum(0) }
+
+fn __httpSum(kind: Int) -> Int {
     let pool = __word(268438912)
-    var total = __word(pool + 24)
-    for i in 0..__word(pool + 80) + __word(268499984) { total += __word(__httpSlot(i) + 216) }
+    var total = __word(pool + 24 + 1056 * kind)
+    for i in 0..__word(pool + 80) + __word(268499984) { total += __word(__httpSlot(i) + 216 + 8 * kind) }
     return total
 }
 
@@ -5571,11 +5654,13 @@ fn __memoryFile() -> Int {
     if fd > end {
         var used = 0
         for i in 0..__word(pool + 32) + 1 {
-            // The connection, its store and its outbox.
+            // The connection, its store, its outbox and its inbox.
             let e = __httpEntry(i)
+            let box = __outboxAt(pool, i)
             if __word(e) != 0 { used += 1 }
             if __word(e + 32) != 0 { used += 1 }
-            if __word(__outboxAt(pool, i)) != 0 { used += 1 }
+            if __word(box) != 0 { used += 1 }
+            if __word(box + 64) != 0 { used += 1 }
         }
         __httpMakeRoom(used - end)
     }
@@ -5670,12 +5755,15 @@ fn __httpPlaces(pool: Int) -> Int { return __word(pool + 40) - __word(pool + 40)
 
 // Close one connection to make room for a new client. First comes the one that has
 // been idle for the longest time, if that is at least a second. Then comes the slowest
-// client: it has been silent since it came, its request has been coming in for the
-// longest time, or it has not taken 64 KiB of its answer for the longest time.
-// So nobody keeps others out with many requests or answers that never end.
+// client: it has been silent since it came, its handshake or request has been coming in
+// for the longest time, or it has not taken 64 KiB of its answer for the longest time.
+// So nobody keeps others out with many requests or answers that never end. A handshake
+// counts as a second younger than it is: every client needs one, and all of them
+// together hold at most a quarter of the places. With `shaking` only unfinished
+// handshakes count.
 //
 // Many clients can come within one tick. Among them the generation tells who came first.
-fn __httpEvictOne() -> Bool {
+fn __httpEvictOne(shaking: Bool) -> Bool {
     let pool = __word(268438912)
     let tick = __word(pool + 16)
     var idle = 0
@@ -5685,13 +5773,14 @@ fn __httpEvictOne() -> Bool {
     for fd in 0..__word(pool + 32) + 1 {
         let e = __httpEntry(fd)
         let phase = __word(e + 24)
-        if __word(e) == 1 && phase != 6 {
+        if __word(e) == 1 && (!shaking || phase == 8) && phase != 6 {
             var since = __word(e + 104)
             // The patience of __keepConnection, or of __httpRead.
             if phase == 7 { since = __word(e + 16) - 120 }
             if phase == 0 { since = __word(e + 16) - 20 if __word(e + 120) >= 2 { since -= 130 } }
             // An upload has a second more for each 64 KiB that have come in.
             if phase > 0 && phase < 4 { since += __word(e + 112) / 32768 }
+            if phase == 8 { since += 2 }
             let age = since * 1073741824 + __word(e + 8)
             if (phase == 0 || phase == 7) && since < tick - 1 {
                 if idle == 0 || age < idleAge {
@@ -5729,7 +5818,7 @@ fn __httpEvictOne() -> Bool {
 // at those, so one victim each time would not be enough.
 fn __httpMakeRoom(over: Int) -> Bool {
     for i in 0..__min(16, over) {
-        if !__httpEvictOne() { return i > 0 }
+        if !__httpEvictOne(false) { return i > 0 }
     }
     return true
 }
@@ -5749,7 +5838,7 @@ fn __httpGives(fd: Int, e: Int) {
 }
 
 fn __httpGiven(fd: Int, e: Int) {
-    if __socketTaken(fd) - __word(__outboxAt(__word(268438912), fd) + 56) >= 65536 { __httpGives(fd, e) }
+    if __httpLocal(fd) && __httpReady(fd, 4) || __socketTaken(fd) - __word(__outboxAt(__word(268438912), fd) + 56) >= 65536 { __httpGives(fd, e) }
 }
 
 // Close the waiting client that holds the most bytes, at least so many. Between
@@ -5793,7 +5882,8 @@ fn __httpEvict(mine: Int, least: Int) -> Bool {
 fn __httpHeld(fd: Int, e: Int) -> Int {
     // An outgoing connection keeps the number of its page there.
     if __word(e + 24) == 7 { return 0 }
-    return __word(e + 112) + __word(__outboxAt(__word(268438912), fd) + 32)
+    let box = __outboxAt(__word(268438912), fd)
+    return __word(e + 112) + __word(box + 32) + __word(box + 88)
 }
 
 // Count a client that loses its connection because there is no room for what
@@ -5825,12 +5915,22 @@ fn __httpCrowded(fd: Int, e: Int) -> Int {
 // Send one of the fixed messages and count it. HEAD gets the head without the
 // body.
 fn __httpTell(fd: Int, message: Int, head: Bool) {
+    let secure = __word(268500592)
     var n = __word(message)
+    // Nobody can read it before the handshake is done or behind the last record.
+    if secure != 0 && (__word(__vault(fd) + 24) != 2 || __word(__vault(fd) + 56) != 0 || __word(__tlsBox(fd) + 56) != 0) { return }
     let code = 100 * __byte(message + 33) + 10 * __byte(message + 34) + __byte(message + 35) - 5328
     if code > 100 { __httpDue(fd, false) }
     if code >= 400 { __atomicAdd(__word(268438912) + 192 + 8 * (code - 400), 1) }
     if head { n = __httpHeaderEnd(message + 24, n, 0) }
-    __sys(44, fd, message + 24, n, 16448, 0, 0)
+    if secure == 0 { __sys(44, fd, message + 24, n, 16448, 0, 0) } else {
+        let out = secure + 139264
+        let size = __tlsSeal(fd, message + 24, n, -1, out)
+        if __httpPush(fd, out, size, 64) != size {
+            __store(__tlsBox(fd) + 56, 1)
+            __sys(48, fd, 2, 0, 0, 0, 0)
+        }
+    }
 }
 
 // Whether this process has read a part of a request that nobody has answered.
@@ -5856,6 +5956,10 @@ fn __httpReject(fd: Int, e: Int, reason: Int) {
 // (+80), -1 before the first look.
 fn __httpLeave(fd: Int, e: Int) {
     let tick = __word(__word(268438912) + 16)
+    if __word(268500592) != 0 {
+        __tlsSay(fd, 0)
+        __tlsFailed(fd)
+    }
     __sys(48, fd, 1, 0, 0, 0, 0)
     __httpDiscard(e)
     __store(e + 24, 5)
@@ -5939,6 +6043,9 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
     if ready > 0 || __word(e + 24) > 0 { __httpDue(fd, true) }
     if __word(e + 24) >= 2 { return __httpBody(fd, e) }
     let stored = __word(e + 40)
+    // A record of TLS comes as a whole.
+    var most = 16384
+    if __word(268500592) != 0 { most = 32768 }
     var used = ready
     var header = 0
     if stored > 0 {
@@ -5949,8 +6056,8 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
         header = __httpHeaderEnd(input, used, 0)
     }
     while header == 0 {
-        if used == 16384 { __httpReject(fd, e, __httpLarge()) return 0 }
-        let n = __sys(0, fd, input + used, 16384 - used, 0, 0, 0)
+        if used >= 16384 { __httpReject(fd, e, __httpLarge()) return 0 }
+        let n = __clientRead(fd, e, input + used, most - used)
         if n > 0 {
             if used == 0 {
                 __httpDue(fd, true)
@@ -5960,6 +6067,11 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
             if used > 3 { from = used - 3 }
             used += n
             header = __httpHeaderEnd(input, used, from)
+            // A greeting of TLS would wait here for a line that never comes.
+            if __byte(input) == 22 && __word(268500592) == 0 {
+                __httpReject(fd, e, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 38\r\n\r\nThis port speaks plain HTTP, not HTTPS")
+                return 0
+            }
         } else if n == -11 {
             if used == 0 {
                 // A new client gets ten seconds and a returning one 75.
@@ -5974,10 +6086,11 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
             __httpWait(fd, e, __word(e + 104) + 20)
             return 0
         } else if n != -4 {
-            if n == 0 && used > 0 { __httpReject(fd, e, __httpBad()) } else { __httpClose(fd, e) }
+            if n == 0 && used > 0 { __httpReject(fd, e, __httpBad()) } else if __tlsBroken(fd, n) { __httpLeave(fd, e) } else { __httpClose(fd, e) }
             return 0
         }
     }
+    if header > 16384 { __httpReject(fd, e, __httpLarge()) return 0 }
     let length = __httpParse(input, header)
     if length == -1 { __httpReject(fd, e, __httpBad()) return 0 }
     if length == -3 { return __httpOversize(fd, e) }
@@ -6010,7 +6123,7 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
         if got > 0 { __copy(__addr(body, 0), input + header, got) }
         var n = 1
         while got < length && (n > 0 || n == -4) {
-            n = __sys(0, fd, __addr(body, got), length - got, 0, 0, 0)
+            n = __clientRead(fd, e, __addr(body, got), length - got)
             if n > 0 { got += n }
         }
         if got == length {
@@ -6050,7 +6163,7 @@ fn __httpBody(fd: Int, e: Int) -> Int {
     while state == 0 {
         var room = 16384
         if !chunked { room = __min(room, __word(e + 56) - have) }
-        let n = __sys(0, fd, input, room, 0, 0, 0)
+        let n = __clientRead(fd, e, input, room)
         if n > 0 {
             var count = n
             if chunked {
@@ -6122,45 +6235,38 @@ fn __httpReply(fd: Int, e: Int, response: Int, keep: Bool) -> Int {
     }
     var flags = 64
     if done < bytes { flags = 32832 }
-    var sent = __httpPush(fd, out, head, flags)
-    if sent < 0 { return -1 }
-    var waiting = sent < head
-    if file && done < bytes {
+    var at = __clientPut(fd, e, out, head, flags, 0)
+    if file && done < bytes && at >= 0 {
         __httpTakeFile(e, response, body)
         done = bytes
-        if !waiting {
-            let state = __sendFile(fd, __word(e + 64) - 1, e + 88, __word(e + 48))
+        __store(e + 40, 0)
+        __store(e + 56, at)
+        __store(__tlsBox(fd) + 32, 0)
+        if at == 0 {
+            let state = __httpFile(fd, e)
             if state < 0 {
-                __httpNotice(__shorter(body))
+                if state == -1 { __httpNotice(__shorter(body)) }
+                // No goodbye, because the client has not received everything.
+                __store(__tlsBox(fd) + 56, 1)
                 return -1
             }
-            waiting = state == 0
+            if state == 1 {
+                __httpFresh(e)
+                return 1
+            }
         }
-        if !waiting { __httpFresh(e) }
+    } else {
+        while at >= 0 && done < bytes {
+            let n = __chunk(body, done)
+            at = __clientPut(fd, e, __addr(body, done), n, 64, at)
+            done += n
+        }
+        if at == 0 { return 1 }
+        if at == -2 { __httpCut(fd, e) }
+        __store(e + 40, 0)
+        __store(e + 56, at)
     }
-    while done < bytes && !waiting {
-        let n = __chunk(body, done)
-        let k = __httpPush(fd, __addr(body, done), n, 64)
-        if k < 0 { return -1 }
-        done += k
-        waiting = k < n
-    }
-    if !waiting { return 1 }
-    let rest = head - sent
-    var kept = rest + bytes - done == 0 || __httpKeepBytes(e, rest + bytes - done) && __httpSave(e, out + sent, rest, 0)
-    var at = rest
-    while kept && done < bytes {
-        let n = __chunk(body, done)
-        kept = __httpSave(e, __addr(body, done), n, at)
-        done += n
-        at += n
-    }
-    if !kept {
-        __httpCut(fd, e)
-        return -1
-    }
-    __store(e + 40, 0)
-    __store(e + 56, at)
+    if at < 0 { return -1 }
     __store(e + 96, 0)
     if keep { __store(e + 96, 1) }
     __store(e + 80, -1)
@@ -6200,14 +6306,15 @@ fn __httpTakeFile(e: Int, response: Int, body: Int) {
 
 // Send a part of a file without reading it. The word at `place` moves on up to
 // the end. 1 means that all is sent, 0 that the client or somebody else comes
-// first and -1 that the client is gone or that the file has become shorter.
+// first, -1 that the file has become shorter and -2 that the client is gone.
 fn __sendFile(fd: Int, file: Int, place: Int, end: Int) -> Int {
     let turn = __word(place) + 2097152
     while __word(place) < end {
         if __word(place) >= turn { return 0 }
         let n = __sys(40, fd, file, place, __min(end, turn) - __word(place), 0, 0)
         if n == -11 { return 0 }
-        if n == 0 || n < 0 && n != -4 { return -1 }
+        if n == 0 { return -1 }
+        if n < 0 && n != -4 { return -2 }
     }
     return 1
 }
@@ -6217,12 +6324,13 @@ fn __sendFile(fd: Int, file: Int, place: Int, end: Int) -> Int {
 // the next requests the input buffer now holds.
 fn __httpFlush(fd: Int, e: Int) -> Int {
     let end = __word(e + 56)
-    let from = __word(e + 40) + __word(e + 88)
+    let from = __word(e + 40)
+    let place = __word(e + 88)
     var state = __sendFile(fd, __word(e + 32) - 1, e + 40, end)
-    if state == 1 && __word(e + 64) != 0 { state = __sendFile(fd, __word(e + 64) - 1, e + 88, __word(e + 48)) }
+    if state == 1 && __word(e + 64) != 0 { state = __httpFile(fd, e) }
     if state == 0 {
         var until = __word(e + 16)
-        if __word(e + 40) + __word(e + 88) > from {
+        if __word(e + 40) != from || __word(e + 88) != place {
             until = __word(__word(268438912) + 16) + 2
             __store(e + 80, -1)
             __httpGiven(fd, e)
@@ -6237,7 +6345,7 @@ fn __httpFlush(fd: Int, e: Int) -> Int {
         return -1
     }
     let early = __word(e + 72)
-    if early > 0 { __httpLoad(e, __word(268438936), early, end) }
+    if early > 0 { __httpLoad(e, __word(268438936), early, __word(__tlsBox(fd) + 32)) }
     __httpFresh(e)
     return early
 }
@@ -6245,6 +6353,8 @@ fn __httpFlush(fd: Int, e: Int) -> Int {
 fn __httpIdle(fd: Int, e: Int) {
     __store(e + 24, 0)
     __store(e + 40, 0)
+    // The goodbye of the client may have come together with its last request.
+    if __word(268500592) != 0 && __word(__tlsBox(fd) + 40) == -1000 { __httpFinish(fd, e) return }
     if __word(e + 120) < 2 { __store(e + 120, __word(e + 120) + 2) }
     __httpWait(fd, e, __word(__word(268438912) + 16) + 150)
 }
@@ -6253,8 +6363,11 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
     let pool = __word(268438912)
     let slot = __word(268438920)
     let phase = __word(e + 24)
+    // The client before this one may have left the rest of a record.
+    __store(268500624, 0)
     if phase == 5 { __httpLinger(fd, e) return }
     if phase == 6 { __socketServe(fd, e, 0) return }
+    if phase == 8 && !__tlsShake(fd, e) { return }
     var ready = 0
     var turns = 0
     if phase == 4 {
@@ -6308,8 +6421,15 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
         __httpForget()
         __drop(response)
         let input = __word(268438936)
-        let from = __word(268439008)
+        var from = __word(268439008)
         ready = __word(268439016) - from
+        if ready == 0 {
+            // The last record of a body can have the start of the next request.
+            from = 0
+            ready = __tlsRest(input, 16384)
+        }
+        // Early input waits behind the rest of the answer.
+        __store(__tlsBox(fd) + 32, __word(e + 56))
         if stream == 4 && sent > 0 {
             __store(e + 24, 6)
             __socketServe(fd, e, ready)
@@ -6334,6 +6454,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             // queue returns this one as soon as its turn comes.
             __store(e + 40, 0)
             __store(e + 56, 0)
+            __store(__tlsBox(fd) + 32, 0)
             __store(e + 72, ready)
             __store(e + 96, 1)
             if !(__httpKeepBytes(e, ready) && __httpSave(e, input + from, ready, 0)) { __httpFinish(fd, e) return }
@@ -6359,6 +6480,7 @@ fn __httpAccept(callback: Int) {
         if fd >= __word(pool + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 { e = __httpAdmit(fd) }
         __httpMark()
         if e != 0 {
+            if __word(268500592) != 0 && __tlsWaiting() > __word(pool + 40) / 4 { __httpEvictOne(true) }
             if held != 0 { __httpWait(held - 1, __httpEntry(held - 1), __word(pool + 16) + 20) }
             held = 0
             // The system always gives the lowest free number.
@@ -6367,7 +6489,7 @@ fn __httpAccept(callback: Int) {
                 __httpReject(fd, e, __httpBusy())
             } else { held = fd + 1 }
         } else if fd == -23 || fd == -24 || fd == -12 || fd == -105 {
-            if !__httpEvictOne() { __pause(1000000) }
+            if !__httpEvictOne(false) { __pause(1000000) }
         } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 {
             if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
             return
@@ -6587,13 +6709,15 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
     __httpAccept(callback)
     while true {
         var wait = -1
-        if __canTrim() || __word(268439360) != 0 { wait = 100 }
+        if __canTrim() || __word(268439360) != 0 || __word(268500632) != 0 { wait = 100 }
         let n = __sys(232, queue, event, 1, wait, 0, 0)
         if n == 0 {
             __trimPages()
             __store(268501976, __word(268437536))
             if __word(268439360) != 0 { __sys(28, __word(268439168), 1187840, 4, 0, 0, 0) }
             __store(268439360, 0)
+            if __word(268500632) != 0 { __sys(28, __word(268500592), 143360, 4, 0, 0, 0) }
+            __store(268500632, 0)
         } else if n == 1 {
             let data = __word(event + 4)
             let fd = data % 4294967296
@@ -6632,7 +6756,7 @@ fn __httpSweep(stopped: Int) {
                 __httpLinger(fd, e)
             } else if __httpReady(fd, phase) {
                 __httpWait(fd, e, __httpLater(until, tick + 2))
-            } else if until > tick && (stopped == 0 || phase > 3 || phase > 0 && tick < stopped + 6 || phase == 0 && __word(e + 120) < 2 && tick < stopped + 2) {
+            } else if until > tick && (stopped == 0 || phase > 3 && phase < 8 || phase > 0 && tick < stopped + 6 || phase == 0 && __word(e + 120) < 2 && tick < stopped + 2) {
                 __httpWait(fd, e, until)
             } else if phase == 4 && __httpTakes(fd, e + 80) {
                 __httpGiven(fd, e)
@@ -6669,11 +6793,8 @@ fn __httpOverdue(workers: Int, limit: Int) {
         if since > 0 && tick - since > limit && __cas(slot + 8, since, -1) {
             let fd = __word(slot + 24) % 4294967296 - 1
             var ending = " s and was ended"
-            if fd >= 0 && __word(slot + 16) == fd + 1 {
-                __store(slot + 16, 0)
-                __httpTell(fd, __httpSlow(), __word(slot + 24) > 4294967296)
-                ending = " s and was ended with the answer 504"
-            }
+            // The answer follows in __httpBury, when nobody else can write any more.
+            if fd >= 0 && __word(slot + 16) == fd + 1 { ending = " s and was ended with the answer 504" }
             __eprint(__join(__join(__join(__httpWork(slot, -1), " took longer than "), __intText(limit / 2)), ending))
             __sys(62, __word(slot), 9, 0, 0, 0, 0)
         }
@@ -6688,6 +6809,9 @@ fn __httpHome(fd: Int) -> Int {
     if __sys(51, fd, place, place + 16, 0, 0, 0) != 0 { return 0 }
     return __word(place)
 }
+
+// Whether this is a local socket and no network connection.
+fn __httpLocal(fd: Int) -> Bool { return __httpHome(fd) % 65536 == 1 }
 
 // The number that the kernel gives to a socket and to no other one.
 fn __httpNumber(fd: Int) -> Int {
@@ -6753,7 +6877,8 @@ fn __httpScrap(fd: Int, process: Int) {
     if __hasEdge(__span(path + last, n - last), __join(__join(".duoryn-", __intText(process)), "-"), 0) { __sys(87, path, 0, 0, 0, 0, 0) }
 }
 
-// Release what a dead worker held in the shared descriptor table. The queue
+// Release what a dead worker held in the shared descriptor table. The client gets
+// 504 when the supervisor has ended the worker and 500 otherwise. The queue
 // reports each event once, and the dead worker may have taken it for a waiting
 // client. So every such event is asked for again. The result tells whether
 // __httpAskLate has to look at some of them later.
@@ -6789,7 +6914,14 @@ fn __httpBury(index: Int, late: Int) -> Bool {
         }
         let owner = __word(e)
         if owner == tag && __word(e + 24) == 7 { __linkDrop(__word(268438912), fd, e) } else if owner == tag && __word(e + 24) == 6 { __socketBury(fd, e) } else if owner == tag {
-            if __word(slot + 16) == fd + 1 { __httpTell(fd, __httpBroken(), __word(slot + 24) > 4294967296) }
+            if __word(slot + 16) == fd + 1 {
+                var message = __httpBroken()
+                if __word(slot + 8) == -1 { message = __httpSlow() }
+                __httpTell(fd, message, __word(slot + 24) > 4294967296)
+                if __word(268500592) != 0 { __tlsSay(fd, 0) }
+            }
+            // After an answer that stopped in the middle, no goodbye may say that it was all.
+            __store(__tlsBox(fd) + 56, 1)
             __httpFinish(fd, e)
         } else if owner == 1 || owner == tag + 1 { __httpAsk(fd, e, owner) } else if owner % 2 == 1 {
             // Another process is just giving this one back. Look again when it has.
@@ -6838,9 +6970,9 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     let parent = __sys(39, 0, 0, 0, 0, 0, 0)
     __needSignal(17)
     // Input, header copy, output and one page for the supervisor.
-    let buffers = __sys(9, 0, 69632, 3, 34, -1, 0)
+    let buffers = __sys(9, 0, 86016, 3, 34, -1, 0)
     if buffers <= 0 { __fail("cannot allocate server buffers\n") }
-    let mask = buffers + 65536
+    let mask = buffers + 81920
     let delay = mask + 256
     let status = mask + 512
     let limits = mask + 768
@@ -6863,8 +6995,8 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     __store(268438912, pool)
     __store(268438928, 1026)
     __store(268438936, buffers)
-    __store(268438944, buffers + 16384)
-    __store(268438952, buffers + 32768)
+    __store(268438944, buffers + 32768)
+    __store(268438952, buffers + 49152)
     __store(268439032, queue)
     __store(268439160, receive)
     __store(pool + 16, 1)
@@ -6878,10 +7010,15 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     // Accepted sockets inherit the no-delay option from the listener.
     __store(268438976, 2147483649)
     __store(268438980, listener)
-    if __sys(54, listener, 6, 1, delay, 4, 0) != 0 || __sys(72, listener, 4, 2050, 0, 0, 0) != 0 || __sys(72, listener, 2, 1, 0, 0, 0) != 0 || __sys(233, queue, 1, listener, 268438976, 0, 0) != 0 || __sys(14, 0, mask, mask + 128, 8, 0, 0) != 0 {
+    if !__httpLocal(listener) && __sys(54, listener, 6, 1, delay, 4, 0) != 0 || __sys(72, listener, 4, 2050, 0, 0, 0) != 0 || __sys(72, listener, 2, 1, 0, 0, 0) != 0 || __sys(233, queue, 1, listener, 268438976, 0, 0) != 0 || __sys(14, 0, mask, mask + 128, 8, 0, 0) != 0 {
         __fail("cannot supervise server\n")
     }
     if __counterTable() == 0 { __fail("cannot allocate server state\n") }
+    if __word(268500600) != 0 {
+        let secure = __sys(9, 0, 143360, 3, 34, -1, 0)
+        if secure <= 0 { __fail("cannot allocate server state\n") }
+        __store(268500592, secure)
+    }
     var stopped = 0
     var deadline = 0
     var running = 0
@@ -7000,7 +7137,9 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     __sys(14, 2, mask + 128, 0, 8, 0, 0)
     __sys(11, pool, size, 0, 0, 0, 0)
     __sys(11, seen, 17 * capacity + 4096, 0, 0, 0, 0)
-    __sys(11, buffers, 69632, 0, 0, 0, 0)
+    __sys(11, buffers, 86016, 0, 0, 0, 0)
+    if __word(268500592) != 0 { __sys(11, __word(268500592), 143360, 0, 0, 0, 0) }
+    __store(268500592, 0)
     __store(268438912, 0)
 }
 // Named totals that every worker shares: the number of entries, 8 times 4,096
@@ -7094,7 +7233,7 @@ fn __readCounters() -> Int {
 // lost their connection because they were slow, because too much waited or
 // because they did not answer a ping.
 fn __poolState() -> Int {
-    let out = __packed(13)
+    let out = __packed(15)
     let pool = __word(268438912)
     var workers = 0
     var busy = 0
@@ -7118,7 +7257,9 @@ fn __poolState() -> Int {
     __add(out, __poolCount(1024))
     __add(out, __poolCount(1040))
     __add(out, __poolCount(1048))
-    return __add(out, __poolCount(1072))
+    __add(out, __poolCount(1072))
+    __add(out, __poolCount(1088))
+    return __add(out, __poolCount(1096))
 }
 
 fn __poolCount(place: Int) -> Int {
@@ -7148,10 +7289,11 @@ fn __requestAddress() -> Int {
 // and tag.
 //
 // What a client does not take at once waits in its outbox, so nobody has to wait
-// for a slow one. An outbox has 64 bytes: a memory file plus one, the first byte
+// for a slow one. An outbox has 128 bytes: a memory file plus one, the first byte
 // that waits, the end, the tick of the last progress, the bytes that count for
 // the whole pool, 1 while the readiness queue tells about room, and the last
-// look of __httpTakes. Only the owner of the send lock changes it, and nobody
+// look of __httpTakes. The words from +64 on belong to __tlsRead and its
+// neighbours. Only the owner of the send lock changes the others, and nobody
 // waits for a client with this lock in hand. The worker that gets the event for
 // room sends on. Whoever puts the first message in asks for this event, unless
 // the owner of the connection does it later: both write first and then look at
@@ -7203,6 +7345,8 @@ fn __outboxPatience(box: Int) -> Int {
 fn __outboxClear(box: Int) {
     let file = __word(box) - 1
     if __word(box + 32) != 0 { __httpHold(box + 32, 0) }
+    // Half a record may have left, and nothing can follow it.
+    if __outboxWaits(box) { __store(box + 120, 1) }
     // The file goes last. As long as it stands here, somebody clears the rest after a death,
     // and the next client with this number does not start at old positions.
     for i in 0..7 { __store(box + 48 - 8 * i, 0) }
@@ -7217,9 +7361,9 @@ fn __outboxAdd(fd: Int, box: Int, p: Int, n: Int) -> Bool {
     __httpHold(box + 32, __word(box + 32) + n)
     var ok = __httpRoom(e, __word(box + 32), __word(box + 32))
     if ok && __word(box) == 0 {
-        let file = __memoryFile()
         __store(box + 24, __word(pool + 16))
         __store(box + 48, -1)
+        let file = __memoryFile()
         if file < 0 {
             __store(268500504, file)
             ok = false
@@ -7250,12 +7394,26 @@ fn __outboxFlush(fd: Int, box: Int) -> Int {
 // Send bytes of a frame, behind those that wait already.
 fn __socketWrite(fd: Int, p: Int, n: Int, flags: Int) -> Bool {
     let box = __outboxAt(__word(268438912), fd)
+    let k = __word(268500592)
+    var ok = true
     var done = 0
-    if !__outboxWaits(box) {
-        done = __httpPush(fd, p, n, flags)
-        if done < 0 { return false }
+    while ok && done < n {
+        var from = p + done
+        var size = n - done
+        var more = flags
+        if k == 0 { done = n } else {
+            let part = __min(size, 65536)
+            size = __tlsSeal(fd, from, part, -1, k + 70656)
+            from = k + 70656
+            done += part
+            if done < n { more = 32768 }
+        }
+        var sent = 0
+        if !__outboxWaits(box) { sent = __httpPush(fd, from, size, more) }
+        ok = sent == size || sent >= 0 && __outboxAdd(fd, box, from + sent, size - sent)
     }
-    return done == n || __outboxAdd(fd, box, p + done, n - done)
+    if !ok { __store(box + 120, 1) }
+    return ok
 }
 
 fn __socketFrame(fd: Int, opcode: Int, part: Int) -> Bool {
@@ -7310,7 +7468,10 @@ fn __socketControl(fd: Int, opcode: Int, code: Int) -> Bool {
 // everything in front of it is on its way.
 fn __socketLast(fd: Int, e: Int, code: Int) {
     __store(e + 88, 1)
-    if __socketControl(fd, 8, code) && __outboxWaits(__outboxAt(__word(268438912), fd)) { __store(e + 88, 2) } else { __sys(48, fd, 1, 0, 0, 0, 0) }
+    if __socketControl(fd, 8, code) && __outboxWaits(__outboxAt(__word(268438912), fd)) { __store(e + 88, 2) } else {
+        if __word(268500592) != 0 { __tlsSay(fd, 0) }
+        __sys(48, fd, 1, 0, 0, 0, 0)
+    }
 }
 
 // The lock keeps frames of several workers apart, and the descriptor cannot be
@@ -7511,7 +7672,7 @@ fn __startSocket(key: Int, tag: Int) -> Bool {
         __copy(p, 268476416, extra)
         p = __httpPut(p + extra, "\r\n")
         __httpDue(fd, false)
-        ok = __socketPush(fd, out, p - out, 0, 10000)
+        ok = __clientPush(fd, out, p - out, 0, false)
         __store(268439024, 4)
     }
     __drop(key)
@@ -7706,7 +7867,7 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
         }
         // One busy client must not keep a worker from the others.
         var n = -11
-        if total < 262144 && !__outboxFull(box) { n = __sys(0, fd, data + used, __min(131072, 1187800 - used), 0, 0, 0) }
+        if total < 262144 && !__outboxFull(box) { n = __clientRead(fd, e, data + used, __min(131072, 1187800 - used)) }
         if n > 0 {
             used += n
             __store(e + 72, 0)
@@ -7720,18 +7881,22 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
             __httpWait(fd, e, __word(__word(268438912) + 16) + 60)
             return
         } else if n != -4 {
-            __httpClose(fd, e)
+            if __tlsBroken(fd, n) {
+                __socketRefuse(fd)
+                __httpLeave(fd, e)
+            } else { __httpClose(fd, e) }
             return
         }
     }
 }
 
-// How many bytes the client has taken since it is connected.
+// How many bytes the client has taken since it is connected. The kernel does not count
+// them for a local socket. There the number grows as what still waits gets less.
 fn __socketTaken(fd: Int) -> Int {
     let place = __word(268438952)
     __store(place + 120, 0)
     __store(268438256, 128)
-    __sys(55, fd, 6, 11, place, 268438256, 0)
+    if __sys(55, fd, 6, 11, place, 268438256, 0) != 0 { return 1099511627776 - __httpLeft(fd) }
     return __word(place + 120)
 }
 
@@ -7769,7 +7934,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
             let before = __word(e + 72)
             if before == 0 { __socketControl(fd, 9, 0) }
             let taken = __socketTaken(fd) + 1
-            if before == 0 { __store(e + 80, taken + __httpLeft(fd)) }
+            if before == 0 { __store(e + 80, taken + __httpLeft(fd) + __word(box + 16) - __word(box + 8)) }
             ended = before != 0 && (before >= __word(e + 80) || taken < before + 4096)
             if ended { __atomicAdd(__word(268438912) + 1072, 1) }
             __store(e + 72, taken)
@@ -7816,9 +7981,9 @@ fn __socketBury(fd: Int, e: Int) {
 // and nobody sleeps for more than 20 milliseconds without another look.
 fn __tablePages(capacity: Int) -> Int { return __min(1024, capacity / 4) }
 
-fn __tableSize(capacity: Int) -> Int { return 167936 + 576 * capacity + 2056 * __tablePages(capacity) }
+fn __tableSize(capacity: Int) -> Int { return 167936 + 640 * capacity + 2056 * __tablePages(capacity) }
 
-fn __pageOwners(table: Int) -> Int { return table + 167936 + 576 * __word(table + 40) }
+fn __pageOwners(table: Int) -> Int { return table + 167936 + 640 * __word(table + 40) }
 
 fn __linkTable() -> Int {
     var table = __word(268438912)
@@ -8305,6 +8470,8 @@ fn __waitConnections(receiving: Int, sending: Int, wait: Int) -> Int {
             found = __listPush(found, id)
         }
     }
+    // Whoever waits by the clock of a test would never come to the end otherwise.
+    if count == 0 && __word(268438000) != 0 { __testPass(1000000 * __min(__max(wait, 0), 3600000)) }
     __free(set, 8 * n + 8)
     __drop(receiving)
     __drop(sending)
@@ -8386,7 +8553,7 @@ fn __stat(label: Int, n: Int) {
 
 fn __environment(key: Int) -> Int {
     let n = __word(key)
-    var pos = __word(268435456) + 24 + 8 * __argc()
+    var pos = __given() + 24 + 8 * __argc()
     while __word(pos) != 0 && n > 0 {
         let entry = __word(pos)
         var k = 0
@@ -8526,7 +8693,28 @@ fn __report(json: Int) {
 // One isolated child per test. A shared completion word distinguishes
 // returning normally from an early exitProgram(0). Only the parent counts.
 fn __beginTest(name: Int) -> Bool {
+    let status = __forkTest(30, false)
+    if status < 0 { return true }
+    __tellTest(name, status)
+    return false
+}
+
+fn __tellTest(name: Int, status: Int) {
+    var word = "PASS "
+    if status != 0 {
+        __store(268438016, __word(268438016) + 1)
+        word = "FAIL "
+        if status == 14 { word = "TIMEOUT " }
+    }
+    __printText(__join(word, name), 1)
+}
+
+// The result is -1 in the child, and in its parent later how the child has ended, 0 for a
+// test that has passed. A quiet child writes nothing.
+fn __forkTest(seconds: Int, quiet: Bool) -> Int {
     __needSignal(17)
+    // Whatever a test leaves behind becomes a child of this process.
+    __sys(157, 36, 1, 0, 0, 0, 0)
     let marker = __sys(9, 0, 4096, 3, 33, -1, 0)
     if marker <= 0 { __fail("cannot allocate test state\n") }
     __store(268438000, marker)
@@ -8536,26 +8724,453 @@ fn __beginTest(name: Int) -> Bool {
     if pid == 0 {
         __followParent(parent)
         __needSignal(14)
-        __sys(37, 30, 0, 0, 0, 0, 0)
-        return true
+        __sys(37, seconds, 0, 0, 0, 0, 0)
+        if quiet {
+            __pathAt(268439552, "/dev/null")
+            let nowhere = __sys(2, 268439552, 1, 0, 0, 0, 0)
+            __sys(33, nowhere, 1, 0, 0, 0, 0)
+            __sys(33, nowhere, 2, 0, 0, 0, 0)
+            __sys(3, nowhere, 0, 0, 0, 0, 0)
+        }
+        return -1
     }
     let status = 268438008
     var done = __sys(61, pid, status, 0, 0, 0, 0)
     while done == -4 { done = __sys(61, pid, status, 0, 0, 0, 0) }
     if done != pid { __fail("cannot wait for test\n") }
-    if __byte(marker + 64) != 0 { __removeFolder(marker + 64) }
-    if __word(status) != 0 || __word(marker) != 1 {
-        __store(268438016, __word(268438016) + 1)
-        if __word(status) == 14 {
-            __printText(__join("TIMEOUT ", name), 1)
-        } else {
-            __printText(__join("FAIL ", name), 1)
-        }
-    } else {
-        __printText(__join("PASS ", name), 1)
+    let servers = __word(marker + 48)
+    if servers != 0 {
+        __sys(62, -servers, 9, 0, 0, 0, 0)
+        while done > 0 || done == -4 { done = __sys(61, -servers, 0, 0, 0, 0, 0) }
     }
+    if __byte(marker + 64) != 0 { __removeFolder(marker + 64) }
+    var result = __number32(status)
+    if result == 0 && __word(marker) != 1 { result = 256 }
     __sys(11, marker, 4096, 0, 0, 0, 0)
+    __store(268438000, 0)
+    return result
+}
+
+// A test with parameters runs many times. Everything that is random about its values is a
+// row of numbers in memory that the children share, at the address in 268438048:
+//     0  0 when the numbers are new, 1 when they are given, 2 when the values are shown too
+//     8  how many are given
+//    16  how many the child has used
+//    24  how large the values may get, 0 to 99
+//    32  state of the random numbers
+//    64  the numbers
+// A smaller number always means a simpler value, and where no number is left it is 0. So a
+// failure gets simpler when numbers are left out or get smaller. 268438056 has the
+// number of runs and 268438064 the number that they start from.
+fn __planRuns(runs: Int) { __store(268438056, runs) }
+fn __planSeed(seed: Int) { __store(268438064, seed) }
+
+fn __mostNumbers() -> Int { return 65000 }
+
+fn __beginRuns(name: Int) -> Bool {
+    let size = 64 + 8 * __mostNumbers()
+    let row = __sys(9, 0, size, 3, 33, -1, 0)
+    if row <= 0 { __fail("cannot allocate test state\n") }
+    __store(268438048, row)
+    let runs = __word(268438056)
+    let end = __nanos() + 30000000000
+    var status = 0
+    var run = 0
+    while run < runs && status == 0 {
+        __store(row, 0)
+        __store(row + 16, 0)
+        __store(row + 24, run % 100)
+        __store(row + 32, __firstNumber(row + 48, __word(268438064), run))
+        let left = (end - __nanos()) / 1000000000
+        if left < 1 { status = 14 } else {
+            status = __forkTest(left, true)
+            if status < 0 { return true }
+        }
+        run += 1
+    }
+    if status != 0 && status != 14 {
+        if __simplify(row, status) { return true }
+        __store(row, 2)
+        __store(row + 16, 0)
+        let again = __forkTest(30, false)
+        if again < 0 { return true }
+        if again == 0 { __printText("the test has failed with these values and then passed with them, so it depends on something else too", 2) }
+    }
+    if status == 14 && __word(row + 16) > 0 {
+        // It would take as long again, so only its values are shown.
+        __store(row, 2)
+        __store(row + 8, __word(row + 16))
+        __store(row + 16, 0)
+        if __forkTest(1, false) < 0 { return true }
+    }
+    __sys(11, row, size, 0, 0, 0, 0)
+    __tellTest(name, status)
     return false
+}
+
+// Look for the simplest values with the same failure, for up to 5 seconds. The numbers of
+// the last failure are given afterwards. True in a child.
+fn __simplify(row: Int, status: Int) -> Bool {
+    let best = __map(64 + 8 * __mostNumbers())
+    let end = __nanos() + 5000000000
+    __keepNumbers(row, best)
+    var better = true
+    while better && __nanos() < end {
+        better = false
+        // Leave out up to 8 numbers next to each other, such as one item of a list.
+        var size = 8
+        while size > 0 {
+            var at = __word(best + 16) - size
+            while at >= 0 && __nanos() < end {
+                let n = __word(best + 16)
+                __copy(row + 64, best + 64, 8 * at)
+                __copy(row + 64 + 8 * at, best + 64 + 8 * (at + size), 8 * (n - at - size))
+                let answer = __tryNumbers(row, best, n - size, status)
+                if answer < 0 { return true }
+                if answer > 0 { better = true }
+                at = __min(at, __word(best + 16) - size + 1) - 1
+            }
+            size /= 2
+        }
+        var i = 0
+        while i < __word(best + 16) && __nanos() < end {
+            // First 0, then an even number, which is a positive one, then half of the way again and again.
+            var low = -1
+            while i < __word(best + 16) && low + 1 < __half(best, i) && __nanos() < end {
+                let half = __half(best, i)
+                var next = 0
+                if low >= 0 { next = low + (half - low) / 2 }
+                let answer = __tryNumber(row, best, i, __or(__shiftLeft(next, 1), __and(__word(best + 64 + 8 * i), 1)), status)
+                if answer < 0 { return true }
+                if answer > 0 { better = true } else { low = next }
+            }
+            for step in 0..2 {
+                let old = __word(best + 64 + 8 * i)
+                if i < __word(best + 16) && old != 0 && (step == 0 || __and(old, 1) == 1) {
+                    var next = 0
+                    if step == 1 { next = old - 1 }
+                    let answer = __tryNumber(row, best, i, next, status)
+                    if answer < 0 { return true }
+                    if answer > 0 { better = true }
+                }
+            }
+            i += 1
+        }
+    }
+    __copy(row + 64, best + 64, 8 * __word(best + 16))
+    __store(row + 8, __word(best + 16))
+    __free(best, 64 + 8 * __mostNumbers())
+    return false
+}
+
+fn __half(best: Int, i: Int) -> Int { return __shiftRight(__word(best + 64 + 8 * i), 1) }
+
+fn __tryNumber(row: Int, best: Int, i: Int, number: Int, status: Int) -> Int {
+    let n = __word(best + 16)
+    __copy(row + 64, best + 64, 8 * n)
+    __store(row + 64 + 8 * i, number)
+    return __tryNumbers(row, best, n, status)
+}
+
+// Run the test with the n numbers in the row. When it fails in the same way and they are
+// simpler than the best ones so far, they become the best: 1. Otherwise 0, and -1 in the child.
+fn __tryNumbers(row: Int, best: Int, n: Int, status: Int) -> Int {
+    __store(row, 1)
+    __store(row + 8, n)
+    __store(row + 16, 0)
+    let ended = __forkTest(2, true)
+    if ended < 0 { return -1 }
+    let used = __word(row + 16)
+    var simpler = used < __word(best + 16)
+    if used == __word(best + 16) {
+        var i = 0
+        while i < used && __word(row + 64 + 8 * i) == __word(best + 64 + 8 * i) { i += 1 }
+        // The numbers have no sign, so one with the first bit is a large one.
+        if i < used { simpler = __below64(__word(row + 64 + 8 * i), __word(best + 64 + 8 * i)) }
+    }
+    if ended != status || !simpler { return 0 }
+    __keepNumbers(row, best)
+    return 1
+}
+
+fn __below64(a: Int, b: Int) -> Bool {
+    if (a < 0) != (b < 0) { return b < 0 }
+    return a < b
+}
+
+fn __keepNumbers(row: Int, best: Int) {
+    let n = __word(row + 16)
+    __copy(best + 64, row + 64, 8 * n)
+    __store(best + 16, n)
+}
+
+// The next number of the row, below a limit, or any 64 bits with the limit 0. A new one is
+// the suggested one.
+fn __draw(limit: Int, new: Int) -> Int {
+    let row = __word(268438048)
+    let used = __word(row + 16)
+    var n = new
+    if __word(row) != 0 {
+        if used >= __word(row + 8) { return 0 }
+        n = __word(row + 64 + 8 * used)
+    }
+    if used == __mostNumbers() { return 0 }
+    if limit > 0 && (n < 0 || n >= limit) { n = __shiftRight(n, 1) % limit }
+    __store(row + 64 + 8 * used, n)
+    __store(row + 16, used + 1)
+    return n
+}
+
+// A random number from 0 up to a limit, which costs no place in the row.
+fn __chance(limit: Int) -> Int { return __shiftRight(__nextNumber(__word(268438048) + 32), 1) % limit }
+
+fn __drawBelow(limit: Int) -> Int { return __draw(limit, __chance(limit)) }
+
+// Whether a list or a text goes on. Inner ones are shorter.
+fn __drawMore(depth: Int) -> Bool {
+    if depth > 8 { return false }
+    var new = 0
+    if __chance(2 + __word(__word(268438048) + 24) / (6 * (depth + 1))) > 0 { new = 1 }
+    return __draw(2, new) == 1
+}
+
+// Any Int: 0, -1, 1, -2, 2 and so on for the numbers 0, 1, 2, 3, 4. Most are small, and the
+// largest and the smallest come often.
+fn __drawInt() -> Int {
+    let kind = __chance(16)
+    var width = 1 + __chance(5)
+    if kind > 9 { width = 1 + __chance(16) }
+    if kind > 13 { width = 1 + __chance(64) }
+    var new = __shiftRight(__nextNumber(__word(268438048) + 32), 64 - width)
+    if kind == 15 { new = -1 - __chance(2) }
+    let n = __draw(0, new)
+    if __and(n, 1) == 0 { return __shiftRight(n, 1) }
+    return -1 - __shiftRight(n, 1)
+}
+
+// The JSON of a random value for a parameter of a test.
+fn __testInput(schema: Int, name: Int) -> Int {
+    let v = __blank(0, 2016)
+    let start = __word(v + 16)
+    __store(268499832, v)
+    __store(268499840, start + 2016)
+    let end = __randomJson(schema + 24, start, 0)
+    let text = __span(__word(v + 16), end - __word(v + 16))
+    __drop(v)
+    if __word(__word(268438048)) == 2 {
+        var shown = __dup(text)
+        if __word(shown) > 2000 {
+            shown = __join(__span(__addr(text, 0), 2000), "...")
+            __drop(text)
+        }
+        __printText(__join(__join(__dup(name), " = "), shown), 2)
+    }
+    return text
+}
+
+fn __putText(text: Int, to: Int) -> Int {
+    let n = __word(text)
+    let at = __jsonSpace(to, n + 64)
+    __copy(at, text + 24, n)
+    return at + n
+}
+
+fn __randomJson(node: Int, to: Int, depth: Int) -> Int {
+    if depth > 100 { __fail("this type of a parameter of a test has no value that comes to an end\n") }
+    let shape = __word(node)
+    var at = __jsonSpace(to, 128)
+    if shape == 1 { return __writeInt(__drawInt(), at) }
+    if shape == 2 {
+        if __drawBelow(2) == 1 { return __putText("true", at) }
+        return __putText("false", at)
+    }
+    if shape == 3 { return __randomText(at, depth, -1) }
+    if shape == 5 { return __randomFloat(at) }
+    if shape == 7 {
+        if depth > 8 || __drawBelow(4) == 0 { return __putText("null", at) }
+        return __randomJson(node + __word(node + 8), at, depth + 1)
+    }
+    if shape == 8 { return __randomFields(node, at, depth, 123) }
+    if shape > 10 {
+        let count = __word(node + 8)
+        var variant = __drawBelow(count)
+        if depth > 8 && shape == 12 { variant = __shortVariant(node) }
+        let place = node + 16 + 32 * variant
+        let name = node + __word(place + 16)
+        let size = __word(place + 24)
+        if shape == 11 {
+            // Without the comma in front of the name and the colon behind it.
+            at = __jsonSpace(at, size + 64)
+            __copy(at, name + 1, size - 2)
+            return at + size - 2
+        }
+        let tag = node + 16 + 32 * count
+        at = __jsonSpace(at, size + __word(tag + 8) + 64)
+        __copy(at, node + __word(tag), __word(tag + 8))
+        at += __word(tag + 8)
+        __copy(at, name + 1, size - 2)
+        return __randomFields(node + __word(place), at + size - 2, depth, 44)
+    }
+    // A list, or a map whose keys all have to be different.
+    var close = 93
+    if shape == 6 { __writeByte(at, 91) } else {
+        __writeByte(at, 123)
+        close = 125
+    }
+    at += 1
+    var n = 0
+    var key = 0
+    while __drawMore(depth) {
+        at = __jsonSpace(at, 128)
+        if n > 0 {
+            __writeByte(at, 44)
+            at += 1
+        }
+        if shape == 9 { at = __randomText(at, depth + 1, n) }
+        if shape == 10 {
+            if n == 0 { key = __drawInt() / 2 } else { key += 1 + __drawBelow(1000) }
+            __writeByte(at, 34)
+            at = __writeInt(key, at + 1)
+            __writeByte(at, 34)
+            at += 1
+        }
+        if shape != 6 {
+            at = __jsonSpace(at, 64)
+            __writeByte(at, 58)
+            at += 1
+        }
+        at = __randomJson(node + __word(node + 8), at, depth + 1)
+        n += 1
+    }
+    at = __jsonSpace(at, 64)
+    __writeByte(at, close)
+    return at + 1
+}
+
+fn __randomFields(node: Int, to: Int, depth: Int, sign: Int) -> Int {
+    let count = __word(node + 8)
+    var at = __jsonSpace(to, 64)
+    for i in 0..count {
+        let field = node + 16 + 32 * i
+        let size = __word(field + 24)
+        at = __jsonSpace(at, size + 64)
+        __copy(at, node + __word(field + 16), size)
+        if i == 0 { __writeByte(at, sign) }
+        at = __jsonSpace(__randomJson(node + __word(field), at + size, depth + 1), 64)
+    }
+    if count == 0 && sign == 123 {
+        __writeByte(at, 123)
+        at += 1
+    }
+    __writeByte(at, 125)
+    return at + 1
+}
+
+// The variant that needs the fewest levels, so that a value comes to its end.
+fn __shortVariant(node: Int) -> Int {
+    var best = 0
+    var least = 1000
+    for i in 0..__word(node + 8) {
+        let levels = __levels(node + __word(node + 16 + 32 * i), 4)
+        if levels < least {
+            least = levels
+            best = i
+        }
+    }
+    return best
+}
+
+fn __levels(node: Int, limit: Int) -> Int {
+    let shape = __word(node)
+    if shape < 8 || shape > 8 && shape < 12 { return 0 }
+    if limit == 0 { return 1000 }
+    let count = __word(node + 8)
+    var most = 0
+    var least = 1000
+    for i in 0..count {
+        let levels = 1 + __levels(node + __word(node + 16 + 32 * i), limit - 1)
+        most = __max(most, levels)
+        least = __min(least, levels)
+    }
+    if shape == 8 { return most }
+    return least
+}
+
+// Mostly small letters, but also what programs like to forget: quotes, ends of lines,
+// zero, signs of two to four bytes, one that stands on the letter in front of it and one that
+// turns the direction around. The key of a map gets its number behind the last minus.
+fn __randomText(to: Int, depth: Int, number: Int) -> Int {
+    var at = __jsonSpace(to, 128)
+    __writeByte(at, 34)
+    at += 1
+    while __drawMore(depth) {
+        at = __jsonSpace(at, 128)
+        var new = __chance(26)
+        if __chance(4) == 0 { new = __chance(105) }
+        let n = __draw(105, new)
+        var c = 97 + n
+        if n > 25 { c = 65 + n - 26 }
+        if n > 51 { c = 48 + n - 52 }
+        if n > 61 { c = 32 + n - 62 }
+        if n > 77 { c = 58 + n - 78 }
+        if n > 84 { c = 91 + n - 85 }
+        if n > 90 { c = 123 + n - 91 }
+        if c == 45 && number >= 0 { c = 95 }
+        if n > 94 { c = __specialSign(n - 95) }
+        if n > 103 {
+            // U+1F600 as its two halves.
+            at = __putHex(at, 55357)
+            c = 56832
+        }
+        if n < 62 {
+            __writeByte(at, c)
+            at += 1
+        } else { at = __putHex(at, c) }
+    }
+    if number > 0 {
+        __writeByte(at, 45)
+        at = __writeInt(number, at + 1)
+    }
+    __writeByte(at, 34)
+    return at + 1
+}
+
+fn __specialSign(i: Int) -> Int {
+    if i == 0 { return 10 }
+    if i == 1 { return 9 }
+    if i == 2 { return 13 }
+    if i == 3 { return 0 }
+    if i == 4 { return 127 }
+    if i == 5 { return 228 }
+    if i == 6 { return 8364 }
+    if i == 7 { return 769 }
+    return 8238
+}
+
+fn __putHex(to: Int, c: Int) -> Int {
+    __writeByte(to, 92)
+    __writeByte(to + 1, 117)
+    for i in 0..4 {
+        let digit = __and(__shiftRight(c, 12 - 4 * i), 15)
+        var sign = 48 + digit
+        if digit > 9 { sign = 87 + digit }
+        __writeByte(to + 2 + i, sign)
+    }
+    return to + 6
+}
+
+// An Int, some digits behind the point, or a very large or small number.
+fn __randomFloat(to: Int) -> Int {
+    var at = __writeInt(__drawInt() / 1024, to)
+    let form = __drawBelow(4)
+    if form == 0 { return at }
+    __writeByte(at, 46)
+    at = __writeInt(__drawBelow(1000), at + 1)
+    if form < 3 { return at }
+    __writeByte(at, 101)
+    let power = __drawBelow(560)
+    if __and(power, 1) == 1 { return __writeInt(-power / 2, at + 1) }
+    return __writeInt(power / 2, at + 1)
 }
 
 // A new empty folder for the running test. All of them stand in one folder,
@@ -8582,6 +9197,150 @@ fn __testFolder() -> Int {
     __writeByte(start + size, 47)
     let end = __numberedFolder(start + size + 1, start)
     return __utf8(__span(start, end - start))
+}
+
+// What a test puts in the place of the real thing. The page that it shares with its
+// parent, and so with all processes that it starts, has at +8 whether the clock stands,
+// at +16 its milliseconds since 1970, at +24 its nanoseconds, at +32 how many of them have
+// passed since then, at +40 the state of the random numbers, 0 for real ones, and at +48
+// the process group of its servers. In a test the compiler calls these functions and not
+// those that they stand for.
+fn __testPage(name: Int) -> Int {
+    let page = __word(268438000)
+    if page == 0 { __fail(__join(name, "() works only in a test\n")) }
+    return page
+}
+
+fn __testClock(millis: Int) {
+    let page = __testPage("testClock")
+    if millis < 0 || millis > 253402300799999 { __tooSmallOrLarge("expected milliseconds since 1970 up to the year 9999", millis) }
+    if __word(page + 8) == 0 { __store(page + 24, __nanos()) } else { __store(page + 24, __testNanos()) }
+    __store(page + 16, millis)
+    __store(page + 32, 0)
+    __store(page + 8, 1)
+}
+
+fn __testPass(nanos: Int) {
+    let page = __word(268438000)
+    if __word(page + 8) != 0 { __atomicAdd(page + 32, nanos) }
+}
+
+fn __testMillis() -> Int {
+    let page = __word(268438000)
+    if __word(page + 8) == 0 { return __unixMillis() }
+    return __word(page + 16) + __word(page + 32) / 1000000
+}
+
+fn __testNanos() -> Int {
+    let page = __word(268438000)
+    if __word(page + 8) == 0 { return __nanos() }
+    return __word(page + 24) + __word(page + 32)
+}
+
+fn __testSleep(delay: Int) {
+    if __word(__word(268438000) + 8) == 0 {
+        __sleepMillis(delay)
+        return
+    }
+    if delay < 0 || delay > 86400000 { __tooSmallOrLarge("expected a pause of 0 to 86400000 ms", delay) }
+    __testPass(1000000 * delay)
+}
+
+fn __testRandom(seed: Int) {
+    let page = __testPage("testRandom")
+    __store(page + 40, __firstNumber(268439552, seed, 0))
+}
+
+// The address of a server that answers with this handler until the test ends. All servers of
+// a test are one process group, which its parent ends before it removes the folder.
+fn __testServer(callback: Int, receive: Int) -> Int {
+    let page = __testPage("testServer")
+    let own = __word(268435520)
+    __store(268435520, 0)
+    __drop(__listen(0))
+    let listener = __word(268435520) - 1
+    if listener < 0 { __fail("testServer finds no free port\n") }
+    let port = __byte(268435970) * 256 + __byte(268435971)
+    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
+    let group = __word(page + 48)
+    let pid = __sys(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { __fail("cannot start the server of a test\n") }
+    if pid == 0 {
+        __followParent(parent)
+        __sys(109, 0, group, 0, 0, 0, 0)
+        __serveHttp(callback, 2, 30, receive)
+        __quit(0)
+    }
+    __sys(109, pid, group, 0, 0, 0, 0)
+    if group == 0 { __store(page + 48, pid) }
+    __sys(3, listener, 0, 0, 0, 0, 0)
+    __store(268435520, own)
+    // Certificates are for names.
+    let secure = __word(268500608) != 0 && __word(__word(268500608)) != 0
+    return __join(if secure { "https://localhost:" } else { "http://127.0.0.1:" }, __intText(port))
+}
+
+// Where the series for two numbers starts. Seeds that differ in one bit give series that
+// have nothing in common. The result is never 0. Two words at the place are free for this.
+fn __firstNumber(place: Int, seed: Int, run: Int) -> Int {
+    __store(place, seed)
+    __store(place + 8, run)
+    let a = __hashCode(place, 16, 5871781006564002453)
+    let b = __hashCode(place, 16, __xor(a, 7046029254386353131))
+    return __or(__xor(__shiftLeft(a, 32), b), 1)
+}
+
+// The next number of a series that starts anywhere but at 0 and never comes to it.
+fn __testNumber() -> Int { return __nextNumber(__word(268438000) + 40) }
+
+fn __nextNumber(place: Int) -> Int {
+    var old = 0
+    var next = 0
+    while next == 0 || !__cas(place, old, next) {
+        old = __word(place)
+        next = __xor(old, __shiftLeft(old, 13))
+        next = __xor(next, __shiftRight(next, 7))
+        next = __xor(next, __shiftLeft(next, 17))
+    }
+    return next
+}
+
+fn __testBytes(count: Int) -> Int {
+    if __word(__word(268438000) + 40) == 0 || count < 0 || count > 16777216 { return __randomBytes(count) }
+    let data = __bytes(count, 0)
+    for i in 0..count { __writeByte(__addr(data, i), __and(__shiftRight(__testNumber(), 24), 255)) }
+    return __success(data, 1)
+}
+
+fn __testArgs(words: Int) {
+    __testPage("testArgs")
+    let size = __plainSize(words, 0)
+    if size < 0 { __fail("zero byte in an argument of a test\n") }
+    let count = __word(words)
+    let old = __given()
+    var variables = 0
+    while __word(old + 24 + 8 * (__word(old) - 1 + variables)) != 0 { variables += 1 }
+    let new = __map(8 * (count + variables + 4) + size)
+    __store(new, count + 1)
+    __store(new + 8, __word(old + 8))
+    __plainTexts(new + 16, words, new + 8 * (count + variables + 4))
+    for i in 0..variables { __store(new + 24 + 8 * (count + i), __word(old + 24 + 8 * (__word(old) - 1 + i))) }
+    __store(268438024, new)
+    __drop(words)
+}
+
+fn __testEnvironment(variables: Int) {
+    __testPage("testEnvironment")
+    let size = __plainSize(variables, 61)
+    if size < 0 { __fail("expected NAME=value for every variable of a test\n") }
+    let count = __word(variables)
+    let old = __given()
+    let words = __word(old)
+    let new = __map(8 * (count + words + 3) + size)
+    for i in 0..words + 1 { __store(new + 8 * i, __word(old + 8 * i)) }
+    __plainTexts(new + 16 + 8 * words, variables, new + 8 * (count + words + 3))
+    __store(268438024, new)
+    __drop(variables)
 }
 
 // Create the folder path1, path2 or the first other one that does not exist.
@@ -10883,7 +11642,7 @@ fn __forkWait() -> Int {
 // and 64 KiB for reading.
 fn __programEnds(slot: Int) -> Int {
     let pool = __word(268438912)
-    return pool + 135168 + 576 * __word(pool + 40) + (slot - pool - 4096) / 4
+    return pool + 135168 + 640 * __word(pool + 40) + (slot - pool - 4096) / 4
 }
 
 // This process can die at every step, and the supervisor then does the rest. So
@@ -11185,7 +11944,7 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
 // words are the program and its arguments, variables NAME=value entries on
 // top of the environment. The list holds the status, the output, the errors.
 fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: Int, limit: Int) -> Int {
-    let given = __word(268435456) + 24 + 8 * __argc()
+    let given = __given() + 24 + 8 * __argc()
     var own = 0
     while __word(given + 8 * own) != 0 { own += 1 }
     let count = __word(words)
@@ -11909,6 +12668,43 @@ fn __curveShared(curve: Int, secret: Int, point: Int) -> Int {
     return __success(out, 1)
 }
 
+// A, B, C = k times the base point. For P-256 the process keeps 64 tables with 16 points
+// each: 0 to 15 times 16 to the power of the number of the table. One addition for each of
+// them does the work, without a doubling, and reads one whole table. They take 96 KiB, and
+// the workers of a server share those that main has made.
+fn __curveBaseTimes(w: Int, size: Int, k: Int) {
+    let r = w + 512
+    __curveBase(r, size, w)
+    if size != 32 {
+        __curveTable(w, size, w + 4096)
+        __curveTimes(w, size, k, w + 4096)
+        return
+    }
+    if __word(268500648) == 0 {
+        let tables = __sys(9, 0, 98304, 3, 34, -1, 0)
+        if tables <= 0 { __fail("cannot allocate memory for a curve\n") }
+        __store(268500648, tables)
+        let one = w + 4096
+        __copy(one, r + 160, 32)
+        for i in 0..64 {
+            // The sum in the end is 16 times the point, the next one.
+            __fill(r, 0, 96)
+            __copy(r + 32, one, 32)
+            for j in 0..16 {
+                __copy(tables + 1536 * i + 96 * j, r, 96)
+                __curveAdd(r, w)
+            }
+            __copy(r + 96, r, 96)
+        }
+    }
+    let tables = __word(268500648)
+    __copy(r, tables, 96)
+    for i in 0..64 {
+        __pick(tables + 1536 * i, 16, __digit(k, i), 12, r + 96)
+        __curveAdd(r, w)
+    }
+}
+
 // The public point of a secret number, or the first coordinate of the point
 // that it shares with another one.
 fn __curveSecret(curve: Int, secret: Int, point: Int) -> Int {
@@ -11922,7 +12718,7 @@ fn __curveSecret(curve: Int, secret: Int, point: Int) -> Int {
         __turned(k, k + 256, size)
         ok = !__zero(k, size / 8) && __below(k, w + 144, size / 8)
     }
-    if point == 0 { __curveBase(w + 512, size, w) } else {
+    if point != 0 {
         let n = __word(point)
         if n > 97 { ok = false }
         if ok {
@@ -11934,8 +12730,10 @@ fn __curveSecret(curve: Int, secret: Int, point: Int) -> Int {
     __drop(secret)
     var result = 0
     if ok {
-        __curveTable(w, size, w + 4096)
-        __curveTimes(w, size, k, w + 4096)
+        if point == 0 { __curveBaseTimes(w, size, k) } else {
+            __curveTable(w, size, w + 4096)
+            __curveTimes(w, size, k, w + 4096)
+        }
         __writeByte(k + 255, 4)
         ok = __curveOut(w, size, k + 256)
         if ok { if point == 0 { result = __span(k + 255, 2 * size + 1) } else { result = __span(k + 256, size) } }
@@ -12083,9 +12881,7 @@ fn __curveSign(curve: Int, secret: Int, once: Int, digest: Int) -> Int {
     }
     var out = 0
     if ok {
-        __curveBase(w + 512, size, w)
-        __curveTable(w, size, w + 4096)
-        __curveTimes(w, size, k, w + 4096)
+        __curveBaseTimes(w, size, k)
         ok = __curveOut(w, size, k + 512)
         // The first bits of the digest count.
         let n = __min(__word(digest), size)
@@ -12712,9 +13508,9 @@ fn __alertText(code: Int) -> Int {
     return __join("alert ", __intText(code))
 }
 
-// Later messages of the handshake can only be tickets, which nobody uses
-// here, and key changes. They may come in pieces.
-fn __secureLater(v: Int, k: Int, p: Int, n: Int) -> Int {
+// Later messages of the handshake can only be key changes, and from a server also
+// tickets, which nobody uses here. They may come in pieces.
+fn __secureLater(v: Int, k: Int, p: Int, n: Int, server: Bool) -> Int {
     var i = 0
     while i < n {
         let left = __word(v + 40)
@@ -12730,7 +13526,7 @@ fn __secureLater(v: Int, k: Int, p: Int, n: Int) -> Int {
             let kind = __byte(v + 48)
             if have == 3 {
                 let size = 65536 * __byte(v + 49) + 256 * __byte(v + 50) + __byte(v + 51)
-                if kind == 4 && size < 131072 {
+                if kind == 4 && !server && size < 131072 {
                     __store(v + 40, size)
                     __writeByte(v + 55, 0)
                 } else if kind != 24 { return -11 } else if size != 1 { return -51 }
@@ -12752,8 +13548,9 @@ fn __secureLater(v: Int, k: Int, p: Int, n: Int) -> Int {
 
 // Open the record at p with n bytes behind its header and move its contents
 // to an address at or before it. The result is their size, -1 - code for an
-// error here and -1000 - code for one that the other side reports.
-fn __secureOpen(e: Int, v: Int, k: Int, p: Int, n: Int, to: Int) -> Int {
+// error here and -1000 - code for one that the other side reports. The code 0 is
+// its goodbye.
+fn __secureOpen(v: Int, k: Int, p: Int, n: Int, to: Int, server: Bool) -> Int {
     let stage = __word(v + 24)
     var kind = __byte(p)
     var size = n
@@ -12761,7 +13558,8 @@ fn __secureOpen(e: Int, v: Int, k: Int, p: Int, n: Int, to: Int) -> Int {
     if __byte(p + 1) != 3 { return -71 }
     if stage == 0 || stage == 1 && kind != 23 {
         if kind == 20 && n == 1 && __byte(from) == 1 { return 0 }
-        if stage == 1 && kind == 22 || n > 16384 { return -11 }
+        if stage == 1 && kind == 22 { return -11 }
+        if n > 16384 { return -23 }
     } else {
         if kind != 23 { return -11 }
         if n < 17 { return -21 }
@@ -12780,16 +13578,15 @@ fn __secureOpen(e: Int, v: Int, k: Int, p: Int, n: Int, to: Int) -> Int {
         from = to
     }
     if kind == 21 {
+        if size == 0 { return -11 }
         if size != 2 { return -51 }
         let code = __byte(from + 1)
         if code == 90 { return 0 }
-        if code != 0 { return -1000 - code }
-        __store(e + 56, 1)
-        return 0
+        return -1000 - code
     }
     if stage == 2 && kind == 23 { return size }
     if kind != 22 || size == 0 { return -11 }
-    if stage == 2 { return __secureLater(v, k, to, size) }
+    if stage == 2 { return __secureLater(v, k, to, size, server) }
     if from != to { __copy(to, from, size) }
     return size
 }
@@ -12841,9 +13638,9 @@ fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
         var need = 5
         if have - at >= 5 { need = 5 + 256 * __byte(d + at + 3) + __byte(d + at + 4) }
         if have - at >= 5 && __word(v + 24) == 0 && __byte(d + at + 1) != 3 { problem = 3 } else if need > largest { problem = -23 } else if have - at >= need && need > 5 {
-            let n = __secureOpen(e, v, k, d + at, need - 5, d + out)
+            let n = __secureOpen(v, k, d + at, need - 5, d + out, false)
             at += need
-            if n < 0 { problem = n } else { out += n }
+            if n == -1000 { __store(e + 56, 1) } else if n < 0 { problem = n } else { out += n }
             open = (out == 0 || bulk) && __word(e + 56) == 0
             // Records without data keep the time from being looked at. No server needs
             // so many of them.
@@ -12940,4 +13737,599 @@ fn __secureEnd(fd: Int, e: Int) {
     __store(e + 40, 0)
     __store(e + 48, 0)
     __store(e + 64, 0)
+}
+
+// TLS for the clients of the server. The module https does the handshake, and here
+// are the records. Whatever the server writes to a client goes through __clientPut,
+// __clientPush, __socketWrite, __httpFile or __httpTell, and whatever it reads
+// through __clientRead. Without TLS they pass the bytes on as they are.
+//
+// Everything that waits for a client is encrypted already, in the store of its
+// connection or in its outbox. So nobody needs a key to send it, and a record that is
+// cut off is only a position in a file. Keys and record numbers lie in __vault. One
+// process at a time takes numbers from there: the owner of the connection, or with a
+// WebSocket the owner of the send lock. The supervisor writes for a worker only after
+// its death.
+//
+// The word at 268500592 has the private memory for this, or 0 without TLS: the key in
+// use, from +1024 on what has arrived, and from +70656 on what goes out. From +139264
+// on stand the short last words to a client. Room for the records of one client can be
+// made by closing another one, so these must not write over them. The next words are
+// the function for a greeting, the certificates, the address and the size of what is
+// left of an opened record, and whether the memory is worth giving back.
+//
+// Beside the outbox of a connection stand, from +64 on: a memory file with the start
+// of a record that has not arrived completely, its size there, the size to wait for,
+// the bytes that count for the whole pool, where early input lies in the store, how
+// many records in a row had no data or a negative code when nothing more is read, 1
+// during the handshake, and 1 when nothing more may be sent.
+//
+// A connection starts in phase 8. The word at +16 of its keys is 1 after a first
+// greeting that was not enough. The one at +56 has the bytes that a client may send
+// too early, and later 1 while the key for sending changes. The name of a connection,
+// which it gets only as a WebSocket, holds the state between two greetings and then
+// the last message that has to come, followed by the secret for what comes behind it.
+fn __answerHandshakes(answer: Int) {
+    if __word(268438920) != 0 { __fail("useCertificate belongs in main, before serveHttp\n") }
+    __store(268500600, answer)
+}
+
+fn __keepCertificates(list: Int) {
+    if __word(268500608) != 0 { __drop(__word(268500608)) }
+    __store(268500608, list)
+}
+
+fn __keptCertificates() -> Int {
+    if __word(268500608) == 0 { return __references(0) }
+    return __dup(__word(268500608))
+}
+
+fn __tlsBox(fd: Int) -> Int { return __outboxAt(__word(268438912), fd) + 64 }
+
+// A new client. The last one with this number has left nothing behind.
+fn __tlsBegin(fd: Int, e: Int) {
+    __fill(__tlsBox(fd), 0, 64)
+    __fill(__socketTag(fd) + 8, 0, 120)
+    __store(__vault(fd) + 8, 1)
+    __store(e + 104, __word(__word(268438912) + 16))
+    __httpTotal(__tlsBox(fd) + 48, 1, 1)
+    __store(e + 24, 8)
+}
+
+// How many handshakes are not finished.
+fn __tlsWaiting() -> Int { return __httpSum(1) }
+
+// The end of a connection. A goodbye tells the client that it has received
+// everything, so it goes out only behind whole records and only from the owner.
+fn __tlsEnd(fd: Int, e: Int) {
+    let box = __tlsBox(fd)
+    if __word(e) == __word(268438928) && __word(e + 24) != 4 { __tlsSay(fd, 0) }
+    __tlsInboxClear(box)
+    __tlsFailed(fd)
+    __fill(__vault(fd), 0, 256)
+}
+
+// A handshake that fails must not count as unfinished until its connection is
+// closed. The oldest unfinished one would have to go in its place.
+fn __tlsFailed(fd: Int) {
+    let box = __tlsBox(fd)
+    if __word(box + 48) == 0 { return }
+    // The secret goes first. If this process dies here, the supervisor comes back for the rest.
+    __fill(__socketTag(fd) + 8, 0, 120)
+    __httpTotal(box + 48, 0, 1)
+    __atomicAdd(__word(268438912) + 1096, 1)
+}
+
+// The last record of this side: a goodbye for 0 or the reason of an error.
+fn __tlsSay(fd: Int, code: Int) {
+    let box = __tlsBox(fd)
+    let v = __vault(fd)
+    let k = __word(268500592)
+    let p = k + 139264
+    let stage = __word(v + 24)
+    if __word(box + 56) != 0 || stage == 2 && __word(v + 56) != 0 || stage == 0 && code == 0 { return }
+    __store(box + 56, 1)
+    if stage > 0 { __sealKey(k, __word(v), v + 192) }
+    __writeByte(p + 5, 2)
+    if code == 0 { __writeByte(p + 5, 1) }
+    __writeByte(p + 6, code)
+    let n = __vaultSeal(v, k, 21, 2, p)
+    __httpPush(fd, p, n, 64)
+    __fill(k, 0, 1024)
+}
+
+// The client has broken the rules. The code is that of __secureOpen. Nothing can
+// follow a record that has left only in part.
+fn __tlsFault(fd: Int, e: Int, code: Int) {
+    let lock = __socketTag(fd)
+    let tag = __word(268438928)
+    let socket = __word(e + 24) == 6
+    if socket { while !__cas(lock, 0, tag) { __pause(100000) } }
+    if !__outboxWaits(__outboxAt(__word(268438912), fd)) { __tlsSay(fd, -1 - code) }
+    if socket { __cas(lock, tag, 0) }
+}
+
+// Encrypt up to 65,536 bytes from an address, or from a position in a file, into other
+// memory. The result is the size of the records, or -1 when the file has
+// become shorter. A change of the key that is due goes first.
+fn __tlsSeal(fd: Int, from: Int, n: Int, file: Int, out: Int) -> Int {
+    let v = __vault(fd)
+    let k = __word(268500592)
+    var fill = 0
+    if n > 16384 { __store(268500632, 1) }
+    __sealKey(k, __word(v), v + 192)
+    if __word(v + 32) != 0 || __word(v + 8) >= 4194304 {
+        __bigEndian(out + 5, 103079215360, 5)
+        fill = __vaultSeal(v, k, 22, 5, out)
+        __store(v + 32, 0)
+        __store(v + 56, 1)
+        __store(v + 8, 0)
+        __vaultTurn(v, v + 64, v + 160, v + 192)
+        __store(v + 56, 0)
+        __sealKey(k, __word(v), v + 192)
+    }
+    var done = 0
+    while done < n {
+        let part = __min(16384, n - done)
+        let to = out + fill + 5
+        if file < 0 { __copy(to, from + done, part) } else {
+            var got = 0
+            while got < part {
+                let some = __sys(17, file, to + got, part - got, from + done + got, 0, 0)
+                if some > 0 { got += some } else if some != -4 {
+                    __fill(k, 0, 1024)
+                    return -1
+                }
+            }
+        }
+        fill += __vaultSeal(v, k, 23, part, out + fill)
+        done += part
+    }
+    __fill(k, 0, 1024)
+    return fill
+}
+
+// Send bytes to a client behind the `at` bytes that wait in its store already. The
+// result is how many wait there now, -1 when the client is gone and -2 when there is
+// no room. What is cut off here ends the connection.
+fn __clientPut(fd: Int, e: Int, p: Int, n: Int, flags: Int, at: Int) -> Int {
+    let k = __word(268500592)
+    var end = at
+    var done = 0
+    while done < n && end >= 0 {
+        var from = p + done
+        var size = n - done
+        var more = flags
+        if k == 0 { done = n } else {
+            let part = __min(size, 65536)
+            size = __tlsSeal(fd, from, part, -1, k + 70656)
+            from = k + 70656
+            done += part
+            if done < n { more = 32832 }
+        }
+        var sent = 0
+        if end == 0 { sent = __httpPush(fd, from, size, more) }
+        if sent < 0 { end = -1 } else if sent < size {
+            if __httpKeepBytes(e, size - sent) && __httpSave(e, from + sent, size - sent, end) { end += size - sent } else { end = -2 }
+        }
+    }
+    if end < 0 && k != 0 { __store(__tlsBox(fd) + 56, 1) }
+    return end
+}
+
+// The same for a stream, which waits for its client instead.
+fn __clientPush(fd: Int, p: Int, n: Int, flags: Int, stream: Bool) -> Bool {
+    let k = __word(268500592)
+    var done = 0
+    var ok = true
+    while ok && done < n {
+        var from = p + done
+        var size = n - done
+        var more = flags
+        if k == 0 { done = n } else {
+            let part = __min(size, 65536)
+            size = __tlsSeal(fd, from, part, -1, k + 70656)
+            from = k + 70656
+            done += part
+            if done < n { more = 32768 }
+        }
+        if stream { ok = __streamPush(fd, from, size, more) } else { ok = __socketPush(fd, from, size, more, 10000) }
+    }
+    if !ok && k != 0 { __store(__tlsBox(fd) + 56, 1) }
+    return ok
+}
+
+// Send on from a file, as __sendFile does. The rest of a record that the client does
+// not take waits in the store behind everything else. The kernel still sends from the
+// pages of the last such rest, so each one gets new pages, and only whole pages that
+// nobody writes again go back.
+fn __httpFile(fd: Int, e: Int) -> Int {
+    let file = __word(e + 64) - 1
+    let k = __word(268500592)
+    if k == 0 { return __sendFile(fd, file, e + 88, __word(e + 48)) }
+    let turn = __word(e + 88) + 2097152
+    while __word(e + 88) < __word(e + 48) {
+        if __word(e + 88) >= turn { return 0 }
+        let part = __min(65536, __word(e + 48) - __word(e + 88))
+        let size = __tlsSeal(fd, __word(e + 88), part, file, k + 70656)
+        if size < 0 { return -1 }
+        let sent = __httpPush(fd, k + 70656, size, 64)
+        if sent < 0 { return -2 }
+        __store(e + 88, __word(e + 88) + part)
+        if sent < size {
+            let first = (__word(__tlsBox(fd) + 32) + __word(e + 72) + 4095) / 4096 * 4096
+            let at = __httpLater(first, (__word(e + 56) + 4095) / 4096 * 4096)
+            if at > first { __sys(285, __word(e + 32) - 1, 3, first, at - first, 0, 0) }
+            __httpHold(e + 112, __word(e + 72))
+            if !(__httpKeepBytes(e, size - sent) && __httpSave(e, k + 70656 + sent, size - sent, at)) {
+                __httpCut(fd, e)
+                return -2
+            }
+            __store(e + 40, at)
+            __store(e + 56, at + size - sent)
+            return 0
+        }
+    }
+    return 1
+}
+
+fn __clientRead(fd: Int, e: Int, to: Int, room: Int) -> Int {
+    if __word(268500592) == 0 { return __sys(0, fd, to, room, 0, 0, 0) }
+    return __tlsRead(fd, e, to, room)
+}
+
+// Whether a client has broken the rules, so that it has to read why. Input that nobody
+// has read would turn the end into a reset, which can destroy the answer.
+fn __tlsBroken(fd: Int, n: Int) -> Bool { return __word(268500592) != 0 && n == -104 && __word(__tlsBox(fd) + 40) < 0 }
+
+// Hand out what is left of the last record.
+fn __tlsRest(to: Int, room: Int) -> Int {
+    let n = __min(room, __word(268500624))
+    if n > 0 {
+        __copy(to, __word(268500616), n)
+        __store(268500616, __word(268500616) + n)
+        __store(268500624, __word(268500624) - n)
+    }
+    return n
+}
+
+// The size of the record at p with its head, or a code as __secureOpen gives it. Old
+// clients send the first record with the version 1.0.
+fn __tlsSize(p: Int) -> Int {
+    if __byte(p) < 20 || __byte(p) > 23 { return -11 }
+    if __byte(p + 1) != 3 { return -71 }
+    let n = 256 * __byte(p + 3) + __byte(p + 4)
+    if n == 0 { return -11 }
+    if n > 16640 { return -23 }
+    return n + 5
+}
+
+// Keep the start of a record until the rest has arrived.
+fn __tlsInboxAdd(e: Int, box: Int, p: Int, n: Int) -> Bool {
+    __httpHold(box + 24, __word(box + 24) + n)
+    if !__httpRoom(e, __word(box + 24), 1) { return false }
+    if __word(box) == 0 {
+        let file = __memoryFile()
+        if file < 0 {
+            __store(268500504, file)
+            return false
+        }
+        __store(box, file + 1)
+    }
+    if !__saveAt(__word(box) - 1, p, n, __word(box + 8)) { return false }
+    __store(box + 8, __word(box + 8) + n)
+    return true
+}
+
+fn __tlsInboxLoad(box: Int, p: Int, n: Int) {
+    var done = 0
+    while done < n {
+        let k = __sys(17, __word(box) - 1, p + done, n - done, done, 0, 0)
+        if k > 0 { done += k } else if k != -4 { __fail("cannot read stored request\n") }
+    }
+}
+
+fn __tlsInboxClear(box: Int) {
+    let file = __word(box) - 1
+    if __word(box + 24) != 0 { __httpHold(box + 24, 0) }
+    __store(box + 8, 0)
+    __store(box + 16, 0)
+    // The file goes last. As long as it stands here, somebody closes it after a death.
+    __store(box, 0)
+    if file >= 0 { __sys(3, file, 0, 0, 0, 0, 0) }
+}
+
+// Read what a client has sent, as read() does for a socket: the number of bytes, 0 at
+// the end, -11 when there is nothing now, and another negative number when the
+// connection is of no more use. During the handshake each call gives one record.
+//
+// Only whole records leave the socket. When nothing but the start of one has arrived,
+// it moves to the inbox, which is written once and read twice at most. So a client
+// that sends single bytes causes no more work than its bytes are worth. A record that
+// is larger than the room stays in private memory, and the caller has to ask for the
+// rest before it gives the connection back. That happens only with less than 16,384
+// bytes of room.
+fn __tlsRead(fd: Int, e: Int, to: Int, room: Int) -> Int {
+    if __word(268500624) > 0 { return __tlsRest(to, room) }
+    let k = __word(268500592)
+    let raw = k + 1024
+    let v = __vault(fd)
+    let box = __tlsBox(fd)
+    while true {
+        let state = __word(box + 40)
+        if state == -1000 { return 0 }
+        if state < 0 {
+            if state == -3000 { __tlsPlain(fd) } else if state > -1000 { __tlsFault(fd, e, state) }
+            __store(box + 56, 1)
+            return -104
+        }
+        let stage = __word(v + 24)
+        let have = __word(box + 8)
+        var n = 0
+        if have > 0 { n = __sys(45, fd, raw + have, __word(box + 16) - have, 64, 0, 0) } else {
+            var most = 66624
+            if stage < 2 { most = 16645 }
+            n = __sys(45, fd, raw, most, 66, 0, 0)
+        }
+        if n <= 0 && n != -4 { return n }
+        if n > 16384 { __store(268500632, 1) }
+        if have > 0 && n > 0 && (have + n < __word(box + 16) || have < 5) {
+            // Still not all of it. The size stands in the first five bytes.
+            if !__tlsInboxAdd(e, box, raw + have, n) { __httpCut(fd, e) __store(box + 56, 1) return -12 }
+            if have + n == 5 {
+                __tlsInboxLoad(box, raw, 5)
+                let size = __tlsSize(raw)
+                if size < 0 { __store(box + 40, size) } else { __store(box + 16, size) }
+            }
+        } else if n > 0 {
+            if have > 0 {
+                __tlsInboxLoad(box, raw, have)
+                __tlsInboxClear(box)
+                n += have
+            }
+            let out = __tlsRecords(fd, e, n, to, room)
+            let took = __word(268500640)
+            if have == 0 && took > 0 { __sys(45, fd, raw, took, 96, 0, 0) }
+            if out > 0 { return out }
+            if have == 0 && took == 0 && __word(box + 40) >= 0 {
+                __sys(45, fd, raw, n, 96, 0, 0)
+                if !__tlsInboxAdd(e, box, raw, n) { __httpCut(fd, e) __store(box + 56, 1) return -12 }
+                var need = 5
+                if n >= 5 { need = __tlsSize(raw) }
+                __store(box + 16, need)
+            }
+        }
+    }
+    return 0
+}
+
+// Open the whole records among the first n bytes and copy their contents, as far as
+// there is room. The word at 268500640 tells how many bytes they had. An error shows
+// at the next call, behind what was still in order.
+fn __tlsRecords(fd: Int, e: Int, n: Int, to: Int, room: Int) -> Int {
+    let k = __word(268500592)
+    let raw = k + 1024
+    let v = __vault(fd)
+    let box = __tlsBox(fd)
+    let stage = __word(v + 24)
+    var at = 0
+    var out = 0
+    var code = 0
+    var open = true
+    if stage > 0 { __sealKey(k, __word(v), v + 224) }
+    while open && at < n {
+        let p = raw + at
+        let kind = __byte(p)
+        var size = 5
+        // Somebody who speaks HTTP here can read an answer in HTTP.
+        if kind > 64 && kind < 91 && stage == 0 && __word(box + 40) == 0 { size = -3000 } else if kind < 20 || kind > 23 { size = -11 } else if n - at >= 5 { size = __tlsSize(p) }
+        if size < 0 {
+            code = size
+            open = false
+        } else if n - at < 5 || n - at < size || out > 0 && size - 22 > room - out { open = false } else {
+            var got = 0
+            // What an earlier server has allowed to send before the handshake.
+            var early = 0
+            if stage < 2 && kind == 23 { early = __word(v + 56) }
+            if stage == 0 && (early > 0 || kind == 20 && __word(v + 16) == 0) { got = -21 } else { got = __secureOpen(v, k, p, size - 5, p + 5, true) }
+            if got == -21 && early > 0 {
+                __store(v + 56, __httpLater(0, early - size))
+                got = 0
+            } else if got == -21 && stage == 0 { got = -11 } else if got > 0 && stage == 1 { __store(v + 56, 0) }
+            if got < 0 {
+                // Whatever stands behind a goodbye is nobody's business any more, but
+                // unread input would turn the end into a reset.
+                if got == -1000 { at = n }
+                code = got
+                open = false
+            } else {
+                at += size
+                if got > 0 {
+                    let part = __min(got, room - out)
+                    __copy(to + out, p + 5, part)
+                    out += part
+                    if part < got {
+                        __store(268500616, p + 5 + part)
+                        __store(268500624, got - part)
+                    }
+                    open = stage == 2 && out < room
+                }
+                if got > 0 && stage == 2 { __store(box + 40, 0) } else {
+                    // Changes of the key and other records without data cost work.
+                    __store(box + 40, __word(box + 40) + 1)
+                    if __word(box + 40) > 64 {
+                        code = -11
+                        open = false
+                    }
+                }
+            }
+        }
+    }
+    if code < 0 { __store(box + 40, code) }
+    __fill(k, 0, 1024)
+    __store(268500640, at)
+    return out
+}
+
+// The handshake. False when the connection waits again or has ended.
+fn __tlsShake(fd: Int, e: Int) -> Bool {
+    let input = __word(268438936)
+    let v = __vault(fd)
+    let box = __tlsBox(fd)
+    let name = __socketTag(fd)
+    var stored = __word(e + 40)
+    var used = stored
+    if stored > 0 { __httpLoad(e, input, stored, 0) }
+    while true {
+        let n = __tlsRead(fd, e, input + used, 32768 - used)
+        if n == -11 {
+            if used > stored && !(__httpKeepBytes(e, used - stored) && __httpSave(e, input + stored, used - stored, stored)) {
+                __httpClose(fd, e)
+                return false
+            }
+            __store(e + 40, used)
+            __httpWait(fd, e, __word(e + 104) + 20)
+            return false
+        }
+        if n <= 0 {
+            __httpLeave(fd, e)
+            return false
+        }
+        used += n
+        let last = __word(v + 24) == 1
+        var size = 4
+        if used >= 4 { size = 4 + 65536 * __byte(input + 1) + 256 * __byte(input + 2) + __byte(input + 3) }
+        var code = 0
+        if last && __byte(input) != 20 || !last && __byte(input) != 1 { code = 10 } else if size > 16384 { code = 47 } else if used > size { code = 10 } else if used >= 4 && used == size {
+            __httpDiscard(e)
+            __store(e + 40, 0)
+            stored = 0
+            used = 0
+            if !last { code = __tlsGreet(fd, e, input, size) } else if size != __word(name + 8) { code = 50 } else if __tagDiffers(input, name + 16, size) != 0 { code = 51 } else {
+                __copy(v + 112, name + 16 + size, 48)
+                __vaultKeys(v, v + 112, v + 176, v + 224)
+                __store(v + 16, 0)
+                __store(v + 56, 0)
+                __store(v + 24, 2)
+                __fill(name + 8, 0, 120)
+                __store(box + 40, 0)
+                __httpTotal(box + 48, 0, 1)
+                __atomicAdd(__word(268438912) + 1088, 1)
+                // Nothing goes back now, and a client may hold its request until it knows
+                // that this message has arrived.
+                __store(input, 1)
+                __sys(54, fd, 6, 12, input, 4, 0)
+                __httpFresh(e)
+                return true
+            }
+        }
+        if code != 0 {
+            __tlsSay(fd, code)
+            __httpLeave(fd, e)
+            return false
+        }
+    }
+    return false
+}
+
+fn __tlsPlain(fd: Int) {
+    let text = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 38\r\n\r\nThis port speaks HTTPS, not plain HTTP"
+    __atomicAdd(__word(268438912) + 192, 1)
+    __sys(44, fd, text + 24, __word(text), 16448, 0, 0)
+}
+
+// One record of the handshake that is not encrypted, behind those in the output.
+fn __tlsOpenRecord(v: Int, kind: Int, data: Int, fill: Int) -> Int {
+    let p = __word(268500592) + 70656 + fill
+    __flatten(p + 5, data)
+    return fill + __vaultSeal(v, 0, kind, __word(data), p)
+}
+
+// Answer a greeting. The module https gets it together with the state after an earlier
+// one. Its answer begins with one byte: 0 for an error with the code behind it, 1 for a
+// message that asks for another greeting and the state until then, and 2 for all of
+// these: the first message, those that follow under the key of the handshake, the
+// secrets for them and for the last message of the client, those of both sides for
+// data, and this last message. Then there are the suite, whether an old device on the
+// way expects one more record, and how many early bytes to skip. The last item is a
+// text for the operator. The result is the code of an error or 0.
+fn __tlsGreet(fd: Int, e: Int, input: Int, size: Int) -> Int {
+    let v = __vault(fd)
+    let k = __word(268500592)
+    let slot = __word(268438920)
+    let name = __socketTag(fd)
+    let pool = __word(268438912)
+    let both = __references(2)
+    __store(both, 2)
+    __store(both + 32, __span(input, size))
+    __store(both + 40, __span(name + 16, __word(name + 8)))
+    // It has the time limit of a request.
+    let tick = __word(pool + 16)
+    __store(slot + 64, __httpPut(slot + 72, "a TLS handshake") - slot - 72)
+    __store(slot + 8, tick)
+    let answer = __apply(__word(268500600), both)
+    while !__cas(slot + 8, tick, 0) { __pause(1000000000) }
+    __turnOver()
+    __store(slot + 64, 0)
+    let count = __word(answer)
+    let state = __byte(__addr(__word(answer + 32), 0))
+    let notice = __word(answer + 32 + 8 * (count - 1))
+    if __word(notice) > 0 && __httpSeldom(pool + 1104) { __eprint(__dup(notice)) }
+    var code = 0
+    if state == 0 { code = __byte(__addr(__word(answer + 40), 0)) } else {
+        let more = __word(answer + 32 + 8 * (count - 2))
+        let suite = __byte(__addr(more, 0))
+        let extra = __byte(__addr(more, 1))
+        let early = 32768 * __byte(__addr(more, 2))
+        var fill = __tlsOpenRecord(v, 22, __word(answer + 40), 0)
+        if extra != 0 {
+            __bigEndian(k + 70656 + fill, 22003167789313, 6)
+            __writeByte(k + 70656 + fill, 20)
+            fill += 6
+        }
+        if state == 1 {
+            let kept = __word(answer + 48)
+            __store(name + 8, __word(kept))
+            __flatten(name + 16, kept)
+            __store(v + 16, 1)
+        } else {
+            let flight = __word(answer + 48)
+            __store(v, suite)
+            __store(v + 8, 0)
+            __store(v + 16, 0)
+            __store(v + 24, 1)
+            __flatten(v + 64, __word(answer + 56))
+            __flatten(v + 112, __word(answer + 64))
+            __vaultKeys(v, v + 64, v + 160, v + 192)
+            __vaultKeys(v, v + 112, v + 176, v + 224)
+            __sealKey(k, suite, v + 192)
+            var done = 0
+            while done < __word(flight) {
+                let part = __min(16384, __word(flight) - done)
+                __viewCopy(k + 70656 + fill + 5, flight, done, part)
+                fill += __vaultSeal(v, k, 22, part, k + 70656 + fill)
+                done += part
+            }
+            __fill(k, 0, 1024)
+            __store(v + 8, 0)
+            __flatten(v + 64, __word(answer + 72))
+            __vaultKeys(v, v + 64, v + 160, v + 192)
+            let last = __word(answer + 88)
+            __store(name + 8, __word(last))
+            __flatten(name + 16, last)
+            __flatten(name + 16 + __word(last), __word(answer + 80))
+            for i in 3..7 {
+                let secret = __word(answer + 32 + 8 * i)
+                __fill(__addr(secret, 0), 0, __word(secret))
+            }
+        }
+        __store(v + 56, early)
+        // The socket is empty, and all of this fits into its first buffer.
+        if __httpPush(fd, k + 70656, fill, 64) != fill {
+            __store(__tlsBox(fd) + 56, 1)
+            code = 80
+        }
+    }
+    __drop(answer)
+    return code
 }

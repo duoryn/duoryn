@@ -1,9 +1,9 @@
-// Built-in functions for outgoing TLS and the machine code beneath them.
+// Built-in functions for TLS and the machine code beneath them.
 fn cipherName(id: Int) -> Bool uses workspace {
     if named(id, "digest") || named(id, "sponge") || named(id, "keyedDigest") || named(id, "stretchedKey") || named(id, "sealBytes") || named(id, "openBytes") { return true }
     if named(id, "curveKey") || named(id, "curveShared") || named(id, "curveVerify") || named(id, "rsaPower") || named(id, "pemBlocks") { return true }
     if named(id, "curveSign") || named(id, "edwardsKey") || named(id, "edwardsSum") || named(id, "edwardsVerify") || named(id, "rsaSecretPower") { return true }
-    return named(id, "cipherSuites") || named(id, "secureConnection") || named(id, "alertConnection")
+    return named(id, "cipherSuites") || named(id, "secureConnection") || named(id, "alertConnection") || named(id, "keptCertificates")
 }
 
 // The result type, or -1 when this is no such call.
@@ -102,6 +102,10 @@ fn cipherCall(id: Int, sig: Int) -> Int uses workspace, console {
         effect(4096)
         runtime("__alertConnection")
         return 2
+    }
+    if named(id, "keptCertificates") && sig == 0 {
+        runtime("__keptCertificates")
+        return typeOf(1, 4)
     }
     return -1
 }

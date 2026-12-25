@@ -96,8 +96,17 @@ fn analyze() uses workspace, console {
             }
         }
     }
+    let limits = fileLimits()
     for i in 0..workGet(6) {
         let f = func(i)
+        let file = fileAt(begin(workGet(f + 15)))
+        let limit = limits.getOr(file, 0)
+        // A module of the compiler acts for the file that calls it.
+        if workGet(f + 12) == 1 && workGet(f + 10) != 1 && !standardFile(file) && merge(limit, 65) != merge(merge(limit, 65), workGet(f + 7)) {
+            workSet(2, workGet(f + 15))
+            let missing = permissionNames(workGet(f + 7), limit)
+            problem("E307 a package may use only what duoryn.toml allows it, and " + if workGet(f + 48) == 1 { "this test" } else { fullName(workGet(f)) } + " uses " + missing + ". When that is right, add it there: " + spelling(workGet(file + 4)) + " = { path = \"...\", uses = [\"" + permissionNames(workGet(f + 7), 1).replace(", ", "\", \"") + "\"] }")
+        }
         workSet(2, workGet(f + 15))
         if workGet(f + 48) < 3 { advance() }
         let actual = workGet(f + 7)

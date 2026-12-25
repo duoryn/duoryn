@@ -576,6 +576,7 @@ The compiler carries these modules. Load one with `use NAME`.
 | --- | --- |
 | `http` | The records `Request`, `Response` and `Message`, and `jsonResponse(status, text)`. `Response { body: text }` has the status 200 and the type `text/plain`. The body is `Bytes`, where a `Text` can stand as well. In a test `Request { path: "/orders" }` is a `GET` without a body. |
 | `web` | `staticFile(root, request)` with validators, byte ranges and compression, `compressed(response)`, `negotiated(type)`, `queryValue(name)`, `formFields(text)`, `formValues(text, name)`, `formParts(request)` for a `List<FormPart>`, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for texts in a page, `lossyText(bytes)`, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(cookie)`, `headerList(name)`, `headerHas(name, word)`, `sameOrigin()`, `openSocket(request, tag)`, `httpDate(seconds)`, `mimeType(name)`, `publicPath(path)` |
+| `https` | `useCertificate(chain, key)` before `serveHttp` lets a server answer `https` and `wss` requests itself, see [a server with https](#a-server-with-https) |
 | `csv` | `csvRows(text, separator)`, `csvMaps(text, separator)`, `csvText(rows, separator)`, `csvLine(fields, separator)`. See [CSV files](#csv-files). |
 | `cron` | `parseCron(text)` and `nextRun(cron, zone, after)` tell when a cron expression comes up next. For work at such times see [schedules](#schedules). |
 | `jobs` | Work in the background that survives a restart: `addJob(queue, job)`, `takeJob(queue)`, `finishJob(queue, job, outcome)` and more. See [background jobs](#background-jobs). |
@@ -592,11 +593,14 @@ The compiler carries these modules. Load one with `use NAME`.
 | `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
 | `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text |
+| `decimal` | Exact decimal numbers of any size: `decimal(text)`, `plus`, `minus`, `times`, `dividedBy`, `rounded`, `decimalFixed`, `shares` and more. See [money and other exact numbers](#money-and-other-exact-numbers). |
 | `math` | `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` and `pi`, `clamp`, `mean`, `argmax`, `dot`, `relu`, `randomInt(low, high)`. The results are within one unit of the last digit of the exact value, those of `tan`, `asin`, `acos` and `atan2` within three. |
 
 `staticFile` serves what its folder contains and follows symbolic links in it, as nginx does. Keep the folder out of reach for programs and people that you do not trust. A file goes to the client straight from the disk and takes no memory, so a slow download of 2 GB costs as little as a small page. `fileBytes(path)` does the same for a file of your own: `Response { contentType: "video/mp4", body: fileBytes(path)? }`.
 
 The [server](../examples/server.duo) shows how to separate a handler from the listener. `listen(port)?` takes a port of this machine and returns its number, a free one for 0. `serveHttp(handler, workers)` then answers with a supervised pool of 1 to 512 workers. The handler is the name of a function that takes a `Request` and returns a `Response`. Inside of it, `requestQuery()` is the raw query without the question mark, `requestTarget()` the path and the query exactly as sent, and `requestHeader(name)` finds a header whatever the case of its letters. `responseHeader(name, value)` adds a header to the answer. It stops the request when HTTP does not allow the name or the value, and `tryResponseHeader` returns the reason instead, for a value that comes from outside. A Text value holds printable ASCII. A Bytes value may also hold tabs and bytes from 128 on, for headers in Latin-1. See [deployment limits](architecture.md#limits-and-deployment).
+
+A server for other programs on the same machine needs no port. `listenOn("unix:/run/app/app.sock", 0)?` listens on a local socket, a file that nobody reaches over the network, and gives 0. `fetch` calls such a server with `gateway: "unix:/run/app/app.sock"` in its request, and nginx with `proxy_pass http://unix:/run/app/app.sock`. Only who may write to the file can connect. Its rights follow the umask, so usually this is its owner, and a folder of its own keeps everybody else out. The file stays when the server ends, and the next start replaces it. While another server still answers there, or when the file is no socket, `listenOn` gives an error. `requestAddress()` is empty for these clients.
 
 What slow clients have not taken yet waits in the server, for all of them together up to 64 MiB. `bufferLimit(bytes)` before `serveHttp` changes that. Above it the client with the most bytes loses its connection, and the server says so on standard error. To many WebSocket clients, send with `sendSocket(id, text)` without a thought about slow ones, because it does not wait for them. When every message replaces the one before, such as prices or positions, leave it out for a client that is behind:
 
@@ -623,7 +627,16 @@ For `use prices` without a file `prices.duo` the compiler checks `duoryn.toml` i
 prices = "../prices"
 ```
 
-Use a simple `[dependencies]` section with one quoted local path per line. Each file is loaded once, and two packages may contain files of the same name. Your program may use names that a standard module has too: your code then means yours, and the standard modules keep their own. Imports never download packages or run setup scripts.
+A package can compute and print, and nothing else. What it needs beyond that stands on its line, with the words behind [`uses`](#contracts):
+
+```toml
+[dependencies]
+prices = { path = "../prices", uses = ["files", "clock"] }
+```
+
+A function of the package that the program needs and that reaches more is the error [E307](errors.md#e307-a-package-uses-more-than-it-may). So an update that suddenly wants to use the network does not compile until you allow it. The packages that a package loads itself get no more than it has. `duoryn add prices ../prices files clock` writes such a line.
+
+Use a simple `[dependencies]` section with one line for each package. Each file is loaded once, and two packages may contain files of the same name. Your program may use names that a standard module has too: your code then means yours, and the standard modules keep their own. Imports never download packages or run setup scripts.
 
 Run `duoryn lock [FILE]` to save the source bytes of imported modules beside the entry file in `duoryn.lock`. The snapshot excludes the entry file and includes the transitive imports in load order. It may contain private source, so review it before sharing. Run `duoryn lock [FILE] --check` to verify the snapshot before a build. Build, run, test, simulate and profile also verify an existing lock. When a source differs, the message names the file. After reading an intended change, run `duoryn lock [FILE]` again. An application without a lock still builds. From a project root, `duoryn add webtext ../duoryn-packages/webtext` adds a local dependency, `duoryn tree [FILE] --json` shows resolved modules and `duoryn remove webtext` edits the manifest. Add `use webtext` in source to load it.
 
@@ -649,6 +662,85 @@ fn main() uses files, console {
 
 `testFolder()` makes a new empty folder for the running test, another one at each call. The folders stand in `TMPDIR` or `/tmp` and disappear with everything in them when the test has ended, also after a failure.
 
+A test can also put something in the place of the clock, the random numbers, the arguments and the environment, so that it gives the same result every day and does not have to wait:
+
+```duoryn
+fn ticket(prefix: Text) -> Result<Text> uses clock, random {
+    let data = randomBytes(4)?
+    sleepMillis(60000)
+    return Ok(prefix + intText(unixMillis()) + "-" + intText(data.len))
+}
+
+fn port() -> Int uses env { return parseInt(environment("PORT").getOr("")).getOr(8080) }
+
+test "a ticket names its minute" uses clock, random, env {
+    testClock(1700000000000)
+    testRandom(1)
+    assert(ticket("T")? == "T1700000060000-4")
+    testEnvironment(["PORT=9000"])
+    assert(port() == 9000)
+}
+
+fn main() uses console, clock, random { print(ticket("T").getOr("")) }
+```
+
+This holds for everything that the test calls, also in the standard modules, and for the workers of a server that it starts. The next test has the real ones again. The code under test knows nothing of it, and a program that is not a test does not get slower by it. Waiting for a connection takes real time and puts the clock forward when nothing has come.
+
+### Tests with a server
+
+`testServer(handler)` starts your handler beside the test and gives its address. The requests go over a real connection, so the test sees what a client sees:
+
+```duoryn
+use http
+use client
+
+fn answer(request: Request) -> Response {
+    if request.path == "/health" { return Response { body: "well" } }
+    return Response { status: 404, body: "nothing here" }
+}
+
+test "the server is well" uses net, connect, files, clock, random {
+    let server = testServer(answer)
+    assert(fetch(FetchRequest { url: server + "/health" })?.body == "well".asBytes())
+    assert(fetch(FetchRequest { url: server + "/other" })?.status == 404)
+}
+
+fn main() uses net, console {
+    print(listen(8080)?)
+    serveHttp(answer, 4)
+}
+```
+
+It can also stand in for a service of somebody else: write a small handler that answers like it, and give its address to the code under test. A test may start several servers. Each has a free port and two workers, and the clock of the test holds for them too. Settings such as `bodyLimit` belong in front of `testServer`, like in front of `serveHttp`. After `useCertificate` the address starts with `https://localhost`. When the test ends, its servers end before its folder disappears.
+
+### Tests with random values
+
+A test can have parameters. Then it says something that holds for all values, and `duoryn test` runs it 100 times with different ones:
+
+```duoryn
+fn pages(rows: Int, size: Int) -> Int { return rows / size }
+
+test "every row has a page" (rows: Int) {
+    if rows < 0 { return }
+    assert(pages(rows, 25) * 25 >= rows)
+}
+
+fn main() {}
+```
+
+This program is wrong, and the test says so with the simplest value that shows it:
+
+```text
+rows = 1
+notes.duo:5: assertion failed
+FAIL every row has a page
+0 passed, 1 failed
+```
+
+A parameter can have every type with a [JSON form](#json): numbers, texts, lists, maps, options, and your own records and enums. The values begin small and get larger. Among them are what programs like to forget: 0, the smallest and the largest Int, empty lists, and texts with quotes, ends of lines and signs of several bytes. When a run fails, the compiler tries simpler values for up to 5 seconds, shows the simplest ones that fail in the same way, and then the messages of this run. Runs before that write nothing.
+
+The values are the same each time, so a failure comes again. `--seed 7` takes others, and `--runs 10000` more of them. All runs of a test together may take 30 seconds. A `return` leaves out values that the test does not mean.
+
 ## Using tools from an editor or AI agent
 
 `duoryn lsp` is a language server for every editor that knows the Language Server Protocol. It talks over standard input and output and needs no settings. Child processes compile the texts of the open documents, also those that nobody has saved, so neither an error nor a fault of the compiler ends the server. The program in the editor never runs. The server exists in the Linux edition.
@@ -667,7 +759,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.6.0.vsix
+code --install-extension duoryn-0.7.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -698,7 +790,7 @@ language-servers = ["duoryn"]
 
 `duoryn --help` lists all commands, and `duoryn check --help` explains the words of one of them.
 
-`lint FILE [--json]` finds the same errors as `check`, and also private functions that nothing calls and unused variables in generic functions that no code uses yet. Use `build FILE --symbols` to add function names for `perf` and `gdb`. Use `profile FILE --json` to execute a program and record `elapsed_ns` and memory counters on standard error. Elapsed time includes application I/O and excludes compilation.
+`lint FILE [--json]` finds the same errors as `check`, and also private functions that nothing calls and unused variables in generic functions that no code uses yet. `doc FILE --json` lists the public functions of a file with their parameters, results, permissions and every record and enum in them, as other programs need them. Use `build FILE --symbols` to add function names for `perf` and `gdb`. Use `profile FILE --json` to execute a program and record `elapsed_ns` and memory counters on standard error. Elapsed time includes application I/O and excludes compilation.
 
 Use `check --json` and `explain --json` for structured output. On failure the error includes a stable code, file, one-based line and UTF-8 byte column, and a message. [Errors of the compiler](errors.md) explains every code, and `duoryn guide E204` prints the chapter about one. The message names the Duoryn way for many names and forms from other languages, such as `unknown function: println, Duoryn has print`, and asks `did you mean total?` for a misspelled name. On success the compiler reports each concrete function, permissions, possible allocations, retention bounds and completion events. A null bound means the analysis could not establish a finite limit. Diagnostic locations refer to the corresponding source file. The completion-event report is limited to 1,470 events per compilation.
 
@@ -731,6 +823,49 @@ the row width. Partial rows, incomplete floats and more than 16,777,216
 rows trap. Empty matrices produce empty lists. Allow eight bytes per result
 plus metadata. Fragmented input may require a contiguous copy. Use
 `dot32At` to bound scratch space when working with individual rows.
+
+## Money and other exact numbers
+
+A `Float` holds most decimal fractions only nearly: `0.1 + 0.2` is not `0.3`. The module `decimal` has numbers with as many digits as they need, and every sum, difference and product is exact:
+
+```duoryn
+use decimal
+
+fn total(price: Text, count: Int, taxRate: Text) -> Result<Text> {
+    let net = decimal(price)?.times(decimalOf(count))
+    let tax = net.times(decimal(taxRate)?).rounded(2, Rounding.HalfEven)
+    return Ok(net.plus(tax).decimalFixed(2, Rounding.HalfEven))
+}
+
+fn main() {
+    print(total("19.99", 3, "0.0825")?)
+    let parts = shares(decimal("100.00")?, [1, 1, 1], 2)
+    print(parts.map(part => part.decimalFixed(2, Rounding.Down)).join(" "))
+}
+```
+
+This prints `64.92` and `33.34 33.33 33.33`.
+
+| Function | Meaning |
+| --- | --- |
+| `decimal(text)` | Reads `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. |
+| `decimalOf(n)`, `a.decimalInt()` | From an Int and back. A fraction or a number that is too large is an error. |
+| `a.decimalText()` | All digits, without zeros at the end: `12.5` |
+| `a.decimalFixed(places, rounding)` | With exactly so many digits behind the point: `12.50` |
+| `a.plus(b)`, `a.minus(b)`, `a.times(b)`, `a.negated()`, `decimalSum(list)` | Exact |
+| `a.raised(n)` | The exact power for `n` from 0. It has up to `n` times as many digits, so round it. |
+| `a.dividedBy(b, places, rounding)`, `a.squareRoot(places, rounding)` | The exact result rounded once |
+| `a.remainder(b)` | What is left after the whole part of `a / b`, with the sign of `a` like `%` |
+| `a.rounded(places, rounding)` | To so many digits behind the point. With `-3` it is a multiple of 1000. |
+| `a.compared(b)` | -1, 0 or 1. `==` works too: `1.5` and `1.50` are the same number. |
+| `items.sortedBy(item => item.price.decimalOrder())` | In the order of the numbers |
+| `amount.shares(weights, places)` | Shares an amount by weights, so that the parts add up to it exactly |
+
+You always say how to round, because the rule often comes from a contract or a law: `HalfEven`, which banks often use, `HalfUp`, which many invoices use, `HalfDown`, `Up` away from zero, `Down` towards zero, `Ceiling` to the larger and `Floor` to the smaller number. `Decimal {}` is zero.
+
+Keep an amount as a `Text` in a record that becomes JSON, and read it with `decimal`. Many programs read a JSON number as a binary fraction and lose digits. `toJson` of a `Decimal` itself shows its inner fields, which can change with a later version. In PostgreSQL the type for amounts is `numeric`: read it as a `Text` with `select price::text`, and send `a.decimalText()`.
+
+A sum of two amounts takes about 80 nanoseconds and a product with rounding about 110. The time for a product or a quotient of long numbers grows with the square of their digits: 12 milliseconds for two numbers with 20,000 digits each.
 
 ## Dates and time zones
 
@@ -851,6 +986,56 @@ The module `pattern` offers these functions. A backslash is written twice in a t
 The time of a search grows with the length of the text and never faster, whatever the pattern is. That holds for `allMatches`, `replaceMatches` and `splitMatches` too. So a pattern and a text from strangers cannot stop a server. The price is that a pattern cannot look ahead or behind with `(?=x)` or `(?<=x)`, nor repeat what a group has found with `\\1`. Search with two patterns, or check the character next to the match in the program.
 
 Common patterns turn into a table that needs a few steps for each character, and the preparation takes 10 to 100 µs. So prepare a pattern once and use it often. A pattern has at most 10,000 steps, where a repetition such as `x{500}` counts 500 times.
+
+## Calls from JavaScript
+
+A page, a worker at the edge of a network or a program on a server can call functions that are written in Duoryn. Write them in a file without `fn main()`:
+
+```duoryn
+record Order {
+    cents: List<Int>
+    percent: Int = 19
+}
+
+record Total { net: Int, tax: Int }
+
+fn total(order: Order) -> Result<Total> {
+    var net = 0
+    for amount in order.cents { net += amount }
+    if net < 0 { return Err("an order cannot be negative") }
+    return Ok(Total { net: net, tax: net * order.percent / 100 })
+}
+```
+
+The [portable edition](../portable/README.md) builds the library:
+
+```sh
+node duoryn.mjs build prices.duo --library -o prices.js
+```
+
+This writes `prices.wasm` with the functions, `prices.js` that calls them and `prices.d.ts` with their types for TypeScript. They need nothing else, neither Duoryn nor a package. `load` takes the WebAssembly module, which every environment gets in its own way:
+
+```js
+import load from "./prices.js";
+
+// Node.js, Bun and Deno
+const prices = load(await WebAssembly.compile(await readFile("prices.wasm")));
+// In a browser
+const prices = load(await WebAssembly.compileStreaming(fetch("prices.wasm")));
+// Cloudflare Workers, with import module from "./prices.wasm"
+const prices = load(module);
+
+prices.total({ cents: [1250, 399] }); // { net: 1649, tax: 313 }
+```
+
+- **Which functions.** All functions of the file itself that are not `private`. The file can use modules, and `use` alone does not offer their functions. Parameters and results have a type with a [JSON form](#json). For `Bytes` use a Text such as `base64(data)`.
+- **Values.** They arrive as JSON describes them: a record is an object, a list an array, `None` is `null`, and an enum a text or an object. A field with a default value and an `Option` may be missing. TypeScript finds a wrong value while you write, and Duoryn checks each one again when the call arrives.
+- **Large numbers.** A number of JavaScript holds an Int exactly up to 2^53. A result above that is a `RangeError` instead of a rounded number. Let such values travel as Text.
+- **Errors.** An `Err` becomes a `DuorynError` with the reason as its message. When a function stops because of a mistake, such as an index outside of a list, the error has the file and the line, and its field `failed` is true. The next call works as usual.
+- **Time and memory.** A call blocks until its result is there. A small one takes about 10 microseconds. The memory stays with the library for the next call, about 13 MB for each `load`, unless a call needed more than 64 MB.
+- **Permissions.** The console, the clock and random numbers work, and `print` writes to `console.log`. Files, the network and other programs need Linux, and a function that uses them fails when somebody calls it.
+
+`duoryn doc FILE --json` describes the same functions and all types in them for other tools.
 
 ## Other programs
 
@@ -1640,7 +1825,7 @@ fn main() uses files, clock, console { print(cloudToken(unixMillis() / 1000)?) }
 | Several keys from one secret | `hkdfSha256` with another purpose for each |
 | A second step at the login | `loginCodeStep(secret, code, seconds, last)` accepts the six digits of an authenticator app and gives the number of their half minute, or `None`. Store this number for the person, pass it as `last` at the next login, and 0 at the first one. Then no code counts twice. The app gets `base32(secret)`. |
 
-Take `randomBytes(32)?` for every new secret. A signature with Ed25519 or P-256 takes about 0.2 ms, one with RSA and 2,048 bits a few milliseconds. The time of a signature does not depend on the key. These operations have passed the published test vectors and comparisons with OpenSSL. Nobody has reviewed them independently yet.
+Take `randomBytes(32)?` for every new secret. A signature with P-256 takes about 0.1 ms, one with Ed25519 0.2 ms, and one with RSA and 2,048 bits a few milliseconds. The time of a signature does not depend on the key. These operations have passed the published test vectors and comparisons with OpenSSL. Nobody has reviewed them independently yet.
 
 - The time of `mldsaSign` tells how many attempts it took, as the standard allows. By what is known, that says nothing about the key.
 - A public key says who has signed only if it comes from a source that you trust. Some odd Ed25519 keys, which nobody gets by accident, accept the same signature for every message.
@@ -1708,8 +1893,40 @@ TLS: unknown certificate authority "Example CA", a PEM file with its certificate
   trials with OpenSSL, nginx and PostgreSQL. Nobody has reviewed it
   independently yet.
 
+### A server with https
+
+A server answers `https` and `wss` requests itself when it has a certificate. Everything else stays as it is: handlers, streams, files and WebSockets do not know the difference.
+
+```duoryn
+use http
+use https
+
+fn handle(request: Request) -> Response { return Response { body: "hello " + request.path } }
+
+fn main() uses net, files, clock, random, console {
+    print(listenOn("0.0.0.0", 443)?)
+    useCertificate("/etc/letsencrypt/live/www.example.com/fullchain.pem", "/etc/letsencrypt/live/www.example.com/privkey.pem")?
+    useCertificate("/etc/app/api.pem", "/etc/app/api.key")?
+    serveHttp(handle, 8)
+}
+```
+
+`useCertificate(chain, key)` takes two PEM files. The first one has the certificate of the server and then those between it and the authority, as programs for Let's Encrypt write them. The key is one for P-256, Ed25519 or RSA. With several certificates the name that the client asks for selects one, and the first certificate serves all other names. A file that is missing, a key that belongs to another certificate and a certificate that has expired end the program before it serves anybody, and the reason names the file:
+
+```text
+app.duo:9: the private key in /etc/app/api.key does not belong to the first certificate in /etc/app/api.pem
+```
+
+- **New certificates need no restart.** Each worker looks at the files before a handshake. New ones count from the next connection on, and open connections go on. While the two files do not fit together, or for two seconds after a change, the old certificate stays, and the server writes the reason on standard error.
+- **One port speaks one protocol.** The answer to plain HTTP on this port is a 400 with the text `This port speaks HTTPS, not plain HTTP`. A second small server on port 80 can send browsers to the `https` address.
+- **What it speaks.** TLS 1.3 with AES-GCM and ChaCha20-Poly1305, keys from ML-KEM-768 together with X25519, from X25519 or from P-256, and HTTP/1.1. Browsers since 2020 and current programs know all this. There is no TLS 1.2, no HTTP/2, no client certificate, no early data, and no short second handshake for clients that come back.
+- **Choose a key for P-256 or Ed25519.** A new connection with its handshake and one request then takes about 0.8 milliseconds of processor time. With RSA of 2,048 bits it takes almost 7.
+- **Limits.** A client has ten seconds for its handshake, a greeting has at most 16 KiB, and unfinished handshakes hold at most a quarter of the places for connections. `poolState()` and `metricsText()` count finished and failed handshakes. A flood of complete greetings still costs processor time, so a server that is open to everybody needs a limit for new connections of one address in the firewall.
+- **Keys** leave the shared memory when a connection ends. The [architecture](architecture.md#tls-for-clients-of-the-server) says what stays in the memory of a worker.
+
 The operations `sealBytes`, `openBytes`, `curveKey`, `curveShared`,
 `curveVerify`, `curveSign`, `edwardsKey`, `edwardsSum`, `edwardsVerify`,
 `rsaPower`, `rsaSecretPower`, `sponge`, `pemBlocks`, `cipherSuites`,
-`secureConnection` and `alertConnection` are the parts beneath. They serve the
-modules `tls`, `crypto` and `quantum`. Applications should use the modules.
+`secureConnection`, `alertConnection`, `answerHandshakes`, `keepCertificates`
+and `keptCertificates` are the parts beneath. They serve the modules `tls`,
+`https`, `crypto` and `quantum`. Applications should use the modules.

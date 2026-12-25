@@ -140,9 +140,10 @@ fn readSource(path: Text) -> Result<Bytes> uses workspace, files {
     return readFile(path, 16777216)
 }
 
-fn loadProgram(path: Text) uses workspace, files, console {
+// The compiler can write something of its own behind the text of the file.
+fn loadProgram(path: Text, more: Text) uses workspace, files, console {
     match readSource(path) {
-        Ok(contents) { loadSources(path, contents) }
+        Ok(contents) { loadSources(path, if more == "" { contents } else { contents + more }) }
         Err(reason) {
             if startsAt(reason.asBytes(), 0, "longer than the limit") { reportAt(path, 1, 0, 0, "E402 this file is longer than 16 MiB") }
             reportAt(path, 1, 0, 0, cannotOpen(path, reason))

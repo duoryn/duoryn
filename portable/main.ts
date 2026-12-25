@@ -1,11 +1,14 @@
-import { readFileSync, statSync, writeFileSync } from "node:fs";
-import { compile, program, sourceLimit } from "./host";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { compile, program, type Reader } from "./host";
 import { report, runApplication, runWorker } from "./app";
+import { type Api, declarations } from "./types";
 
 declare const VERSION: string;
 declare const COMPILER: string;
 declare const LIBRARY: Record<string, string>;
 declare const APP_RUNTIME: string;
+declare const LIBRARY_RUNTIME: string;
 
 const usage = [
 	"Duoryn " + VERSION + " portable (WebAssembly)",
@@ -13,8 +16,11 @@ const usage = [
 	"duoryn explain <file.duo> [--memory]",
 	"duoryn run <file.duo> [-- arguments...]",
 	"duoryn build <file.duo> -o <app.mjs>",
+	"duoryn build <file.duo> -o <app>            for Linux x86-64",
+	"duoryn build <file.duo> --library -o <name.js>",
+	"duoryn doc <file.duo> --json",
 	"Run a built application with Node.js 24 or the included runtime.",
-	"Single-file programs with bundled standard modules. Native services require Linux x86-64.",
+	"Programs with their own and the standard modules. Files, servers and databases require Linux x86-64.",
 ].join("\n");
 
 function main([cmd, file, ...rest]: string[]) {
@@ -22,12 +28,15 @@ function main([cmd, file, ...rest]: string[]) {
 	if (cmd === "--version")
 		return console.log("duoryn " + VERSION + " (portable, WebAssembly)");
 	const build = cmd === "build";
+	const library = build && rest.includes("--library");
+	if (library) rest.splice(rest.indexOf("--library"), 1);
 	const output = rest[1];
 	if (
 		!file ||
-		!["check", "explain", "run", "build"].includes(cmd) ||
+		!["check", "explain", "run", "build", "doc"].includes(cmd) ||
 		(build &&
-			(rest.length !== 2 || rest[0] !== "-o" || !output?.endsWith(".mjs"))) ||
+			(rest.length !== 2 || rest[0] !== "-o" || !output || (library && !/\.m?js$/.test(output)))) ||
+		(cmd === "doc" && (rest.length !== 1 || rest[0] !== "--json")) ||
 		(cmd === "run" && rest.length && rest[0] !== "--") ||
 		(cmd === "explain" &&
 			rest.length &&
@@ -35,18 +44,22 @@ function main([cmd, file, ...rest]: string[]) {
 		(cmd === "check" && rest.length && (rest.length !== 1 || rest[0] !== "--json"))
 	)
 		throw Error(usage);
-	const info = statSync(file);
-	if (!info.isFile() || info.size > sourceLimit)
-		throw Error("Expected a source file of at most 256 KiB.");
 	const source = new TextDecoder("utf-8", { fatal: true }).decode(
 		readFileSync(file),
 	);
 	const compiler = new WebAssembly.Module(Buffer.from(COMPILER, "base64"));
-	const mode = cmd === "check" || cmd === "explain" ? cmd : "run";
-	const result = compile(compiler, LIBRARY, source, mode, file.replaceAll("\\", "/"), rest);
-	if (result.exitCode || mode !== "run") return report(result);
+	const mode = library ? "library" : cmd === "check" || cmd === "explain" || cmd === "doc" ? cmd : "run";
+	const path = unixPath(file);
+	const result = compile(compiler, project, source, mode, path, rest);
+	if (result.exitCode || !(library || mode === "run")) return report(result);
+	if (build && !library && !output!.endsWith(".mjs")) return writeProgram(output!, result.image);
 	const { wasm, workspace } = program(result.image);
 	if (!build) return runApplication(wasm, workspace, rest.slice(1));
+	if (library) {
+		const described = compile(compiler, project, source, "doc", path);
+		if (described.exitCode) return report(described);
+		return writeLibrary(output!, wasm, workspace, source.split("\n").length, JSON.parse(described.stdout));
+	}
 	const bytes = Buffer.from(wasm).toString("base64");
 	// Only base64 and a Boolean enter the generated module, never user source.
 	const script =
@@ -58,6 +71,51 @@ function main([cmd, file, ...rest]: string[]) {
 		",process.argv.slice(2))\n";
 	writeFileSync(output, script, { flag: "wx" });
 	console.log(output);
+}
+
+// The compiler knows paths with / alone. C:\\work stands there as /C:/work.
+const unixPath = (path: string) => (process.platform === "win32" ? path.replaceAll("\\", "/").replace(/^[A-Za-z]:\//, "/$&") : path);
+
+const project: Reader = {
+	cwd: unixPath(process.cwd()),
+	read(path) {
+		if (Object.hasOwn(LIBRARY, path)) return Buffer.from(LIBRARY[path]!);
+		try {
+			return readFileSync(process.platform === "win32" ? path.replace(/^\/(?=[A-Za-z]:)/, "") : path);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EISDIR") return null;
+			// Windows does not say that it has found a folder.
+			if (code === "EPERM" && existsSync(path.replace(/^\/(?=[A-Za-z]:)/, ""))) return null;
+			if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+			throw error;
+		}
+	},
+};
+
+// The same file that Duoryn on Linux makes. Only an earlier build is replaced.
+function writeProgram(output: string, image: Uint8Array) {
+	if (/\.(exe|js|cmd)$/i.test(output)) throw Error("Expected a name ending in .mjs for a program that runs here, or another one for a program for Linux x86-64.");
+	if (existsSync(output) && !readFileSync(output).toString("latin1").endsWith("\nDuoryn ELF v1\n"))
+		throw Error("another file has this name, choose a new one with -o: " + output);
+	writeFileSync(output, image);
+	chmodSync(output, 0o755);
+	console.log(output);
+}
+
+const mark = "// Made by duoryn build --library. A new build replaces this file.\n";
+
+// Three files: the program, the module that calls it and its types.
+function writeLibrary(output: string, wasm: Uint8Array, workspace: boolean, lines: number, api: Api) {
+	const name = output.replace(/\.m?js$/, "");
+	const files = [output, name + ".wasm", output.endsWith(".mjs") ? name + ".d.mts" : name + ".d.ts"] as const;
+	if (!existsSync(output) || !readFileSync(output, "utf8").startsWith(mark))
+		for (const file of files) if (existsSync(file)) throw Error(file + " is there already and no library of an earlier build.");
+	const functions = Object.fromEntries(api.functions.map((f) => [f.name, f.parameters.length]));
+	writeFileSync(files[0], mark + LIBRARY_RUNTIME + "\nexport { DuorynError };\n// module is " + basename(files[1]) + "\nexport default function load(module) {\n\treturn open(module, " + workspace + ", " + lines + ", " + JSON.stringify(functions) + ");\n}\n");
+	writeFileSync(files[1], wasm);
+	writeFileSync(files[2], mark + declarations(api));
+	console.log(files.join("\n"));
 }
 
 try {

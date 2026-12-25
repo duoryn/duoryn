@@ -1,0 +1,430 @@
+use tls
+use crypto
+use quantum
+use time
+
+// The server's half of TLS 1.3 (RFC 8446). The runtime reads and writes the records
+// and calls httpsAnswer for each greeting of a client. Everything in a greeting comes
+// from somebody else, and nothing in here trusts it.
+
+/// Answer https requests with the certificate in the PEM file `chain`, which holds the
+/// certificate of the server first and then those between it and the authority. The
+/// PEM file `key` has its private key, for P-256, Ed25519 or RSA. Call it in `main`
+/// before serveHttp. Each further call adds a certificate, and the server name that
+/// the client asks for selects one of them. The first one serves all other names.
+///
+/// New files take effect with the next connection, without a restart and without the
+/// end of open connections. As long as they do not fit together the old ones stay.
+fn useCertificate(chain: Text, key: Text) -> Result<Bool> uses files, clock, random, net {
+    let found = httpsLoad(chain, key, httpsStamp(chain, key))?
+    answerHandshakes(httpsAnswer)
+    var all = keptCertificates()
+    for part in found { all.push(part) }
+    keepCertificates(all)
+    return Ok(true)
+}
+
+// The runtime keeps the certificates of a process in one list, nine items for each:
+// both paths, the state of both files, the names, the message for the client, the kind
+// of the key, its secret, its modulus and its exponent.
+private const HTTPS_PARTS = 9
+
+private fn httpsLoad(chain: Text, key: Text, stamp: Text) -> Result<List<Bytes>> uses files, clock {
+    var pem = bytes(0)
+    match readFile(chain) { Ok(data) { pem = data } Err(reason) { return Err("cannot read the certificate: " + reason) } }
+    let raws = pemBlocks(pem, "CERTIFICATE")
+    if raws.len == 0 { return Err("no certificate in the file " + chain + ", expected one that starts with -----BEGIN CERTIFICATE-----") }
+    var list = bytes(0)
+    for raw in raws { list = list + tlsSized(3, raw) + bytes(2) }
+    // The first answer has to fit into the empty buffer of a connection.
+    if list.len > 32768 { return Err("the certificates in the file " + chain + " have " + intText(list.len) + " bytes, expected at most 32768") }
+    var leaf = emptyList<TlsCertificate>()
+    match certRead(raws[0]) { Ok(c) { leaf.push(c) } Err(reason) { return Err(reason + " in the file " + chain) } }
+    let c = leaf[0]
+    var secret = emptyList<PrivateKey>()
+    match readText(key) {
+        Ok(text) { match privateKey(text) { Ok(k) { secret.push(k) } Err(reason) { return Err(reason + ": " + key) } } }
+        Err(reason) { return Err("cannot read the private key: " + reason) }
+    }
+    let k = secret[0]
+    let open = if k.algorithm == "RS256" { k.modulus } else if k.algorithm == "ES256" { p256Key(k.secret)? } else { ed25519Key(k.secret)? }
+    if open != c.key || k.algorithm == "RS256" && k.exponent != c.exponent { return Err("the private key in " + key + " does not belong to the first certificate in " + chain) }
+    let now = unixMillis() / 1000
+    if now > c.until { return Err("certificate has expired at " + isoTime(1000 * c.until) + ": " + chain) }
+    if now < c.from { return Err("certificate is not valid yet, only from " + isoTime(1000 * c.from) + ": " + chain) }
+    if c.names.len == 0 { return Err("certificate has no alternative names, so no client accepts it: " + chain) }
+    return Ok([chain.asBytes(), key.asBytes(), stamp.asBytes(), c.names, tlsMessage(11, bytes(1) + tlsSized(3, list)), k.algorithm.asBytes(), k.secret, k.modulus, k.exponent])
+}
+
+// Size and time of both files, or nothing when one is missing or has changed within
+// the last two seconds, because the other one may change next.
+private fn httpsStamp(chain: Text, key: Text) -> Text uses files, clock {
+    var stamp = ""
+    for path in [chain, key] {
+        match fileInfo(path) {
+            Ok(info) {
+                let age = unixMillis() - info[1]
+                if age >= 0 && age < 2000 { return "" }
+                stamp += intText(info[0]) + "/" + intText(info[1]) + " "
+            }
+            Err(_reason) { return "" }
+        }
+    }
+    return stamp
+}
+
+// Load every certificate whose files have changed. The result tells what is wrong with
+// new files, once in each worker.
+private fn httpsRenewed() -> Text uses files, clock, net {
+    var all = keptCertificates()
+    var notice = ""
+    var changed = false
+    for i in 0..all.len / HTTPS_PARTS {
+        let at = HTTPS_PARTS * i
+        let chain = all[at].asText()
+        let key = all[at + 1].asText()
+        let stamp = httpsStamp(chain, key)
+        if stamp != "" && stamp.asBytes() != all[at + 2] {
+            changed = true
+            match httpsLoad(chain, key, stamp) {
+                Ok(found) { for j in 0..HTTPS_PARTS { all[at + j] = found[j] } }
+                Err(reason) {
+                    all[at + 2] = stamp.asBytes()
+                    notice = "the server goes on with its old certificate: " + reason
+                }
+            }
+        }
+    }
+    if changed { keepCertificates(all) }
+    return notice
+}
+
+// What a client offers. A greeting has at most 16 KiB.
+private record HttpsHello {
+    random: Bytes
+    session: Bytes
+    suites: Bytes
+    groups: Bytes = bytes(0)
+    schemes: Bytes = bytes(0)
+    shares: List<TlsExtension> = []
+    name: Text = ""
+    protocols: Bytes = bytes(0)
+    early: Bool = false
+}
+
+// The code that tells a client what is wrong.
+private fn httpsCode(reason: Text) -> Int {
+    if reason == "malformed message" { return 50 }
+    if reason == "nothing in common" { return 40 }
+    if reason == "no TLS 1.3" { return 70 }
+    if reason == "missing extension" { return 109 }
+    if reason == "unknown protocol" { return 120 }
+    if reason == "internal error" { return 80 }
+    return 47
+}
+
+private fn httpsHello(message: Bytes) -> Result<HttpsHello> {
+    let bad = "malformed message"
+    let d = message.slice(4, message.len)
+    if d.len < 35 || d[34] > 32 || d.len < 37 + d[34] { return Err(bad) }
+    var at = 35 + d[34]
+    let session = d.slice(35, at)
+    let suites = httpsSized(d, at, 2)?
+    at += 2 + suites.len
+    let packing = httpsSized(d, at, 1)?
+    at += 1 + packing.len
+    if suites.len < 2 || suites.len % 2 != 0 || packing.len == 0 { return Err(bad) }
+    if at == d.len { return Err("no TLS 1.3") }
+    let more = httpsSized(d, at, 2)?
+    if at + 2 + more.len != d.len { return Err(bad) }
+    let list = tlsExtensions(more)?
+    var h = HttpsHello { random: d.slice(2, 34), session: session, suites: suites }
+    var modern = false
+    var shared = false
+    var modes = false
+    var resumes = false
+    for i in 0..list.len {
+        let e = list[i]
+        if e.kind == 43 { modern = httpsHas(httpsList(e.value, 1)?, 772) }
+        if e.kind == 10 { h.groups = httpsList(e.value, 2)? }
+        if e.kind == 13 { h.schemes = httpsList(e.value, 2)? }
+        if e.kind == 45 { modes = true }
+        if e.kind == 42 { h.early = true }
+        if e.kind == 51 {
+            h.shares = httpsShares(e.value)?
+            shared = true
+        }
+        if e.kind == 0 { h.name = httpsName(e.value)? }
+        if e.kind == 16 {
+            h.protocols = httpsWhole(e.value, 2)?
+            if h.protocols.len < 2 { return Err(bad) }
+        }
+        // A ticket has to stand at the end. Nobody gets one here, so it is ignored.
+        if e.kind == 41 {
+            resumes = true
+            if i != list.len - 1 { return Err("invalid greeting") }
+        }
+    }
+    if !modern { return Err("no TLS 1.3") }
+    if packing != bytes(1) { return Err("invalid greeting") }
+    if h.groups.len == 0 || h.schemes.len == 0 || !shared || resumes && !modes { return Err("missing extension") }
+    for share in h.shares { if !httpsHas(h.groups, share.kind) { return Err("invalid greeting") } }
+    return Ok(h)
+}
+
+// Contents behind their size.
+private fn httpsSized(d: Bytes, at: Int, size: Int) -> Result<Bytes> {
+    if at + size > d.len { return Err("malformed message") }
+    let n = tlsNumber(d, at, size)
+    if at + size + n > d.len { return Err("malformed message") }
+    return Ok(d.slice(at + size, at + size + n))
+}
+
+private fn httpsWhole(d: Bytes, size: Int) -> Result<Bytes> {
+    let data = httpsSized(d, 0, size)?
+    if data.len + size != d.len { return Err("malformed message") }
+    return Ok(data)
+}
+
+// A list of numbers with two bytes each.
+private fn httpsList(d: Bytes, size: Int) -> Result<Bytes> {
+    let data = httpsWhole(d, size)?
+    if data.len < 2 || data.len % 2 != 0 { return Err("malformed message") }
+    return Ok(data)
+}
+
+private fn httpsHas(list: Bytes, number: Int) -> Bool {
+    for i in 0..list.len / 2 { if 256 * list[2 * i] + list[2 * i + 1] == number { return true } }
+    return false
+}
+
+private fn httpsShares(d: Bytes) -> Result<List<TlsExtension>> {
+    let data = httpsWhole(d, 2)?
+    var shares = emptyList<TlsExtension>()
+    var at = 0
+    while at < data.len {
+        if at + 4 > data.len { return Err("malformed message") }
+        let kind = tlsNumber(data, at, 2)
+        let key = httpsSized(data, at + 2, 2)?
+        if key.len == 0 { return Err("malformed message") }
+        if shares.len == 16 || shares.any(old => old.kind == kind) { return Err("invalid greeting") }
+        shares.push(TlsExtension { kind: kind, value: key })
+        at += 4 + key.len
+    }
+    return Ok(shares)
+}
+
+// The only kind of name is a host.
+private fn httpsName(d: Bytes) -> Result<Text> {
+    let list = httpsWhole(d, 2)?
+    if list.len < 4 || list[0] != 0 { return Err("malformed message") }
+    let name = httpsWhole(list.slice(1, list.len), 2)?
+    if name.len == 0 || name.len > 255 { return Err("malformed message") }
+    for c in name { if c < 33 || c > 126 { return Err("invalid greeting") } }
+    return tryText(name)
+}
+
+// Whether the client knows HTTP/1.1. Without a list it has no wish.
+private fn httpsSpeaks(protocols: Bytes) -> Result<Bool> {
+    var at = 0
+    var found = protocols.len == 0
+    while at < protocols.len {
+        let name = httpsSized(protocols, at, 1)?
+        if name.len == 0 { return Err("malformed message") }
+        if name == "http/1.1" { found = true }
+        at += 1 + name.len
+    }
+    return Ok(found)
+}
+
+// The first suite of the client that this server has.
+private fn httpsSuite(offered: Bytes) -> Int {
+    let known = cipherSuites()
+    for i in 0..offered.len / 2 {
+        if offered[2 * i] == 19 { for j in 0..known.len / 2 { if known[2 * j + 1] == offered[2 * i + 1] { return offered[2 * i + 1] } } }
+    }
+    return 0
+}
+
+// The certificate for a client: one with this name whose signature it can check. The
+// first usable one serves names that nobody has. The result is a place in the list.
+private fn httpsChosen(all: List<Bytes>, h: HttpsHello) -> Int {
+    var named = false
+    var first = -1
+    for i in 0..all.len / HTTPS_PARTS {
+        let at = HTTPS_PARTS * i
+        let usable = httpsHas(h.schemes, httpsScheme(all[at + 5]))
+        if h.name != "" && certListed(all[at + 3], h.name) {
+            if usable { return at }
+            named = true
+        }
+        if usable && first < 0 { first = at }
+    }
+    return if named { -1 } else { first }
+}
+
+// The number of the signature that goes with a kind of key.
+private fn httpsScheme(algorithm: Bytes) -> Int {
+    if algorithm == "ES256" { return 1027 }
+    if algorithm == "EdDSA" { return 2055 }
+    return 2052
+}
+
+/// For the runtime: answer the greeting in the first item. The second one is the state
+/// that an earlier answer has asked to keep. __tlsGreet in the runtime says what the
+/// items of the result mean.
+fn httpsAnswer(input: List<Bytes>) -> List<Bytes> uses files, clock, random, net {
+    let notice = httpsRenewed().asBytes()
+    match httpsTry(input[0], input[1]) {
+        Ok(answer) {
+            var all = answer
+            all.push(notice)
+            return all
+        }
+        Err(reason) { return [bytes(1), bytes(1, httpsCode(reason)), notice] }
+    }
+}
+
+private fn httpsTry(message: Bytes, before: Bytes) -> Result<List<Bytes>> uses random {
+    let h = httpsHello(message)?
+    let suite = httpsSuite(h.suites)
+    if suite == 0 { return Err("nothing in common") }
+    let bits = tlsBits(suite)
+    let known = httpsSpeaks(h.protocols)?
+    if !known { return Err("unknown protocol") }
+    let all = keptCertificates()
+    let place = httpsChosen(all, h)
+    if place < 0 { return Err("nothing in common") }
+    // X25519MLKEM768, X25519 and P-256, the best first. A client that has one of them
+    // but has sent no key for any gets a second try.
+    var group = 0
+    var theirs = bytes(0)
+    for wanted in [4588, 29, 23] {
+        for share in h.shares {
+            if group == 0 && share.kind == wanted {
+                group = wanted
+                theirs = share.value
+            }
+        }
+    }
+    let dummy = if h.session.len > 0 { 1 } else { 0 }
+    var log = message
+    if before.len > 0 {
+        // The second greeting has to bring what the first answer has asked for, and the
+        // same number for its session. The size of the digest belongs to the suite.
+        if suite != before[0] { return Err("invalid greeting") }
+        let mark = 3 + bits / 8
+        if h.session != before.slice(mark, before.len) || h.early || h.shares.len != 1 || group != tlsNumber(before, 1, 2) { return Err("invalid greeting") }
+        log = tlsMessage(254, before.slice(3, mark)) + httpsAgain(h, suite, group) + message
+    } else if group == 0 {
+        for wanted in [4588, 29, 23] { if group == 0 && httpsHas(h.groups, wanted) { group = wanted } }
+        if group == 0 { return Err("nothing in common") }
+        return Ok([bytes(1, 1), httpsAgain(h, suite, group), bytes(1, suite) + httpsPair(group) + digest(bits, message) + h.session, bytes(1, suite) + bytes(1, dummy) + httpsEarly(h)])
+    }
+    var noise = bytes(0)
+    match randomBytes(128) { Ok(data) { noise = data } Err(_reason) { return Err("internal error") } }
+    let secret = noise.slice(32, 64)
+    var mine = bytes(0)
+    var shared = bytes(0)
+    if group == 23 {
+        mine = curveKey(256, secret)?
+        shared = curveShared(256, secret, theirs)?
+    } else {
+        let hybrid = group == 4588
+        if theirs.len != if hybrid { 1216 } else { 32 } { return Err("invalid greeting") }
+        mine = curveKey(25519, secret)?
+        shared = curveShared(25519, secret, theirs.slice(theirs.len - 32, theirs.len))?
+        if hybrid {
+            let wrapped = mlkemWrap(theirs.take(1184), noise.slice(64, 96))?
+            mine = wrapped.sent + mine
+            shared = wrapped.shared + shared
+        }
+    }
+    let hello = httpsGreeting(h, suite, noise.take(32), tlsHex("0033") + tlsSized(2, httpsPair(group) + tlsSized(2, mine)))
+    log = log + hello
+    let keys = tlsKeys(bits, shared, log)
+    var settings = bytes(0)
+    if h.name != "" { settings = bytes(4) }
+    if h.protocols.len > 0 { settings = settings + tlsHex("0010") + tlsSized(2, tlsSized(2, tlsSized(1, "http/1.1"))) }
+    var flight = tlsMessage(8, tlsSized(2, settings)) + all[place + 4]
+    let proof = bytes(64, 32) + "TLS 1.3, server CertificateVerify" + bytes(1) + digest(bits, log + flight)
+    match httpsSigned(all, place, proof, noise.slice(96, 128)) {
+        Ok(seal) { flight = flight + tlsMessage(15, httpsPair(httpsScheme(all[place + 5])) + tlsSized(2, seal)) }
+        Err(_reason) { return Err("internal error") }
+    }
+    flight = flight + tlsFinished(bits, keys.theirs, log + flight)
+    log = log + flight
+    let whole = digest(bits, log)
+    return Ok([
+        bytes(1, 2),
+        hello,
+        flight,
+        keys.theirs,
+        keys.mine,
+        tlsExpand(bits, keys.main, "s ap traffic", whole),
+        tlsExpand(bits, keys.main, "c ap traffic", whole),
+        tlsFinished(bits, keys.mine, log),
+        // An old device on the way got its extra record with the first answer.
+        bytes(1, suite) + bytes(1, if before.len > 0 { 0 } else { dummy }) + httpsEarly(h)
+    ])
+}
+
+private fn httpsEarly(h: HttpsHello) -> Bytes { return bytes(1, if h.early { 1 } else { 0 }) }
+
+private fn httpsPair(number: Int) -> Bytes { return bytes(1, number / 256) + bytes(1, number % 256) }
+
+// The first message of the server. The version stands in an extension.
+private fn httpsGreeting(h: HttpsHello, suite: Int, random: Bytes, more: Bytes) -> Bytes {
+    return tlsMessage(2, tlsHex("0303") + random + tlsSized(1, h.session) + bytes(1, 19) + bytes(1, suite) + bytes(1) + tlsSized(2, tlsHex("002b00020304") + more))
+}
+
+// The same with a fixed value in place of the random one asks for another greeting.
+private fn httpsAgain(h: HttpsHello, suite: Int, group: Int) -> Bytes {
+    return httpsGreeting(h, suite, digest(256, "HelloRetryRequest"), tlsHex("00330002") + httpsPair(group))
+}
+
+private fn httpsSigned(all: List<Bytes>, place: Int, message: Bytes, salt: Bytes) -> Result<Bytes> {
+    let secret = all[place + 6]
+    if all[place + 5] == "EdDSA" { return ed25519Sign(secret, message) }
+    if all[place + 5] == "ES256" {
+        let pair = p256Sign(secret, message)?
+        return Ok(httpsDer(48, httpsDer(2, httpsPositive(pair.take(32))) + httpsDer(2, httpsPositive(pair.slice(32, 64)))))
+    }
+    let modulus = all[place + 7]
+    let block = httpsPadded(modulus, sha256(message), salt)
+    let seal = rsaSecretPower(modulus, secret, block)?
+    // A fault of the processor in this step could give the key away.
+    if rsaPower(modulus, all[place + 8], seal)? != block { return Err("the numbers of this RSA key do not belong together") }
+    return Ok(seal)
+}
+
+// One value of up to 127 bytes in DER.
+private fn httpsDer(tag: Int, data: Bytes) -> Bytes { return bytes(1, tag) + bytes(1, data.len) + data }
+
+// A number without zeros in front. One more marks it as positive.
+private fn httpsPositive(number: Bytes) -> Bytes {
+    var from = 0
+    while from < number.len - 1 && number[from] == 0 { from += 1 }
+    let rest = number.slice(from, number.len)
+    return if rest[0] > 127 { bytes(1) + rest } else { rest }
+}
+
+// The padding PSS of RFC 8017 with SHA-256 and a salt of 32 bytes. It is one bit
+// shorter than the modulus.
+private fn httpsPadded(modulus: Bytes, hash: Bytes, salt: Bytes) -> Bytes {
+    var limit = 1
+    while limit <= modulus[0] / 2 { limit *= 2 }
+    let size = if modulus[0] == 1 { modulus.len - 1 } else { modulus.len }
+    let mark = sha256(bytes(8) + hash + salt)
+    var block = bytes(size - 66) + bytes(1, 1) + salt
+    var round = 0
+    var at = 0
+    while at < block.len {
+        let plain = sha256(mark + bytes(3) + bytes(1, round))
+        for i in 0..min(32, block.len - at) { block[at + i] = bitXor(block[at + i], plain[i]) }
+        at += 32
+        round += 1
+    }
+    if limit > 1 { block[0] = block[0] % limit }
+    return bytes(modulus.len - size) + block + mark + bytes(1, 188)
+}

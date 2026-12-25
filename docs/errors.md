@@ -4,7 +4,7 @@ Every error has the form `FILE:LINE:COLUMN  CODE  MESSAGE`. The message says wha
 
 `duoryn check FILE --all` shows all errors of a program at once and leaves out what only follows from another error. With `--json` every error is one line with `code`, `file`, `line`, `column` and `message`.
 
-The codes from E100 to E113 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E306 about permissions and memory, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
+The codes from E100 to E113 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E307 about permissions and memory, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
 
 ## E100 A sign or a word is missing
 
@@ -92,7 +92,7 @@ The message has the reason of the system, such as a missing file or a missing ri
 
 ## E113 The start of the program is missing
 
-`fn main() { }` starts the program, without parameters and without a result. `arg(i)` reads an argument, and `exitProgram(code)` ends with another code than 0.
+`fn main() { }` starts the program, without parameters and without a result. `arg(i)` reads an argument, and `exitProgram(code)` ends with another code than 0. A file for `build --library` is the opposite: it has no `main`, and at least one function without `private`.
 
 ## E204 The end of a function without its result, or lines that nothing reaches
 
@@ -213,6 +213,17 @@ The items run in several processes at the same time, so their function cannot pr
 ## E306 More memory than promised
 
 A buffer is larger than the limit `peak` of its function.
+
+## E307 A package uses more than it may
+
+A package from `duoryn.toml` can compute and print. Everything else stands on its line, so nobody has to read its source to know what it can reach:
+
+```toml
+[dependencies]
+prices = { path = "../prices", uses = ["files"] }
+```
+
+The message names the function and the permission. When you did not expect it, look at the function before you add the word.
 
 ## E402, E403, E404, E405, E406, E407, E408, E409, E410, E411, E412 A program is too large
 

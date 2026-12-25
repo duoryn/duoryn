@@ -1,5 +1,6 @@
 // The server that server_stress.py checks against its own model.
 use http
+use https
 use process
 use web
 
@@ -63,8 +64,9 @@ fn message(m: Message) uses net {
     if m.text { sendSocket(m.socket, m.data.asText()) } else { sendSocket(m.socket, m.data) }
 }
 
-fn main() uses net, args, console, database, process {
-    print(listen(parseInt(arg(0))?)?)
+fn main() uses net, args, console, database, process, files, clock, random {
+    if arg(0).startsWith("unix:") { print(listenOn(arg(0), 0)?) } else { print(listen(parseInt(arg(0))?)?) }
+    if argCount() > 5 { useCertificate(arg(4), arg(5))? }
     runEvery(100, tick)
     serveHttp(handle, parseInt(arg(1))?, 5, message)
 }

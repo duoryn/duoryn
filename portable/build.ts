@@ -32,11 +32,15 @@ async function bundle(file: string, values: Record<string, unknown> = {}) {
 }
 
 const runtime = await bundle("app.ts");
+// The module of a library has exports of its own at its end.
+const calls = (await bundle("library.ts")).replace(/export\s*\{[^}]*\};?\s*$/, "");
+if (/^import |\bexport\b/m.test(calls)) throw Error("The runtime of a library has to stand alone.");
 const cli = await bundle("main.ts", {
 	COMPILER: Buffer.from(wasm).toString("base64"),
 	VERSION: version,
 	LIBRARY: library,
 	APP_RUNTIME: runtime,
+	LIBRARY_RUNTIME: calls,
 });
 writeFileSync(join(output, "duoryn.mjs"), cli);
 writeFileSync(join(output, "compiler.wasm"), wasm);

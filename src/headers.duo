@@ -318,12 +318,35 @@ fn byteLimit() -> Int uses workspace, console {
     return n * factor
 }
 
+// The names and types behind an opening parenthesis, up to the closing one.
+fn parameters(f: Int) -> Int uses workspace, console {
+    var count = 0
+    if current() != 41 {
+        var more = true
+        while more {
+            if count == 16 {
+                stop("E105 a function has at most 16 parameters, put several values into a record")
+            }
+            workSet(f + 16 + count * 2, identifier())
+            want(58)
+            let t = parseType()
+            workSet(f + 17 + count * 2, t)
+            count += 1
+            more = eat(44)
+        }
+    }
+    want(41)
+    return count
+}
+
 fn functionHeader() uses workspace, console {
     let f = newEntry()
     if keyword("test") {
         want(129)
         workSet(f + 48, 1)
         workSet(f + 6, 1)
+        // These are no parameters for a caller. The body begins with making them.
+        if eat(40) { workSet(f + 51, parameters(f)) }
         if keyword("uses") { workSet(f + 6, permissions()) }
         if current() != 123 { expected("E105 expected { or uses behind the name of a test") }
         workSet(f + 9, -1)
@@ -355,23 +378,7 @@ fn functionHeader() uses workspace, console {
             want(62)
         }
         want(40)
-        var count = 0
-        if current() != 41 {
-            var more = true
-            while more {
-                if count == 16 {
-                    stop("E105 a function has at most 16 parameters, put several values into a record")
-                }
-                workSet(f + 16 + count * 2, identifier())
-                want(58)
-                let t = parseType()
-                workSet(f + 17 + count * 2, t)
-                count += 1
-                more = eat(44)
-            }
-        }
-        want(41)
-        workSet(f + 3, count)
+        workSet(f + 3, parameters(f))
         if eat(45 * 256 + 62) {
             workSet(f + 4, parseType())
         }
@@ -400,7 +407,7 @@ fn functionHeader() uses workspace, console {
         }
         // The program starts in its entry file. Other files keep theirs to themselves.
         if named(name, "main") && fileAt(begin(workGet(f + 15))) == workGet(1012) {
-            if count != 0 || workGet(f + 4) != 0 {
+            if workGet(f + 3) != 0 || workGet(f + 4) != 0 {
                 workSet(2, workGet(f + 15) + 1)
                 stop("E113 main has neither parameters nor a result, use arg(i) and exitProgram(code)")
             }

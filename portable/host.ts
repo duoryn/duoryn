@@ -1,7 +1,7 @@
 import { cipher } from "./ciphers";
 import { imageLimit, mask, stackBytes, stackTop, translate, usesWorkspace, workspaceAt, workspaceBytes } from "./translate";
 
-export type Mode = "run" | "check" | "explain";
+export type Mode = "run" | "check" | "explain" | "library" | "doc";
 export type Result = {
 	stdout: string;
 	stderr: string;
@@ -118,19 +118,29 @@ function pause(milliseconds: number) {
 	while (performance.now() < end);
 }
 
-type File = { bytes: Uint8Array; pos: number };
+// A folder has no bytes.
+type File = { bytes: Uint8Array | null; pos: number };
 type SourceFiles = Record<string, string>;
+// Finds a file that the compiler asks for by its path, null for a folder. It
+// runs in the folder cwd, where relative paths start.
+export type Reader = { cwd: string; read: (path: string) => Uint8Array | null | undefined };
 class Exit {
 	constructor(readonly code: number) {}
 }
 
-// The compiler can only see the supplied in-memory source files. A separate
+// The compiler can only see the supplied source files. A separate
 // instance for the application has no file handles beyond stdin/out/err.
-function launch(
+function launch(...how: Parameters<typeof prepare>) {
+	return prepare(...how).run();
+}
+
+// An instance can run its program again with other input. After a failure it is
+// of no use any more, because nobody has released what the program had.
+export function prepare(
 	module: WebAssembly.Module,
 	argv: string[],
 	input: string | ReadInput,
-	files?: SourceFiles,
+	files?: Reader,
 	workspace = false,
 	write?: (fd: number, chunk: Uint8Array) => void,
 ) {
@@ -202,7 +212,12 @@ function launch(
 			pause(Number(time.getBigInt64(0, true)) * 1000 + Number(time.getBigInt64(8, true)) / 1e6);
 			return 0;
 		}
-		if (files && op === 5) return -1;
+		if (files && op === 5) {
+			// All that the compiler wants to know is whether this is a folder.
+			if (handles.get(a)?.bytes !== null) return -1;
+			new DataView(pages.memory.buffer, b & mask).setBigUint64(24, 0x4000n, true);
+			return 0;
+		}
 		// The workspace has its fixed place. There is no room for the large one.
 		if (op === 9 && a === workspaceAt) {
 			if (b > workspaceBytes) return -12;
@@ -217,6 +232,7 @@ function launch(
 		if (op === 0) {
 			const file = handles.get(a);
 			if (!file || c < 0) return -1;
+			if (!file.bytes) return -21; // It is a folder.
 			if (a === 0 && typeof input === "function") {
 				return input(bytes().subarray(b & mask, (b & mask) + c));
 			}
@@ -256,8 +272,9 @@ function launch(
 		if (op === 2) {
 			const name = readName(a);
 			if (b === 193 && name === "program") return 3;
-			if (b !== 2048 || !Object.hasOwn(files, name)) return -2;
-			handles.set(fd, { bytes: encoder.encode(files[name]!), pos: 0 });
+			const found = b === 2048 ? files.read(name) : undefined;
+			if (found === undefined) return -2;
+			handles.set(fd, { bytes: found, pos: 0 });
 			return fd++;
 		}
 		if (op === 3) {
@@ -267,11 +284,13 @@ function launch(
 		if (op === 8) {
 			const f = handles.get(a);
 			if (!f || b !== 0 || (c !== 0 && c !== 2)) return -1;
-			return (f.pos = c === 2 ? f.bytes.length : 0);
+			return (f.pos = c === 2 ? (f.bytes?.length ?? 0) : 0);
 		}
 		if (op === 79) {
-			bytes().set([47, 0], a & mask);
-			return 2;
+			const path = encoder.encode(files.cwd + "\0");
+			if (path.length > b) return -34;
+			bytes().set(path, a & mask);
+			return path.length;
 		}
 		if (op === 89) {
 			const name = encoder.encode("/duoryn");
@@ -289,29 +308,38 @@ function launch(
 				BigInt(syscall(Number(op), Number(a), Number(b), Number(c), Number(d))),
 		},
 	});
-	let exitCode = 0;
-	try {
-		const main = instance.exports.main as (top: bigint, frame: bigint) => bigint;
-		main(BigInt(stackTop), 0n);
-	} catch (error) {
-		if (error instanceof Exit) exitCode = error.code;
-		else {
-			const message =
-				error instanceof Error ? error.message : "Execution failed.";
-			return {
-				stdout: decoder.decode(stdout.subarray(0, out)),
-				stderr: decoder.decode(stderr.subarray(0, err)) + message + "\n",
-				exitCode: 1,
-				image,
-			};
-		}
-	}
-	return {
-		stdout: decoder.decode(stdout.subarray(0, out)),
-		stderr: decoder.decode(stderr.subarray(0, err)),
-		exitCode,
-		image,
+	const main = instance.exports.main as (top: bigint, frame: bigint) => bigint;
+	const again = (text: string) => {
+		handles.set(0, { bytes: encoder.encode(text), pos: 0 });
+		out = err = 0;
+		return run();
 	};
+	return { run, again, size: () => pages.memory.buffer.byteLength };
+
+	function run() {
+		let exitCode = 0;
+		try {
+			main(BigInt(stackTop), 0n);
+		} catch (error) {
+			if (error instanceof Exit) exitCode = error.code;
+			else {
+				const message =
+					error instanceof Error ? error.message : "Execution failed.";
+				return {
+					stdout: decoder.decode(stdout.subarray(0, out)),
+					stderr: decoder.decode(stderr.subarray(0, err)) + message + "\n",
+					exitCode: 1,
+					image,
+				};
+			}
+		}
+		return {
+			stdout: decoder.decode(stdout.subarray(0, out)),
+			stderr: decoder.decode(stderr.subarray(0, err)),
+			exitCode,
+			image,
+		};
+	}
 }
 
 export type Request = { source: string; input: string; mode: Mode };
@@ -319,16 +347,22 @@ export type Request = { source: string; input: string; mode: Mode };
 // compiler stage separate so the test suite can verify this before translation.
 export function compile(
 	compiler: WebAssembly.Module,
-	lib: SourceFiles,
+	lib: SourceFiles | Reader,
 	source: string,
 	mode: Mode,
 	name = "main.duo",
 	options: string[] = [],
 ) {
-	if (encoder.encode(source).length > sourceLimit) throw Error("Source exceeds 256 KiB.");
+	const others = typeof lib.read === "function"
+		? (lib as Reader)
+		: { cwd: "/", read: (path: string) => (Object.hasOwn(lib, path) ? encoder.encode((lib as SourceFiles)[path]!) : undefined) };
 	const argv =
 		mode === "run"
 			? ["build", name, "-o", "program"]
+			: mode === "library"
+				? ["build", name, "--library", "-o", "program"]
+			: mode === "doc"
+				? ["doc", name, "--json"]
 			: mode === "explain"
 				? ["explain", name, "--memory"]
 				: ["check", name, ...options];
@@ -336,7 +370,7 @@ export function compile(
 		compiler,
 		["duoryn", ...argv],
 		"",
-		{ ...lib, [name]: source },
+		{ cwd: others.cwd, read: (path) => (path === name ? encoder.encode(source) : others.read(path)) },
 		true,
 	);
 }
@@ -374,6 +408,7 @@ export function execute(
 	const { source, input, mode } = request;
 	if (input.length > 8192 || encoder.encode(input).length > 8192)
 		throw Error("Input exceeds 8 KiB.");
+	if (encoder.encode(source).length > sourceLimit) throw Error("Source exceeds 256 KiB.");
 	let result = compile(compiler, lib, source, mode);
 	if (mode === "run" && !result.exitCode) {
 		const { workspace, wasm } = program(result.image);

@@ -2,7 +2,7 @@
   "name": "duoryn",
   "displayName": "Duoryn",
   "description": "Errors, completion, documentation, renaming and formatting for Duoryn, from the language server of the compiler",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "duoryn",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/duoryn/duoryn" },

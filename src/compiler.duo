@@ -58,11 +58,28 @@ use owners
 use objects
 use lending
 use ways
+use library
 
-fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, console, executable {
+fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, console, executable { compileWith(path, core, executable, "") }
+
+// Read the functions of a library first, and then the same file with the part
+// that answers calls.
+fn compileLibrary(path: Text) uses files, workspace, console, executable {
+    let symbols = workGet(23)
+    feed(standardCore())
+    workSet(4, workGet(1))
+    loadProgram(path, "")
+    headers()
+    let more = answeringSource()
+    resetCompiler()
+    workSet(23, symbols)
+    compileWith(path, standardCore(), true, more)
+}
+
+fn compileWith(path: Text, core: Bytes, executable: Bool, more: Text) uses files, workspace, console, executable {
     feed(core)
     workSet(4, workGet(1))
-    loadProgram(path)
+    loadProgram(path, more)
     headers()
     if executable && workGet(17) == 0 && workGet(8) == 0 {
         reportAt(path, 1, 0, 0, "E113 fn main() is missing in this file, every program starts there")
@@ -147,6 +164,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
     var second = ""
     var output = ""
     var verify = false
+    var library = false
     var i = 1
     // An editor or a script that asks for JSON gets errors of this line so, too.
     while i < argCount() && (inspect || run) {
@@ -161,9 +179,16 @@ fn main() uses args, files, console, workspace, executable, database, input {
             i = argCount()
         } else if value == "--allow-empty" && testing {
             allowEmpty = true
+        } else if (value == "--runs" || value == "--seed") && testing && i + 1 < argCount() {
+            i += 1
+            let number = parseInt(arg(i)).getOr(-1)
+            if number < 0 || value == "--runs" && (number < 1 || number > 1000000) { failure("expected " + if value == "--runs" { "1 to 1000000 runs" } else { "a number from 0" } + " behind " + value + ", found " + arg(i)) }
+            workSet(if value == "--runs" { TEST_RUNS } else { TEST_SEED }, number)
         } else if value == "-o" && (build || boot) && i + 1 < argCount() && output == "" {
             i += 1
             output = arg(i)
+        } else if value == "--library" && build {
+            library = true
         } else if value == "--symbols" && build {
             workSet(23, 1)
         } else if value == "--all" && action == "check" {
@@ -190,7 +215,10 @@ fn main() uses args, files, console, workspace, executable, database, input {
     }
     let path = pathToSource(first)
     if action == "lint" { workSet(69, 1) }
-    if testing { workSet(17, 1) }
+    if testing {
+        workSet(17, 1)
+        if workGet(TEST_RUNS) == 0 { workSet(TEST_RUNS, 100) }
+    }
     if action == "simulate" { workSet(24, 1) }
     if action == "profile" { workSet(24, 2) }
     if boot {
@@ -198,7 +226,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
         compile(path, contentsOf(second), true)
     } else {
         if workGet(83) == 1 { checkAll(path, standardCore()) }
-        compile(path, standardCore(), !inspect)
+        if library { compileLibrary(path) } else { compile(path, standardCore(), !inspect) }
     }
     if testing && workGet(18) == 0 && !allowEmpty { failure("No tests found in " + path) }
     if action == "tree" { printModules(workGet(21) == 1) return }
@@ -217,7 +245,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
         compareContracts(before, snapshot(), json)
     } else if inspect {
         if json {
-            print(summary(true))
+            print(if action == "doc" { apiJson() } else { summary(true) })
         } else if action == "check" || action == "lint" {
             print("OK   " + shown(path))
         } else {

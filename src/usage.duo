@@ -1,7 +1,7 @@
 // What duoryn --help says, and the answers to a line that no command
 // understands.
 
-const VERSION = "0.6.0"
+const VERSION = "0.7.0"
 
 // Groups, and behind each of them its commands: the form, two blanks and what
 // it does.
@@ -9,20 +9,20 @@ const COMMANDS = """
     Write and run a program
       new PATH  Create a project
       run [FILE] [-- ARGS...]  Build and run
-      test [FILE] [--allow-empty]  Run the tests, each in a process of its own
+      test [FILE] [--runs N] [--seed N] [--allow-empty]  Run the tests, each in a process of its own
       check [FILE] [--all] [--json]  Find errors without building
       lint [FILE] [--json]  The same, and private functions that nothing calls
       fmt [FILE | FOLDER] [--check]  Write the standard format
-      build [FILE] [-o PATH] [--symbols]  Make one executable file
+      build [FILE] [-o PATH] [--symbols] [--library]  Make one executable file
     Learn about the language and a program
       guide [NAME]  The language on one page, or one operation, module or error code
-      doc [FILE]  Records, enums and functions as Markdown
+      doc [FILE] [--json]  Records, enums and functions as Markdown
       explain [FILE] [--memory] [--json]  What each function needs, keeps and releases
       diff FILE FILE [--json]  What changed for those who call the functions
       simulate [FILE] [--json] [-- ARGS...]  Run with memory statistics
       profile [FILE] [--json] [-- ARGS...]  Run with elapsed time and memory
     Modules from other folders
-      add NAME PATH  Use the module at this place as NAME
+      add NAME PATH [PERMISSION...]  Use the module at this place as NAME
       remove NAME  Take it out again
       tree [FILE] [--json]  All files that a program consists of
       lock [FILE] [--check]  Keep a copy of the imported sources
@@ -43,9 +43,12 @@ const WORDS = """
     FOLDER  every source file below it, src without it
     --all  every error at once, one line for each
     --allow-empty  a program without tests passes, too
+    --runs N  how often a test with parameters runs, 100 without this
+    --seed N  other random values for such tests, 0 without this
     --check  change nothing and fail when something would change
     --json  the answer and all errors as JSON for other programs
     --memory  also why a value is kept or copied
+    --library  a program that answers calls of its public functions
     --symbols  with the names of the functions for perf and gdb
     --production  also build the compiler twice more and run a long test
     ARGS  what follows goes to the program, which reads it with arg(i)

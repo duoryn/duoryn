@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compile, program, runWasm, sourceLimit } from "./host";
+import { compile, program, runWasm } from "./host";
 import { translate } from "./translate";
 
 const native = resolve("duoryn");
@@ -26,7 +26,7 @@ const differs = (name: string, what: string, a: unknown, b: unknown) => {
 	console.log(`${name}: ${what}\n  native   ${JSON.stringify(a).slice(0, 400)}\n  portable ${JSON.stringify(b).slice(0, 400)}`);
 };
 for (const [name, source] of programs) {
-	if (Buffer.byteLength(source) > sourceLimit || !/^fn main\(/m.test(source)) continue;
+	if (!/^fn main\(/m.test(source)) continue;
 	writeFileSync(join(folder, "main.duo"), source);
 	const built = spawnSync(native, ["build", "main.duo", "-o", "program"], { cwd: folder });
 	const other = compile(compiler, library, source, "run");
@@ -43,6 +43,8 @@ for (const [name, source] of programs) {
 		continue;
 	}
 	same++;
+	// An example that waits for a minute
+	if (/sleepMillis\(\d{5,}\)/.test(source)) continue;
 	const { wasm, workspace } = program(other.image);
 	const second = runWasm(wasm, workspace, "one\ntwo\n", ["3", "4"]);
 	if (/needs? Duoryn for Linux/.test(second.stderr)) continue;

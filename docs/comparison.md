@@ -82,7 +82,7 @@ Each of these choices has a price:
 | WebSocket | yes | library | library | in the server |
 | WebSocket client | yes | library | library | library |
 | HTTP client | yes, with TLS 1.3 | library | library | yes, with TLS 1.2 and 1.3 |
-| TLS for incoming connections | needs a proxy | library | library | library |
+| TLS for incoming connections | yes, TLS 1.3 | library | library | library |
 | JSON to and from records | yes | library | library | yes |
 | PostgreSQL, Redis, mail and S3 stores | yes | library | library | library |
 | Signatures and keys against quantum computers | ML-KEM and ML-DSA | library | library | ML-KEM and ML-DSA |
@@ -205,8 +205,8 @@ Duoryn has one kind of build, so its finished program is also the one for tests.
 
 ## What Duoryn does not have
 
-- **Other systems.** Native programs run on Linux x86-64. Elsewhere the [portable edition](../portable/README.md) runs console programs.
-- **Libraries of others.** The standard library has an HTTP server and client, TLS 1.3 for outgoing connections, PostgreSQL, Redis, mail, object stores, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
+- **Other systems.** Native programs run on Linux x86-64. Elsewhere the [portable edition](../portable/README.md) runs console programs and libraries for JavaScript.
+- **Libraries of others.** The standard library has an HTTP server and client, TLS 1.3 in both directions, PostgreSQL, Redis, mail, object stores, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
 - **Threads with shared memory.** A server runs several processes. Data that requests share belongs in a store or a database.
 - **Direct access to hardware and C libraries.** Duoryn has no pointers and no way to call C, so it cannot replace C, C++, Rust or Zig in firmware, drivers or games.
 - **Functions as values, and a debugger with variables.**
