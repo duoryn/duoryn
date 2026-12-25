@@ -37,7 +37,7 @@ Every file of a release has a [GitHub attestation](https://docs.github.com/en/ac
 A checksum shows that a download is complete. To check who built it, use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) with the commit of the tag:
 
 ```sh
-gh attestation verify duoryn-0.5.1-linux-x86_64.tar.gz --repo duoryn/duoryn \
+gh attestation verify duoryn-0.5.2-linux-x86_64.tar.gz --repo duoryn/duoryn \
   --signer-workflow duoryn/duoryn/.github/workflows/release.yml \
   --source-ref refs/heads/main --source-digest "$EXPECTED_COMMIT" \
   --deny-self-hosted-runners

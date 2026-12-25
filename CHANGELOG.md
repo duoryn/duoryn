@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+Released on 25 December 2026. It repairs faults of security in 0.5.1 and 0.5.0. The language has not changed. **Please update, and build again every program that asks other servers with `fetch` or `postgres`.** A program contains the runtime of the compiler that built it.
+
+- **A server cannot change the memory of its client.** When a server with an accepted certificate ended its TLS connection and sent much more in the same moment, the client wrote these bytes over other values of the program. This concerns `fetch` and connections to PostgreSQL with TLS. Now nothing behind the end is kept.
+- **Floods do not stretch time limits.** A server that sent only records without data, or somebody who sent wrong answers of a name server without a pause, could keep a request longer than its `timeoutMillis`.
+- **The end of a worker closes no file of another one.** When a worker was killed at the very moment in which it started a program, the server closed a descriptor that the system had already given to somebody else. So another client could lose its connection, or another handler its file.
+- **A check that was left out wrongly.** A file with holes can say that it has almost 8 EiB. `fileBytes` took this length, although the optimizer relies on no length above 1 EiB, so `list[data.len * 2]` could read or change memory in front of the list. Such a file is an error now, and parts of up to 1 EiB still work.
+- **The extension for VS Code never starts a program of the open folder.** Before, it did when the `PATH` had an entry such as `.` and the window was opened from that folder.
+
 ## 0.5.1
 
 Released on 24 December 2026. It repairs two faults that the day under load found in 0.5.0. The language has not changed.

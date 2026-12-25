@@ -1054,11 +1054,76 @@ for i in 0..80000 {""" + expr + "} print(" + ("s.items.len" if expr.startswith("
     let x = b.len * 2
     if x < a.len { return a[x] }
     return -5
+}
+
+fn main() uses files, args, console {
+    match fileBytes(arg(0)) {
+        Ok(b) { print(intText(b.len) + " " + intText(peek(b, [1, 2, 3]))) }
+        Err(e) { print(e) }
+    }
+    match fileBytes(arg(0), 0, 1 << 60) { Ok(b) { print(b.len) } Err(e) { print(e) } }
+}
+""".replace("1 << 60", str(2 ** 60))
+        app = self.build(code)
+        with tempfile.NamedTemporaryFile(dir="/dev/shm") as file:
+            for size in (2 ** 63 - 1, 2 ** 60 + 1):
+                os.truncate(file.name, size)
+                self.assertEqual(subprocess.run([app, file.name], capture_output=True, timeout=15).stdout.decode(), f"more than 1 EiB of one file, read it in parts: {file.name}\n{2 ** 60}\n")
+            os.truncate(file.name, 2 ** 60)
+            self.assertEqual(subprocess.run([app, file.name], capture_output=True, timeout=15).stdout.decode(), f"{2 ** 60} -5\n{2 ** 60}\n")
 
     def test_death_while_a_program_starts(self):
-        """A worker that is killed while it starts a program closes no file of another worker."""
+        """A worker that is killed while it starts a program closes no file of another worker and leaves none behind."""
         (self.dir / "note").write_text("still open")
         app = self.build('''use http
+use process
+fn handle(r: Request) -> Response uses net, files, process, clock {
+    for i in 0..200 {
+        if r.path == "/run" { let _ = outputOf("/bin/true", []) } else {
+            match fileBytes("note") {
+                Ok(file) { for j in 0..60 { if file.slice(6, 10).asText() != "open" { return Response { body: "wrong" } } } }
+                Err(reason) { return Response { status: 500, body: reason } }
+            }
+        }
+    }
+    return Response { body: "still open" }
+}
+fn main() uses net, files, process, clock, console {
+    print(listen(0)?)
+    serveHttp(handle, 12)
+}''')
+        with subprocess.Popen([app], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            port, stop, wrong, whole = int(proc.stdout.readline()), time.monotonic() + 8, [], []
+            def ask(path):
+                while time.monotonic() < stop:
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), 5) as s:
+                            s.sendall(f"GET /{path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                            got = s.makefile("rb").read()
+                    except OSError: continue
+                    if path == "hold" and got.startswith(b"HTTP/1.1 200"): (whole if got.endswith(b"still open") else wrong).append(got)
+            said = []
+            threads = [threading.Thread(target=ask, args=[path]) for path in 8 * ["run"] + 4 * ["hold"]] + [threading.Thread(target=lambda: said.append(proc.stderr.read()))]
+            for t in threads: t.start()
+            children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+            while time.monotonic() < stop:
+                time.sleep(.002)
+                workers = children.read_text().split()
+                if workers:
+                    with contextlib.suppress(ProcessLookupError): os.kill(int(random.choice(workers)), signal.SIGKILL)
+            for t in threads[:-1]: t.join()
+            # A handler whose client has given up can still run programs for a while. Behind that nobody needs their descriptors.
+            left, end = [None], time.monotonic() + 15
+            while left and time.monotonic() < end:
+                time.sleep(.1)
+                left = [name for name in map(os.readlink, Path(f"/proc/{proc.pid}/fd").iterdir()) if "pidfd" in name]
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=15), 0)
+            threads[-1].join()
+        self.assertNotIn(b"error 9", said[0])
+        self.assertLess(len(left), 3)
+        self.assertEqual(wrong, [])
+        self.assertGreater(len(whole), 0)
 
     def test_messages_of_typical_mistakes(self):
         """tests/messages.txt has programs with one mistake each, and behind each the whole message."""

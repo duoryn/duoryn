@@ -22,7 +22,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 | Many small services on one machine, with little memory and a quick start | Duoryn |
 | Programs that an AI assistant writes and a person has to check | Duoryn |
 
-All numbers were measured on 24 December 2026 in a virtual machine with 12 processors of an AMD EPYC 7763: Duoryn 0.5.0, whose optimizer is the same as in 0.5.1, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
+All numbers were measured on 24 December 2026 in a virtual machine with 12 processors of an AMD EPYC 7763: Duoryn 0.5.0, whose optimizer is the same as in 0.5.2, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
 
 ## What happens to a mistake
 

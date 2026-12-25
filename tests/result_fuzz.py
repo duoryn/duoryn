@@ -118,7 +118,8 @@ class Program:
 
             def number(env):
                 found = run(env)
-                if not re.fullmatch("-?[0-9]{1,18}", found): raise Fail(f"expected an Int, found {quoted(found)}")
+                if not re.fullmatch("-?[0-9]+", found): raise Fail(f"expected an Int, found {quoted(found)}")
+                if not -2 ** 63 <= int(found) < 2 ** 63: raise Fail(f"the number {found} does not fit an Int of 64 bits")
                 return int(found)
             return f"parseInt({code})", t, number
         if t == "Text" and r.random() < .6:

@@ -1,12 +1,12 @@
-# Production readiness of 0.5.1
+# Production readiness of 0.5.2
 
-Checked on 24 December 2026 with the compiler of the release, SHA-256 `be1d3ca4708d0c9ecd7c714cee5cc568d32f68af896adc939302f1ed1c3f7622`, on Linux x86-64 with 4 KiB pages.
+Checked on 25 December 2026 with the compiler of the release, SHA-256 `e19662295c95585bb53edb3c425c2323d71f6c7a4ba1998be8917e624027649e`, on Linux x86-64 with 4 KiB pages.
 
 ## Decision
 
-**Duoryn 0.5.1 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
+**Duoryn 0.5.2 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** This version repairs every fault of memory and of the TLS client that we know of. Version 0.6.0 follows with more protection for servers that are flooded with connections. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
 
-| Use | With 0.5.1 |
+| Use | With 0.5.2 |
 | --- | --- |
 | Command-line tools and jobs on Linux x86-64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |
@@ -20,9 +20,9 @@ Checked on 24 December 2026 with the compiler of the release, SHA-256 `be1d3ca47
 | Question | How it was tested | What it does not show |
 | --- | --- | --- |
 | Does the compiler reproduce itself? | Three builds in a row give the same bytes as the file in the repository. GitHub repeats this for every change. | Whether the first compiler can be trusted |
-| Does it translate correctly? | 200 application tests, and nineteen random testers that compare programs, numbers, texts and stores with models in Python. In the last run 87,473 random programs, 355,440 JSON texts, 323,189 patterns and 5.7 million numbers gave no wrong result. Three changed compilers repeat all of it: one checks each conclusion of the optimizer while the program runs, one has hardly any registers, and one runs on memory full of junk. | Programs unlike those that the testers write |
+| Does it translate correctly? | 204 application tests, and nineteen random testers that compare programs, numbers, texts and stores with models in Python. In the last full run, with 0.5.1, 87,473 random programs, 355,440 JSON texts, 323,189 patterns and 5.7 million numbers gave no wrong result. Three changed compilers repeat all of it: one checks each conclusion of the optimizer while the program runs, one has hardly any registers, and one runs on memory full of junk. | Programs unlike those that the testers write |
 | Does it refuse what it should? | Fifteen typical mistakes, see [the comparison](comparison.md#what-happens-to-a-mistake). Testers damage real programs at random and compare all commands and the language server with each other. | Wrong formulas, endless loops and lists that grow forever |
-| Does a server keep answering? | Two servers with the compiler of this release run under load for 24 hours, one of them with workers that are killed all the time. In the first two hours they answered 13.7 million requests and lost 39,622 workers without a problem. The same test found two memory faults in 0.5.0, which this release repairs. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the result of the whole day. Every answer is checked. Requests are split, damaged, slow or broken off, and workers are killed at random. | A public network, and services with real users |
+| Does a server keep answering? | A server with the compiler of 0.5.1 answered 24.2 million requests in 5.5 hours. Then the test stopped, because one slow WebSocket client lost its connection without a close frame. 0.6.0 repairs this. A second server lost its workers all the time and gave no wrong answer. 0.5.2 changes only what its changelog names, and ran under the same load for minutes, not for a day. Every answer is checked. Requests are split, damaged, slow or broken off, and workers are killed at random. | A public network, and services with real users |
 | Does a store keep what it has confirmed? | 223,849 confirmed writes in a server of which 39,622 workers were killed, none lost. The cleaning of a store was interrupted or failed at each of 62 system calls, 171 times in all. 7,886 random stores were compared with a model after each of 377,781 steps. | A power failure, and disks that report errors |
 | Do jobs run, and run again after a crash? | Processes, whole servers and PostgreSQL were killed at random. A log proves that no job was lost, came back after its end or ran twice at the same time. | Several machines with clocks that differ |
 | Is the connection to other servers safe? | Published vectors for every cipher and curve, random inputs compared with Python and OpenSSL, 4,950 altered handshakes and 348,000 altered chains of certificates in the last run, and trials with OpenSSL, nginx and PostgreSQL 18. | Nobody outside of the project has reviewed the TLS client and its machine code. |
