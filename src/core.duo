@@ -1750,6 +1750,11 @@ fn __fileBytes(path: Int, start: Int, count: Int) -> Int {
     var n = 0
     if start < size { n = size - start }
     if count >= 0 { n = __min(n, count) }
+    // The optimizer relies on no length above 2^60, and a file with holes can say that it is longer.
+    if n > 1152921504606846976 {
+        __close(fd)
+        return __error(__join("more than 1 EiB of one file, read it in parts: ", path))
+    }
     if n == 0 {
         __close(fd)
         __drop(path)

@@ -1047,6 +1047,13 @@ for i in 0..80000 {""" + expr + "} print(" + ("s.items.len" if expr.startswith("
         done = subprocess.run([DUO, "check", "main.duo"], cwd=app, capture_output=True, text=True, timeout=30)
         self.assertEqual(done.stderr, f"main.duo:1:5  E110  expected a file, found a folder: {manifest}\n")
 
+    def test_length_of_a_file_with_holes(self):
+        """No value has a length that the optimizer does not expect, or an index in front of a list would pass."""
+        code = """fn peek(b: Bytes, a: List<Int>) -> Int {
+    let x = b.len * 2
+    if x < a.len { return a[x] }
+    return -5
+
     def test_messages_of_typical_mistakes(self):
         """tests/messages.txt has programs with one mistake each, and behind each the whole message."""
         blocks = re.findall(r"(.*?)\n=> (\d+:\d+) (E\d+) ([^\n]*)\n\n?", (ROOT/"tests/messages.txt").read_text(encoding="utf8"), re.S)
