@@ -1072,7 +1072,8 @@ def part_programs(pool, seconds):
         if b"alert protocol version" not in done.stderr:
             pool.wrong("programs", "openssl", old, done.stderr[-300:])
     done = run_program(*openssl, "localhost", "-alpn", "h2", data=request)
-    if b"no application protocol" not in done.stderr:
+    # Older versions have no words for this alert.
+    if b"SSL alert number 120" not in done.stderr:
         pool.wrong("programs", "openssl with h2", done.stderr[-300:])
     if shutil.which("curl"):
         (pool.folder / "body").write_bytes(os.urandom(300000).hex().encode())
