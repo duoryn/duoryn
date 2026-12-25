@@ -125,13 +125,19 @@ fn headerHas(name: Text, word: Text) -> Bool uses net {
     return headerList(name).lower().split(",").any(item => item.trim() == wanted)
 }
 
-/// Whether the request comes from a page of this host or from a client that
-/// is not a browser. Check this before openSocket, because browsers let any
-/// page connect and send cookies along.
+/// Whether the request comes from a page of this host, from the address line of
+/// the browser or from a client that is not a browser. Check this before
+/// openSocket and before every change that a cookie allows, because browsers let
+/// any page connect, link and send forms, with the cookies. Never let a GET change
+/// something: browsers from before 2023 do not tell where a link comes from.
 fn sameOrigin() -> Bool uses net {
-    let origin = requestHeader("Origin").lower()
+    // The browser itself writes this one, and no page can change it.
+    let site = headerList("Sec-Fetch-Site")
+    if site != "" { return site == "same-origin" || site == "none" }
+    if requestHeaders("Origin").len == 0 { return true }
+    let origin = headerList("Origin").lower()
     let host = requestHeader("Host").lower()
-    return origin == "" || origin == "https://" + host || origin == "http://" + host
+    return origin == "https://" + host || origin == "http://" + host
 }
 
 /// Turn this request into a WebSocket. The tag names what it belongs to, such
@@ -154,7 +160,7 @@ fn openSocket(req: Request, tag: Text) -> Bool uses net {
 fn cookie(name: Text) -> Option<Text> uses net {
     // HTTP/2 splits the header, and not every proxy joins the parts again.
     for header in requestHeaders("Cookie") {
-        for part in tryText(header).getOr("").split(";") {
+        for part in lossyText(header).split(";") {
             let pair = part.trim()
             if pair.startsWith(name + "=") { return Some(pair.slice(name.len + 1, pair.len)) }
         }
@@ -166,7 +172,8 @@ fn cookie(name: Text) -> Option<Text> uses net {
 /// ends with the browser session. Scripts cannot read it, and browsers send it
 /// over TLS only and not with forms of other sites. `seconds` is how long it
 /// lasts, a negative number deletes it. `sameSite` is "Strict", "Lax" or
-/// "None", and `domain` extends the cookie to all names below it.
+/// "None", and `domain` extends the cookie to all names below it. Other hosts
+/// below the same domain cannot replace a cookie whose name begins with __Host-.
 record Cookie {
     name: Text
     value: Text = ""
@@ -179,8 +186,8 @@ record Cookie {
 }
 
 /// Send a cookie with this response. A name, a value or another field that
-/// cookies cannot hold stops the request with the reason. Pass a value that
-/// comes from outside through urlEncode.
+/// cookies cannot hold stops the request with the reason, and so does a cookie
+/// that browsers ignore. Pass a value that comes from outside through urlEncode.
 fn sendCookie(c: Cookie) uses net {
     let problem = webCookieProblem(c)
     if problem != "" { assert(false, problem) }
@@ -209,8 +216,13 @@ private fn webCookieProblem(c: Cookie) -> Text {
     if at < c.value.len { return webForbidden("the value of the cookie " + c.name, c.value, at) + ", pass it through urlEncode" }
     at = webOutside(c.path, ";")
     if at < c.path.len { return webForbidden("the path of the cookie " + c.name, c.path, at) }
-    at = webOutside(c.domain, ";")
+    at = webOutside(c.domain, " \",;/:\\")
     if at < c.domain.len { return webForbidden("the domain of the cookie " + c.name, c.domain, at) }
+    if !c.path.startsWith("/") { return "the path of the cookie " + c.name + " begins with a slash, found " + quoted(c.path) }
+    if c.name.len + c.value.len > 4096 { return "browsers take up to 4096 bytes as name and value of a cookie, found " + intText(c.name.len + c.value.len) + ", so store the data and send its key" }
+    let host = c.name.lower().startsWith("__host-")
+    if !c.secure && (host || c.sameSite == "None" || c.name.lower().startsWith("__secure-")) { return "browsers ignore the cookie " + c.name + " unless it is secure" }
+    if host && (c.domain != "" || c.path != "/") { return "browsers ignore the cookie " + c.name + " unless it has the path / and no domain" }
     return ""
 }
 

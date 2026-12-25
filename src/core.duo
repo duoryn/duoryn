@@ -4686,8 +4686,8 @@ fn __httpHost(from: Int, end: Int) -> Bool {
     let first = __space(from, end)
     var last = end
     while last > first && (__byte(last - 1) == 32 || __byte(last - 1) == 9) { last -= 1 }
-    let odd = "\"#/<>?@\\^`{|}"
-    for i in first..last { if __byte(i) < 33 || __byte(i) > 126 || __scan(odd + 24, __byte(i), 13) < 13 { return false } }
+    let fine = "                                 !  $%&'()*+,-. 0123456789:; =   ABCDEFGHIJKLMNOPQRSTUVWXYZ[ ] _ abcdefghijklmnopqrstuvwxyz   ~ " + 24
+    for i in first..last { if __byte(i) > 127 || __byte(fine + __byte(i)) == 32 { return false } }
     return last > first
 }
 
@@ -5178,9 +5178,74 @@ fn __httpSeldom(place: Int) -> Bool {
 
 // A handler may send its response in parts. Mode 1 is chunked framing, 2
 // ends with the connection and 3 has failed. Each part waits for a slow
-// client as long as it takes something, within the deadline of the handler.
+// client as long as it takes at least 4 KiB in 10 seconds, within the deadline of
+// the handler.
 fn __streamWrite(p: Int, n: Int, flags: Int) -> Bool {
-    return __socketPush(__word(268435528) - 1, p, n, flags, -10000)
+    let fd = __word(268435528) - 1
+    var done = 0
+    var look = -1
+    var quiet = 0
+    while true {
+        let k = __httpPush(fd, p + done, n - done, flags)
+        if k < 0 { return false }
+        done += k
+        if done == n { return true }
+        __store(268438256, 17179869184 + fd)
+        let ready = __sys(7, 268438256, 1, 500, 0, 0, 0)
+        if ready < 0 && ready != -4 || __streamYields(fd) { return false }
+        if ready > 0 {
+            look = -1
+            quiet = 0
+        } else if ready == 0 {
+            // The first look comes when the buffers on the way are full.
+            let left = __httpLeft(fd)
+            if look < 0 || left + 4096 <= look {
+                look = left
+                quiet = 0
+            } else {
+                quiet += 1
+                if quiet == 20 { return false }
+            }
+        }
+    }
+    return false
+}
+
+// Whether this worker gives up its client, because requests wait for a worker while
+// more than half of them wait for readers of streams. The slowest reader goes, if it
+// has not taken 64 KiB within two seconds. The outbox of the client, which only
+// WebSockets use, holds at +48 the tick at which its worker waited last, and at +40
+// how many ticks in a row requests have been waiting.
+fn __streamYields(fd: Int) -> Bool {
+    let pool = __word(268438912)
+    let tick = __word(pool + 16)
+    let box = __outboxAt(pool, fd)
+    if __word(box + 48) == tick { return false }
+    __store(box + 48, tick)
+    let e = __httpEntry(fd)
+    __httpGiven(fd, e)
+    __store(268438256, 4294967296 + __word(268439032))
+    if __sys(7, 268438256, 1, 0, 0, 0, 0) <= 0 {
+        __store(box + 40, 0)
+        return false
+    }
+    __store(box + 40, __word(box + 40) + 1)
+    let since = __word(e + 104)
+    if __word(box + 40) < 2 || since > tick - 4 { return false }
+    let workers = __word(pool + 80)
+    var waiting = 0
+    for i in 0..workers {
+        let other = __word(__httpSlot(i) + 24) % 4294967296 - 1
+        if other >= 0 && __word(__httpEntry(other) + 24) != 6 && __word(__outboxAt(pool, other) + 48) >= tick - 1 {
+            waiting += 1
+            let from = __word(__httpEntry(other) + 104)
+            if from < since || from == since && other < fd { return false }
+        }
+    }
+    if 2 * waiting <= workers { return false }
+    __atomicAdd(pool + 1040, 1)
+    if __httpSeldom(pool + 1064) { __eprint(__join(__join(__httpWork(__word(268438920), -1), " was cut off in the middle of its answer, because requests wait and slow readers of streams keep "), __join(__intText(waiting), __join(" of the workers, which are ", __intText(workers))))) }
+    return true
 }
 
 fn __startStream(status: Int, mime: Int) -> Bool {
@@ -5193,6 +5258,7 @@ fn __startStream(status: Int, mime: Int) -> Bool {
         __httpDue(__word(268435528) - 1, false)
         var mode = 1
         if __word(268439000) == 0 { mode = 2 __store(268438992, 0) }
+        __httpGives(__word(268435528) - 1, __httpEntry(__word(268435528) - 1))
         let out = __map(16384)
         let n = __httpHead(out, status, mime, -mode, __word(268438992) != 0)
         ok = __streamWrite(out, n, 0)
@@ -5550,8 +5616,9 @@ fn __httpTakes(fd: Int, look: Int) -> Bool {
 fn __httpPlaces(pool: Int) -> Int { return __word(pool + 40) - __word(pool + 40) / 8 - 32 }
 
 // Close one connection to make room for a new client. First comes the one that has
-// been idle for the longest time, then the client whose request has been coming in
-// for the longest time. So nobody keeps others out with many requests that never
+// been idle for the longest time, then the slowest client: its request has been
+// coming in for the longest time, or it has not taken 64 KiB of its answer for the
+// longest time. So nobody keeps others out with many requests or answers that never
 // end. A client that came within the last half second is about to send something and
 // goes last.
 fn __httpEvictOne() -> Bool {
@@ -5573,9 +5640,14 @@ fn __httpEvictOne() -> Bool {
                     idle = fd + 1
                     idleSince = since
                 }
-            } else if __httpArrives(phase) && (slow == 0 || __word(e + 104) < slowSince) {
-                slow = fd + 1
-                slowSince = __word(e + 104)
+            } else if phase < 6 {
+                // An upload has a second more for each 64 KiB that have come in.
+                var since = __word(e + 104)
+                if phase < 4 { since += __word(e + 112) / 32768 }
+                if slow == 0 || since < slowSince {
+                    slow = fd + 1
+                    slowSince = since
+                }
             }
         }
     }
@@ -5585,19 +5657,37 @@ fn __httpEvictOne() -> Bool {
     let e = __httpEntry(fd)
     if __cas(e, 1, __word(268438928)) {
         let phase = __word(e + 24)
-        if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 0 { __httpClose(fd, e) } else if __httpArrives(phase) {
-            if phase < 5 {
-                if __httpSeldom(pool + 1064) { __eprint(__join(__join("a slow request was refused with 503, because the server has ", __intText(__httpOpen())), " connections and none of them is idle")) }
-                __httpTell(fd, __httpBusy(), false)
+        if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 6 { __httpWait(fd, e, __word(e + 16)) } else {
+            if phase == 4 { __atomicAdd(pool + 1040, 1) }
+            if phase > 0 && phase < 5 && __httpSeldom(pool + 1064) {
+                var what = "a slow request was refused with 503"
+                if phase == 4 { what = __httpHalf(fd) }
+                __eprint(__join(__join(__join(what, ", because the server has "), __intText(__httpOpen())), " connections and none of them is idle"))
             }
+            if phase > 0 && phase < 4 { __httpTell(fd, __httpBusy(), false) }
             __httpClose(fd, e)
-        } else { __httpWait(fd, e, __word(e + 16)) }
+        }
     }
     return true
 }
 
-// Whether a request, or what follows a refused one, still comes in.
-fn __httpArrives(phase: Int) -> Bool { return phase > 0 && phase < 4 || phase == 5 }
+// What a client wanted that takes its answer too slowly.
+fn __httpHalf(fd: Int) -> Int {
+    let name = __socketTag(fd)
+    return __join(__span(name + 16, __word(name + 8)), " was cut off in the middle of its answer")
+}
+
+// Remember that a client starts to take an answer now. The word at +104 of its record
+// is the time since which it has not taken 64 KiB, and the last word of its outbox,
+// which only WebSockets use, tells how many bytes it had taken then.
+fn __httpGives(fd: Int, e: Int) {
+    __store(e + 104, __word(__word(268438912) + 16))
+    __store(__outboxAt(__word(268438912), fd) + 56, __socketTaken(fd))
+}
+
+fn __httpGiven(fd: Int, e: Int) {
+    if __socketTaken(fd) - __word(__outboxAt(__word(268438912), fd) + 56) >= 65536 { __httpGives(fd, e) }
+}
 
 // Close the waiting client that holds the most bytes, at least so many. Between
 // equals the one closest to its deadline goes first. False when there is none.
@@ -5653,9 +5743,8 @@ fn __httpCut(fd: Int, e: Int) {
     __atomicAdd(pool + 1048, 1)
     if !__httpSeldom(pool + 1056) { return }
     var what = "a slow request was refused with 503"
-    if phase == 4 { what = __span(name + 16, __word(name + 8)) }
-    if phase == 0 && __word(e) == __word(268438928) && slot != 0 && __word(slot + 64) != 0 { what = __httpWork(slot, -1) }
-    if phase == 0 || phase == 4 { what = __join(what, " was cut off in the middle of its answer") }
+    if phase == 4 { what = __httpHalf(fd) }
+    if phase == 0 && __word(e) == __word(268438928) && slot != 0 && __word(slot + 64) != 0 { what = __join(__httpWork(slot, -1), " was cut off in the middle of its answer") }
     if phase == 6 { what = __join(__join("a WebSocket client with the tag ", __quote(__span(name + 16, __word(name + 8)))), " lost its connection") }
     var why = 0
     if __word(268500504) < 0 { why = __reason(__word(268500504)) } else { why = __join(__join("more than ", __intText(__httpMost())), " bytes waited for slow clients, see bufferLimit") }
@@ -6028,6 +6117,7 @@ fn __httpFlush(fd: Int, e: Int) -> Int {
         if __word(e + 40) + __word(e + 88) > from {
             until = __word(__word(268438912) + 16) + 2
             __store(e + 80, -1)
+            __httpGiven(fd, e)
         }
         __httpWait(fd, e, until)
         return -1
@@ -6120,6 +6210,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
         if sent == 0 {
             __store(e + 72, ready)
             if ready > 0 && !(__httpKeepBytes(e, ready) && __httpSave(e, input + from, ready, __word(e + 56))) { __store(e + 96, 0) }
+            __httpGives(fd, e)
             __httpWait(fd, e, __word(pool + 16) + 2)
             return
         }
@@ -6433,6 +6524,7 @@ fn __httpSweep(stopped: Int) {
             } else if until > tick && (stopped == 0 || phase > 3 || phase > 0 && tick < stopped + 6 || phase == 0 && __word(e + 120) < 2 && tick < stopped + 2) {
                 __httpWait(fd, e, until)
             } else if phase == 4 && __httpTakes(fd, e + 80) {
+                __httpGiven(fd, e)
                 __httpWait(fd, e, tick + 20)
             } else if phase > 0 && phase < 4 {
                 __httpReject(fd, e, __httpLate())
@@ -6532,6 +6624,22 @@ fn __httpAdopt(seen: Int, processes: Int) -> Bool {
     return true
 }
 
+// A worker that dies within writeFile leaves a file that nobody will finish. Its
+// name has the number of the process.
+fn __httpScrap(fd: Int, process: Int) {
+    let name = 268439552
+    let link = __join("/proc/self/fd/", __intText(fd))
+    __pathAt(name, link)
+    __drop(link)
+    let n = __sys(89, name, name + 4096, 4095, 0, 0, 0)
+    if n <= 0 { return }
+    let path = name + 4096
+    __writeByte(path + n, 0)
+    var last = n
+    while last > 0 && __byte(path + last - 1) != 47 { last -= 1 }
+    if __hasEdge(__span(path + last, n - last), __join(__join(".duoryn-", __intText(process)), "-"), 0) { __sys(87, path, 0, 0, 0, 0, 0) }
+}
+
 // Release what a dead worker held in the shared descriptor table. The queue
 // reports each event once, and the dead worker may have taken it for a waiting
 // client. So every such event is asked for again. The result tells whether
@@ -6546,6 +6654,7 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     __store(__word(268438912) + 104, 0)
     for i in 0..6 {
         let fd = __word(__openFile(slot, i)) - 1
+        if fd >= 0 && i > 2 { __httpScrap(fd, __word(slot)) }
         __store(__openFile(slot, i), 0)
         if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
     }
@@ -6932,9 +7041,7 @@ fn __socketOpen(e: Int, generation: Int) -> Bool {
     return __word(e + 24) == 6 && __word(e + 8) == generation && __word(e + 88) == 0
 }
 
-// Send everything within the patience in milliseconds for each step. A
-// negative one starts again while the client takes at least 4 KiB in that
-// time. The first look comes after a second, when the buffers are full.
+// Send everything within the patience in milliseconds for each step.
 fn __socketPush(fd: Int, p: Int, n: Int, flags: Int, patience: Int) -> Bool {
     var done = 0
     while done < n {
@@ -6943,18 +7050,9 @@ fn __socketPush(fd: Int, p: Int, n: Int, flags: Int, patience: Int) -> Bool {
         done += k
         if done < n {
             var ready = -4
-            var left = -1
-            var limit = patience
-            if patience < 0 { limit = 1000 }
             while ready == -4 {
                 __store(268438256, 17179869184 + fd)
-                ready = __sys(7, 268438256, 1, limit, 0, 0, 0)
-                if ready == 0 && patience < 0 {
-                    let now = __httpLeft(fd)
-                    if left < 0 || now + 4096 <= left { ready = -4 }
-                    left = now
-                    limit = -patience
-                }
+                ready = __sys(7, 268438256, 1, patience, 0, 0, 0)
             }
             if ready <= 0 { return false }
         }

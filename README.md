@@ -112,6 +112,7 @@ The program starts in `demo/src/main.duo`. The compiler carries the [standard mo
 | --- | --- |
 | `./duoryn run examples/service.duo` | The service from the top of this page |
 | `./duoryn run examples/notes.duo -- 8080 notes.db` | A JSON service with a store |
+| `./duoryn run examples/login.duo -- login.db 8080` | A login with sessions, after `-- login.db add NAME` with the password as input |
 | `./duoryn run examples/jobs.duo -- 8080 outbox.db http://127.0.0.1:9000/hook` | Events that reach another service even after a restart |
 | `./duoryn run examples/server.duo -- 8080` | A small server with four workers and tests |
 | `./duoryn run examples/orders.duo` | Every state of an order as an `enum`, and a `match` that handles all of them |

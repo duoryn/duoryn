@@ -20,6 +20,11 @@ Not released yet.
 - **A lock is always given back.** When the time limit ended a worker that was reading four or more files, its `lockFile` stayed until the server ended.
 - **Clients write no lines into the log.** A line end in the tag of a WebSocket or in a message of PostgreSQL started a new line there.
 - **Stricter requests.** A `Host` with characters that no name has, and control characters in a path, get the status 400. `cookie(name)` reads every `Cookie` header, also when there are several.
+- **Slow readers make room.** Many clients that take next to nothing of a large answer could use up all descriptors, and four readers of streams all of four workers. Now the slowest one goes when others find no room or no worker.
+- **`sameOrigin()` knows links from other sites.** It said yes to a request without `Origin`, such as a link or a picture on another page. Now it asks `Sec-Fetch-Site` first, which also works behind a proxy that changes `Host`.
+- **Cookies that browsers ignore are errors.** `sendCookie` sent them without a word, for example `SameSite=None` without `Secure` or more than 4,096 bytes. One damaged cookie also hid all others from `cookie(name)`.
+- **No half files.** A worker that was ended within `writeFile` left its unfinished file on the disk.
+- **An example for logins** with sessions, a limit for attempts and forms that other sites cannot send: `examples/login.duo`.
 
 ## 0.5.1
 

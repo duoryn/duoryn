@@ -1530,6 +1530,22 @@ with PBKDF2, HMAC-SHA-256, 600,000 rounds and a random salt. Store it as it is.
 - An empty or damaged text never matches and takes as long as a good one. The
   function `mayEnter` above therefore does not reveal which names exist.
 - The comparison takes the same time for every password.
+- The same letters can have two forms in Unicode, such as an `é` of one or two
+  characters. They are different passwords.
+
+[examples/login.duo](../examples/login.duo) is a complete login with sessions. What
+it does is worth keeping in your own:
+
+- Each login gets a new random token, so nobody can plant a known one before. The
+  store only has its digest.
+- The cookie has the name `__Host-session` and the settings of `setCookie`, so
+  neither scripts nor other hosts of the domain can read or replace it.
+- `sameOrigin()` stands before everything that a form changes. A GET changes
+  nothing.
+- Attempts are counted before the password is checked, and the counters take a
+  limited space. This lets a stranger lock an account for 15 minutes. If that
+  matters, count by name and address together.
+- A new password should also end the sessions of the account.
 
 ## Signed tokens
 

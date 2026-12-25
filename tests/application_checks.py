@@ -1655,6 +1655,72 @@ fn main() uses net, files, clock, console { print(listen(0)?) serveHttp(handle, 
             for _ in range(3):
                 self.assertEqual(ask("/"), b"true0")
 
+    def test_store_of_a_worker_that_ends(self):
+        """A worker that reads many files gives the lock of a store back, and leaves no half file."""
+        (self.dir / "data.bin").write_bytes(bytes(100000))
+        code = '''use http
+fn handle(req: Request) -> Response uses net, files, database {
+    var open = emptyList<Bytes>()
+    if req.path != "/" { for _i in 0..5 { open.push(fileBytes("data.bin").getOr("")) } }
+    while req.path == "/store" { let _r = dbPut("s.db", "k", intText(open.len)) }
+    let big = bytes(60000000)
+    while req.path == "/file" { let _r = writeFile("big.bin", big) }
+    return Response { body: toJson(dbPut("s.db", "a", "b").isOk()) }
+}
+fn main() uses net, files, database, console { print(listen(0)?) serveHttp(handle, 3, 1) }'''
+        with self.serving(code) as (port, _):
+            def ask(path):
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                    client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                    return client.makefile("rb").read()
+            self.assertTrue(ask("/").endswith(b"true"))
+            for _ in range(3):
+                self.assertIn(b" 504 ", ask("/store"))
+                self.assertTrue(ask("/").endswith(b"true"))
+            for _ in range(2):
+                self.assertIn(b" 504 ", ask("/file"))
+            self.assertTrue(ask("/").endswith(b"true"))
+            self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith(".duoryn-")], [])
+
+    def test_slow_readers_make_room(self):
+        """Readers that take next to nothing keep neither the descriptors nor the workers."""
+        (self.dir / "big").mkdir()
+        with open(self.dir / "big/f.bin", "wb") as file:
+            file.truncate(50000000)
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net, files {
+    if req.path == "/stream" && startStream(200, "") {
+        let part = bytes(65536)
+        while sendPart(part) {}
+        return Response {}
+    }
+    if req.path == "/a" { return Response { body: "a" } }
+    return staticFile("big", req).getOr(Response { status: 404 })
+}
+fn main() uses net, files, console { print(listen(0)?) serveHttp(handle, 3) }'''
+        app = self.build(code)
+        for path, count in ((b"/f.bin", 400), (b"/stream", 3)):
+            with self.subTest(path), contextlib.ExitStack() as clients, subprocess.Popen(
+                    ["/bin/sh", "-c", 'ulimit -n 256 && exec "$0" 0', app], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    port, answers = int(proc.stdout.readline()), []
+                    for _ in range(count):
+                        client = clients.enter_context(socket.socket())
+                        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                        client.connect(("127.0.0.1", port))
+                        client.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                    time.sleep(.5)
+                    for _ in range(10):
+                        with socket.create_connection(("127.0.0.1", port), timeout=6) as client, contextlib.suppress(OSError):
+                            client.sendall(b"GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                            answers.append(client.makefile("rb").read()[9:12])
+                finally:
+                    proc.terminate()
+                    log = proc.communicate(timeout=60)[1].decode()
+                self.assertEqual(answers, [b"200"] * 10)
+                self.assertIn(f"GET {path.decode()} was cut off in the middle of its answer, because ", log)
+
     def test_clients_write_no_lines_into_the_log(self):
         code = '''use http
 use web
@@ -6322,17 +6388,22 @@ fn main() uses input, console {
     def test_cookies_that_no_browser_takes(self):
         app = self.build('''use web
 fn main() uses args, net {
-    let bad = [Cookie { name: "" }, Cookie { name: "a", value: "b c" }, Cookie { name: "a", path: "/;x" }, Cookie { name: "a", domain: "a\\r\\nb" }, Cookie { name: "a", sameSite: "lax; x" }, Cookie { name: "a=b" }, Cookie { name: "é" }]
+    let bad = [Cookie { name: "" }, Cookie { name: "a", value: "b c" }, Cookie { name: "a", path: "/;x" }, Cookie { name: "a", domain: "a\\r\\nb" }, Cookie { name: "a", sameSite: "lax; x" }, Cookie { name: "a=b" }, Cookie { name: "é" },
+        Cookie { name: "a", domain: "a b" }, Cookie { name: "a", path: "" }, Cookie { name: "abc", value: "1234567890".repeat(410) }, Cookie { name: "a", sameSite: "None", secure: false },
+        Cookie { name: "__Secure-a", secure: false }, Cookie { name: "__Host-a", secure: false }, Cookie { name: "__host-a", domain: "a.example" }, Cookie { name: "__Host-a", path: "/b" }]
     sendCookie(bad[parseInt(arg(0))?])
 }''')
         want = ["a cookie needs a name", "the value of the cookie a cannot hold the byte 32 at position 1, pass it through urlEncode", "the path of the cookie a cannot hold the byte 59 at position 1",
                 "the domain of the cookie a cannot hold the byte 13 at position 1", 'sameSite of the cookie a is Strict, Lax or None, found "lax; x"', "the name of a cookie has no equals sign: a=b",
-                "the name of a cookie cannot hold the byte 195 at position 0"]
+                "the name of a cookie cannot hold the byte 195 at position 0", "the domain of the cookie a cannot hold the byte 32 at position 1", 'the path of the cookie a begins with a slash, found ""',
+                "browsers take up to 4096 bytes as name and value of a cookie, found 4103, so store the data and send its key", "browsers ignore the cookie a unless it is secure",
+                "browsers ignore the cookie __Secure-a unless it is secure", "browsers ignore the cookie __Host-a unless it is secure",
+                "browsers ignore the cookie __host-a unless it has the path / and no domain", "browsers ignore the cookie __Host-a unless it has the path / and no domain"]
         for i, text in enumerate(want):
             result = subprocess.run([app, str(i)], capture_output=True, text=True, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (1, ""))
             self.assertIn(text, result.stderr)
-            self.assertIn("called from app.duo:4", result.stderr)
+            self.assertIn("called from app.duo:6", result.stderr)
 
     def test_cookies_in_several_headers(self):
         code = '''use http
@@ -6340,10 +6411,77 @@ use web
 fn handle(_req: Request) -> Response uses net { return Response { body: cookie("a").getOr("-") + "|" + cookie("b").getOr("-") } }
 fn main() uses net, console { print(listen(0)?) serveHttp(handle, 1) }'''
         with self.serving(code) as (port, _):
-            for lines, want in ((b"Cookie: a=1\r\nCookie: b=2", b"1|2"), (b"Cookie: b=2; c=3\r\ncookie: x=y;a=1", b"1|2"), (b"Cookie: a=\xff\r\nCookie: b=2", b"-|2"), (b"Cookie: ba=1", b"-|-")):
+            for lines, want in ((b"Cookie: a=1\r\nCookie: b=2", b"1|2"), (b"Cookie: b=2; c=3\r\ncookie: x=y;a=1", b"1|2"), (b"Cookie: a=\xff\r\nCookie: b=2", b"\xef\xbf\xbd|2"), (b"Cookie: x=\xff; b=2; a=1", b"1|2"), (b"Cookie: ba=1", b"-|-")):
                 with self.subTest(lines), socket.create_connection(("127.0.0.1", port), timeout=5) as client:
                     client.sendall(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n" + lines + b"\r\n\r\n")
                     self.assertEqual(client.makefile("rb").read().split(b"\r\n\r\n")[1], want)
+
+    def test_where_a_request_comes_from(self):
+        """What a browser says about the page behind a request, also when there is no Origin."""
+        code = '''use http
+use web
+fn handle(_req: Request) -> Response uses net { return Response { body: toJson(sameOrigin()) } }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 1) }'''
+        cases = [([], True), (["Sec-Fetch-Site: cross-site"], False), (["Sec-Fetch-Site: same-site"], False), (["Sec-Fetch-Site: none"], True),
+                 (["Sec-Fetch-Site: same-origin", "Origin: https://a.example"], True), (["Sec-Fetch-Site: cross-site", "Origin: http://b.example"], False),
+                 (["Sec-Fetch-Site: same-origin", "Sec-Fetch-Site: cross-site"], False), (["Origin: https://B.example"], True), (["Origin: http://b.example"], True),
+                 (["Origin: null"], False), (["Origin:"], False), (["Origin: https://b.example:8443"], False), (["Origin: https://b.example.evil"], False),
+                 (["Origin: https://evil/b.example"], False), (["Origin: https://b.example", "Origin: https://evil"], False), (["Origin: \xff"], False)]
+        with self.serving(code) as (port, _):
+            for lines, want in cases:
+                with self.subTest(lines), socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                    client.sendall("\r\n".join(["GET / HTTP/1.1", "Host: b.example", "Connection: close", *lines, "", ""]).encode("latin1"))
+                    self.assertEqual(client.makefile("rb").read().split(b"\r\n\r\n")[1], json.dumps(want).encode())
+
+    def test_login_example(self):
+        """Sessions of the example: new at each login, gone after logout, and not in the store as they are."""
+        app, store = self.dir / "login", self.dir / "login.db"
+        self.cli("build", ROOT / "examples/login.duo", "-o", app)
+        self.cli("lint", ROOT / "examples/login.duo")
+        self.assertNotEqual(subprocess.run([app, store, "add", "ada"], input=b"short\n", capture_output=True, timeout=5).returncode, 0)
+        for name, password in ((b"ada", b"long enough"), (b"<b>", b"another one")):
+            subprocess.run([app, store, "add", name], input=password + b"\n", check=True, timeout=5)
+        with subprocess.Popen([app, store, "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                port = int(proc.stdout.readline().decode().rsplit(":", 1)[1])
+                def ask(method, path, form=None, **headers):
+                    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    client.request(method, path, urllib.parse.urlencode(form) if form else None, {k.replace("_", "-"): v for k, v in headers.items()})
+                    with client.getresponse() as answer:
+                        body = answer.read().decode()
+                    client.close()
+                    return answer.status, answer.getheader("Set-Cookie"), body
+                def login(name, password, **headers):
+                    return ask("POST", "/login", {"name": name, "password": password}, **headers)
+                planted = "__Host-session=planted"
+                status, line, _ = login("ada", "long enough", Cookie=planted)
+                self.assertEqual(status, 303)
+                self.assertRegex(line, r"^__Host-session=[\w-]{43}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000$")
+                first = line.split(";")[0]
+                second = login("ada", "long enough")[1].split(";")[0]
+                self.assertNotEqual(first, second)
+                self.assertNotIn(first.split("=")[1].encode(), store.read_bytes())
+                self.assertIn("Hello ada", ask("GET", "/", Cookie=first)[2])
+                self.assertIn("Hello &lt;b&gt;", ask("GET", "/", Cookie=login("<b>", "another one")[1].split(";")[0])[2])
+                for cookie in (planted, "__Host-session=", first[:-1], "session=" + first.split("=")[1]):
+                    self.assertNotIn("Hello", ask("GET", "/", Cookie=cookie)[2])
+                self.assertEqual(ask("POST", "/logout", Cookie=first, Sec_Fetch_Site="cross-site")[0], 403)
+                self.assertEqual(login("ada", "long enough", Origin="https://evil.example")[0], 403)
+                status, line, _ = ask("POST", "/logout", Cookie=first)
+                self.assertEqual((status, line.split(";")[0], "Max-Age=0" in line), (303, "__Host-session=", True))
+                self.assertNotIn("Hello", ask("GET", "/", Cookie=first)[2])
+                self.assertIn("Hello", ask("GET", "/", Cookie=second)[2])
+                self.assertEqual({login(*pair)[0] for pair in (("nobody", ""), ("", ""), ("a" * 200, "x"), ("ada", "x" * 5000), ("ada\0", "long enough"))}, {401})
+                # Many at once get no more attempts than one after the other. Two have counted before.
+                with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                    list(pool.map(lambda i: login("ada", f"wrong {i}"), range(12)))
+                self.assertEqual(login("ada", "long enough")[0], 401)
+                counters = subprocess.run([ROOT / "duoryn", "db", "list", store], capture_output=True, text=True, timeout=5)
+                self.assertNotIn("long enough", counters.stdout)
+            finally:
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=12), 0)
+            self.assertEqual(proc.stderr.read(), b"")
 
     def test_metrics_and_logs(self):
         src = r'''use http
