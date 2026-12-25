@@ -24,6 +24,7 @@ import queue
 import random
 import re
 import resource
+import shutil
 import signal
 import socket
 import ssl
@@ -4175,6 +4176,45 @@ fn main() uses args, console, connect, files, clock, random {
         with self.listening(talk) as port:
             lines = self.run_app(app, f"https://localhost:{port}/", self.dir / "root.pem")
         self.assertEqual(lines, 4 * [f"connection closed within the response: localhost:{port}"])
+
+    def test_flood_of_wrong_name_answers(self):
+        """Somebody who sends wrong answers without end does not keep a lookup beyond its limit."""
+        ways = [["unshare", "-rnm"], *[["sudo", "-n", "unshare", "-nm"]] * ("CI" in os.environ)]
+        way = next((w for w in ways if shutil.which(w[0]) and subprocess.run([*w, "true"], capture_output=True).returncode == 0), None)
+        if way is None: self.skipTest("no network of its own here, its name server needs port 53")
+        app = self.build('''use client
+fn main() uses console, connect, files, clock, random {
+    print(fetch(FetchRequest { url: "http://shop.example/", timeoutMillis: 1000 }).isErr())
+}''')
+        (self.dir / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+        flood = self.dir / "flood.py"
+        flood.write_text('''import os, socket, subprocess, sys, time
+server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+server.bind(("127.0.0.1", 53))
+start = time.monotonic()
+app = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, text=True)
+_, client = server.recvfrom(4096)
+senders = []
+for _ in range(8):
+    senders.append(os.fork())
+    if senders[-1] == 0:
+        server.connect(client)
+        while time.monotonic() < start + 8:
+            try: server.send(b"x")
+            except OSError: pass
+        os._exit(0)
+said = app.communicate(timeout=20)[0].strip()
+print(said, time.monotonic() - start)
+for pid in senders:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+''')
+        done = subprocess.run([*way, "sh", "-c", 'ip link set lo up && mount --bind "$1" "$(realpath /etc/resolv.conf)" && exec "$2" -B "$3" "$4"', "sh",
+                               self.dir / "resolv.conf", sys.executable, flood, app], capture_output=True, text=True, timeout=40)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        failed, took = done.stdout.split()
+        self.assertEqual(failed, "true")
+        self.assertLess(float(took), 5)
 
     def test_tls_between_workers(self):
         """Workers pass encrypted connections on, also when some are killed."""
