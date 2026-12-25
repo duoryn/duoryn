@@ -12154,7 +12154,9 @@ fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
             } else if n != -4 { problem = 2 }
         }
     }
-    let rest = have - at
+    var rest = have - at
+    // Whatever stands behind a goodbye is nobody's business any more.
+    if __word(e + 56) != 0 { rest = 0 }
     if problem < 0 && out > 0 {
         // Hand over what was still in order. The next call reports the error.
         __store(e + 56, problem)

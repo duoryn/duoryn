@@ -4131,6 +4131,44 @@ fn main() uses args, console, connect, files, clock, random {
         (self.dir / "empty.pem").write_text("nothing")
         self.assertEqual(ask(good, "/5", roots="empty"), [f"TLS: no trusted authorities in the file {self.dir}/empty.pem, expected certificates in PEM"])
 
+    def test_tls_more_than_a_goodbye(self):
+        """A megabyte behind the goodbye of a server goes nowhere."""
+        self.certificate("root", section="authority")
+        context = self.certificate("good", "root")
+        app = self.build('''use client
+fn main() uses args, console, connect, files, clock, random {
+    var r = fetchRequest("GET", arg(0), bytes(0))
+    r.roots = arg(1)
+    r.timeoutMillis = 5000
+    for i in 0..4 {
+        match fetch(r) { Ok(a) { print(a.body.asText()) } Err(e) { print(e) } }
+        // What the client has freed by now has to be whole.
+        var parts = emptyList<Bytes>()
+        for j in 0..100 { parts.push(bytes(3000, 7)) }
+        for p in parts { if p != bytes(3000, 7) { print("changed") } }
+    }
+}''')
+        def talk(client):
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            secure = context.wrap_bio(incoming, outgoing, server_side=True)
+            def until(step):
+                while True:
+                    try:
+                        return step()
+                    except ssl.SSLWantReadError:
+                        client.sendall(outgoing.read())
+                        incoming.write(client.recv(65536))
+            until(secure.do_handshake)
+            until(lambda: secure.read(65536))
+            secure.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
+            with contextlib.suppress(ssl.SSLWantReadError):
+                secure.unwrap()
+            with contextlib.suppress(OSError):
+                client.sendall(outgoing.read() + b"A" * 1000000)
+        with self.listening(talk) as port:
+            lines = self.run_app(app, f"https://localhost:{port}/", self.dir / "root.pem")
+        self.assertEqual(lines, 4 * [f"connection closed within the response: localhost:{port}"])
+
     def test_tls_between_workers(self):
         """Workers pass encrypted connections on, also when some are killed."""
         self.certificate("root", section="authority")
