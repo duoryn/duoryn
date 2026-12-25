@@ -10,6 +10,8 @@ Not released yet.
 - **More for logins and keys.** `loginCode` and `loginCodeStep` for authenticator apps, `hkdfSha256`, `exchangeKey` and `sharedSecret`, `sha512`, `hmacSha512` and `base32`.
 - **`tokenPayload` refuses three more tokens.** One with `exp`, `nbf` or `crit` twice counted as one without that name before, so it never ended. An empty key is an error, because everybody could sign with it.
 - **`HEAD` works for files of any size.** `fetch` refused the answer when the file was larger than `maxBytes`, although its bytes do not come.
+- **A slow WebSocket client that still takes its messages stays.** The server asked a client for a sign of life while up to 4 MB in front of this ping were still on their way, and dropped it 10 seconds later although it could not have seen the ping. Now the time for the answer begins when the client has taken what came before. The day under load found this.
+- **The server counts WebSocket clients that did not answer a ping.** They are the thirteenth number of `poolState()` and `http_clients_cut_total{reason="silent"}` in `metricsText()`. Until now such a client went without a trace.
 - **A broken `%4;` in the address of a PostgreSQL server is an error.** It became a wrong character before.
 - **A compiler that others can check.** `python3 scripts/reproduce.py` builds the compiler with the released one of an older version and compares the bytes. GitHub does this for every change. The packages of a release have the same bytes on every machine, whatever its `umask` is.
 - **The extension for VS Code never starts a program of the open folder.** Before, it did when the `PATH` had an entry such as `.` and the window was opened from that folder.

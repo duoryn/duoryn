@@ -237,7 +237,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `startSocket(key: Text, tag: Text) -> Bool uses net` | The last step of `openSocket`, which checks the request first |
 | `addCounter(name: Text, n: Int) -> Bool uses net` | Adds to a total that all workers share. Up to 16,384 names of up to 240 bytes stay until the end, so no part of a name should come from a request. `false` for a name that found no place. |
 | `readCounters() -> List<Text> uses net` | Lines of the form `name total` |
-| `poolState() -> List<Int> uses net` | Twelve numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, and clients that lost their connection because they took nothing for ten seconds or because too much waited for slow clients |
+| `poolState() -> List<Int> uses net` | Thirteen numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, and clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping |
 
 ## Outgoing connections
 

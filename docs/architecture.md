@@ -140,7 +140,7 @@ The server knows no limits for one address or one user: it does not count connec
 
 A body from `fileBytes` or `staticFile` needs no space at all. The kernel sends it from the file with `sendfile`, 2 MiB in one turn, so one large download does not keep a worker from the others.
 
-The server tells what it has done. Its own answers with 400, 408, 413, 500, 503 and 504 are counted, and so are clients that were cut off because they took nothing or because too much waited. `poolState()` returns these numbers and `metricsText()` publishes them. When clients are cut off or refused for lack of space, a line on standard error names the reason and the limit, at most every five seconds.
+The server tells what it has done. Its own answers with 400, 408, 413, 500, 503 and 504 are counted, and so are clients that were cut off because they took nothing, because too much waited or because they did not answer a ping. `poolState()` returns these numbers and `metricsText()` publishes them. When clients are cut off or refused for lack of space, a line on standard error names the reason and the limit, at most every five seconds.
 
 A supervisor process runs no application code. It counts time in half-second ticks, ends overdue connections, answers 504 for a handler past its deadline and 500 for a worker that died, starts replacements and closes what they had open. A process can end at any step, also between two changes that belong together. It therefore writes down in the shared table what it is about to do, and the supervisor completes that step or finds out that nothing has happened. No total is guessed or corrected later. A handler has 30 seconds unless `seconds` says otherwise, from 1 through 3,600.
 
@@ -157,7 +157,7 @@ A function that waits for a name sleeps on a number in the memory that all proce
 | Headers that the handler adds to an answer | 8 KiB |
 | WebSocket message, incoming and outgoing | 1 MiB and 16 MiB |
 | Waiting messages of a WebSocket client, above which nothing more is read from it | 1 MiB |
-| WebSocket ping, and answer to it | after 30 seconds, within 10 seconds |
+| WebSocket ping, and answer to it | after 30 seconds, within 10 seconds. A slow client first takes what was sent before the ping, at least 4 KiB in 10 seconds |
 | Shutdown after SIGTERM or SIGINT | 10 seconds |
 | Open descriptors | the hard limit of the process, at most 65,536 |
 

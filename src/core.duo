@@ -5270,8 +5270,8 @@ fn __endStream(response: Int) -> Bool {
 // date and the owner of the lock that counts outgoing connections.
 // Two dates start at +128. From +192 on, the pool counts its own answers with
 // the statuses from 400 to 504, then at +1040 clients that took too little and
-// at +1048 those that it cut off because too many bytes waited. The words at
-// +1056 and +1064 belong to __httpSeldom. Worker records of 256 bytes at +4096: process,
+// at +1048 those that it cut off because too many bytes waited, and at +1072 those
+// that did not answer a ping. The words at +1056 and +1064 belong to __httpSeldom. Worker records of 256 bytes at +4096: process,
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
 // half, number of requests, up to three files that it reads, from +64 on the length
 // and the text of what it answers, at +184 the number that __httpMark raises, behind
@@ -6861,9 +6861,10 @@ fn __readCounters() -> Int {
 
 // Workers, workers with a request, open connections, workers that died, then
 // the pool's own answers with 400, 408, 413, 500, 503 and 504, and clients that
-// lost their connection because they were slow or because too much waited.
+// lost their connection because they were slow, because too much waited or
+// because they did not answer a ping.
 fn __poolState() -> Int {
-    let out = __packed(12)
+    let out = __packed(13)
     let pool = __word(268438912)
     var workers = 0
     var busy = 0
@@ -6886,7 +6887,8 @@ fn __poolState() -> Int {
     __add(out, __poolCount(1016))
     __add(out, __poolCount(1024))
     __add(out, __poolCount(1040))
-    return __add(out, __poolCount(1048))
+    __add(out, __poolCount(1048))
+    return __add(out, __poolCount(1072))
 }
 
 fn __poolCount(place: Int) -> Int {
@@ -6907,7 +6909,8 @@ fn __requestAddress() -> Int {
 // WebSocket connections are phase 6. Any worker can handle the next complete
 // message and any worker can send. Their records count raw input held (+40),
 // opcode (+48) and size (+56) of a fragmented message, raw bytes needed
-// (+64) and ping sent (+72). At +88 stands 0 for an open connection, 1 when
+// (+64), and when a ping is out one more than the bytes taken at the last look
+// (+72) and where the ping ends (+80). At +88 stands 0 for an open connection, 1 when
 // nothing more goes out, 2 when only the last frame and what is in front of it
 // still wait, and 3 when a worker died with a message of this client. The store
 // holds joined fragments from offset 0 and raw input from 2 MiB. After the
@@ -7500,9 +7503,20 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
     }
 }
 
+// How many bytes the client has taken since it is connected.
+fn __socketTaken(fd: Int) -> Int {
+    let place = __word(268438952)
+    __store(place + 120, 0)
+    __store(268438256, 128)
+    __sys(55, fd, 6, 11, place, 268438256, 0)
+    return __word(place + 120)
+}
+
 // Timer work for one connection that the supervisor has claimed. Ask a quiet
 // client for a sign of life after 30 seconds and drop it 10 seconds later. One
-// that takes nothing of what waits for it has the same time.
+// that takes nothing of what waits for it has the same time. The kernel can hold
+// megabytes in front of the ping. As long as a slow client takes at least 4 KiB of
+// them in 10 seconds, it cannot answer yet.
 fn __socketSweep(fd: Int, e: Int, stopped: Int) {
     let tick = __word(__word(268438912) + 16)
     let until = __word(e + 16)
@@ -7528,9 +7542,13 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
             __socketLast(fd, e, 1001)
             next = tick + 4
         } else if waits { next = tick + 60 } else if until <= tick {
-            ended = __word(e + 72) != 0
-            __store(e + 72, 1)
-            if !ended { __socketControl(fd, 9, 0) }
+            let before = __word(e + 72)
+            if before == 0 { __socketControl(fd, 9, 0) }
+            let taken = __socketTaken(fd) + 1
+            if before == 0 { __store(e + 80, taken + __httpLeft(fd)) }
+            ended = before != 0 && (before >= __word(e + 80) || taken < before + 4096)
+            if ended { __atomicAdd(__word(268438912) + 1072, 1) }
+            __store(e + 72, taken)
             next = tick + 20
         }
     }

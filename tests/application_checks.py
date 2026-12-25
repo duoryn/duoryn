@@ -1509,6 +1509,12 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
         self.addCleanup(stream.close)
         return client, stream, b"".join(iter(stream.readline, b"\r\n"))
 
+    def enter(self, client, stream, first):
+        """Wait until sockets() has this client. Its first message can arrive before that, but not the answer to a ping."""
+        self.assertEqual(self.next_frame(stream), (1, first))
+        client.sendall(self.frame(9, b"here"))
+        self.assertEqual(self.next_frame(stream), (10, b"here"))
+
     @staticmethod
     def frame(op, data, fin=128):
         size = bytes([128 | len(data)]) if len(data) < 126 else b"\xfe" + struct.pack(">H", len(data))
@@ -2888,7 +2894,7 @@ fn main() uses net, files, console { print(listen(0)?) bufferLimit(1048576) serv
                     self.assertTrue(last == big[1000000:10000000])
                 self.assertTrue(twice.result().split(b"\r\n\r\n", 1)[1] == big[1:5000001])
             state = json.loads(ask("GET /state HTTP/1.1").split(b"\r\n\r\n")[1])
-            self.assertEqual(state[4:], [0] * 8)
+            self.assertEqual(state[4:], [0] * 9)
             self.assertIn(b"Content-Length: 3221225472\r\n", ask("HEAD /huge.bin HTTP/1.1"))
             self.assertTrue(ask("GET /huge.bin HTTP/1.1\r\nRange: bytes=-5").endswith(b"\r\n\r\nends!"))
             # Somebody cuts the file while a client takes it. The answer ends, and the server goes on.
@@ -3022,7 +3028,7 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
                 end = time.monotonic() + 10
                 while time.monotonic() < end:
                     entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
-                    if [entries[i + 9] for i in range(0, len(entries), 16) if entries[i] == 1 and entries[i + 3] == 6].count(1) == asked and entries[::16].count(1) == 2:
+                    if [entries[i + 9] != 0 for i in range(0, len(entries), 16) if entries[i] == 1 and entries[i + 3] == 6].count(True) == asked and entries[::16].count(1) == 2:
                         return
                     time.sleep(.01)
                 self.fail("the server does not come to rest")
@@ -3048,6 +3054,63 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             dumb.close()
             good.close()
 
+    def test_ping_behind_what_waits(self):
+        """A ping can stand behind much that a slow client still takes. The time for the answer begins behind it."""
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net {
+    if openSocket(req, "a") { return Response { status: 200, contentType: "", body: "" } }
+    return Response { status: 403 }
+}
+fn message(m: Message) uses net { sendSocket(m.socket, bytes(parseInt(m.data.asText()).getOr(0), 97)) }
+fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 2, 5, message) }'''
+        size = 200000
+        with self.serving(code) as (port, proc), open(f"/proc/{proc.pid}/mem", "r+b", 0) as memory:
+            def words(place, n):
+                memory.seek(place)
+                return struct.unpack(f"<{n}q", memory.read(8 * n))
+            def later(seconds):
+                """Move the clock of the pool, which counts half seconds, and wait until it has looked at every client."""
+                table = words(268438912, 1)[0]
+                now = words(table + 16, 1)[0] + 2 * seconds
+                memory.seek(table + 16)
+                memory.write(struct.pack("<q", now))
+                end = time.monotonic() + 10
+                while time.monotonic() < end:
+                    entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
+                    if all(entries[i] == 0 or entries[i] == 1 and entries[i + 2] > now for i in range(0, len(entries), 16)):
+                        return
+                    time.sleep(.01)
+                self.fail("the server does not look at its clients")
+            def known(client):
+                """Whether the server still has this connection open."""
+                ports = f":{port:04X}", f":{client.getsockname()[1]:04X}"
+                lines = [line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+                return any(w[1].endswith(ports[0]) and w[2].endswith(ports[1]) and w[3] == "01" for w in lines)
+            steady, dumb, stuck = clients = [self.join(port, "a", buffer=4096)[:2] for _ in range(3)]
+            for client, _ in clients: client.sendall(self.frame(1, b"%d" % size))
+            time.sleep(.5)
+            later(31)
+            for taken in range(3):
+                # All of them are silent, and two take a part of what stands in front of the ping.
+                for _, stream in (steady, dumb): self.assertEqual(len(stream.read(30000)), 30000)
+                time.sleep(.3)
+                later(11)
+                self.assertEqual([known(client) for client, _ in clients], [True, True, False], taken)
+            for client, stream in (steady, dumb):
+                self.assertEqual(len(stream.read(size + 10 - 90000)), size + 10 - 90000)
+                self.assertEqual(self.next_frame(stream), (9, b""))
+            steady[0].sendall(self.frame(10, b""))
+            time.sleep(.3)
+            # The rest of it went quickly, so there is one more look, and then the one without an answer has to go.
+            later(11)
+            later(11)
+            self.assertEqual([known(client) for client, _ in clients], [True, False, False])
+            self.assertEqual(dumb[1].read(), b"")
+            self.assertEqual(words(words(268438912, 1)[0] + 1072, 1), (2,))
+            steady[0].sendall(self.frame(1, b"5"))
+            self.assertEqual(self.next_frame(steady[1]), (2, b"aaaaa"))
+
     def test_http_websocket(self):
         code = '''use http
 use web
@@ -3068,8 +3131,7 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             b, fb, _ = self.join(port, "red", "Origin: http://a")
             c, fc, _ = self.join(port, "blue")
             self.assertIn(b"403", self.join(port, "red", "Origin: http://evil")[2])
-            for stream in (fa, fb, fc):
-                self.assertEqual(read(stream), (1, b"hello"))
+            for client, stream in (a, fa), (b, fb), (c, fc): self.enter(client, stream, b"hello")
             a.sendall(frame(1, b"one ", 0) + frame(9, b"ping") + frame(0, b"two"))
             self.assertEqual(read(fa), (10, b"ping"))
             for stream in (fa, fb):
@@ -3107,7 +3169,7 @@ fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 30, message
             before = self.descriptors(proc)
             slow = [self.join(port, "slow", buffer=4096) for _ in range(3)]
             quick = [self.join(port, "slow") for _ in range(2)]
-            for _, stream, _ in slow + quick: self.assertEqual(read(stream), (1, b"hello"))
+            for client, stream, _ in slow + quick: self.enter(client, stream, b"hello")
             start = time.monotonic()
             for i in range(80):
                 quick[0][0].sendall(frame(1, b"all %d" % i))
@@ -3132,7 +3194,7 @@ fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 30, message
             # The first one has taken nothing for more than ten seconds.
             time.sleep(max(0, start + 14 - time.monotonic()))
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as answer: state = json.loads(answer.read())
-            self.assertEqual((state[0], state[2], state[3:]), (3, 3, [1, 0, 0, 0, 0, 0, 0, 1, 0]))
+            self.assertEqual((state[0], state[2], state[3:]), (3, 3, [1, 0, 0, 0, 0, 0, 0, 1, 0, 0]))
             for client, stream, _ in [*slow, *quick]:
                 stream.close()
                 client.close()
@@ -3160,11 +3222,12 @@ fn main() uses net, console { print(listen(0)?) bufferLimit(3000000) serveHttp(h
                 for _ in range(times):
                     sender[0].sendall(self.frame(1, b"x"))
                     self.assertEqual(self.next_frame(sender[1])[0], 2)
-            self.next_frame(sender[1])
+            for client, stream, _ in first, sender: self.enter(client, stream, b"hello")
             # The system takes up to 4 MB for each connection. Whatever it takes, the first
             # client gets too much for the limit, and the second one, which comes later, does not.
             send(45)
             second = self.join(port, "all", buffer=4096)
+            self.enter(*second[:2], b"hello")
             send(29)
             for path in ("late", "body"):
                 with self.assertRaises(urllib.error.HTTPError): urllib.request.urlopen(f"http://127.0.0.1:{port}/{path}")
@@ -3174,7 +3237,6 @@ fn main() uses net, console { print(listen(0)?) bufferLimit(3000000) serveHttp(h
             while state[2] != 3 and time.monotonic() < until:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as answer: state = json.loads(answer.read())
             self.assertEqual((state[2], state[11]), (3, 1))
-            self.assertEqual(self.next_frame(second[1]), (1, b"hello"))
             for _ in range(29): self.assertEqual(self.next_frame(second[1]), (2, bytes(100000)))
             errors.seek(0)
             self.assertEqual(errors.read(), 'a WebSocket client with the tag "all" lost its connection, because more than 3000000 bytes waited for slow clients, see bufferLimit\n'
@@ -6356,7 +6418,7 @@ fn main() uses net, console, clock, random {
             lines = text.split("\n")
             types = [line.split()[2] for line in lines if line.startswith("# TYPE")]
             self.assertEqual(len(types), len(set(types)), "every metric appears once")
-            for line in ["http_workers 4", "http_workers_failed_total 1", 'http_pool_answers_total{status="500"} 1', 'http_clients_cut_total{reason="memory"} 0', "# TYPE jobs gauge", "jobs 3", 'jobs{kind="~{x}"} -5', "# TYPE jobs_done_total counter", 'jobs_done_total{kind="a"} 4',
+            for line in ["http_workers 4", "http_workers_failed_total 1", 'http_pool_answers_total{status="500"} 1', 'http_clients_cut_total{reason="memory"} 0', 'http_clients_cut_total{reason="silent"} 0', "# TYPE jobs gauge", "jobs 3", 'jobs{kind="~{x}"} -5', "# TYPE jobs_done_total counter", 'jobs_done_total{kind="a"} 4',
                          'http_requests_total{method="GET",route="/~{user}",status="200"} 2', 'http_requests_total{method="GET",route="/many",status="200"} 200',
                          'http_requests_total{method="GET",route="/query",status="404"} 1', "# TYPE http_request_duration_seconds histogram",
                          'http_requests_total{method="other",route="/query",status="200"} 20',
