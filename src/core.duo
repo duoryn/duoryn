@@ -6909,7 +6909,9 @@ fn __outboxPatience(box: Int) -> Int {
 fn __outboxClear(box: Int) {
     let file = __word(box) - 1
     if __word(box + 32) != 0 { __httpHold(box + 32, 0) }
-    for i in 0..7 { __store(box + 8 * i, 0) }
+    // The file goes last. As long as it stands here, somebody clears the rest after a death,
+    // and the next client with this number does not start at old positions.
+    for i in 0..7 { __store(box + 48 - 8 * i, 0) }
     if file >= 0 { __sys(3, file, 0, 0, 0, 0, 0) }
 }
 
@@ -10558,7 +10560,11 @@ fn __programEnds(slot: Int) -> Int {
 fn __endProgram(ends: Int) {
     if __word(ends + 32) == 0 { return }
     let pid = __number32(ends + 28)
-    if pid != 0 && pid != 4294967295 { __sys(62, -pid, 9, 0, 0, 0, 0) }
+    // Without a pid the program has never started. The kernel writes the number of the
+    // descriptor for it before that. When the start then fails, or this process is killed
+    // within it, the kernel takes the descriptor back but leaves the number here, and
+    // another worker can have it already.
+    if pid == 4294967295 { __putEnd(ends, 6, 4294967295) } else if pid != 0 { __sys(62, -pid, 9, 0, 0, 0, 0) }
     __putEnd(ends, 7, 0)
     for i in 0..7 { __closeEnd(ends, i) }
     __store(ends + 32, 0)

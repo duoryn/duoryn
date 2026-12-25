@@ -1055,6 +1055,11 @@ for i in 0..80000 {""" + expr + "} print(" + ("s.items.len" if expr.startswith("
     if x < a.len { return a[x] }
     return -5
 
+    def test_death_while_a_program_starts(self):
+        """A worker that is killed while it starts a program closes no file of another worker."""
+        (self.dir / "note").write_text("still open")
+        app = self.build('''use http
+
     def test_messages_of_typical_mistakes(self):
         """tests/messages.txt has programs with one mistake each, and behind each the whole message."""
         blocks = re.findall(r"(.*?)\n=> (\d+:\d+) (E\d+) ([^\n]*)\n\n?", (ROOT/"tests/messages.txt").read_text(encoding="utf8"), re.S)
