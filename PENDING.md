@@ -6,7 +6,7 @@ Duoryn 0.6.0 is experimental. This page says what is missing before a version ca
 
 | Point | State | Done when |
 | --- | --- | --- |
-| A full day under load | Two servers with the compiler of 0.5.1 run for 24 hours since 24 December, 10:59 UTC. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows how it went. The compiler of 0.6.0 has to do the same. | Both servers have run for 24 hours without a problem. |
+| A full day under load | Two servers with the compiler of 0.5.1 run for 24 hours since 24 December 2026, 10:59 UTC. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows how it went. The compiler of 0.6.0 has to do the same. | Both servers have run for 24 hours without a problem. |
 | A review from outside | Only the project itself has tested the TLS client, the cryptography and the HTTP server. | Somebody independent has reviewed `std/tls.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
 | Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
 | Power failures and broken disks | Failed and interrupted system calls, killed processes and full disks are tested. | Stores on ext4 and XFS keep every confirmed write when the power is cut at random, and report a disk that fails. |

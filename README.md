@@ -2,7 +2,7 @@
 
 [Website](https://www.duoryn.com/) · [Get started](https://www.duoryn.com/get-started) · [Learn](https://www.duoryn.com/learn) · [Documentation](https://www.duoryn.com/docs) · [Playground](https://www.duoryn.com/playground) · [Duoryn, C, C++, Rust and Zig](docs/comparison.md) · [For AI assistants](docs/ai-guide.md)
 
-Duoryn is a typed programming language for small services and command-line tools on Linux. It compiles in hundredths of a second to one small file without dependencies. There is no garbage collector, and there are no lifetimes in the source. A forgotten case, an ignored failure or a file access that a function does not declare is an error of the compiler.
+Duoryn is a general-purpose, memory-safe programming language. It compiles in hundredths of a second to one small and fast program without dependencies. There is no garbage collector, and there are no lifetimes in the source. A forgotten case, an ignored failure or a file access that a function does not declare is an error of the compiler. Today it is at home on Linux x86-64, with servers, tools, jobs and data. Console programs also run on Windows, macOS and Linux on ARM64.
 
 ```duoryn
 use http
@@ -43,18 +43,18 @@ The compiler, its code generator, the runtime and the standard library are writt
 
 ## Why Duoryn
 
-Duoryn is for small services and tools on Linux that should be safe, small and easy to check. The same JSON service in four languages, with the same answers on the same machine:
+Duoryn is for programs that should be safe, fast, small and easy to check, whether a person or an AI assistant writes them. The same JSON service in four languages, with the same answers on the same machine:
 
 | | Duoryn | C++, Drogon | Rust, axum | Zig, httpz |
 | --- | ---: | ---: | ---: | ---: |
-| Of fifteen typical mistakes go on with a wrong result | 0 | 12 | 7 | 4 |
+| Of fifteen typical mistakes go on as if nothing was wrong | 0 | 12 | 7 | 4 |
 | Memory with 1,000 waiting clients | 4.7 MiB | 13.5 MiB | 17.8 MiB | 21.3 MiB |
 | 99 of 100 answers arrive within | 0.32 ms | 0.77 ms | 0.60 ms | 0.66 ms |
 | Requests per second on four processors | 221,500 | 203,964 | 186,084 | 198,490 |
 | From a change to a finished program | 0.02 s | 7.0 s | 1.9 s | 19.8 s |
 | Size of the program | 0.13 MB | 0.15 MB and 25 MB of libraries | 0.87 MB | 0.58 MB |
 
-Programs for hardware, other systems than Linux x86-64 and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
+For now, programs for hardware, native programs for other systems than Linux x86-64 and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
 
 ## Download
 

@@ -8,21 +8,21 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 | C++ | The control of C with classes, templates and a library for nearly everything | Game engines, browsers, trading, graphics |
 | Rust | Memory safety that the compiler proves | Parts of operating systems, web infrastructure, command line tools |
 | Zig | A modern C without hidden steps, with code that runs while compiling | Embedded systems, building C and C++ for other systems, games |
-| Duoryn | Memory safety without lifetimes in the source, visible permissions and builds in 0.02 seconds | Small services and tools on Linux |
+| Duoryn | Memory safety without lifetimes in the source, visible permissions and builds in 0.02 seconds | Servers, tools and jobs on Linux |
 
-**Duoryn is for small services and tools on Linux that should be safe, small and easy to check.** A JSON service written in it answers more requests than one in C++, Rust or Zig, needs 4.7 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on with a wrong result. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
+**Duoryn is for programs that should be safe, fast, small and easy to check. Today that means servers, tools and jobs on Linux.** A JSON service written in it answers more requests than one in C++, Rust or Zig, needs 4.7 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on as if nothing was wrong. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
 
-**Choose another language** for native programs on ARM64, macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
+**For now, choose another language** for native programs on ARM64, macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
 
 | What matters most | Choose |
 | --- | --- |
 | Any processor, direct access to hardware, vector instructions | C, C++, Rust or Zig |
 | A large program with many threads, for many years | Rust |
 | Existing C or C++ code, or a library for everything | C++ |
-| Many small services on one machine, with little memory and a quick start | Duoryn |
+| Servers that answer quickly and need little memory, many of them on one machine | Duoryn |
 | Programs that an AI assistant writes and a person has to check | Duoryn |
 
-All numbers were measured on 24 December 2026 in a virtual machine with 16 processors of an AMD EPYC 7763: Duoryn 0.5.0, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
+All numbers were measured on 24 December 2026 in a virtual machine with 12 processors of an AMD EPYC 7763: Duoryn 0.5.0, whose optimizer is the same as in 0.5.1, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
 
 ## What happens to a mistake
 
@@ -46,7 +46,7 @@ Each program contains one mistake that people and assistants make. The C and C++
 | A comparison in place of an assignment | not built | **goes on**, warning | **goes on**, warning | **goes on**, warning | not built |
 | A result that is calculated and never used | not built | **goes on**, warning | **goes on**, warning | **goes on**, warning | not built |
 
-*Not built* means that the compiler refuses the program. *Stops* means that the program ends with a message before it uses a wrong value. Duoryn always names the file and the line, and in a server only the request ends. *Crash* means that the program ends without a word. *Goes on* means that it continues with a wrong result.
+*Not built* means that the compiler refuses the program. *Stops* means that the program ends with a message before it uses a wrong value. Duoryn always names the file and the line, and in a server only the request ends. *Crash* means that the program ends without a word. *Goes on* means that it continues as if nothing was wrong.
 
 The function in the test calls itself on every path, which the Duoryn compiler sees. One that calls itself too often for another reason stops with a message. The copy in the test is a list that can grow. C++ copies its elements, while C and Zig copy only the pointer to them.
 

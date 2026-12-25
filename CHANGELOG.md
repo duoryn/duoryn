@@ -23,7 +23,9 @@ Not released yet.
 
 ## 0.5.1
 
-- **The supervisor of a server keeps no memory of workers that ended.** In 0.5.0 it lost about 75 bytes for each worker that was killed from outside, and more with long lines about it. The day under load found this.
+Released on 24 December 2026. It repairs two faults that the day under load found in 0.5.0. The language has not changed.
+
+- **The supervisor of a server keeps no memory of workers that ended.** In 0.5.0 it lost the text of the line that says why a worker ended. The memory of a server whose workers crash or are killed again and again grew without end.
 - **An idle worker gives all free memory back.** In 0.5.0 it could overlook large blocks that a request released as its very last step, and keep up to 64 MiB until a later request. Answers were not affected.
 
 ## 0.5.0
