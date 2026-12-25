@@ -427,11 +427,18 @@ fn listLiteral() -> Int uses workspace, console {
     var bound = 0
     var hint = 0
     if workGet(95) == cursor() - 1 && kind(workGet(94)) == 1 { hint = workGet(workGet(94) + 1) }
+    // The first pass finds the type of the items.
+    let note = noteIR()
+    let words = rowFields(workGet(note))
     out(184)
     let capacity = reserve()
     pushValue()
     let made = workGet(10)
-    runtime("__packed")
+    if words > 0 {
+        emit("6a")
+        out(words)
+        runtime("__rows")
+    } else { runtime("__packed") }
     var count = 0
     var item = 0
     while current() != 93 {
@@ -450,8 +457,16 @@ fn listLiteral() -> Int uses workspace, console {
         }
         bound = withPart(bound, field)
         // Nobody else has the list yet, and it gets room for exactly these items.
-        emit("59 48 89 81")
-        bits(32 + 8 * count, 4)
+        if words > 0 {
+            let owned = !lent()
+            // MOV EDX, the place of this row
+            emit("59 ba")
+            bits(count * words, 4)
+            rowWrite(words, owned)
+        } else {
+            emit("59 48 89 81")
+            bits(32 + 8 * count, 4)
+        }
         emit("48 ff 01 48 89 c8")
         count += 1
         if count > 1048576 { stop("E411 a list in brackets has at most 1,048,576 items, read more of them from a file") }
@@ -461,7 +476,8 @@ fn listLiteral() -> Int uses workspace, console {
     }
     advance()
     patch(capacity, count)
-    if managed(item) { callInstead(made, "__references") }
+    if ownsItems(item) { callInstead(made, "__references") }
+    workSet(note, item)
     workSet(16, bound)
     return typeOf(1, item)
 }
@@ -532,14 +548,14 @@ fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
     let again = label()
     load(index)
     loadInto(1, collection)
-    elementRead(t, true)
-    var item = 1
-    if t != 4 { item = workGet(t + 1) }
+    let item = if t == 4 { 1 } else { workGet(t + 1) }
+    let words = rowFields(item)
+    if words > 0 { rowRead(words) } else { elementRead(t, true) }
     let floor = locals()
     let element = declare(id, item, false)
     // The loop keeps the list and thereby the element, so the variable of the
-    // loop only borrows it.
-    if managed(item) { workSet(element + 2, 2) }
+    // loop only borrows it. A row is a value of its own in each round.
+    if words > 0 { noteRow(element) } else if managed(item) { workSet(element + 2, 2) }
     save(element)
     let finish = loopBody(floor)
     incrementIndex(index)

@@ -1,7 +1,7 @@
 // What duoryn --help says, and the answers to a line that no command
 // understands.
 
-const VERSION = "0.7.0"
+const VERSION = "0.8.0"
 
 // Groups, and behind each of them its commands: the form, two blanks and what
 // it does.
@@ -9,7 +9,7 @@ const COMMANDS = """
     Write and run a program
       new PATH  Create a project
       run [FILE] [-- ARGS...]  Build and run
-      test [FILE] [--runs N] [--seed N] [--allow-empty]  Run the tests, each in a process of its own
+      test [FILE] [PART] [--runs N] [--seed N] [--allow-empty]  Run the tests, each in a process of its own
       check [FILE] [--all] [--json]  Find errors without building
       lint [FILE] [--json]  The same, and private functions that nothing calls
       fmt [FILE | FOLDER] [--check]  Write the standard format
@@ -20,7 +20,7 @@ const COMMANDS = """
       explain [FILE] [--memory] [--json]  What each function needs, keeps and releases
       diff FILE FILE [--json]  What changed for those who call the functions
       simulate [FILE] [--json] [-- ARGS...]  Run with memory statistics
-      profile [FILE] [--json] [-- ARGS...]  Run with elapsed time and memory
+      profile [FILE] [--json] [-- ARGS...]  Run and show which functions take the time, and the memory
     Modules from other folders
       add NAME PATH [PERMISSION...]  Use the module at this place as NAME
       remove NAME  Take it out again
@@ -41,6 +41,7 @@ const COMMANDS = """
 const WORDS = """
     [FILE]  a source file or a project folder, src/main.duo without it
     FOLDER  every source file below it, src without it
+    PART  only the tests that have this text in their name
     --all  every error at once, one line for each
     --allow-empty  a program without tests passes, too
     --runs N  how often a test with parameters runs, 100 without this
@@ -65,7 +66,7 @@ fn showHelp(name: Text) uses console {
     if name == "" {
         print("duoryn " + VERSION + " for Linux x86-64")
         for line in COMMANDS.lines() {
-            if line.startsWith(" ") { print("  " + commandForm(line).padEnd(38, " ") + commandMeaning(line)) } else if line != "" { print("\n" + line) }
+            if line.startsWith(" ") { print("  " + (commandForm(line) + "  ").padEnd(38, " ") + commandMeaning(line)) } else if line != "" { print("\n" + line) }
         }
         print("\nduoryn COMMAND --help explains the words of one command.")
         return
@@ -78,12 +79,18 @@ fn showHelp(name: Text) uses console {
     }
     var first = true
     for word in WORDS.lines() {
-        if word != "" && !(name == "add" || name == "new") && lines.any(line => commandForm(line).contains(commandForm(word))) {
+        if word != "" && !(name == "add" || name == "new") && lines.any(line => hasWord(commandForm(line), commandForm(word))) {
             if first { print("") }
             first = false
             print("  " + commandForm(word).replace("[", "").replace("]", "").padEnd(15, " ") + commandMeaning(word))
         }
     }
+}
+
+// Whether a form such as fmt [FILE | FOLDER] [--check] has this word.
+fn hasWord(form: Text, word: Text) -> Bool {
+    if word.startsWith("[") { return form.contains(word) }
+    return (" " + form.replace("[", "").replace("]", "").replace("...", "") + " ").contains(" " + word + " ")
 }
 
 fn formsOfCommand(name: Text) -> List<Text> { return COMMANDS.lines().filter(line => line.startsWith("  " + name + " ")) }

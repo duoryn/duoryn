@@ -15,7 +15,7 @@ fn unusedValue(t: Int, effects: Int, edges: Int, before: Int) uses workspace, co
             depth += 1
         }
     }
-    if open > before && token(cursor() - 1) == 41 && (called(token(open - 1)) == 0 || workGet(692) == open - 1) && (named(token(open - 1), "push") || named(token(open - 1), "withItem") || (isMap(t) || kind(t) == 1) && (named(token(open - 1), "put") || named(token(open - 1), "remove") || named(token(open - 1), "dropLast") || named(token(open - 1), "insert"))) {
+    if open > before && token(cursor() - 1) == 41 && (called(token(open - 1)) == 0 || workGet(692) == open - 1) && (named(token(open - 1), "push") || named(token(open - 1), "withItem") || t == 4 && (named(token(open - 1), "put") || named(token(open - 1), "putInt") || named(token(open - 1), "putNumber")) || (isMap(t) || kind(t) == 1) && (named(token(open - 1), "put") || named(token(open - 1), "remove") || named(token(open - 1), "dropLast") || named(token(open - 1), "insert"))) {
         workSet(2, before)
         stop("E213 " + spelling(token(open - 1)) + " returns a changed copy and nothing uses it, assign the result or update a var in place")
     }

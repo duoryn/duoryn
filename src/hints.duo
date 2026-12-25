@@ -316,7 +316,7 @@ fn adviceHere(message: Text) -> Text uses workspace {
         let after = token(p + 1)
         if arrow(p + 1) || after == 41 && arrow(p + 2) || after == 44 && token(p + 3) == 41 && arrow(p + 4) { return arrowAdvice(p) }
         if name == "f" && token(p + 1) == 129 { return "join texts with + and intText(n)" }
-        if before == 128 && end(p - 1) == begin(p) { return "numbers are written in decimal" }
+        if before == 128 && end(p - 1) == begin(p) { return "numbers are written in base 10, or in base 16 as 0xff" }
         if before == 46 && unknown {
             let method = methodAdvice(name)
             if method != "" { return method }

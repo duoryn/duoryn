@@ -29,6 +29,24 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         emit("48 83 f9 40 48 19 d2 48 21 d0")
         return 1
     }
+    // The same with the sign in the free places. Such a count becomes 63.
+    if sig == 11 && named(id, "shiftRightSigned") {
+        emit("59 58 48 83 f9 40 48 19 d2 48 83 f2 ff 48 09 d1 48 83 e1 3f 48 d3 f8")
+        return 1
+    }
+    // The lower and the upper 64 bits of a result, without a check.
+    if sig == 11 && (named(id, "wrapAdd") || named(id, "wrapSub") || named(id, "wrapMul") || named(id, "mulHigh")) {
+        emit("59 58")
+        if named(id, "wrapAdd") { emit("48 01 c8") }
+        else if named(id, "wrapSub") { emit("48 29 c8") }
+        else if named(id, "wrapMul") { emit("48 0f af c1") }
+        else { emit("48 f7 e9 48 89 d0") }
+        return 1
+    }
+    if named(id, "swapBytes") && sig == 1 {
+        emit("58 48 0f c8")
+        return 1
+    }
     if (named(id, "print") || named(id, "eprint")) && count == 1 {
         effect(1)
         if named(id, "print") { emit("6a 01") } else { emit("6a 02") }
@@ -93,6 +111,21 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         effect(128)
         runtime("__listenOn")
         return typeOf(2, 1)
+    }
+    if named(id, "openListener") && sig == 31 {
+        effect(128)
+        runtime("__openListener")
+        return typeOf(2, 1)
+    }
+    if named(id, "listenerPort") && sig == 1 {
+        effect(128)
+        runtime("__listenerPort")
+        return 1
+    }
+    if named(id, "acceptConnection") && sig == 1 {
+        effect(128)
+        runtime("__acceptConnection")
+        return typeOf(2, typeOf(5, 1))
     }
     if named(id, "requestAddress") && sig == 0 {
         effect(128)
@@ -242,9 +275,55 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         runtime("__fileInfo")
         return typeOf(2, typeOf(1, 1))
     }
+    if named(id, "openFile") && sig == 32 {
+        effect(4)
+        runtime("__openDisk")
+        return typeOf(2, 1)
+    }
+    if named(id, "readAt") && sig == 111 {
+        effect(4)
+        effect(64)
+        runtime("__diskRead")
+        return typeOf(2, 4)
+    }
+    if named(id, "writeAt") && sig == 114 {
+        effect(4)
+        runtime("__diskWrite")
+        return typeOf(2, 2)
+    }
+    if named(id, "syncFile") && sig == 1 {
+        effect(4)
+        runtime("__diskSync")
+        return typeOf(2, 2)
+    }
+    if named(id, "openSize") && sig == 1 {
+        effect(4)
+        runtime("__diskSize")
+        return typeOf(2, 1)
+    }
+    if named(id, "resizeFile") && sig == 11 {
+        effect(4)
+        runtime("__diskResize")
+        return typeOf(2, 2)
+    }
+    if named(id, "reserveFile") && sig == 11 {
+        effect(4)
+        runtime("__diskReserve")
+        return typeOf(2, 2)
+    }
+    if named(id, "closeFile") && sig == 1 {
+        effect(4)
+        runtime("__diskClose")
+        return typeOf(2, 2)
+    }
     if named(id, "lockFile") && sig == 32 {
         effect(4)
         runtime("__lockFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "tryLockFile") && sig == 32 {
+        effect(4)
+        runtime("__tryLockFile")
         return typeOf(2, 2)
     }
     if named(id, "unlockFile") && sig == 0 {
@@ -444,6 +523,29 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         runtime("__tryTextPart")
         return typeOf(2, 3)
     }
+    if named(id, "intAt") && sig == 41 {
+        runtime("__intAt")
+        return 1
+    }
+    if named(id, "numberAt") && sig == 411 {
+        runtime("__numberAt")
+        return 1
+    }
+    if named(id, "put") && sig == 414 {
+        effect(64)
+        runtime("__putPart")
+        return 4
+    }
+    if named(id, "putInt") && sig == 411 {
+        effect(64)
+        runtime("__putInt")
+        return 4
+    }
+    if named(id, "putNumber") && sig == 4111 {
+        effect(64)
+        runtime("__putNumber")
+        return 4
+    }
     if named(id, "tryByte") && sig == 41 {
         effect(64)
         runtime("__tryByte")
@@ -636,6 +738,139 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     if named(id, "shareWork") && sig == 11 {
         effect(16)
         runtime("__shareWork")
+        return 0
+    }
+    if named(id, "workAdd") && sig == 11 {
+        effect(16)
+        runtime("__workAdd")
+        return 1
+    }
+    if named(id, "workSwap") && sig == 111 {
+        effect(16)
+        runtime("__workSwap")
+        return 2
+    }
+    if named(id, "shareMemory") && sig == 1 {
+        effect(16)
+        runtime("__shareMemory")
+        return typeOf(2, 2)
+    }
+    if named(id, "sealMemory") && sig == 11 {
+        effect(16)
+        runtime("__sealMemory")
+        return 0
+    }
+    if named(id, "sharedInt") && sig == 1 {
+        effect(16)
+        inlineShared(8)
+        return 1
+    }
+    if named(id, "largePages") && sig == 11 {
+        effect(16)
+        runtime("__largePages")
+        return 2
+    }
+    if named(id, "setSharedInt") && sig == 11 {
+        effect(16)
+        runtime("__setSharedInt")
+        return 0
+    }
+    if named(id, "sharedNumber") && sig == 11 {
+        effect(16)
+        // A size that stands there as a number, in front of the closing parenthesis
+        let at = cursor() - 2
+        let size = if token(at) == 128 && token(at - 1) == 44 && token(at + 1) == 41 { literalAt(at) } else { 0 }
+        if size < 1 || size > 7 { runtime("__sharedNumber") } else {
+            emit("58")
+            inlineShared(size)
+        }
+        return 1
+    }
+    if named(id, "setSharedNumber") && sig == 111 {
+        effect(16)
+        runtime("__setSharedNumber")
+        return 0
+    }
+    if named(id, "sharedBytes") && sig == 11 {
+        effect(16)
+        effect(64)
+        runtime("__sharedBytes")
+        return 4
+    }
+    if named(id, "setSharedBytes") && sig == 14 {
+        effect(16)
+        runtime("__setSharedBytes")
+        return 0
+    }
+    if named(id, "moveShared") && sig == 111 {
+        effect(16)
+        runtime("__moveShared")
+        return 0
+    }
+    if named(id, "crc32c") && sig == 4 {
+        runtime("__crcFirst")
+        return 1
+    }
+    if named(id, "crc32c") && sig == 41 {
+        runtime("__crcOf")
+        return 1
+    }
+    if named(id, "sharedCrc32c") && sig == 11 {
+        effect(16)
+        runtime("__crcShared")
+        return 1
+    }
+    if named(id, "sharedCrc32c") && sig == 111 {
+        effect(16)
+        runtime("__crcSharedOn")
+        return 1
+    }
+    if named(id, "clearShared") && sig == 11 {
+        effect(16)
+        runtime("__clearShared")
+        return 0
+    }
+    if named(id, "dropShared") && sig == 11 {
+        effect(16)
+        runtime("__dropShared")
+        return 0
+    }
+    if named(id, "compareShared") && sig == 114 {
+        effect(16)
+        runtime("__compareShared")
+        return 1
+    }
+    if named(id, "readShared") && sig == 1111 {
+        effect(4)
+        effect(16)
+        runtime("__readShared")
+        return typeOf(2, 1)
+    }
+    if named(id, "writeShared") && sig == 1111 {
+        effect(4)
+        effect(16)
+        runtime("__writeShared")
+        return typeOf(2, 2)
+    }
+    if named(id, "workWait") && sig == 111 {
+        effect(16)
+        runtime("__workWait")
+        return 2
+    }
+    if named(id, "workWake") && sig == 1 {
+        effect(16)
+        runtime("__workWake")
+        return 0
+    }
+    if named(id, "workBytes") && sig == 11 {
+        effect(16)
+        effect(64)
+        runtime("__workBytes")
+        return 4
+    }
+    if named(id, "workStore") && sig == 14 {
+        effect(16)
+        runtime("__workStore")
         return 0
     }
     if named(id, "bundledCode") && sig == 0 {

@@ -51,6 +51,7 @@ const DIV = 21
 const REM = 22
 const SET = 23
 const CHOOSE = 24
+const TURNED = 25
 const COPY = 26
 const EXCEEDS = 27
 const FADD = 30
@@ -256,7 +257,7 @@ fn behind(start: Int) -> Int uses workspace {
         c = byteAt(at)
         at += 1
         if c == 31 { return start + 8 + byteAt(start + 4) + 256 * byteAt(start + 5) }
-        if c == 5 { return at }
+        if c == 5 || c == 200 { return at }
         if c == 11 {
             goes(3, -1)
             return at
@@ -1273,6 +1274,11 @@ fn readExtended(start: Int, prefix: Int, rex: Int) uses workspace, console {
         return
     }
     if c == 11 { return }
+    if c == 200 {
+        assert(rex == 72)
+        setVariable(0, make(TURNED, variableNow(0), 0))
+        return
+    }
     if c == 5 {
         var values = emptyList<Int>()
         for r in SYSTEM_REGISTERS { values = values.push(variableNow(r)) }

@@ -9,6 +9,8 @@ duoryn check app.duo --json        # the first error with code, file, line, colu
 duoryn check app.duo --all --json  # every error of the program at once, one line for each
 duoryn lint app.duo                # also finds private functions that nothing calls
 duoryn test app.duo                # run the tests in the file
+duoryn test app.duo invoice        # only the tests with this text in their name
+duoryn profile app.duo             # which functions take the time
 duoryn fmt app.duo                 # rewrite the file in the standard format
 duoryn run app.duo -- first second # compile and run with arguments
 duoryn build app.duo -o app        # one executable without dependencies

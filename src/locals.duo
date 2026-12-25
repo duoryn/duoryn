@@ -62,6 +62,7 @@ fn declare(word: Int, t: Int, writable: Bool) -> Int uses workspace, console {
     workSet(3750000 + i, -1)
     workSet(3754000 + i, 0)
     workSet(3760000 + i, 0)
+    workSet(3761024 + i, 0)
     bindIR(p, t, id)
     workSet(13, i + 1)
     if i >= workGet(14) {
@@ -124,6 +125,11 @@ fn incrementIndex(p: Int) uses workspace, console {
 // Whether a variable uses a value that belongs to somebody else. It never
 // gives the value away and does not release it.
 fn borrowed(p: Int) -> Bool uses workspace { return workGet(p + 2) == 2 }
+
+// The same for a variable that owns its value but keeps it up to its end, for the code
+// behind the program's own lines still reads it. See eachCall.
+const KEEPS = 3
+fn staysHere(p: Int) -> Bool uses workspace { return borrowed(p) || workGet(p + 2) == KEEPS }
 
 fn dropLocal(p: Int) uses workspace, console {
     if borrowed(p) { return }

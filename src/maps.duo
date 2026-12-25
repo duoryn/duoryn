@@ -117,7 +117,7 @@ fn typeWritten(text: Text) -> Int uses workspace, console {
 fn emptyOf(t: Int) -> Int uses workspace, console {
     if isMap(t) { return newMap(t) }
     effect(64)
-    immediate(if kind(t) == 5 { NONE } else if managed(workGet(t + 1)) { NO_ITEMS } else { NO_NUMBERS })
+    immediate(if kind(t) == 5 { NONE } else if ownsItems(workGet(t + 1)) { NO_ITEMS } else { NO_NUMBERS })
     if kind(t) == 1 { workSet(16, 0) }
     return t
 }
@@ -233,6 +233,12 @@ fn mapCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     }
     if count == 1 && (named(id, "keys") || named(id, "values")) {
         effect(64)
+        if named(id, "values") && rowFields(value) > 0 {
+            emit("6a")
+            out(rowFields(value))
+            runtime("__mapRows")
+            return typeOf(1, value)
+        }
         if named(id, "keys") { emit("6a 00") } else { emit("6a 01") }
         runtime("__mapList")
         if named(id, "keys") { return typeOf(1, keyType(t)) }
@@ -374,7 +380,10 @@ fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     }
     if count == 3 && named(id, "insert") && workGet(args + 1) == 1 && suits(workGet(args + 2), item) {
         effect(64)
-        runtime("__listInsert")
+        if rowFields(item) > 0 {
+            emit("58 5a 59")
+            rowChange("__rowGap", rowFields(item), true)
+        } else { runtime("__listInsert") }
         return t
     }
     if count == 2 && (named(id, "contains") || named(id, "indexOf")) {
@@ -481,6 +490,15 @@ fn needsEach(id: Int, what: Int, item: Int) uses workspace, console {
     stop("E206 " + spelling(id) + " needs an expression such as " + example + " or the name of a function")
 }
 
+// The variable of such a loop. The list keeps its item, but a row is a value of its own
+// in each round, which the loop itself can need behind the expression.
+fn eachVariable(p: Int, item: Int) uses workspace {
+    if rowFields(item) > 0 {
+        workSet(p + 2, KEEPS)
+        noteRow(p)
+    } else if managed(item) { workSet(p + 2, 2) }
+}
+
 // items.map(item => item.name) and its relatives, with an expression or the
 // name of a function. The loop stands in the code. The list is in RAX, the
 // cursor behind the parenthesis.
@@ -493,16 +511,25 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     let note = noteIR()
     let collects = what == 1 || what == 8
     let tests = !collects && what != 7
+    // The words of each item and of each result when they are rows
+    let words = rowFields(item)
+    let made = if what == 1 { rowFields(workGet(note)) } else { 0 }
     var result = 0
     if collects || what == 2 || what == 5 { effect(64) }
     if collects {
         pushValue()
-        if managed(workGet(note)) { emit("6a 01") } else { emit("6a 00") }
-        runtime("__roomLike")
+        emit("6a")
+        if made > 0 {
+            out(made)
+            runtime("__rowsLike")
+        } else {
+            out(if managed(workGet(note)) { 1 } else { 0 })
+            runtime("__roomLike")
+        }
         result = declare(0, t, false)
         save(result)
     } else if what == 2 {
-        immediate(if managed(item) { NO_ITEMS } else { NO_NUMBERS })
+        immediate(if ownsItems(item) { NO_ITEMS } else { NO_NUMBERS })
         result = declare(0, t, false)
         save(result)
     } else if what > 5 {
@@ -529,7 +556,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     let again = label()
     load(index)
     loadInto(1, list)
-    elementRead(t, true)
+    if words > 0 { rowRead(words) } else { elementRead(t, true) }
     openBlock(LOOP_BLOCK, 0, true)
     let at = cursor()
     var got = item
@@ -539,8 +566,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     let leaves = what == 3 || what == 5
     if arrow(at + 1) {
         element = declare(identifier(), item, false)
-        // The list keeps the item.
-        if managed(item) { workSet(element + 2, 2) }
+        eachVariable(element, item)
         save(element)
         advance()
         let around = workGet(BEHIND_ARROW)
@@ -566,7 +592,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     } else if what == 7 && current() == 41 {
         advance()
         element = declare(0, item, false)
-        if managed(item) { workSet(element + 2, 2) }
+        eachVariable(element, item)
         save(element)
         load(element)
     } else {
@@ -579,10 +605,11 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
             needsEach(id, what, item)
         }
         element = declare(0, item, false)
-        if managed(item) { workSet(element + 2, 2) }
+        eachVariable(element, item)
         save(element)
         load(element)
         if managed(item) {
+            if words > 0 { effect(64) }
             keepValue()
             lends(element)
         }
@@ -599,15 +626,22 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     }
     closeBlock()
     workSet(note, got)
-    if collects {
+    if made > 0 {
+        let owned = !lent()
+        loadInto(1, result)
+        loadInto(2, index)
+        rowPlace(2, made)
+        rowWrite(made, owned)
+        emit("48 ff 01")
+    } else if collects {
         loadInto(1, result)
         loadInto(2, index)
         emit("48 89 44 d1 20 48 ff 01")
     } else if what == 2 {
         load(element)
-        if managed(item) { keepValue() }
+        if managed(item) && words == 0 { keepValue() }
         loadInto(1, result)
-        pushItem(result, false)
+        if words > 0 { pushRow(result, false, words, false) } else { pushItem(result, false) }
     } else if what == 6 { incrementIndex(result) } else if what == 7 {
         if got != 1 && got != 5 {
             workSet(2, at)
@@ -620,6 +654,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         save(result)
     }
     if what == 2 || what == 6 { for site in sites { bind(site) } }
+    if words > 0 { dropLocal(element) }
     incrementIndex(index)
     load(index)
     compareLimit(limit)
@@ -634,11 +669,12 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         if what == 5 { immediate(NONE) }
         let end = jump()
         for site in sites { bind(site) }
+        if words > 0 && what != 5 { dropLocal(element) }
         if what == 3 { immediate(1) }
         if what == 4 { immediate(0) }
         if what == 5 {
             load(element)
-            if managed(item) { keepValue() }
+            if managed(item) && words == 0 { keepValue() }
             pushValue()
             makeChoice(1, managed(item))
         }

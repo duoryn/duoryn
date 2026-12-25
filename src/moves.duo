@@ -535,15 +535,15 @@ fn changesName(at: Int) -> Bool uses workspace {
     while nextStep(i) > i { i = nextStep(i) }
     if assignment(token(i)) { return true }
     if token(i) != 46 || token(i + 2) != 40 { return false }
-    for word in ["push", "put", "remove", "dropLast", "insert"] { if named(token(i + 1), word) { return true } }
+    for word in ["push", "put", "remove", "dropLast", "insert", "putInt", "putNumber"] { if named(token(i + 1), word) { return true } }
     return false
 }
 
 // Second pass: the read of a variable at a token, or the question of an arm there.
 // The answer is 0 while the expression around works with a value that still
 // belongs to a variable, for then nothing may move.
-fn readAt(p: Int, at: Int, question: Bool) -> Int uses workspace {
-    if workGet(40) != 2 || workGet(53) != 0 || borrowed(p) { return 0 }
+fn readsAt(p: Int, at: Int, question: Bool) -> Int uses workspace {
+    if workGet(40) != 2 || workGet(53) != 0 || staysHere(p) { return 0 }
     let node = binding(p)
     var u = workGet(node + 12)
     if u == 0 || workGet(u + 1) > at { u = workGet(node + 3) }

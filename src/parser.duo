@@ -192,6 +192,8 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         pushValue()
         immediate(if managed(answer) { 1 } else { 0 })
         pushValue()
+        immediate(rowFields(workGet(t + 1)))
+        pushValue()
         runtime("__parallel")
         effect(64)
         workSet(16, -1)
@@ -422,10 +424,11 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
     if count >= 2 && kind(workGet(args)) == 1 {
         let list = workGet(args)
         let item = workGet(list + 1)
+        let words = rowFields(item)
         if count == 2 && named(id, "tryGet") {
             checkType(workGet(args + 1), 1)
             effect(64)
-            runtime("__listGet")
+            if words > 0 { tryRow(words) } else { runtime("__listGet") }
             return typeOf(2, item)
         }
         if count == 2 && named(id, "push") || count == 3 && named(id, "withItem") {
@@ -433,7 +436,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
             checkType(workGet(args + count - 1), item)
             effect(64)
             if count == 2 {
-                runtime("__listPush")
+                if words > 0 { addRow(words) } else { runtime("__listPush") }
             } else if current() == 46 && named(token(cursor() + 1), "withItem") && token(cursor() + 2) == 40 {
                 // Check before evaluating the second operation. Keep the three
                 // arguments on the stack until both replacement values exist.
@@ -453,18 +456,27 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
                 want(41)
                 pushValue()
                 releaseTarget()
-                runtime("__replacePair")
-            } else {
-                runtime("__listReplace")
-            }
+                if words > 0 {
+                    // The list and the first pair move to registers, the second one waits.
+                    emit("5e 5f 58 5a 59 56 57")
+                    rowChange("__rowOwn", words, true)
+                    emit("48 89 c1 5a 58")
+                    rowChange("__rowOwn", words, true)
+                } else { runtime("__replacePair") }
+            } else if words > 0 {
+                emit("58 5a 59")
+                rowChange("__rowOwn", words, true)
+            } else { runtime("__listReplace") }
             return list
         }
     }
     if count == 2 && named(id, "filledList") {
         checkType(workGet(args), 1)
         effect(64)
-        if managed(workGet(args + 1)) { emit("6a 01") } else { emit("6a 00") }
-        runtime("__filledList")
+        let words = rowFields(workGet(args + 1))
+        emit("6a")
+        out(if words > 0 { words } else if managed(workGet(args + 1)) { 1 } else { 0 })
+        runtime(if words > 0 { "__filledRows" } else { "__filledList" })
         return typeOf(1, workGet(args + 1))
     }
     if count == 1 && (kind(workGet(args)) == 5 && (named(id, "isSome") || named(id, "isNone")) || kind(workGet(args)) == 2 && (named(id, "isOk") || named(id, "isErr"))) {
@@ -626,12 +638,12 @@ fn primary() -> Int uses workspace, console {
 fn readVariable(p: Int, t: Int) -> Int uses workspace, console {
     let at = cursor() - 1
     if workGet(40) == 1 { readIR(p, t) }
-    let use = if workGet(40) == 1 { workGet(binding(p) + 4) } else { readAt(p, at, false) }
+    let use = if workGet(40) == 1 { workGet(binding(p) + 4) } else { readsAt(p, at, false) }
     if freePart(use) == 2 && steady(p) { return takesPlace(p, workGet(use + 6) / 64) }
     workSet(16, workGet(3750000 + (p - 3700000) / 4))
     load(p)
     if lastRead(use) != 0 {
-        if kind(t) == 1 && managed(workGet(t + 1)) && (replacesItem(p) || replacingChild(p)) {
+        if kind(t) == 1 && ownsItems(workGet(t + 1)) && (replacesItem(p) || replacingChild(p)) {
             giveAway(p, lastRead(use))
             waits(true)
             want(91)
@@ -644,10 +656,12 @@ fn readVariable(p: Int, t: Int) -> Int uses workspace, console {
             return workGet(t + 1)
         }
         if !readsOn(t) {
+            if holdsRow(p) { effect(64) }
             giveAway(p, lastRead(use))
             return t
         }
     }
+    if holdsRow(p) && !readsOn(t) { effect(64) }
     let part = directRead(p, t, use)
     endsHere(p, use)
     return part
@@ -717,11 +731,17 @@ fn expression(minimum: Int) -> Int uses workspace, console {
             typed(1, 1)
             arrived(1)
             want(93)
-            pushValue()
-            if t == 4 {
+            let words = if t == 4 { 0 } else { rowFields(workGet(t + 1)) }
+            if words > 0 {
+                effect(64)
+                rowOfValue(words)
+                t = workGet(t + 1)
+            } else if t == 4 {
+                pushValue()
                 runtime("__at")
                 t = 1
             } else {
+                pushValue()
                 runtime("__field")
                 t = workGet(t + 1)
             }
@@ -1111,6 +1131,7 @@ fn statement(floor: Int) -> Bool uses workspace, console {
             return false
         }
         let p = declare(id, t, writable)
+        if workGet(NAMED_ROW) == init && rowFields(t) > 0 { noteRow(p) }
         unusedName(id, t, before + 1)
         if workGet(40) == 1 && t == 4 && freshBytes(init, cursor()) { workSet(binding(p) + 6, 1) }
         if !writable {

@@ -29,6 +29,7 @@ fn inRange(p: Int) -> Bool uses workspace {
 // variable, the value in front of the index gets one, and the caller goes on.
 fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
     if workGet(54) != 0 { return whole }
+    let start = cursor() - 1
     var t = whole
     var fields = emptyList<Int>()
     // Only fields so far. A constant has no variable, but its cell keeps the value
@@ -58,6 +59,14 @@ fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
             want(93)
             out(89)
             workSet(16, -1)
+            let words = if t == 4 { 0 } else { rowFields(workGet(t + 1)) }
+            if words > 0 {
+                if !proven {
+                    emit("48 3b 01 0f 83")
+                    failsAt("__indexFailure")
+                }
+                return rowPart(workGet(t + 1), words, start)
+            }
             elementRead(t, proven)
             if t == 4 { return 1 }
             t = workGet(t + 1)
@@ -96,6 +105,24 @@ fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
     }
     keepValue()
     lends(p)
+    return t
+}
+
+// The row with the index in RAX of the list in RCX, or the field of it that the path
+// goes on to. The path starts at a token.
+fn rowPart(t: Int, words: Int, start: Int) -> Int uses workspace, console {
+    if current() == 46 && token(cursor() + 2) != 40 {
+        for j in 0..words {
+            if token(cursor() + 1) == workGet(workGet(t + 3) + 2 * j) {
+                advance()
+                advance()
+                rowField(words, j)
+                return workGet(workGet(t + 3) + 1 + 2 * j)
+            }
+        }
+    }
+    namesRow(start)
+    rowRead(words)
     return t
 }
 

@@ -205,7 +205,7 @@ fn lentHead() -> Int uses workspace, console {
     if p == 0 || !managed(workGet(p + 1)) || workGet(p + 3) != 1 { return 0 }
     let t = placeType(at, end)
     if !managed(t) || enumOf(t) == 0 && t != 3 && kind(t) != 2 && kind(t) != 5 { return 0 }
-    let use = readAt(p, at, false)
+    let use = readsAt(p, at, false)
     if lastRead(use) != 0 || freePart(use) == 1 { return 0 }
     advance()
     if workGet(40) == 1 { readIR(p, workGet(p + 1)) }
@@ -345,7 +345,7 @@ fn takeHead(value: Int, lent: Int, head: Int, at: Int) uses workspace, console {
         if end > head + 1 { workSet(workGet(binding(lent) + 4) + 6, 4 + 64 * end) }
         return
     }
-    let use = readAt(lent, at, true)
+    let use = readsAt(lent, at, true)
     if lastRead(use) == 0 && freePart(use) == 0 { return }
     load(lent)
     if end == head + 1 { giveAway(lent, 2) } else {

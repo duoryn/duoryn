@@ -31,6 +31,10 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `tryDiv(a: Int, b: Int) -> Result<Int>`, `tryRem(a: Int, b: Int) -> Result<Int>` | `/` and `%` with an error for a division by zero |
 | `bitAnd(a: Int, b: Int) -> Int`, `bitOr(a: Int, b: Int) -> Int`, `bitXor(a: Int, b: Int) -> Int` | On the 64 bits of both numbers |
 | `shiftLeft(a: Int, n: Int) -> Int`, `shiftRight(a: Int, n: Int) -> Int` | The 64 bits moved by `n` places and filled with zeros. A shift by less than 0 or more than 63 places gives 0. |
+| `shiftRightSigned(a: Int, n: Int) -> Int` | Moved to the right with the sign in the free places, so a negative number stays negative. A shift by less than 0 or more than 63 places gives 0 or -1. |
+| `wrapAdd(a: Int, b: Int) -> Int`, `wrapSub(a: Int, b: Int) -> Int`, `wrapMul(a: Int, b: Int) -> Int` | The lower 64 bits of the result, without an error for an overflow. For digests, random numbers and numbers of several words. |
+| `mulHigh(a: Int, b: Int) -> Int` | The upper 64 bits of the product with its 128 bits. `wrapMul` gives the lower ones. |
+| `swapBytes(n: Int) -> Int` | The eight bytes of a number in the opposite order. `data.intAt(at)` reads the lowest byte first, so `swapBytes(data.intAt(at))` reads the highest first, as sorted keys and many protocols have it. |
 | `floatBits(x: Float) -> Int`, `floatFromBits(n: Int) -> Float` | The 64 bits of a Float as an Int, and back |
 
 ## Text
@@ -57,7 +61,7 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 
 ## Bytes
 
-`data` is a `Bytes` value here. `data[i]` is a byte from 0 to 255, and `data[i] = value` changes a `var`.
+`data` is a `Bytes` value here. `data[i]` is a byte from 0 to 255, and `data[i] = value` changes a `var`. `<` and the other comparisons go byte by byte, and a value sorts behind its own beginning.
 
 | Operation | Meaning |
 | --- | --- |
@@ -68,6 +72,8 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `data.slice(from: Int) -> Bytes`, `data.slice(from: Int, to: Int) -> Bytes` | The bytes from the first position up to the second or to the end |
 | `data.trySlice(from: Int, to: Int) -> Result<Bytes>`, `data.tryByte(i: Int) -> Result<Int>` | A part and a single byte, with an error for positions outside |
 | `data.tryPut(i: Int, value: Int) -> Result<Bytes>` | The changed copy, with an error for a position outside or a value above 255 |
+| `data.intAt(at: Int) -> Int`, `data.numberAt(at: Int, size: Int) -> Int` | The number that starts at this position, lowest byte first: one of 8 bytes, or one of 1 to 7 bytes without a sign |
+| `data.put(at: Int, part: Bytes) -> Bytes`, `data.putInt(at: Int, value: Int) -> Bytes`, `data.putNumber(at: Int, size: Int, value: Int) -> Bytes` | The copy with other bytes from this position on. On a line of its own such a call changes the `var` in place. The length stays. |
 | `data.indexOf(byte: Int) -> Int`, `data.indexOf(byte: Int, from: Int) -> Int`, `data.indexOf(part: Bytes) -> Int`, `data.indexOf(part: Bytes, from: Int) -> Int` | The position of the first match, at or behind `from`, or `data.len` without one. A `from` beyond the end stops the program. |
 | `data.asText() -> Text` | The same bytes as a Text, without a copy. Other bytes than valid UTF-8 stop the program. |
 | `tryText(data: Bytes) -> Result<Text>` | The same with an error for them |
@@ -190,6 +196,14 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `listDir(path: Text) -> Result<List<Text>> uses files` | The names in a folder in no special order, without `.` and `..`. A name that is not valid UTF-8 is an error that shows it. |
 | `fileInfo(path: Text) -> Result<List<Int>> uses files` | The size, the time of the last change in milliseconds since 1970, and 0 for a file, 1 for a folder or 2 for anything else |
 | `lockFile(path: Text, write: Bool) -> Result<Bool> uses files` | Waits until no other process or worker holds a lock on the file. Locks for reading share, a lock for writing is alone. It creates the file if needed. Use it around several steps that belong together, such as reading a file and writing it again. A process holds one lock at a time. |
+| `tryLockFile(path: Text, write: Bool) -> Result<Bool> uses files` | The same without waiting. It gives `Ok(false)` while somebody else holds the lock, so that a second program can say that the file is in use. |
+| `openFile(path: Text, write: Bool) -> Result<Int> uses files` | Opens a file and keeps it open, for programs that read or write many small parts of a large file, such as a database. The result is a number for the operations below. With `true` the file can be written, and a missing one is created. A program can have 32 of them. Open them before `serveHttp`, and all workers can use them. |
+| `readAt(file: Int, offset: Int, count: Int) -> Result<Bytes> uses files` | A part of an open file, shorter at its end |
+| `writeAt(file: Int, offset: Int, data: Bytes) -> Result<Bool> uses files` | Writes at this place of an open file, also behind its end. The data can still get lost with the power. |
+| `syncFile(file: Int) -> Result<Bool> uses files` | Returns when everything written to an open file is on the disk. After an error nobody knows what is there: end the program, and read the file again after its next start. |
+| `openSize(file: Int) -> Result<Int> uses files`, `resizeFile(file: Int, size: Int) -> Result<Bool> uses files` | The size of an open file in bytes, and another one. What is added reads as zeros. |
+| `reserveFile(file: Int, size: Int) -> Result<Bool> uses files` | Takes the first `size` bytes of an open file on the disk now, so that a later write into them does not find the disk full. The file grows if it is smaller, and what it had stays. |
+| `closeFile(file: Int) -> Result<Bool> uses files` | Closes it. The end of the program does it as well. |
 | `unlockFile() uses files` | Gives the lock back. The end of the process does it as well, and in a server the end of the request. |
 | `workingDirectory() -> Text uses files`, `appDirectory() -> Text uses files` | The current folder, and the one of the executable. Both end with a slash. |
 
@@ -244,13 +258,15 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `readCounters() -> List<Text> uses net` | Lines of the form `name total` |
 | `poolState() -> List<Int> uses net` | Fifteen numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping, and TLS handshakes that were finished and that failed |
 
-## Outgoing connections
+## Connections
 
-Applications use `fetch` from the module `client`, `pgSelect` and `pgQuery` from `postgres`. These operations are for other protocols, see `dial` in `client`.
+Applications use `fetch` from the module `client`, `pgSelect` and `pgQuery` from `postgres`. These operations are for other protocols, see `dial` in `client`, and for servers with a protocol of their own.
 
 | Operation | Meaning |
 | --- | --- |
 | `openConnection(address: Bytes, datagram: Bool, name: Text, timeoutMillis: Int) -> Result<Int> uses connect` | Connects to a socket address. The name groups connections that are used again. With a time limit of 0 it does not wait until the connection stands. |
+| `openListener(host: Text, port: Int) -> Result<Int> uses net` | Listens for a protocol of your own, on an address and port or on `unix:/path` with port 0. See [servers with their own protocol](language.md#servers-with-their-own-protocol). |
+| `acceptConnection(id: Int) -> Result<Option<Int>> uses net`, `listenerPort(id: Int) -> Int uses net` | The connection of the next one who waits at a listener, or None, and the port of the listener |
 | `keptConnection(name: Text, limit: Int, timeoutMillis: Int) -> Result<Int> uses connect` | An open connection of this name that nobody uses. With `limit` open ones it waits for the next, and 0 tells to open a new one. |
 | `keepConnection(id: Int) -> Bool uses connect`, `closeConnection(id: Int) -> Bool uses connect` | Hands a connection back for the next use, or closes it |
 | `sendData(id: Int, data: Bytes, timeoutMillis: Int) -> Result<Bool> uses connect` | Sends all of it |
@@ -272,6 +288,7 @@ The module `crypto` has easier names for these, such as `sha256`, `passwordHash`
 
 | Operation | Meaning |
 | --- | --- |
+| `crc32c(data: Bytes) -> Int`, `crc32c(data: Bytes, before: Int) -> Int` | The checksum CRC-32C, which finds damage in files and messages but protects against nobody. With the checksum of what came `before`, it goes on from there. |
 | `digest(bits: Int, data: Bytes) -> Bytes` | SHA-2 with 256, 384 or 512 bits |
 | `keyedDigest(bits: Int, key: Bytes, data: Bytes) -> Bytes` | HMAC with the same digests |
 | `stretchedKey(password: Bytes, salt: Bytes, rounds: Int) -> Bytes` | PBKDF2 with HMAC-SHA-256 |
@@ -297,6 +314,21 @@ The module `crypto` has easier names for these, such as `sha256`, `passwordHash`
 | --- | --- |
 | `workGet(i: Int) -> Int uses workspace`, `workSet(i: Int, value: Int) uses workspace` | One of 8,388,608 numbers of the process, which start with 0. A program whose `main` also has the permission `executable` has 268,435,456 unless the system refuses such a range. Its number 8,388,607 starts with how many there are. They need memory only where the program uses them. |
 | `shareWork(from: Int, count: Int) uses workspace` | Makes a range of them common to this process and all that it starts later, such as the workers of a pool. They start with 0, and both arguments are multiples of 512. Changes that belong together need `lockFile`, and a worker can end between two of them. |
+| `workAdd(i: Int, n: Int) -> Int uses workspace`, `workSwap(i: Int, old: Int, new: Int) -> Bool uses workspace` | Steps on a cell that no other process can divide: add and give the new number, or store `new` only when the cell still has `old` |
+| `workWait(i: Int, value: Int, millis: Int) -> Bool uses workspace`, `workWake(i: Int) uses workspace` | Sleeps until a shared cell no longer has this value, `false` when the time is over first. `workWake` wakes all processes that wait for the cell. |
+| `workBytes(from: Int, count: Int) -> Bytes uses workspace`, `workStore(from: Int, data: Bytes) uses workspace` | Copies bytes out of cells or into them, eight for each cell |
+| `shareMemory(size: Int) -> Result<Bool> uses workspace` | Bytes that this process and all that it starts later have in common, up to 1 TiB, once for each program and before `serveHttp`. They start as zeros and need memory only where they are used. |
+| `sharedInt(at: Int) -> Int uses workspace`, `sharedNumber(at: Int, size: Int) -> Int uses workspace` | A number at any place of it, lowest byte first: one of 8 bytes, or one of 1 to 7 bytes without a sign |
+| `setSharedInt(at: Int, value: Int) uses workspace`, `setSharedNumber(at: Int, size: Int, value: Int) uses workspace` | Writes such a number |
+| `sharedBytes(at: Int, count: Int) -> Bytes uses workspace`, `setSharedBytes(at: Int, data: Bytes) uses workspace` | Copies bytes out of it or into it |
+| `compareShared(at: Int, count: Int, data: Bytes) -> Int uses workspace` | -1, 0 or 1: whether these bytes sort before `data`, are the same or sort behind it, without a copy |
+| `sharedCrc32c(at: Int, count: Int) -> Int uses workspace`, `sharedCrc32c(at: Int, count: Int, before: Int) -> Int uses workspace` | The CRC-32C of these bytes, see `crc32c` |
+| `moveShared(from: Int, to: Int, count: Int) uses workspace` | Copies bytes inside of it, also when both parts overlap |
+| `clearShared(at: Int, count: Int) uses workspace` | Sets these bytes to zero |
+| `dropShared(from: Int, count: Int) uses workspace` | The same for whole pages, and the system gets their memory back until somebody writes there again. Both are multiples of 4096. |
+| `largePages(at: Int, count: Int) -> Bool uses workspace` | Puts the used pages of this part together into pages of 2 MiB, which makes reads at random places of a large part faster. False when the system has none, for example before Linux 6.1. Call it once a part is filled, it copies all of it. |
+| `sealMemory(from: Int, count: Int) uses workspace` | From now on this process and all that it starts can only read this part, and nothing undoes that. Both are multiples of 4096. A process can seal 256 separate parts, and parts that touch count as one. |
+| `readShared(file: Int, offset: Int, at: Int, count: Int) -> Result<Int> uses files, workspace`, `writeShared(file: Int, offset: Int, at: Int, count: Int) -> Result<Bool> uses files, workspace` | Reads from an open file into the shared memory, with the number of bytes that were there, or writes from it into the file |
 | `writeExecutable(path: Text, image: Bytes) -> Result<Bool> uses executable` | Writes a new executable file |
 | `launchBuild(image: Bytes, skip: Int) uses executable` | Replaces this process with an executable and skips so many arguments |
 | `testImage(image: Bytes) -> Int uses executable` | Runs one in a child process and returns its status |

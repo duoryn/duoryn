@@ -75,7 +75,7 @@ fn combine(op: Int, t: Int) -> Int uses workspace, console {
             runtime("__join")
             return t
         }
-        if rank == 4 && t == 3 {
+        if rank == 4 {
             runtime("__orderText")
             pushValue()
             immediate(0)
@@ -83,7 +83,7 @@ fn combine(op: Int, t: Int) -> Int uses workspace, console {
             compared(op)
             return 2
         }
-        stop("E206 " + describeType(t) + if t == 3 { " has only the operator + and the comparisons" } else { " has only the operators ==, != and +" })
+        stop("E206 " + describeType(t) + " has only the operator + and the comparisons")
     }
     if enumOf(t) != 0 && rank != 3 { stop("E206 values of an enum are compared with == and !=") }
     if t != 1 && !(t == 2 && rank == 3) && enumOf(t) == 0 {

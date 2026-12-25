@@ -4,10 +4,10 @@ Errors while you type, completion, documentation, signature help, definitions, r
 
 ## Install
 
-Download `duoryn-0.7.0.vsix` from the [releases](https://github.com/duoryn/duoryn/releases), or make it with `python3 editors/vscode/package.py build`.
+Download `duoryn-0.8.0.vsix` from the [releases](https://github.com/duoryn/duoryn/releases), or make it with `python3 editors/vscode/package.py build`.
 
 ```sh
-code --install-extension duoryn-0.7.0.vsix
+code --install-extension duoryn-0.8.0.vsix
 ```
 
 The compiler must be on the `PATH`, or set `duoryn.path` in the user settings to its full path. A workspace cannot change this setting, and entries of the `PATH` that are no full paths, such as `.`, are left out. So opening a foreign folder never starts a program from it.

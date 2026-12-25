@@ -498,7 +498,7 @@ A program that expects such a case uses the operation with `try` in front, which
 - `retains 16B` puts an upper limit on the backing payload of returned bytes or text. For records and lists the bound counts eight bytes per logical field or element plus retained child payloads, including repetitions. The compiler refuses an unknown bound. Units are `B`, `KiB` and `MiB`. The [memory rules](memory.md) explain what counts.
 - `retains packet <= 2B` inside a function requires proof that the binding needs at most two retained payload bytes at this point. Its original length and indexes stay valid for all proven future reads. An unproven limit produces `E304`. The [worked example](../examples/future.duo) shows how to check automatic reclamation.
 - `peak 8MiB` caps tracked live runtime mappings while a function executes. Nested scopes can tighten the cap. See the [memory guide](memory.md) for exclusions.
-- `noalloc` requires a compiler proof that execution avoids managed allocations. The checker conservatively rejects I/O, managed construction, potentially copying assignments and calls that may allocate.
+- `noalloc` requires a compiler proof that execution avoids managed allocations. The checker conservatively rejects I/O, managed construction, potentially copying assignments and calls that may allocate. A record with plain fields that comes out of a list counts as construction when it is needed as a whole, such as in `f(items[0])`. Reading its fields does not, whether with `items[0].price`, in a loop over the items or behind `let item = items[0]`.
 - `uses none` rejects I/O. An omitted permission list allows console output for small programs. An explicit list replaces that default. The compiler checks indirect calls, including recursion.
 
 | Permission | Allows |
@@ -512,7 +512,7 @@ A program that expects such a case uses the operation with `try` in front, which
 | `files` | [Files and folders](reference.md#files) |
 | `database` | [The store](reference.md#the-store), a file with texts by key |
 | `net` | The [HTTP server](reference.md#http-server) |
-| `connect` | [Outgoing connections](reference.md#outgoing-connections). Applications use `fetch` from `client` and `pgSelect` and `pgQuery` from `postgres`, see [PostgreSQL](#postgresql) and [encrypted connections](#encrypted-connections). |
+| `connect` | [Connections](reference.md#connections). Applications use `fetch` from `client` and `pgSelect` and `pgQuery` from `postgres`, see [PostgreSQL](#postgresql) and [encrypted connections](#encrypted-connections). |
 | `process` | [Other programs](#other-programs). A started program can do whatever the user of the process may do, so only trusted code should have this permission. |
 | `workspace` | A range of numbers for compilers and other [tools](reference.md#tools-for-compilers), also shared by the workers of a pool |
 | `executable` | Writing and starting executables. Only trusted code should have this permission. |
@@ -658,7 +658,7 @@ fn main() uses files, console {
 }
 ```
 
-`duoryn test notes.duo` runs all tests of a program. A test names its permissions like a function. Each one runs in a process of its own for up to 30 seconds. It passes when its body ends, also with a `return`. A failed `assert`, a `?` with a failure and `exitProgram`, even with 0, fail it. Empty suites fail unless `--allow-empty` is explicit.
+`duoryn test notes.duo` runs all tests of a program. `duoryn test notes.duo invoice` runs only those with this text in their name. A test names its permissions like a function. Each one runs in a process of its own for up to 30 seconds. It passes when its body ends, also with a `return`. A failed `assert`, a `?` with a failure and `exitProgram`, even with 0, fail it. Empty suites fail unless `--allow-empty` is explicit.
 
 `testFolder()` makes a new empty folder for the running test, another one at each call. The folders stand in `TMPDIR` or `/tmp` and disappear with everything in them when the test has ended, also after a failure.
 
@@ -759,7 +759,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.7.0.vsix
+code --install-extension duoryn-0.8.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1413,6 +1413,133 @@ fn main() uses connect, files, clock, random, env, console {
 `smtps://user:password@host:465` uses TLS from the start and `smtp://user:password@host:587` turns it on before the login (STARTTLS). Without TLS there is no login unless the address says `?tls=none&login=plain`. `server.token` takes a token of OAuth 2 in place of the password.
 
 An address or a header with a line break is an error, so nobody can add recipients through a form. `rejected` in the receipt names addresses that the server refused. An error means that the mail was not taken, except when `mailUnclear(reason)` is true: then the connection broke at the very end. With the same `id` most servers drop a second copy. Send mail from a [background job](#background-jobs), so that a request does not wait and a failure gets another try.
+
+## Servers with their own protocol
+
+`serveHttp` speaks HTTP. For another protocol, `openListener` listens on a port or on a local socket, `acceptConnection` lets the next one in, and `waitConnections` tells who can go on. One process looks after all of them. In this protocol every line is a request, and its length is the answer:
+
+```duoryn
+record Guest { arrived: Bytes, leaving: Bytes }
+
+const LONGEST: Int = 65536
+
+fn answers(guest: Guest, data: Bytes) -> Guest {
+    var arrived = guest.arrived + data
+    var leaving = guest.leaving
+    var end = arrived.indexOf(10)
+    while end < arrived.len {
+        leaving += (intText(end) + "\n").asBytes()
+        arrived = arrived.slice(end + 1)
+        end = arrived.indexOf(10)
+    }
+    return Guest { arrived: arrived, leaving: leaving }
+}
+
+// Receive what is there and send what fits. None when this guest has gone or breaks the rules.
+fn attend(id: Int, guest: Guest) -> Option<Guest> uses connect {
+    var next = guest
+    if guest.leaving.len == 0 {
+        match receiveData(id, LONGEST, 0) {
+            Ok(data) {
+                if data.len == 0 { return None }
+                next = answers(guest, data)
+            }
+            Err(_) { return None }
+        }
+    }
+    match sendSome(id, next.leaving, 0) {
+        Ok(sent) { next.leaving = next.leaving.slice(sent) }
+        Err(_) { return None }
+    }
+    return if next.arrived.len > LONGEST { None } else { Some(next) }
+}
+
+fn main() uses net, connect, console {
+    let door = openListener("127.0.0.1", 0)?
+    print(listenerPort(door))
+    var guests = emptyMap<Int, Guest>()
+    while true {
+        var receiving = [door]
+        var sending = emptyList<Int>()
+        for id in guests.keys() { if guests[id].leaving.len > 0 { sending.push(id) } else { receiving.push(id) } }
+        for id in waitConnections(receiving, sending, 60000) {
+            if id == door {
+                match acceptConnection(door)? {
+                    Some(guest) { guests[guest] = Guest { arrived: bytes(0), leaving: bytes(0) } }
+                    None { }
+                }
+            } else {
+                match attend(id, guests[id]) {
+                    Some(guest) { guests[id] = guest }
+                    None {
+                        let _ = closeConnection(id)
+                        guests.remove(id)
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+A guest who does not fetch the answers gets no new ones, so nobody can fill the memory. A real protocol also ends connections on which nothing has happened for a while. A process can have about 1,000 connections of this kind. For a local socket, write `openListener("unix:/run/app/app.sock", 0)`. Who may use it is decided by the rights of its folder.
+
+## Your own data files
+
+For most programs the [store](architecture.md#stores) is enough. A program that keeps its own large files, such as a database, an index or a queue, opens a file once and then works on any part of it:
+
+```duoryn
+fn main() uses files, console {
+    let file = openFile("numbers.data", true)?
+    writeAt(file, 8192, "second page".asBytes())?
+    writeAt(file, 0, "first page".asBytes())?
+    syncFile(file)?
+    print(readAt(file, 8192, 11)?.asText())
+}
+```
+
+What `writeAt` writes can get lost when the power fails, until `syncFile` has returned. Several writes before one `syncFile` can arrive in any order and in parts, so a file needs checksums or a log to tell a complete change from half of one. After an error of `syncFile` nobody knows what is on the disk: end the program and read the file again.
+
+### One process writes, all others read
+
+The workers of a server are processes, and each has its own values. `shareMemory` before `serveHttp` gives all of them a range of bytes in common. Here one process of `runEvery` writes a new page each second, and the workers read the newest one without a message and without a copy:
+
+```duoryn
+use http
+use time
+
+const PAGES: Int = 16
+
+// Cell 0 has the number of the newest page.
+fn refresh() uses workspace, clock {
+    let next = workGet(0) + 1
+    let page = 4096 * (next % PAGES)
+    setSharedInt(page, next)
+    setSharedInt(page + 8, unixMillis())
+    workSet(0, next)
+    workWake(0)
+}
+
+fn handle(request: Request) -> Response uses workspace {
+    sealMemory(0, 4096 * PAGES)
+    let page = 4096 * (workGet(0) % PAGES)
+    return Response { body: "page " + intText(sharedInt(page)) + " from " + isoTime(sharedInt(page + 8)) }
+}
+
+fn main() uses workspace, net, clock {
+    shareWork(0, 512)
+    shareMemory(4096 * PAGES)?
+    runEvery(1000, refresh)
+    listen(8080)?
+    serveHttp(handle, 4)
+}
+```
+
+- A page is written first, and its number becomes visible after that. A reader never sees half of a page, as long as the writer does not come back to it too early.
+- `sealMemory` takes the right to write from the worker for good. A fault in a handler can then end this worker, but it cannot damage the pages.
+- `largePages(0, size)` makes reads at random places of a large part faster, once it is filled. In a test with 1 GiB, a read took 270 nanoseconds in place of 490.
+- `workAdd` and `workSwap` are for numbers that several processes change. `workWait` sleeps until a number changes, and `workWake` wakes the sleepers.
+- A process can end at any moment, also between two steps that belong together. Do not build a lock out of these operations when a process may die while it has it. `lockFile` ends with its process.
 
 ## Files in an object store
 

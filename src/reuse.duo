@@ -932,6 +932,13 @@ fn computed(op: Int, a: Int, b: Int) -> Result<Int> {
     return Err("only the program knows it")
 }
 
+// The bytes of a word in the opposite order
+fn turned(k: Int) -> Int {
+    var result = 0
+    for i in 0..8 { result = bitOr(result, shiftLeft(bitAnd(shiftRight(k, 8 * i), 255), 56 - 8 * i)) }
+    return result
+}
+
 // Another value that is the same as this one but simpler, or 0. The node itself
 // can also change.
 fn simplified(n: Int, b: Int) -> Int uses workspace, console {
@@ -954,6 +961,10 @@ fn simplified(n: Int, b: Int) -> Int uses workspace, console {
         return 0
     }
     if op == NEG { return if isConstant(left) && workGet(left + 5) > -FAR { known(-workGet(left + 5)) } else { 0 } }
+    if op == TURNED {
+        if workGet(left) == TURNED { return workGet(left + 1) }
+        return if isConstant(left) { known(turned(workGet(left + 5))) } else { 0 }
+    }
     if op > REM || op == HIGH { return 0 }
     if left == right {
         if op == SUB || op == XOR { return known(0) }

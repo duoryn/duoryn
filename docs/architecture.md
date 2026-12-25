@@ -33,6 +33,7 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [assertions.duo](../src/assertions.duo) | `assert`, and the values in its message |
 | [builtins.duo](../src/builtins.duo) | Checked runtime calls and their required effects |
 | [arithmetic.duo](../src/arithmetic.duo) | Checked operators |
+| [rows.duo](../src/rows.duo) | Lists that hold the plain fields of their records themselves |
 | [equality.duo](../src/equality.duo) | Comparison of lists, maps, records, options and other values with parts |
 | [native.duo](../src/native.duo) and [linker.duo](../src/linker.duo) | Instruction encoding, ELF headers, call resolution, effect propagation and removal of unreachable code |
 | [optimizer.duo](../src/optimizer.duo) | The stages of the optimizer, for each function that a program needs |

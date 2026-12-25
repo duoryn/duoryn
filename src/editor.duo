@@ -503,12 +503,6 @@ fn publish(before: Session, path: Text) -> Session uses console {
     return session
 }
 
-fn hexDigit(c: Int) -> Int {
-    if c >= 48 && c <= 57 { return c - 48 }
-    if smallLetter(c) >= 97 && smallLetter(c) <= 102 { return smallLetter(c) - 87 }
-    return -1
-}
-
 // The path of a file, or the whole address of a document without one.
 fn uriPath(uri: Text) -> Text {
     if !uri.startsWith("file://") { return uri }

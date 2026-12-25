@@ -1783,8 +1783,8 @@
         mov     eax, edx
 
 # __dropQuick: value -> 0 done, 1 dispose of a group, 2 another kind, 3 its area needs attention
-# A record without owned fields and a list of plain numbers go at once when they
-# have a small block of memory.
+# A record without owned fields and a list of plain numbers or rows go at once when
+# they have a small block of memory. The kinds of such lists end with the same 32 bits.
         pop     rdi
         mov     rax, [rdi+8]
         test    rax, rax
@@ -1831,8 +1831,10 @@
         jmp     1b
 3:      cmp     rax, -5
         je      4f
-        cmp     rax, -2
+        cmp     eax, -2
         jne     5f
+        test    rax, rax
+        jns     5f
         mov     rax, [rdi+24]
         cmp     rax, 1908
         ja      4f
@@ -1901,8 +1903,10 @@
         je      4f
         cmp     rax, -5
         je      4f
-        cmp     rax, -2
-        je      7f
+        cmp     eax, -2
+        jne     0f
+        test    rax, rax
+        js      7f
 0:      mov     qword ptr [rdi+8], 1
         mov     qword ptr [r8], 2
         mov     [r8+8], rdi

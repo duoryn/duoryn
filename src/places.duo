@@ -10,7 +10,8 @@
 // withItem and the token of its index.
 // Step kinds: 0 the only field of its record, 1 list item, 2 field, 3 byte,
 // 4 map[key], 5 map.getOr(key, value) with the local of the value, which the map
-// keeps when the key is missing.
+// keeps when the key is missing, 6 row of a list, with the number of its fields, 7 field
+// of a row, see rows.duo.
 
 // The token after the matching bracket.
 fn closing(open: Int, left: Int, right: Int) -> Int uses workspace {
@@ -59,7 +60,7 @@ fn mayBeOwn(id: Int) -> Bool uses workspace { return called(id) != 0 || workGet(
 
 // 1 for an assignment to a part of a variable, 2 for a push on a variable or
 // a part of one, 3 for put, 4 for remove, 5 for dropLast, 6 for insert, 0 for
-// the rest.
+// 7 for putInt, 8 for putNumber and the rest.
 fn placeUpdate(start: Int) -> Int uses workspace {
     if token(start) < 1120000 { return 0 }
     let at = pathEnd(start)
@@ -71,6 +72,8 @@ fn placeUpdate(start: Int) -> Int uses workspace {
     if named(token(at + 1), "remove") { form = 4 }
     if named(token(at + 1), "dropLast") { form = 5 }
     if named(token(at + 1), "insert") { form = 6 }
+    if named(token(at + 1), "putInt") { form = 7 }
+    if named(token(at + 1), "putNumber") { form = 8 }
     if form == 0 || mayBeOwn(token(at + 1)) && callee(token(at + 1), placeType(start, at)) != 0 { return 0 }
     let after = token(closing(at + 2, 40, 41))
     if after == 46 || after == 91 || after == 63 || precedence(after) != 0 { return 0 }
@@ -142,7 +145,13 @@ fn placeSteps(variable: Int, end: Int) -> Int uses workspace, console {
             if t == 4 {
                 workSet(step, 3)
                 t = 1
-            } else { t = workGet(t + 1) }
+            } else {
+                t = workGet(t + 1)
+                if rowFields(t) > 0 {
+                    workSet(step, 6)
+                    workSet(step + 2, rowFields(t))
+                }
+            }
         } else {
             advance()
             let name = identifier()
@@ -153,6 +162,7 @@ fn placeSteps(variable: Int, end: Int) -> Int uses workspace, console {
             if field < 0 { unknownField(t, name) }
             workSet(step, 2)
             if transparentRecord(t) { workSet(step, 0) }
+            if n > 0 && workGet(step - 3) == 6 { workSet(step, 7) }
             workSet(step + 1, field)
             t = workGet(workGet(t + 3) + 1 + 2 * field)
         }
@@ -253,13 +263,17 @@ fn walkPlace(p: Int, steps: Int) -> Bool uses workspace, console {
     for i in 0..steps {
         let step = 610 + 3 * i
         let what = workGet(step)
-        if what != 0 {
+        if what == 7 {
+            // The fields of a row stand in the list itself.
+            emit("48 8d 80")
+            bits(8 * workGet(step + 1), 4)
+        } else if what != 0 {
             if inside { ownSlot() } else {
                 load(p)
                 ownValue()
                 save(p)
             }
-            if what > 3 {
+            if what == 4 || what == 5 {
                 pushValue()
                 load(workGet(step + 1))
                 pushValue()
@@ -269,12 +283,13 @@ fn walkPlace(p: Int, steps: Int) -> Bool uses workspace, console {
                     if managed(workGet(workGet(step + 2) + 1)) { workSet(workGet(step + 2) + 1, 1) }
                     runtime("__mapMade")
                 } else { runtime("__mapAt") }
-            } else if what == 1 {
+            } else if what == 1 || what == 6 {
                 // The list moves to RCX and the index to RAX.
                 emit("48 89 c1")
                 load(workGet(step + 1))
                 emit("48 3b 01 0f 83")
                 failsAt("__indexFailure")
+                if what == 6 { rowPlace(0, workGet(step + 2)) }
                 emit("48 8d 44 c1 20")
             } else {
                 emit("48 8d 80")
@@ -350,10 +365,32 @@ fn updatePlace(form: Int) uses workspace, console {
     let start = cursor()
     let end = pathEnd(start)
     let p = lookup(current())
+    let whole = form == 3 && isMap(placeType(start, end))
     changePlace(form)
     releaseKeys(first)
     workSet(13, first)
-    changed(p, CHANGED, start, end, if form == 3 { end + 3 } else { 0 }, form == 3 || form == 1 && token(end) == 61)
+    changed(p, CHANGED, start, end, if whole { end + 3 } else { 0 }, whole || form == 1 && token(end) == 61)
+}
+
+// list[i] = row, with the row in RAX. These steps lead to the list, and the next one is
+// the row.
+fn changeRow(p: Int, steps: Int, owned: Bool) uses workspace, console {
+    let value = declare(0, 1, false)
+    save(value)
+    if walkPlace(p, steps) { ownSlot() } else {
+        load(p)
+        ownValue()
+        save(p)
+    }
+    let step = 610 + 3 * steps
+    emit("48 89 c1")
+    load(workGet(step + 1))
+    emit("48 3b 01 0f 83")
+    failsAt("__indexFailure")
+    emit("48 89 c2")
+    rowPlace(2, workGet(step + 2))
+    load(value)
+    rowWrite(workGet(step + 2), owned)
 }
 
 fn changePlace(call: Int) uses workspace, console {
@@ -376,9 +413,14 @@ fn changePlace(call: Int) uses workspace, console {
     effect(64)
     var t = placeSteps(p, pathEnd(start))
     var steps = workGet(603)
+    let intoBytes = form > 6 || form == 3 && t == 4
     let byteStep = steps > 0 && workGet(610 + 3 * (steps - 1)) == 3
+    let words = if kind(t) == 1 { rowFields(workGet(t + 1)) } else { 0 }
+    // Whether the new value keeps an owner of its own, when it is a row
+    var owned = true
     let op = current()
     var key = 0
+    var size = 0
     if form == 2 {
         if kind(t) != 1 {
             workSet(2, cursor() + 1)
@@ -388,10 +430,11 @@ fn changePlace(call: Int) uses workspace, console {
         advance()
         want(40)
         typedValue(workGet(t + 1))
+        if words > 0 { owned = !lent() }
         want(41)
         if steps == 0 {
             loadInto(1, p)
-            pushItem(p, false)
+            if words > 0 { pushRow(p, false, words, owned) } else { pushItem(p, false) }
             return
         }
     } else if form == 5 || form == 4 && kind(t) == 1 {
@@ -411,6 +454,24 @@ fn changePlace(call: Int) uses workspace, console {
         save(key)
         want(44)
         typedValue(workGet(t + 1))
+        if words > 0 { owned = !lent() }
+        want(41)
+    } else if intoBytes {
+        advance()
+        if t != 4 { stop("E206 " + spelling(current()) + " requires Bytes, got " + describeType(t)) }
+        advance()
+        want(40)
+        typed(1, 1)
+        key = declare(0, 1, false)
+        save(key)
+        want(44)
+        if form == 8 {
+            typed(1, 1)
+            size = declare(0, 1, false)
+            save(size)
+            want(44)
+        }
+        if form == 3 { typedValue(4) } else { typed(1, 1) }
         want(41)
     } else if form > 2 {
         advance()
@@ -429,6 +490,10 @@ fn changePlace(call: Int) uses workspace, console {
         if steps > 0 && op == 61 && what == 5 { stop("E205 write map[key] = value") }
         advance()
         typedValue(t)
+        if op == 61 && steps > 0 && what == 6 {
+            changeRow(p, steps - 1, !lent())
+            return
+        }
         if op == 61 && steps > 0 && what == 4 {
             // map[key] = value is map.put(key, value).
             key = workGet(last + 1)
@@ -467,12 +532,29 @@ fn changePlace(call: Int) uses workspace, console {
     if form == 2 {
         emit("48 89 c1")
         load(value)
-        if inside { pushItem(address, true) } else { pushItem(p, false) }
+        let to = if inside { address } else { p }
+        if words > 0 { pushRow(to, inside, words, owned) } else { pushItem(to, inside) }
         return
     }
     if form == 5 {
         pushValue()
         runtime("__dropLast")
+    } else if intoBytes {
+        pushValue()
+        load(key)
+        pushValue()
+        if size != 0 {
+            load(size)
+            pushValue()
+        }
+        load(value)
+        pushValue()
+        if form == 3 { runtime("__putPart") } else if form == 7 { runtime("__putInt") } else { runtime("__putNumber") }
+    } else if form == 6 && words > 0 {
+        emit("48 89 c1")
+        loadInto(2, key)
+        load(value)
+        rowChange("__rowGap", words, owned)
     } else if form > 2 {
         pushValue()
         if form == 3 || form == 6 {

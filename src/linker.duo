@@ -56,7 +56,7 @@ fn operationNeeds(name: Text, allowed: Int) -> Text {
 fn findLive() uses workspace {
     for i in 0..workGet(6) {
         let f = func(i)
-        workSet(f + 12, if workGet(17) == 1 && workGet(f + 48) == 1 || workGet(17) == 0 && f == workGet(8) { 1 } else { 0 })
+        workSet(f + 12, if workGet(17) == 1 && chosenTest(f) || workGet(17) == 0 && f == workGet(8) { 1 } else { 0 })
     }
     var changed = true
     while changed {
@@ -159,6 +159,7 @@ fn link() uses workspace, console {
         }
     }
     if workGet(23) == 1 { linkSymbols() }
+    if workGet(24) == 2 { linkProfile() }
     linkLocations()
     // Mark images emitted by this toolchain, outside executable paths.
     for ch in "\nDuoryn ELF v1\n".asBytes() { out(ch) }
@@ -202,6 +203,35 @@ fn linkSymbols() uses workspace, console {
     patch(60, 4 + 65536 * 3)
 }
 
+// The functions of a profiled program: handler, way back, how many, and for each function
+// its place, its size, and its name as a line and as JSON.
+fn linkProfile() uses workspace, console {
+    patch(workGet(PROFILE), 4194304 + pc())
+    bits(4194304 + workGet(PROFILE + 1), 8)
+    bits(4194304 + workGet(PROFILE + 2), 8)
+    let count = pc()
+    bits(0, 8)
+    var functions = 0
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if workGet(f + 12) == 1 {
+            let name = fullName(workGet(f))
+            let own = !name.startsWith("__")
+            let place = if own { placeText(workGet(f + 15)) } else { "" }
+            let line = if own { name + "  " + place } else { name.slice(2) + "  of the language" }
+            let json = "\"function\":" + jsonQuote(name) + if own { ",\"place\":" + jsonQuote(place) } else { "" }
+            bits(workGet(f + 14), 4)
+            bits(workGet(f + 13) - workGet(f + 5), 4)
+            bits(line.len, 4)
+            bits(json.len, 4)
+            for ch in line.asBytes() { out(ch) }
+            for ch in json.asBytes() { out(ch) }
+            functions += 1
+        }
+    }
+    patch(count, functions)
+}
+
 fn symbolName(name: Text) uses workspace, console {
     for ch in name.asBytes() { out(ch) }
     out(0)
@@ -212,9 +242,13 @@ fn section(fields: List<Int>) uses workspace, console {
     for i in 0..fields.len { if i < 2 { bits(fields[i], 4) } else { bits(fields[i], 8) } }
 }
 
-fn linkLocation(address: Int, at: Int) uses workspace, console {
+fn placeText(at: Int) -> Text uses workspace {
     let path = filePath(begin(at))
-    let label = path.asBytes().slice(directory(path).len, path.len).asText() + ":" + intText(line(at)) + ": "
+    return path.asBytes().slice(directory(path).len, path.len).asText() + ":" + intText(line(at))
+}
+
+fn linkLocation(address: Int, at: Int) uses workspace, console {
+    let label = placeText(at) + ": "
     bits(address, 4)
     bits(label.len, 4)
     for ch in label.asBytes() { out(ch) }

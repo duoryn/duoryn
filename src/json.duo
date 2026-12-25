@@ -245,10 +245,9 @@ fn jsonSchema(root: Int) -> List<Int> uses workspace, console {
             bits(shape, 8)
             if shape > 5 {
                 let item = workGet(t + 1)
-                var owned = 0
-                if managed(item) { owned = 1 }
                 bits(places[item] - places[t], 8)
-                bits(owned, 8)
+                // 1 for items with owners, and for rows their fields come on top.
+                bits(if kind(t) == 1 && rowFields(item) > 0 { 1 + rowFields(item) } else if managed(item) { 1 } else { 0 }, 8)
             }
         }
     }

@@ -56,9 +56,9 @@ class Applications(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name)
 
-    def cli(self, *args, status=0, data=b"", env=None):
+    def cli(self, *args, status=0, data=b"", env=None, seconds=15):
         result = subprocess.run([DUO, *args], cwd=self.dir, input=data,
-                                timeout=15, capture_output=True, env=env)
+                                timeout=seconds, capture_output=True, env=env)
         self.assertEqual(result.returncode, status,
                          (args, result.stderr[:512], result.stdout[:512]))
         return result
@@ -977,6 +977,114 @@ for i in 0..80000 {""" + expr + "} print(" + ("s.items.len" if expr.startswith("
             self.assertLess(profile["copied_bytes"], 200_000)
             self.assertGreater(profile["copied_bytes"], 1_000)
 
+    def test_profile_by_function(self):
+        """The function that works most stands first, also in other processes."""
+        # So much code that no compiler puts these functions in the place of their calls, also not those of the changed ones.
+        code = """fn heavy(n: Int) -> Int {
+    var sum = 0
+    for i in 0..n / 100 { HEAVY }
+    return sum
+}
+
+fn light(n: Int) -> Int {
+    var sum = 1
+    for i in 0..n / 100 { LIGHT }
+    return sum
+}
+
+fn many(i: Int) -> Int { return heavy(60000000 + i) }
+
+fn main() uses console, args {
+    print(light(10000000) != heavy(90000000))
+    if argCount() > 0 { print([1, 2].parallelMap(many).getOr([]).len) exitProgram(3) }
+}"""
+        code = code.replace("HEAVY", " ".join(["sum = wrapMul(sum + i, 31) / 3"] * 100)).replace("LIGHT", " ".join(["sum = wrapMul(sum + i, 37) / 3"] * 100))
+        source = self.source(code)
+        counts = []
+        for more, status in (([], 0), (["--", "x"], 3)):
+            told = json.loads(self.cli("profile", source, "--json", *more, status=status).stderr)
+            by = {f["function"]: f for f in told["functions"]}
+            self.assertEqual(told["functions"][0], {"function": "heavy", "place": "app.duo:1", "samples": by["heavy"]["samples"]})
+            self.assertEqual(sum(f["samples"] for f in told["functions"]) + told["outside_samples"], told["samples"])
+            self.assertGreater(by["heavy"]["samples"], 1.5 * by["light"]["samples"])
+            self.assertGreater(by["light"]["samples"], 3)
+            counts.append(by["heavy"]["samples"] / by["light"]["samples"])
+        self.assertGreater(counts[1], 1.5 * counts[0])
+        text = self.cli("profile", source).stderr.decode()
+        self.assertRegex(text, r"Time by function, \d+ samples\n +\d+\.\d %  heavy  app\.duo:1\n +\d+\.\d %  light  app\.duo:7\n")
+        # Without the command, no program has a timer or the names.
+        app = self.build(code)
+        self.assertNotIn(b"heavy", app.read_bytes())
+
+    def test_server_with_its_own_protocol(self):
+        """The example of the documents, with many guests who come in parts, are slow, go away or send too much, and on a local socket."""
+        text = (ROOT / "docs/language.md").read_text()
+        code = re.search(r"## Servers with their own protocol.*?```duoryn\n(.*?)```", text, re.S)[1]
+        for local in (False, True):
+            path = str(self.dir / "door")
+            app = self.build(code.replace('openListener("127.0.0.1", 0)', f'openListener("unix:{path}", 0)') if local else code)
+            server = subprocess.Popen([app], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                port = int(server.stdout.readline())
+                self.assertEqual(port == 0, local)
+
+                def connect():
+                    s = socket.socket(socket.AF_UNIX if local else socket.AF_INET)
+                    s.settimeout(20)
+                    s.connect(path if local else ("127.0.0.1", port))
+                    return s
+                guests = [connect() for _ in range(300)]
+                for n, s in enumerate(guests): s.sendall(b"x" * n)
+                for s in guests[::7]: s.close()
+                for n, s in enumerate(guests):
+                    if n % 7: s.sendall(b"yy\n\nabc\n")
+                for n, s in enumerate(guests):
+                    want = b"%d\n0\n3\n" % (n + 2)
+                    if n % 7: self.assertEqual(s.recv(len(want), socket.MSG_WAITALL), want)
+                # One who sends far too much without a line is closed, and the others go on.
+                with connect() as s, self.assertRaises((ConnectionError, AssertionError)):
+                    s.sendall(b"z" * 5000000)
+                    self.assertNotEqual(s.recv(1), b"")
+                # One who does not read the answers does not hold up anybody.
+                slow = connect()
+                slow.settimeout(0.5)
+                with contextlib.suppress(TimeoutError):
+                    while True: slow.sendall(b"\n" * 65536)
+                guests[1].sendall(b"last\n")
+                self.assertEqual(guests[1].recv(2, socket.MSG_WAITALL), b"4\n")
+                memory = int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{server.pid}/status").read_text())[1])
+                self.assertLess(memory, 30000)
+                self.assertIsNone(server.poll())
+                for s in guests + [slow]: s.close()
+                late = connect()
+                late.sendall(b"12345\n")
+                self.assertEqual(late.recv(2, socket.MSG_WAITALL), b"5\n")
+                late.close()
+                if not local:
+                    again = self.cli("run", self.source(f'fn main() uses net {{ let _ = openListener("127.0.0.1", {port})? }}'), status=1).stderr
+                    self.assertIn(b"another program uses this port", again)
+            finally:
+                server.kill()
+                server.communicate()
+        self.assertEqual(self.run_app(self.build("""fn main() uses net, connect, console {
+    let door = openListener("127.0.0.1", 0)?
+    print(acceptConnection(door)? == None) print(waitConnections([door], [], 0).len) print(listenerPort(door) > 0)
+    let two = openListener("127.0.0.1", 0)?
+    print(listenerPort(two) != listenerPort(door)) print(closeConnection(door)) print(listenerPort(door))
+    print(match acceptConnection(door) { Ok(_) { "?" } Err(e) { e } })
+    print(match receiveData(two, 5, 0) { Ok(_) { "?" } Err(e) { e } })
+}"""), "x"), ["true", "0", "true", "true", "true", "0", "listener is not open", "connection lost"])
+
+    def test_choice_of_tests(self):
+        source = self.source('use other\nfn main() { print(n()) }\ntest "adds two" { assert(n() == 1) }\ntest "adds three" { assert(n() == 2) }\ntest "a \\"quote" { }')
+        self.source('fn n() -> Int { return 1 }\ntest "of the module" { }', "other.duo")
+        def told(*words, status=0): return sorted(self.cli("test", source, *words, status=status).stdout.decode().splitlines())
+        self.assertEqual(told("two"), ["1 passed, 0 failed", "PASS adds two"])
+        self.assertEqual(told("adds", status=1), ["1 passed, 1 failed", "FAIL adds three", "PASS adds two"])
+        self.assertEqual(told("module"), ["1 passed, 0 failed", "PASS of the module"])
+        self.assertEqual(len(told(status=1)), 5)
+        self.assertIn(b'has \"nothing\" in its name'.replace(b"\\", b""), self.cli("test", source, "nothing", status=1).stderr)
+
     def test_locks_and_staging(self):
         src = self.source('use lib\nfn main(){print(f())} test "f" {assert(f()==7)}')
         self.source("fn f()->Int{return 7}", "lib.duo")
@@ -1594,6 +1702,425 @@ fn main() uses net, args, console { print(listenOn(arg(0), parseInt(arg(1)).getO
                         else: proc.send_signal(end)
                         self.assertEqual(proc.wait(timeout=15), 0 if end == signal.SIGTERM else -9)
                 self.assertTrue(place.is_socket())
+
+    def test_files_that_stay_open(self):
+        out = self.run_app(self.build("""fn say(r: Result<Bool>) { match r { Ok(x) { print(x) } Err(e) { print(e) } } }
+fn number(r: Result<Int>) { match r { Ok(x) { print(x) } Err(e) { print(e) } } }
+fn main() uses files, console {
+    let f = openFile("data", true)?
+    number(openSize(f))
+    say(writeAt(f, 5, "hello".asBytes()))
+    say(writeAt(f, 0, "abc".asBytes() + bytes(2, 46)))
+    say(syncFile(f))
+    print(readAt(f, 0, 100)?.asText())
+    print(readAt(f, 8, 1)?.asText())
+    print(readAt(f, 10, 5)?.len)
+    print(readAt(f, 1000, 5)?.len)
+    say(resizeFile(f, 7))
+    number(openSize(f))
+    say(resizeFile(f, 9))
+    print(readAt(f, 5, 9)? == "he".asBytes() + bytes(2))
+    let r = openFile("data", false)?
+    say(writeAt(r, 0, bytes(1)))
+    say(resizeFile(r, 0))
+    print(readAt(r, 0, 3)?.asText())
+    say(closeFile(f))
+    say(closeFile(f))
+    say(writeAt(f, 0, bytes(1)))
+    for wrong in [0, -1, 3, 33, 9223372036854775807, -9223372036854775807] { say(syncFile(wrong)) }
+    match readAt(r, -1, 5) { Ok(x) {} Err(e) { print(e) } }
+    match readAt(r, 0, 2000000000) { Ok(x) {} Err(e) { print(e) } }
+    say(writeAt(r, -1, bytes(1)))
+    number(openFile("none", false))
+    number(openFile(".", false))
+    number(openFile("/dev/zero/x", true))
+    var last = 0
+    for i in 0..31 { last = openFile("data", false)? }
+    print(last)
+    number(openFile("data", false))
+    say(closeFile(7))
+    print(openFile("data", true)?)
+}"""))
+        self.assertEqual(out, ["0", "true", "true", "true", "abc..hello", "l", "0", "0", "true", "7", "true", "true",
+                               "this file is open for reading only, number 2", "this file is open for reading only, number 2", "abc", "true",
+                               "no file is open with the number 1", "no file is open with the number 1", *[f"no file is open with the number {n}" for n in (0, -1, 3, 33, 2**63 - 1, 1 - 2**63)],
+                               "expected a start from 0 and a length of 0 to 1 GiB", "expected a start from 0 and a length of 0 to 1 GiB", "expected a place from 0",
+                               "no such file or folder: none", "expected a file with places that can be read, not a pipe or a folder: .", "a file stands where a folder should be: /dev/zero/x",
+                               "32", "32 files are open already, close one before data", "true", "7"])
+
+    def test_shared_cells(self):
+        out = self.run_app(self.build("""fn main() uses workspace, console {
+    print(workAdd(3, 5)) print(workAdd(3, -7)) print(workGet(3))
+    print(workSwap(3, -2, 9)) print(workSwap(3, -2, 10)) print(workGet(3))
+    workStore(100, "abcdefghij".asBytes())
+    print(workBytes(100, 10).asText()) print(workGet(100)) print(workGet(101))
+    print(workBytes(101, 3) == bytes(2, 105) + bytes(1)) print(workBytes(101, 0).len)
+    workStore(8388607, bytes(8, 1)) print(workGet(8388607))
+    print(workWait(3, 8, 0)) print(workWait(3, 9, 20)) workWake(3)
+}"""))
+        self.assertEqual(out, ["5", "-2", "-2", "true", "false", "9", "abcdefghij", "7523094288207667809", "27241", "false", "0", "72340172838076673", "true", "false"])
+        for code, message in (("workStore(8388607, bytes(9))", "workspace index 8388608 outside range"), ("print(workBytes(-1, 1).len)", "workspace index -1 outside range"),
+                              ("print(workBytes(0, 9223372036854775807).len)", "outside range"), ("print(workBytes(0, -1).len)", "expected a number of bytes from 0"),
+                              ("print(workAdd(8388608, 1))", "workspace index 8388608 outside range"), ("workSet(1, 9223372036854775807) print(workAdd(1, 1))", "integer overflow"),
+                              ("workSet(1, -9223372036854775807) print(workAdd(1, -2))", "integer overflow"), ("print(workWait(1, 0, -1))", "expected 0 to 86400000 milliseconds")):
+            with self.subTest(code=code):
+                self.assertIn(message, self.cli("run", self.source(f"fn main() uses workspace, console {{ {code} }}"), status=1).stderr.decode())
+
+    def test_workers_share_cells_and_open_files(self):
+        """A lock in shared cells protects a file that all workers write, while others end."""
+        app = self.build("""use http
+fn lock() uses workspace {
+    while !workSwap(0, 0, 1) { workWait(0, 1, 1000) }
+}
+fn unlock() uses workspace { workSet(0, 0) workWake(0) }
+fn handle(r: Request) -> Response uses net, workspace, files {
+    if r.path == "/late" { return Response { body: match openFile("numbers", false) { Ok(n) { intText(n) } Err(e) { e } } } }
+    if r.path == "/close" { return Response { body: match closeFile(workGet(5)) { Ok(n) { "closed" } Err(e) { e } } } }
+    lock()
+    let n = workGet(1) + 1
+    workSet(1, n)
+    let ok = writeAt(workGet(5), 8 * (n - 1), bytes(8, 48 + n % 10))
+    unlock()
+    workAdd(2, 1)
+    if ok.isErr() { return Response { status: 500 } }
+    return Response { body: intText(n) }
+}
+fn main() uses net, workspace, files, console {
+    shareWork(0, 512)
+    workSet(5, openFile("numbers", true)?)
+    print(listen(0)?)
+    serveHttp(handle, 8)
+}""")
+        server = subprocess.Popen([app], stdout=subprocess.PIPE, cwd=self.dir)
+        try:
+            port = int(server.stdout.readline())
+            def ask(path="/"):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as answer:
+                    return answer.read()
+            with concurrent.futures.ThreadPoolExecutor(16) as pool:
+                numbers = sorted(int(x) for x in pool.map(lambda _: ask(), range(800)))
+            self.assertEqual(numbers, list(range(1, 801)))
+            self.assertEqual((self.dir / "numbers").read_bytes(), b"".join(bytes([48 + n % 10]) * 8 for n in range(1, 801)))
+            self.assertEqual(ask("/late"), b"open this file before serveHttp, then all workers can use it: numbers")
+            self.assertEqual(ask("/close"), b"the other workers still use this file, so it stays open until the server ends")
+            for worker in Path(f"/proc/{server.pid}/task/{server.pid}/children").read_text().split():
+                os.kill(int(worker), signal.SIGKILL)
+            time.sleep(.5)
+            self.assertEqual(ask(), b"801")
+        finally:
+            server.terminate()
+            self.assertEqual(server.wait(10), 0)
+            server.stdout.close()
+
+    def test_shared_memory(self):
+        out = self.run_app(self.build("""fn told(r: Result<Bool>) -> Text { match r { Ok(x) { return "yes" } Err(e) { return e } } }
+fn main() uses workspace, files, console {
+    print(told(shareMemory(100000))) print(told(shareMemory(5)))
+    // A size that stands there as a number is read without a call.
+    for at in 99900..99994 {
+        let one = at / at
+        setSharedNumber(at, 7, at * 720575940379)
+        assert(sharedNumber(at, 1) == sharedNumber(at, 1 * one) && sharedNumber(at, 2) == sharedNumber(at, 2 * one) && sharedNumber(at, 3) == sharedNumber(at, 3 * one) && sharedNumber(at, 4) == sharedNumber(at, 4 * one) && sharedNumber(at, 5) == sharedNumber(at, 5 * one) && sharedNumber(at, 6) == sharedNumber(at, 6 * one) && sharedNumber(at, 7) == sharedNumber(at, 7 * one))
+        setSharedNumber(at, 7, 0)
+    }
+    print(largePages(0, 100000))
+    print(sharedInt(99992)) setSharedInt(3, -5) print(sharedInt(3)) print(sharedNumber(3, 1)) print(sharedNumber(3, 7))
+    setSharedNumber(99999, 1, 255) print(sharedNumber(99999, 1)) setSharedNumber(50, 7, 72057594037927935) print(sharedNumber(56, 2))
+    setSharedBytes(1000, "hello world".asBytes()) print(sharedBytes(1006, 5).asText()) print(sharedBytes(100000, 0).len)
+    print(compareShared(1000, 5, "hello".asBytes())) print(compareShared(1000, 5, "help".asBytes())) print(compareShared(1000, 5, "hell".asBytes()))
+    print(compareShared(1000, 0, "".asBytes())) print(compareShared(1000, 4, "hello".asBytes())) print(compareShared(1000, 1, bytes(1, 200)))
+    moveShared(1000, 1003, 11) print(sharedBytes(1000, 14).asText()) moveShared(1003, 1000, 11) print(sharedBytes(1000, 14).asText())
+    let f = openFile("data", true)?
+    print(told(writeShared(f, 2, 1000, 5))) print(readShared(f, 0, 2000, 50)?) print(sharedBytes(2002, 5).asText())
+    sealMemory(4096, 8192) sealMemory(4096, 8192) setSharedInt(4088, 1) setSharedInt(12288, 1) print(sharedInt(4096))
+}"""))
+        self.assertEqual(out, ["yes", "this program has its shared memory already", "false", "0", "-5", "251", str(2**56 - 5), "255", "255", "world", "0",
+                               "0", "-1", "1", "0", "-1", "-1", "helhello world", "hello worldrld", "yes", "7", "hello", "0"])
+        begin = 'shareMemory(8192)? '
+        for code, message in (("print(sharedInt(0))", "call shareMemory first"), (begin + "print(sharedInt(8185))", "8 bytes of shared memory from 8185"), (begin + "print(sharedInt(-1))", "shared memory from -1"),
+                              (begin + "print(sharedInt(9223372036854775807))", "shared memory from 9223372036854775807"), (begin + "print(sharedBytes(1, 9223372036854775807).len)", "of shared memory from 1"),
+                              (begin + "print(sharedBytes(1, -1).len)", "expected a number of bytes from 0"), (begin + "print(sharedNumber(0, 8))", "expected 1 to 7 bytes"), (begin + "print(sharedNumber(0, 0))", "expected 1 to 7 bytes"),
+                              (begin + "setSharedNumber(0, 1, 256)", "256 does not fit into 1"), (begin + "setSharedNumber(0, 7, -1)", "-1 does not fit into 7"), (begin + "setSharedBytes(8190, bytes(3))", "3 bytes of shared memory from 8190"),
+                              (begin + "moveShared(0, 8000, 200)", "200 bytes of shared memory from 8000"), (begin + "moveShared(8000, 0, 200)", "200 bytes of shared memory from 8000"),
+                              (begin + "sealMemory(0, 4096) setSharedInt(4095, 1)", "can only read the shared memory at 4095"), (begin + "sealMemory(4096, 4096) setSharedInt(4089, 1)", "can only read the shared memory at 4089"),
+                              (begin + "sealMemory(0, 4096) sealMemory(4096, 4096) setSharedInt(4092, 1)", "can only read the shared memory at 4092"), ("shareMemory(4096 * 514)? for i in 0..257 { sealMemory(8192 * i, 4096) }", "a process can seal 256 separate parts"), (begin + "sealMemory(1, 4096)", "expected a multiple of 4096"), (begin + "sealMemory(0, 12288)", "12288 bytes of shared memory from 0"),
+                              ("print(shareMemory(0).isOk())", "expected 1 to 1099511627776 bytes"), (begin + "print(largePages(1, 8192))", "8192 bytes of shared memory from 1"),
+                              *((begin + f"print(sharedNumber({at}, {size}))", f"{size} bytes of shared memory from {at}") for size in range(1, 8) for at in (-8, -size, -1, 8193 - size, 9223372036854775807)),
+                              *((begin + f"print(sharedInt({at}))", f"8 bytes of shared memory from {at}") for at in range(-8, 0))):
+            with self.subTest(code=code):
+                self.assertIn(message, self.cli("run", self.source(f"fn main() uses workspace, console {{ {code} }}"), status=1).stderr.decode())
+
+    def test_sealed_parts_of_shared_memory(self):
+        """Whatever parts are sealed in whatever order, exactly the writes into them are refused."""
+        app = self.build("""fn main() uses workspace, console, args {
+    shareMemory(4096 * 24)?
+    let n = argCount() - 2
+    for i in 0..n / 2 { sealMemory(4096 * parseInt(arg(2 * i))?, 4096 * parseInt(arg(2 * i + 1))?) }
+    setSharedBytes(parseInt(arg(n))?, bytes(parseInt(arg(n + 1))?, 7))
+    print("written")
+}""")
+        rng, refused = random.Random(31), 0
+        for _ in range(400):
+            parts = [(at := rng.randrange(24), rng.randrange(1, min(5, 25 - at))) for _ in range(rng.randrange(7))]
+            at = max(0, 4096 * rng.randrange(24) + rng.randrange(-3, 4))
+            size = min(rng.choice([0, 1, 3, 8, 4096, 9000]), 4096 * 24 - at)
+            sealed = {page for first, count in parts for page in range(first, first + count)}
+            wrong = size > 0 and any(page in sealed for page in range(at // 4096, (at + size - 1) // 4096 + 1))
+            done = subprocess.run([app, *(str(n) for part in parts for n in part), str(at), str(size)], capture_output=True, timeout=15)
+            with self.subTest(parts=parts, at=at, size=size):
+                self.assertEqual(done.stdout, b"" if wrong else b"written\n")
+                self.assertEqual(f"can only read the shared memory at {at}\n" in done.stderr.decode(), wrong)
+            refused += wrong
+        self.assertTrue(60 < refused < 340, refused)
+
+    def test_crc32c(self):
+        """Against the values of RFC 3720 and a plain loop, for all short lengths, in parts and in shared memory."""
+        def plain(data, state=0):
+            state ^= 0xffffffff
+            for b in data:
+                state ^= b
+                for _ in range(8): state = state >> 1 ^ (0x82f63b78 if state & 1 else 0)
+            return state ^ 0xffffffff
+        rng = random.Random(7)
+        data = rng.randbytes(700)
+        (self.dir / "data").write_bytes(data)
+        out = self.run_app(self.build("""fn main() uses files, workspace, console {
+    let data = readFile("data")?
+    print(crc32c(bytes(32))) print(crc32c(bytes(32, 255))) print(crc32c("123456789".asBytes())) print(crc32c(bytes(0)))
+    shareMemory(700)? setSharedBytes(0, data)
+    for n in 0..80 { print(crc32c(data.slice(n % 9, n % 9 + n))) print(sharedCrc32c(n % 9, n)) }
+    for n in 0..80 { print(crc32c(data.slice(8 * n, 700), crc32c(data.slice(0, 8 * n)))) }
+    print(crc32c(data.slice(5, 300) + data.slice(17, 600) + bytes(3)))
+}"""), "x")
+        want = [0x8a9136aa, 0x62a8ab43, 0xe3069283, 0]
+        for n in range(80): want += 2 * [plain(data[n % 9:n % 9 + n])]
+        want += 80 * [plain(data)] + [plain(data[5:300] + data[17:600] + bytes(3))]
+        self.assertEqual(out, [str(n) for n in want])
+        self.assertIn(b"expected a CRC-32C of 0 to 4294967295", self.cli("run", self.source("fn main() { print(crc32c(bytes(1), -1)) }"), status=1).stderr)
+
+    def test_tools_for_own_files(self):
+        """Swapped bytes, sums that go on, zeros, pages that go back, room on the disk and a lock that does not wait."""
+        rng = random.Random(12)
+        numbers = [0, 1, -1, 255, 2 ** 63 - 1, -2 ** 63, *(rng.getrandbits(64) - 2 ** 63 for _ in range(200))]
+        out = self.run_app(self.build("fn main() uses console, args { for line in arg(0).split(\" \") { let n = parseInt(line)? print(swapBytes(n)) assert(swapBytes(swapBytes(n)) == n) } assert(swapBytes(1) == 72057594037927936 && swapBytes(-2) == -72057594037927937 && swapBytes(128) == -9223372036854775807 - 1) }"), " ".join(map(str, numbers)))
+        self.assertEqual(out, [str(int.from_bytes(n.to_bytes(8, "little", signed=True), "big", signed=True)) for n in numbers])
+        self.assertEqual(self.cli("run", self.source("fn pick(n: Int) -> Int { return match n { 0 { swapBytes(3) } 1 { 7 } else { swapBytes(n) } } }\nfn main() { print(pick(0)) print(pick(1)) print(pick(256)) }")).stdout, b"216172782113783808\n7\n281474976710656\n")
+        out = self.run_app(self.build("""fn memory() -> Int uses files {
+    for line in readText("/proc/self/status").getOr("").lines() { if line.startsWith("RssShmem:") { return parseInt(line.slice(9, line.len - 3).trim()).getOr(-1) } }
+    return -1
+}
+fn main() uses workspace, files, console {
+    let size = 8 * 1048576
+    shareMemory(size)?
+    for at in 0..size / 8 { setSharedInt(8 * at, -1) }
+    print(sharedCrc32c(0, 5000) == sharedCrc32c(1234, 3766, sharedCrc32c(0, 1234)))
+    clearShared(3, 0) print(sharedInt(0))
+    clearShared(4093, 9000)
+    print(sharedNumber(4092, 2)) print(sharedInt(13085)) print(sharedNumber(13092, 2)) print(sharedInt(13093))
+    var zeros = true
+    for at in 4093..13093 { if sharedNumber(at, 1) != 0 { zeros = false } }
+    print(zeros)
+    let before = memory()
+    dropShared(1048576, 4 * 1048576) dropShared(0, 0)
+    print(before - memory())
+    print(sharedInt(1048568)) print(sharedInt(1048576)) print(sharedInt(5 * 1048576 - 8)) print(sharedInt(5 * 1048576))
+    setSharedInt(1048576, 7) print(sharedInt(1048576))
+}"""))
+        self.assertEqual(out, ["true", "-1", "255", "0", str(0xff00), "-1", "true", "4096", "-1", "0", "0", "-1", "7"])
+        begin = "shareMemory(8192)? "
+        for code, message in (("dropShared(1, 4096)", "expected a multiple of 4096 as the start"), ("dropShared(0, 100)", "expected a multiple of 4096 as the number"), ("dropShared(4096, 8192)", "8192 bytes of shared memory from 4096"),
+                              ("sealMemory(0, 4096) dropShared(0, 8192)", "can only read the shared memory at 0"), ("sealMemory(0, 4096) clearShared(4095, 2)", "can only read the shared memory at 4095"),
+                              ("clearShared(8000, 193)", "193 bytes of shared memory from 8000"), ("print(sharedCrc32c(0, 1, 4294967296))", "expected a CRC-32C of 0 to 4294967295")):
+            with self.subTest(code=code):
+                self.assertIn(message, self.cli("run", self.source(f"fn main() uses workspace, console {{ {begin}{code} }}"), status=1).stderr.decode())
+        room = self.build("""fn say(r: Result<Bool>) { match r { Ok(x) { print(x) } Err(e) { print(e) } } }
+fn main() uses files, console {
+    let f = openFile("room", true)?
+    writeAt(f, 0, "abc".asBytes())?
+    say(reserveFile(f, 1000000)) print(openSize(f)?) print(readAt(f, 0, 5)? == "abc".asBytes() + bytes(2))
+    say(reserveFile(f, 10)) print(openSize(f)?)
+    say(reserveFile(f, 0)) say(reserveFile(openFile("room", false)?, 5)) say(reserveFile(9, 5))
+    say(reserveFile(f, 9223372036854775807))
+}""")
+        out = self.run_app(room)
+        self.assertEqual(out[:6], ["true", "1000000", "true", "true", "1000000", "expected a size from 1"])
+        self.assertEqual(out[6:8], ["this file is open for reading only, number 2", "no file is open with the number 9"])
+        self.assertTrue(len(out) == 9 and out[8].endswith("open file 1"), out)
+        self.assertGreaterEqual((self.dir / "room").stat().st_blocks * 512, 1000000)
+        lock = self.build("""fn say(r: Result<Bool>) { match r { Ok(x) { print(x) } Err(e) { print(e) } } }
+fn main() uses files, console {
+    say(tryLockFile("kept", true)) say(tryLockFile("kept", false))
+    say(tryLockFile("free", true)) say(tryLockFile("free", true)) unlockFile()
+    say(tryLockFile("free", true)) unlockFile()
+    say(tryLockFile("none/x", true))
+}""")
+        with open(self.dir / "kept", "w") as kept:
+            for mode, shared in ((fcntl.LOCK_EX, "false"), (fcntl.LOCK_SH, "true")):
+                fcntl.flock(kept, mode)
+                start = time.monotonic()
+                out = self.run_app(lock)
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertEqual(out[:2], ["false", shared])
+                if shared == "false":
+                    self.assertEqual(out[2:5], ["true", "this process holds a lock already, so it cannot lock free", "true"])
+                    self.assertIn("none/x", out[5])
+
+    def test_numbers_in_bytes(self):
+        """Random numbers and parts at random places, against the same steps in Python, in buffers of every kind."""
+        steps, rng = [], random.Random(11)
+        for size in (24, 1000, 5000, 300000):
+            for _ in range(150):
+                kind = rng.randrange(3)
+                width = 8 if kind == 0 else rng.randint(1, 7) if kind == 1 else rng.choice([0, 1, 9, 20])
+                at = rng.choice([0, size - width, rng.randint(0, size - width), min(size - width, 4096 - rng.randint(0, 8))])
+                value = rng.choice([0, 1, -1, 2 ** 63 - 1, -2 ** 63, rng.getrandbits(63)]) if kind == 0 else rng.getrandbits(8 * width) if kind == 1 else rng.randrange(256)
+                steps.append((size, kind, at, width, value))
+        (self.dir / "steps").write_text("\n".join(" ".join(map(str, s)) for s in steps))
+        out = self.run_app(self.build("""record Page { data: Bytes, n: Int }
+fn main() uses files, console {
+    var data = bytes(0)
+    var page = Page { data: bytes(0), n: 0 }
+    var old = data
+    for line in readText("steps")?.lines() {
+        var s = emptyList<Int>()
+        for x in line.split(" ") { s.push(parseInt(x)?) }
+        if s[0] != data.len {
+            data = bytes(s[0]) page.data = bytes(s[0]) old = data
+        }
+        let copy = data
+        let sum = crc32c(copy)
+        // One change of a single byte splits a large buffer into spans.
+        if s[0] > 1000 { data[s[2] / 2] = data[s[2] / 2] }
+        if s[1] == 0 { data.putInt(s[2], s[4]) page.data.putInt(s[2], s[4]) print(data.intAt(s[2])) }
+        if s[1] == 1 { data.putNumber(s[2], s[3], s[4]) page.data.putNumber(s[2], s[3], s[4]) print(data.numberAt(s[2], s[3])) }
+        if s[1] == 2 { data.put(s[2], bytes(s[3], s[4])) page.data = page.data.put(s[2], bytes(s[3], s[4])) print(s[4]) }
+        assert(crc32c(copy) == sum && page.data == data)
+        print(crc32c(data))
+    }
+    assert(old == bytes(old.len))
+}"""), "x")
+        table = [0] * 256
+        for i in range(256):
+            state = i
+            for _ in range(8): state = state >> 1 ^ (0x82f63b78 if state & 1 else 0)
+            table[i] = state
+        def crc(data):
+            state = 0xffffffff
+            for b in data: state = state >> 8 ^ table[(state ^ b) & 255]
+            return state ^ 0xffffffff
+        want, data = [], bytearray()
+        for size, kind, at, width, value in steps:
+            if len(data) != size: data = bytearray(size)
+            data[at:at + width] = (value % 2 ** (8 * width)).to_bytes(width, "little") if kind < 2 else bytes([value]) * width
+            want += [str(value), str(crc(data))]
+        self.assertEqual(out, want)
+        for code, message in [("print(bytes(8).intAt(1))", b"8 bytes from 1 outside range, the buffer has 8 bytes"), ("print(bytes(8).intAt(-1))", b"8 bytes from -1 outside range"),
+                              ("print(bytes(3).intAt(0))", b"8 bytes from 0 outside range"), ("print(bytes(8).numberAt(6, 3))", b"3 bytes from 6 outside range"),
+                              ("print(bytes(8).numberAt(0, 0))", b"expected 1 to 7 bytes for a number"), ("print(bytes(8).putNumber(0, 8, 1).len)", b"expected 1 to 7 bytes for a number"),
+                              ("print(bytes(8).putNumber(0, 1, 256).len)", b"256 does not fit into 1 byte"), ("print(bytes(8).putNumber(0, 7, -1).len)", b"-1 does not fit into 7 bytes without a sign"),
+                              ("print(bytes(8).putInt(9223372036854775807, 1).len)", b"outside range"), ("print(bytes(8).put(1, bytes(8)).len)", b"8 bytes from 1 outside range")]:
+            self.assertIn(message, self.cli("run", self.source("fn main() { " + code + " }"), status=1).stderr)
+
+    def test_order_of_bytes(self):
+        rng = random.Random(5)
+        values = [b"", b"\0", b"\xff", b"a", b"ab", b"b"] + [rng.randbytes(rng.choice([1, 7, 8, 9, 40])) for _ in range(20)]
+        values += [v + b"\x80" for v in values[-6:]] + [v[:-1] + b"\xff" for v in values[-6:]]
+        for i, v in enumerate(values): (self.dir / str(i)).write_bytes(v)
+        out = self.run_app(self.build("""fn main() uses files, console {
+    var all = emptyList<Bytes>()
+    for i in 0..COUNT { all.push(readFile(intText(i))?) }
+    for a in all { for b in all {
+        assert((a < b) == !(a >= b) && (a > b) == !(a <= b) && (a < b) == (b > a))
+        print(if a < b { "<" } else if a > b { ">" } else { "=" })
+    } }
+}""".replace("COUNT", str(len(values)))), "x")
+        self.assertEqual(out, ["<" if a < b else ">" if a > b else "=" for a in values for b in values])
+
+    def test_words_without_a_check(self):
+        """wrapAdd, wrapSub, wrapMul, mulHigh and shiftRightSigned with variables and with constants, against Python."""
+        most, least = 2 ** 63 - 1, -2 ** 63
+        numbers = [0, 1, -1, 2, 3, -7, 63, 64, 65, most, least, least + 1, 2 ** 32, 6074001000, -6074001001, 0x123456789abcdef]
+        wrapped = lambda n: (n + 2 ** 63) % 2 ** 64 - 2 ** 63
+        work = {"wrapAdd": lambda a, b: wrapped(a + b), "wrapSub": lambda a, b: wrapped(a - b), "wrapMul": lambda a, b: wrapped(a * b),
+                "mulHigh": lambda a, b: a * b >> 64, "shiftRightSigned": lambda a, b: a >> (b if 0 <= b < 64 else 63)}
+        written = lambda n: "(-9223372036854775807 - 1)" if n == least else str(n)
+        code = ["fn main() uses console, args {", "    let shift = parseInt(arg(0))?", "    let numbers = [" + ", ".join(written(n) + " + shift" for n in numbers) + "]"]
+        want = []
+        for name, f in work.items():
+            code.append(f"    for a in numbers {{ for b in numbers {{ print({name}(a, b)) }} }}")
+            want += [f(a, b) for a in numbers for b in numbers]
+            for b in numbers:
+                code.append(f"    for a in numbers {{ print({name}(a, {written(b)})) print({name}({written(b)}, a)) }}")
+                for a in numbers: want += [f(a, b), f(b, a)]
+        out = self.run_app(self.build("\n".join(code + ["}"])), "0")
+        self.assertEqual(out, [str(n) for n in want])
+
+    def test_numbers_in_base_16(self):
+        out = self.run_app(self.build("""const MASK = 0xff
+fn main() uses console {
+    print(0x0) print(MASK) print(0xDEAD_beef) print(0x7fffffffffffffff) print(-0x10) print(0x10 * 2) print([5, 6][0x1])
+    print(match 16 { 0x10 { "sixteen" } else { "other" } })
+    print(bytes(0x4).len)
+}"""), "x")
+        self.assertEqual(out, ["0", "255", "3735928559", str(2 ** 63 - 1), "-16", "32", "6", "sixteen", "4"])
+        for code, message in [("print(0x8000000000000000)", b"E108"), ("print(0x)", b"E107  a number in base 16 needs digits"), ("print(0x_1)", b"E107"), ("print(0xfg)", b"E1"), ("print(0Xff)", b"E")]:
+            self.assertIn(message, self.cli("run", self.source("fn main() { " + code + " }"), status=1).stderr)
+
+    def test_one_writer_and_many_readers(self):
+        """One process writes pages that all workers read in place. A worker cannot change them, and a new writer goes on after a crash."""
+        app = self.build("""use http
+const PAGES: Int = 64
+// Cell 0 has the newest page, cells 1 to 64 how often it was written.
+fn write() uses net, workspace, clock, console {
+    workAdd(100, 1)
+    while !stopping() {
+        let n = workGet(0) + 1
+        let at = 4096 * (n % PAGES)
+        for i in 0..512 { setSharedInt(at + 8 * i, n) }
+        workSet(0, n)
+        workWake(0)
+        sleepMillis(1)
+    }
+}
+fn handle(r: Request) -> Response uses net, workspace {
+    sealMemory(0, 4096 * PAGES)
+    if r.path == "/write" { setSharedInt(0, 5) }
+    if r.path == "/writer" { return Response { body: intText(workGet(100)) } }
+    let n = workGet(0)
+    workWait(0, n, 1000)
+    let seen = workGet(0)
+    for i in 0..512 { if sharedInt(4096 * (seen % PAGES) + 8 * i) != seen { return Response { status: 500, body: "torn" } } }
+    return Response { body: intText(seen) }
+}
+fn main() uses net, workspace, console, clock {
+    shareWork(0, 512)
+    shareMemory(4096 * PAGES)?
+    runEvery(1, write)
+    print(listen(0)?)
+    serveHttp(handle, 6)
+}""")
+        server = subprocess.Popen([app], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.dir)
+        try:
+            port = int(server.stdout.readline())
+            def ask(path="/"):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as answer:
+                    return int(answer.read())
+            with concurrent.futures.ThreadPoolExecutor(12) as pool:
+                numbers = list(pool.map(lambda _: ask(), range(600)))
+            self.assertGreater(max(numbers), 20)
+            with self.assertRaises((urllib.error.URLError, http.client.HTTPException, ConnectionError)):
+                ask("/write")
+            first, before = ask("/writer"), ask()
+            for child in Path(f"/proc/{server.pid}/task/{server.pid}/children").read_text().split():
+                os.kill(int(child), signal.SIGKILL)
+            end = time.monotonic() + 10
+            while ask("/writer") == first and time.monotonic() < end: time.sleep(.05)
+            self.assertEqual(ask("/writer"), first + 1)
+            self.assertGreater(ask(), before)
+        finally:
+            server.terminate()
+            said = server.communicate(timeout=10)[1].decode()
+        self.assertIn("this process can only read the shared memory at 0", said)
 
     def test_library_that_answers_calls(self):
         source = self.source("""use decimal
@@ -5656,6 +6183,85 @@ fn main() uses console {
             error = self.cli("check", self.source(head + body + " }"), status=1).stderr.decode()
             self.assertIn(message, error.replace("  ", " "), body)
 
+    def test_lists_of_rows(self):
+        """Records with plain fields stand in their list. Loops over them take no memory, and an item that leaves is a value of its own."""
+        code = """enum Kind { Red Green }
+record Row { low: Int, share: Float, kind: Kind, on: Bool }
+record One { n: Int }
+record Page { rows: List<Row>, name: Text }
+fn total(rows: List<Row>, ones: List<One>) -> Int noalloc {
+    var sum = 0
+    for row in rows {
+        if row.kind == Kind.Green { continue }
+        sum += row.low
+        if row.low > 90 { break }
+    }
+    for i in 0..ones.len {
+        let one = ones[i]
+        sum += one.n * rows[i % rows.len].low
+    }
+    if rows.any(row => row.on && row.share > 0.5) { sum += rows.count(row => !row.on) + rows.sum(row => row.low % 3) }
+    return sum
+}
+fn work(rounds: Int) {
+    var rows = emptyList<Row>()
+    for i in 0..100 { rows.push(Row { low: i, share: i.toFloat() / 100.0, kind: if i % 3 == 0 { Kind.Green } else { Kind.Red }, on: i % 2 == 0 }) }
+    let ones = [3, 4, 5].map(n => One { n: n })
+    let before = rows
+    let kept = rows[7]
+    rows[7].low = 1000
+    rows[8] = rows[7]
+    rows[7].on = true
+    assert(kept.low == 7 && !kept.on && before[8].low == 8 && !rows[8].on && rows[8].low == 1000 && before != rows)
+    var page = Page { rows: rows, name: "a" }
+    page.rows[0].low -= 5
+    assert(rows[0].low == 0 && page.rows[0].low == -5 && page.rows.contains(rows[1]) && page.rows.indexOf(rows[0]) == 100)
+    var sum = 0
+    for _ in 0..rounds { sum += total(rows, ones) }
+    print(sum)
+    print(toJson(rows.slice(7, 9)))
+    print(fromJson<List<Row>>(toJson(rows)).getOr([]) == rows)
+}
+fn main() { work(ROUNDS) }"""
+        used = []
+        for rounds in [1, 3000]:
+            done = self.cli("simulate", self.source(code.replace("ROUNDS", str(rounds))), "--json")
+            once = 0
+            for i in range(100):
+                low = 1000 if i in (7, 8) else i
+                if i % 3 == 0: continue
+                once += low
+                if low > 90: break
+            lows = [1000 if i in (7, 8) else i for i in range(100)]
+            on = [i % 2 == 0 or i == 7 for i in range(100)]
+            on[8] = False
+            once += 3 * 0 + 4 * 1 + 5 * 2 + on.count(False) + sum(low % 3 for low in lows)
+            self.assertEqual(done.stdout.decode().splitlines(), [str(once * rounds), '[{"low":1000,"share":0.07,"kind":"Red","on":true},{"low":1000,"share":0.07,"kind":"Red","on":false}]', "true"])
+            memory = json.loads(done.stderr.decode())
+            self.assertEqual([memory[k] for k in ("live_bytes", "metadata_bytes", "packed_list_bytes", "mapped_bytes")], [0, 0, 0, 0])
+            used.append(memory["allocations"])
+        self.assertEqual(used[0], used[1])
+        # The limit counts items and not words, and lists of several GB have right addresses.
+        done = self.cli("run", self.source("""record Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int }
+record One { n: Int }
+fn main() {
+    var wide = filledList(80000000, Wide { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 })
+    wide[79999999].h = 5
+    wide[69999999].a = 6
+    print(wide.slice(69999999, 70000001)[0].a + wide[79999999].h + wide.len)
+    var ones = filledList(134217728, One { n: 0 })
+    ones[134217727].n = 4
+    print(ones.len)
+    ones.push(One { n: 1 })
+}"""), status=1, seconds=60)
+        self.assertEqual(done.stdout.decode().split(), ["80000011", "134217728"])
+        self.assertIn(b":11: a list has at most 134,217,728 items", done.stderr)
+        # A whole item needs memory, so a function without memory cannot pass it on.
+        head = "record One { n: Int }\nfn of(one: One) -> Int noalloc { return one.n }\nfn first(ones: List<One>) -> Int noalloc { "
+        for body in "return of(ones[0])", "let one = ones[0] return of(one)", "var sum = 0 for one in ones { sum += of(one) } return sum", "return if ones.any(of2) { 1 } else { 0 }":
+            error = self.cli("check", self.source(head + body + " }\nfn of2(one: One) -> Bool noalloc { return one.n > 0 }\nfn main() { print(first([One { n: 1 }])) }"), status=1).stderr
+            self.assertIn(b"E302  the function first is noalloc, but it takes memory", error, body)
+
     def test_records_without_memory(self):
         # Records, Options, Results and enums that stay in a function take no memory at
         # all, however often a loop makes new ones.
@@ -9236,7 +9842,7 @@ fn main() {
         for row in (ROOT/"docs/reference.md").read_text().splitlines():
             if row.startswith("| `"):
                 for form in re.findall("`([^`]+)`", row.split("|")[1]):
-                    parts = re.fullmatch(r"(?:(\w+)\.)?(\w+)(<[^>]*>)?(?:\((.*)\))?(?: -> (\S.*?))?(?: uses (\w+))?", form)
+                    parts = re.fullmatch(r"(?:(\w+)\.)?(\w+)(<[^>]*>)?(?:\((.*)\))?(?: -> (\S.*?))?(?: uses (\w+(?:, \w+)*))?", form)
                     self.assertIsNotNone(parts, form)
                     forms.append((form, *parts.groups()))
         return forms
@@ -9286,7 +9892,7 @@ fn main() {
             call = (value + "." if value else "") + name + concrete(kinds) + ("" if arguments is None else f"({', '.join(passed)})")
             head = f"fn use{i}({', '.join(parameters)})" + (f" -> {concrete(result)}" if result else "")
             lines.append(f"{head} uses {every} {{ {'return ' if result else ''}{call} }}")
-            permissions[f"use{i}"] = [needs] if needs else []
+            permissions[f"use{i}"] = needs.split(", ") if needs else []
         path = self.source("\n".join(lines) + f"\nfn main() uses {every} {{ }}\n", "reference")
         self.cli("check", path, "--all")
         found = {f["name"]: f["effects"] for f in json.loads(self.cli("explain", path, "--json").stdout)["functions"]}
@@ -10887,10 +11493,13 @@ fn main() {
         # This one removes the unfinished file of a dead worker, which has the number of this worker in its name.
         self.assertEqual(systems["__httpScrap"], {87, 89})
         systems["__httpScrap"] = set()
+        # The timer of duoryn profile. Other programs never have its table of functions.
+        self.assertEqual(systems["__sampleEach"], {38})
+        systems["__sampleEach"] = set()
         # A test starts its server as a process of its own.
         own = {"__testServer": {57, 109}, "__beginProgram": {2, 97}, "__parallel": {5, 13, 14, 39, 57, 61, 62, 110, 157, 204, 436}}
-        allowed = {0: always, 1: set(), 2: set(), 8: {0}, 16: set(), 64: set(), 512: set(), 1024: {318}, 2048: {13, 14, 35, 36, 38},
-                   4: {0, 2, 4, 5, 6, 8, 21, 39, 74, 79, 82, 83, 84, 87, 88, 89, 91, 93, 217},
+        allowed = {0: always, 1: set(), 2: set(), 8: {0}, 16: {10}, 64: set(), 512: set(), 1024: {318}, 2048: {13, 14, 35, 36, 38},
+                   4: {0, 2, 4, 5, 6, 8, 18, 21, 39, 74, 75, 77, 79, 82, 83, 84, 87, 88, 89, 91, 93, 217, 285},
                    32: {2, 5, 6, 13, 14, 39, 57, 61, 87, 91, 95, 110, 157, 319, 322},
                    128: {0, 6, 13, 14, 16, 18, 35, 36, 38, 39, 40, 41, 42, 44, 45, 48, 49, 50, 51, 52, 54, 55, 56, 61, 62, 77, 87, 97, 110, 128, 157, 160, 232, 233, 285, 288, 291, 319},
                    256: {2, 5, 6, 8, 18, 35, 74, 75, 77, 82, 86, 87, 91, 93, 107, 316, 318},

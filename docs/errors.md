@@ -190,7 +190,7 @@ Nothing in front of the call can end the function, so it would call itself until
 
 ## E302 A noalloc function takes memory
 
-`noalloc` promises that a function takes no memory and has no effects. The message names what it uses.
+`noalloc` promises that a function takes no memory and has no effects. The message names what it uses. An item of a list of records needs memory when it goes on as a whole, so pass its fields instead.
 
 ## E303 A permission is missing
 

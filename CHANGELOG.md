@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0
+
+Released on 26 December 2026.
+
+- **Files that stay open.** `openFile` keeps a file open, and `readAt`, `writeAt`, `syncFile` and `resizeFile` work on any part of it, for programs that keep their own data in large files. All workers of a server can use a file that was opened before `serveHttp`.
+- **Servers with their own protocol.** `openListener` and `acceptConnection` let a program answer in any protocol, on a port or a local socket, with one process for all its connections.
+- **Shared memory.** `shareMemory` gives all processes of a program up to 1 TiB in common, which they read in place, a number in about 1 nanosecond. `dropShared` gives pages back to the system, and `largePages` makes reads at random places of a large part almost twice as fast. `sealMemory` takes the right to write to some parts from a process, so that one process writes and the others only read.
+- **For programs that keep their own files:** `tryLockFile` says that a file is in use in place of waiting, `reserveFile` takes room on the disk before it is needed, and `swapBytes` reads and writes numbers with the highest byte first in one step. `clearShared` sets a part of the shared memory to 0, and `sharedCrc32c` works out its checksum in place.
+- **`crc32c`**, the checksum for files and messages, with the instruction of the processor: 16 KiB in 3 microseconds.
+- **Numbers inside of `Bytes`.** `intAt`, `numberAt`, `putInt`, `putNumber` and `put` read and write numbers and whole parts at any position, in place, for files and messages with a fixed layout. `<` and the other comparisons order `Bytes` byte by byte.
+- **Numbers of several words.** `mulHigh` gives the upper half of a product, `wrapAdd`, `wrapSub` and `wrapMul` calculate without a check for overflow, and `shiftRightSigned` keeps the sign. Numbers can be written in base 16, such as `0xff`.
+- **Lists of records without objects.** A record with up to 16 fields that are all numbers, `Bool` values or enums without values now stands in its list itself. Adding one to a list takes 12 instead of 39 nanoseconds, a sum over a field and a change in place a third of the time, and a record of two numbers needs 16 instead of 56 bytes. A `noalloc` function can still read the fields of such items, but passing a whole item on now counts as taking memory.
+- **Loops with few calls and decimal numbers.** A counter that began at 0 could end up in a register for decimal numbers and was moved back and forth in every round. Changing the records of a list in place takes a third less time because of the repair, and the simulation of planets a tenth less.
+- **`duoryn profile` names the functions** that take the time, with their share and their line, over all processes of a program. `--json` has the same for other programs.
+- **`duoryn test FILE PART`** runs only the tests with this text in their name.
+- **Steps that no other process can divide.** `workAdd` and `workSwap` change a shared number, and `workWait` sleeps until it changes.
+
 ## 0.7.0
 
 Released on 25 December 2026.
