@@ -1509,6 +1509,27 @@ fn main() uses args, database, console {
                 proc.terminate()
                 self.assertEqual(proc.wait(timeout=5),0)
 
+    def test_server_starts_again_at_once(self):
+        """The last workers of a killed server do not stand in the way of the next one, but a living server does."""
+        app = self.build("""use http
+fn handle(r: Request) -> Response { return Response { body: "a" } }
+fn main() uses net, args, console { print(listenOn(arg(0), parseInt(arg(1))?)?) serveHttp(handle, 8) }""")
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        for place in (("127.0.0.1", str(port)), (f"unix:{self.dir}/again", "0")):
+            with self.subTest(place=place):
+                for i in range(60):
+                    with subprocess.Popen([app, *place], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+                        line = proc.stdout.readline()
+                        self.assertEqual(line, f"{place[1]}\n".encode(), proc.stderr.read() if not line else i)
+                        if i == 30:
+                            start = time.monotonic()
+                            second = subprocess.run([app, *place], capture_output=True, timeout=15)
+                            self.assertIn(b"another program uses this", second.stderr)
+                            self.assertGreater(time.monotonic() - start, .9)
+                        os.killpg(proc.pid, signal.SIGKILL)
+
     def test_server_on_a_local_socket(self):
         app = self.build("""use http
 use web

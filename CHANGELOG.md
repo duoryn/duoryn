@@ -17,6 +17,7 @@ Released on 25 December 2026.
 - **A greeting of TLS on a port for plain HTTP gets a clear answer.** It says that this port speaks plain HTTP. Before, it was a bad request like any other.
 - **Signatures with P-256 take a third of the time**, 0.11 instead of 0.33 milliseconds. The first one in a program takes 0.9 milliseconds, because it prepares a table.
 - **The server no longer says that a file became shorter when its client has left.**
+- **A server starts again at once after a crash.** The workers of a killed server can live a few milliseconds longer than it, and in about 5 of 100 cases the next one found the port in use. Now it tries again for a second.
 - **A program built inside a strict sandbox can be started.** Where the sandbox refuses the system call `umask`, 0.6.0 built a file without any permission and reported success.
 
 ## 0.6.0

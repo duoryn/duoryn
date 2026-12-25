@@ -4668,18 +4668,24 @@ fn __listenAt(host: Int, port: Int) -> Int {
     __writeByte(addr + 1, 0)
     let fd = __sys(41, 1, 524289, 0, 0, 0, 0)
     var code = fd
-    if fd >= 0 { code = __sys(49, fd, addr, n + 3, 0, 0, 0) }
-    if code == -98 {
-        let info = addr + 256
-        if __sys(6, addr + 2, info, 0, 0, 0, 0) == 0 && __number32(info + 24) / 4096 != 12 { problem = "a file that is no socket stands there" } else {
-            let probe = __sys(41, 1, 526337, 0, 0, 0, 0)
-            let answer = __sys(42, probe, addr, n + 3, 0, 0, 0)
-            if probe >= 0 { __sys(3, probe, 0, 0, 0, 0, 0) }
-            if answer == -111 {
-                __sys(87, addr + 2, 0, 0, 0, 0, 0)
-                code = __sys(49, fd, addr, n + 3, 0, 0, 0)
+    var tries = 0
+    while fd >= 0 {
+        code = __sys(49, fd, addr, n + 3, 0, 0, 0)
+        if code == -98 {
+            let info = addr + 256
+            if __sys(6, addr + 2, info, 0, 0, 0, 0) == 0 && __number32(info + 24) / 4096 != 12 { problem = "a file that is no socket stands there" } else {
+                let probe = __sys(41, 1, 526337, 0, 0, 0, 0)
+                let answer = __sys(42, probe, addr, n + 3, 0, 0, 0)
+                if probe >= 0 { __sys(3, probe, 0, 0, 0, 0, 0) }
+                if answer == -111 {
+                    __sys(87, addr + 2, 0, 0, 0, 0, 0)
+                    code = __sys(49, fd, addr, n + 3, 0, 0, 0)
+                }
             }
         }
+        if code != -98 || problem != 0 || tries == 100 { break }
+        tries += 1
+        __pause(10000000)
     }
     if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
     if code != 0 {
@@ -4693,6 +4699,8 @@ fn __listenAt(host: Int, port: Int) -> Int {
     return __success(0, 0)
 }
 
+// The workers of a server that was killed can live a few milliseconds longer than it. So a
+// place in use gets a second to become free, and a server can start again at once.
 fn __listenOn(host: Int, port: Int) -> Int {
     if __same(__take(__dup(host), 5), "unix:") { return __listenAt(host, port) }
     let addr = 268435968
@@ -4712,8 +4720,19 @@ fn __listenOn(host: Int, port: Int) -> Int {
     let fd = __sys(41, 2, 1, 0, 0, 0, 0)
     var code = fd
     if fd >= 0 { code = __sys(54, fd, 1, 2, addr + 24, 4, 0) }
-    if code == 0 { code = __sys(49, fd, addr, 16, 0, 0, 0) }
-    if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+    var bound = false
+    var tries = 0
+    while code == 0 {
+        if !bound { code = __sys(49, fd, addr, 16, 0, 0, 0) }
+        if code == 0 {
+            bound = true
+            code = __sys(50, fd, 512, 0, 0, 0, 0)
+        }
+        if code != -98 || tries == 100 { break }
+        tries += 1
+        code = 0
+        __pause(10000000)
+    }
     if code == 0 { code = __sys(51, fd, addr, addr + 16, 0, 0, 0) }
     if code != 0 {
         var reason = 0
