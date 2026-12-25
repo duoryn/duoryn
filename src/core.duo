@@ -12130,6 +12130,7 @@ fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
     if __word(v + 24) > 0 { __sealKey(k, __word(v), v + 224) }
     var at = 0
     var out = 0
+    var vain = 0
     var problem = 0
     var open = true
     while open && problem == 0 {
@@ -12140,6 +12141,10 @@ fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
             at += need
             if n < 0 { problem = n } else { out += n }
             open = (out == 0 || bulk) && __word(e + 56) == 0
+            // Records without data keep the time from being looked at. No server needs
+            // so many of them.
+            if out == 0 { vain += 1 }
+            if vain > 1000 && problem == 0 { problem = -11 }
         } else if have - at >= 5 && need == 5 { problem = -11 } else if out > 0 { open = false } else {
             if at > 0 {
                 __copy(d, d + at, have - at)
