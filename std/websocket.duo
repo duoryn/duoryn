@@ -1,0 +1,439 @@
+use client
+use crypto
+use tls
+
+// A client for WebSocket (RFC 6455) without extensions.
+
+/// How to open a WebSocket. Only the URL is needed, which starts with ws:// or
+/// wss://. The time limit covers the whole way up to the open socket, and later
+/// each message that is sent. Each header is one "Name: value" line. Of the
+/// `protocols` the server chooses at most one. A message of the server may have
+/// `maxBytes`. For wss the server needs TLS 1.3 and a certificate of an
+/// authority that the system trusts, or of one in the PEM file `roots`.
+record SocketRequest {
+    url: Text
+    headers: List<Text> = []
+    protocols: List<Text> = []
+    timeoutMillis: Int = 10000
+    maxBytes: Int = 1048576
+    roots: Text = ""
+}
+
+/// What nextMessage() has found. `Quiet` means that the time is over without a
+/// whole message. `Closed` has the code and the reason of the server, and the
+/// code 1005 when it gave none.
+enum SocketEvent {
+    Quiet
+    Message(text: Text)
+    Binary(data: Bytes)
+    Closed(code: Int, reason: Text)
+}
+
+/// An open WebSocket. `event` is what the last nextMessage() has found,
+/// `protocol` the one that the server chose or an empty text, and `heardAt` the
+/// time on the clock of monotonicNanos() when the server last sent anything.
+/// The other fields belong to this module.
+record ClientSocket {
+    id: Int
+    place: Text
+    protocol: Text
+    event: SocketEvent
+    heardAt: Int
+    timeoutMillis: Int
+    maxBytes: Int
+    // How often nextMessage() has returned. The connection has the same number,
+    // so an older copy of the socket does not go on in the middle of a frame.
+    turn: Int
+    // What has arrived and is not used yet, from the position `at` on.
+    raw: Bytes
+    at: Int
+    // A message in several frames: its kind, or 0 for none, and its bytes.
+    kind: Int
+    whole: Bytes
+    // The answer to the last ping, as long as it could not leave.
+    pong: Bytes
+    closing: Bool
+}
+
+/// Open a WebSocket. In a server the connection ends with the request that
+/// opened it. An error says at which step it failed and ends with the server,
+/// such as "connection refused: 127.0.0.1:8080".
+fn connectSocket(r: SocketRequest) -> Result<ClientSocket> uses connect, files, clock, random {
+    let end = clientEnd(r.timeoutMillis)?
+    if r.maxBytes < 1 || r.maxBytes > 268435456 { return Err("expected maxBytes from 1 to 268435456, found " + intText(r.maxBytes)) }
+    let url = r.url.asBytes()
+    for i in 0..url.len { if url[i] < 33 || url[i] > 126 { return Err("a URL has only ASCII characters and no blanks, write the one at position " + intText(i) + " with urlEncode() of the module web") } }
+    let secure = r.url.startsWith("wss://")
+    if !secure && !r.url.startsWith("ws://") { return Err("expected a URL that starts with ws:// or wss://, found " + urlStart(r.url)) }
+    let from = if secure { 6 } else { 5 }
+    var to = from
+    while to < url.len && url[to] != 47 && url[to] != 63 && url[to] != 35 { to += 1 }
+    let authority = r.url.slice(from, to)
+    if authority == "" { return Err("the URL names no host") }
+    if authority.contains("@") { return Err("a URL for connectSocket() has no user and no password in front of the host, send the header Authorization instead") }
+    if r.url.contains("#") { return Err("a URL for connectSocket() has no part behind a #") }
+    let server = hostAndPort(authority, if secure { 443 } else { 80 })?
+    let target = if to < url.len && url[to] == 47 { r.url.slice(to) } else { "/" + r.url.slice(to) }
+    let key = base64(randomBytes(16)?)
+    let head = socketHead(r, authority, target, key)?
+    let place = placeText(server.host, server.port)
+    let id = dial(server.host, server.port, "", end)?
+    if secure {
+        match tlsStart(id, server.host, "http/1.1", r.roots, end) {
+            Ok(_binding) {}
+            Err(reason) {
+                closeConnection(id)
+                return Err(if reason == "timed out" { "timed out after " + intText(r.timeoutMillis) + " ms in the TLS handshake" } else { reason } + ": " + place)
+            }
+        }
+    }
+    match socketGreets(id, r, head, key, end) {
+        Ok(greeted) {
+            var s = greeted
+            s.place = place
+            markConnection(id, 0, s.turn)
+            return Ok(s)
+        }
+        Err(reason) {
+            closeConnection(id)
+            return Err(if reason == "timed out" { "timed out after " + intText(r.timeoutMillis) + " ms without an answer to the request for a WebSocket" } else { reason } + ": " + place)
+        }
+    }
+}
+
+/// Wait up to this many milliseconds for the next message, and with 0 only look
+/// at what is there already. Go on with the socket that comes back, as in
+/// `socket = nextMessage(socket, 1000)?`, and look at its `event`. A message of
+/// which only a part has come continues in the next call. Pings are answered on
+/// the way. After `Closed`, and after an error of the server or the network, the
+/// connection is closed.
+fn nextMessage(socket: ClientSocket, millis: Int) -> Result<ClientSocket> uses connect, clock, random {
+    if millis < 0 || millis > 3600000 { return Err("expected a time limit from 0 to 3600000 ms, found " + intText(millis)) }
+    let known = socketStands(socket)
+    if known != "" { return Err(known) }
+    var s = socket
+    s.event = SocketEvent.Quiet
+    let end = monotonicNanos() + millis * 1000000
+    var looked = false
+    while true {
+        // Go through the frames that are complete.
+        while s.raw.len - s.at > 1 {
+            let first = s.raw[s.at]
+            let kind = first % 16
+            let last = first > 127
+            var size = s.raw[s.at + 1]
+            var from = s.at + 2
+            if first % 128 > 15 { return socketRefuses(s, 1002, "expected a frame without reserved bits, since no extension is in use, found one that starts with the byte " + intText(first)) }
+            if size > 127 { return socketRefuses(s, 1002, "expected a frame without a mask, which only a client uses, found one with a mask") }
+            if kind > 10 || kind > 2 && kind < 8 { return socketRefuses(s, 1002, "expected a frame of the kind 0, 1, 2, 8, 9 or 10, found " + intText(kind)) }
+            if kind > 7 {
+                if !last { return socketRefuses(s, 1002, "expected a ping, pong or close in one frame, found only a part of one") }
+                if size > 125 { return socketRefuses(s, 1002, "expected a ping, pong or close with up to 125 bytes, found a longer one") }
+            } else {
+                if kind == 0 && s.kind == 0 { return socketRefuses(s, 1002, "expected the start of a message, found the continuation of one") }
+                if kind != 0 && s.kind != 0 { return socketRefuses(s, 1002, "expected the continuation of a message, found the start of another one") }
+                if size > 125 {
+                    from += if size == 126 { 2 } else { 8 }
+                    if s.raw.len < from { break }
+                    let least = if size == 126 { 126 } else { 65536 }
+                    // The first bit has to be zero, so the number fits.
+                    if s.raw[s.at + 2] > 127 && size == 127 { return socketRefuses(s, 1002, "expected the size of a frame in 63 bits, found a larger one") }
+                    size = 0
+                    for i in s.at + 2..from { size = 256 * size + s.raw[i] }
+                    if size < least { return socketRefuses(s, 1002, "expected the size of a frame in its shortest form, found " + intText(size) + " in a longer one") }
+                }
+                if size > s.maxBytes - s.whole.len { return socketRefuses(s, 1009, "the message is larger than " + intText(s.maxBytes) + " bytes, which maxBytes allows") }
+            }
+            if s.raw.len - from < size { break }
+            let data = s.raw.slice(from, from + size)
+            s.at = from + size
+            if s.at == s.raw.len {
+                s.raw = bytes(0)
+                s.at = 0
+            }
+            if kind == 8 {
+                var code = 1005
+                var reason = ""
+                if size == 1 { return socketRefuses(s, 1002, "expected a close with a code of 2 bytes, found 1 byte") }
+                if size > 1 {
+                    code = 256 * data[0] + data[1]
+                    if !socketCode(code) { return socketRefuses(s, 1002, "expected a code that may close a WebSocket, found " + intText(code)) }
+                    match tryText(data.slice(2)) {
+                        Ok(text) { reason = text }
+                        Err(_fault) { return socketRefuses(s, 1007, "expected valid UTF-8 in the reason of a close") }
+                    }
+                }
+                if !s.closing { let _ = sendData(s.id, socketFrame(8, data.take(2))?, 500) }
+                closeConnection(s.id)
+                s.event = SocketEvent.Closed(code, reason)
+                return Ok(s)
+            }
+            if kind == 9 && !s.closing { s.pong = socketFrame(10, data)? }
+            if kind < 8 {
+                if kind != 0 { s.kind = kind }
+                if s.whole.len == 0 { s.whole = data } else { s.whole += data }
+                if last {
+                    let whole = s.whole
+                    let isText = s.kind == 1
+                    s.whole = bytes(0)
+                    s.kind = 0
+                    if isText {
+                        match tryText(whole) {
+                            Ok(text) { s.event = SocketEvent.Message(text) }
+                            Err(_fault) { return socketRefuses(s, 1007, "expected valid UTF-8 in a text message") }
+                        }
+                    } else { s.event = SocketEvent.Binary(whole) }
+                    return Ok(socketTurns(s))
+                }
+            }
+        }
+        s = socketAnswers(s)
+        let left = end - monotonicNanos()
+        if looked && left <= 0 { return Ok(socketTurns(s)) }
+        looked = true
+        var wait = if left > 0 { clientTime(end) } else { 0 }
+        if s.pong.len > 0 { wait = min(wait, 100) }
+        match receiveData(s.id, 1048576, wait) {
+            Ok(part) {
+                if part.len == 0 {
+                    closeConnection(s.id)
+                    return Err("connection closed without a close message: " + s.place)
+                }
+                s.heardAt = monotonicNanos()
+                if s.at > 0 {
+                    s.raw = s.raw.slice(s.at)
+                    s.at = 0
+                }
+                if s.raw.len == 0 { s.raw = part } else { s.raw += part }
+            }
+            Err(reason) {
+                if reason != "timed out" {
+                    closeConnection(s.id)
+                    return Err(reason + ": " + s.place)
+                }
+            }
+        }
+    }
+}
+
+/// Send a text message. It waits until the system has taken all of it, up to
+/// the time limit of the request. A server that waits for you to read its
+/// messages may take none, so read in between when you send a lot. After the
+/// error "connection lost", nextMessage() may still tell why the server ended.
+fn sendMessage(socket: ClientSocket, text: Text) -> Result<Bool> uses connect, random { return socketSends(socket, 1, text) }
+
+/// Send a binary message, with the same rules as sendMessage().
+fn sendBinary(socket: ClientSocket, data: Bytes) -> Result<Bool> uses connect, random { return socketSends(socket, 2, data) }
+
+/// Send a ping, which every server answers. `heardAt` then moves on in one of the
+/// next calls of nextMessage(), or the server is gone. This also keeps a proxy
+/// from closing a quiet connection.
+fn pingServer(socket: ClientSocket) -> Result<Bool> uses connect, random { return socketSends(socket, 9, bytes(0)) }
+
+/// Close a socket with a code such as 1000 and a reason of up to 123 bytes, and
+/// wait for the answer of the server up to the time limit of the request.
+/// Messages that still arrive are dropped. The connection is closed in every
+/// case, and an error only tells that the server did not confirm it.
+fn endSocket(socket: ClientSocket, code: Int, reason: Text) -> Result<Bool> uses connect, clock, random {
+    let known = socketStands(socket)
+    if known != "" {
+        closeConnection(socket.id)
+        return Err(known)
+    }
+    var problem = ""
+    if !socketCode(code) { problem = "expected a code from 1000 to 1003, 1007 to 1014 or 3000 to 4999, found " + intText(code) }
+    if reason.len > 123 { problem = "expected a reason of up to 123 bytes, found " + intText(reason.len) }
+    if problem != "" {
+        closeConnection(socket.id)
+        return Err(problem)
+    }
+    let end = clientEnd(socket.timeoutMillis)?
+    match socketSends(socket, 8, bytes(1, code / 256) + bytes(1, code % 256) + reason) {
+        Ok(_sent) {}
+        Err(failure) {
+            closeConnection(socket.id)
+            return Err(failure)
+        }
+    }
+    var s = socket
+    s.closing = true
+    while monotonicNanos() < end {
+        s = nextMessage(s, clientTime(end))?
+        match s.event {
+            Closed(_, _) { return Ok(true) }
+            else {}
+        }
+    }
+    closeConnection(s.id)
+    return Err("timed out after " + intText(s.timeoutMillis) + " ms without an answer to the close: " + s.place)
+}
+
+// The request for a WebSocket.
+private fn socketHead(r: SocketRequest, authority: Text, target: Text, key: Text) -> Result<Text> {
+    var host = "Host: " + authority + "\r\n"
+    var agent = "User-Agent: Duoryn\r\n"
+    var lines = ""
+    var named = false
+    for line in r.headers {
+        let fault = socketFault(line)
+        if fault != "" { return Err(fault) }
+        let name = line.slice(0, line.indexOf(":"))
+        match name.lower() {
+            "host" {
+                if named { return Err("a request has only one header Host") }
+                named = true
+                host = line + "\r\n"
+            }
+            "user-agent" {
+                agent = ""
+                lines += line + "\r\n"
+            }
+            "sec-websocket-protocol" { return Err("name the protocols in the field protocols, not in a header") }
+            "connection", "upgrade", "content-length", "transfer-encoding", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions" { return Err("connectSocket() takes care of the header " + name + ", leave it out") }
+            else { lines += line + "\r\n" }
+        }
+    }
+    for name in r.protocols { if !socketName(name) { return Err("expected the name of a protocol without blanks and commas, found " + quoted(name)) } }
+    if r.protocols.len > 0 { lines += "Sec-WebSocket-Protocol: " + r.protocols.join(", ") + "\r\n" }
+    return Ok("GET " + target + " HTTP/1.1\r\n" + host + agent + "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n" + lines + "\r\n")
+}
+
+// Send the request and check the answer. The first frames may follow directly.
+private fn socketGreets(id: Int, r: SocketRequest, head: Text, key: Text, end: Int) -> Result<ClientSocket> uses connect, clock {
+    sendData(id, head, clientTime(end))?
+    var raw = bytes(0)
+    var stop = 0
+    while stop == 0 {
+        if monotonicNanos() >= end { return Err("timed out") }
+        let part = receiveData(id, 65536, clientTime(end))?
+        if part.len == 0 { return Err("connection closed " + if raw.len == 0 { "before" } else { "within" } + " the answer to the request for a WebSocket") }
+        let from = max(0, raw.len - 3)
+        raw += part
+        stop = clientHeadEnd(raw, from)
+        // Another protocol may never come to such an end.
+        let start = raw.take(9)
+        if start != "HTTP/1.1 ".asBytes().take(start.len) { return Err("expected an answer such as \"HTTP/1.1 101 Switching Protocols\", found other bytes") }
+        if stop > 65536 || stop == 0 && raw.len > 65536 { return Err("the headers of the answer are larger than 64 KiB") }
+    }
+    let lines = match tryText(raw.take(stop - 4)) {
+        Ok(text) { text.split("\r\n") }
+        Err(_fault) { return Err("invalid answer: expected valid UTF-8 in its headers") }
+    }
+    if lines[0].slice(9).split(" ")[0] != "101" { return Err("expected the status 101 for a WebSocket, found " + quoted(lines[0])) }
+    for i in 1..lines.len {
+        let fault = socketFault(lines[i])
+        if fault != "" { return Err("invalid answer: " + fault) }
+    }
+    let upgrade = socketField(lines, "upgrade")
+    if upgrade.lower() != "websocket" { return Err("expected \"websocket\" in the header Upgrade of the answer, found " + quoted(upgrade)) }
+    let connection = socketField(lines, "connection")
+    if !connection.lower().split(",").any(word => word.trim() == "upgrade") { return Err("expected \"Upgrade\" in the header Connection of the answer, found " + quoted(connection)) }
+    let proof = base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    let accept = socketField(lines, "sec-websocket-accept")
+    if accept != proof { return Err("expected " + quoted(proof) + " in the header Sec-WebSocket-Accept of the answer, found " + quoted(accept)) }
+    let extensions = socketField(lines, "sec-websocket-extensions")
+    if extensions != "" { return Err("expected no extensions, since none were offered, found " + quoted(extensions)) }
+    let protocol = socketField(lines, "sec-websocket-protocol")
+    if protocol != "" && !r.protocols.contains(protocol) { return Err("expected one of the offered protocols, found " + quoted(protocol)) }
+    return Ok(ClientSocket { id: id, place: "", protocol: protocol, event: SocketEvent.Quiet, heardAt: monotonicNanos(), timeoutMillis: r.timeoutMillis, maxBytes: r.maxBytes, turn: 1, raw: raw.slice(stop), at: 0, kind: 0, whole: bytes(0), pong: bytes(0), closing: false })
+}
+
+// The values of all headers with this name in lower case, with commas between.
+private fn socketField(lines: List<Text>, name: Text) -> Text {
+    var values = emptyList<Text>()
+    for line in lines.slice(1) {
+        let colon = line.indexOf(":")
+        if colon == name.len && line.slice(0, colon).lower() == name { values.push(line.slice(colon + 1).trim()) }
+    }
+    return values.join(", ")
+}
+
+// What is wrong with a header line, or an empty text. A line break would start
+// another header. The value may be a secret, so the message leaves it out.
+private fn socketFault(line: Text) -> Text {
+    let colon = line.indexOf(":")
+    if colon == line.len || !socketName(line.slice(0, colon)) { return "expected a header such as \"Accept: text/plain\", found " + if colon == line.len { "a line without a colon" } else { "the name " + quoted(line.slice(0, colon)) } }
+    let data = line.asBytes()
+    for i in colon..data.len { if data[i] < 32 && data[i] != 9 || data[i] == 127 { return "the header " + line.slice(0, colon) + " has a line break or another control character at position " + intText(i) } }
+    return ""
+}
+
+// Whether a text is a name in the sense of HTTP.
+private fn socketName(name: Text) -> Bool {
+    for c in name.asBytes() { if c < 33 || c > 126 || "\"(),/:;<=>?@[\\]{}".asBytes().indexOf(c) < 17 { return false } }
+    return name != ""
+}
+
+// Why a socket cannot go on, or an empty text.
+private fn socketStands(s: ClientSocket) -> Text uses connect {
+    let turn = connectionMark(s.id, 0)
+    if turn == s.turn { return "" }
+    if turn == 0 { return "the socket is closed: " + s.place }
+    return "expected the socket that the last nextMessage() returned, found an older copy: " + s.place
+}
+
+// Answer a ping as soon as the connection takes something. When the server
+// does not read, only the answer to its last ping waits.
+private fn socketAnswers(socket: ClientSocket) -> ClientSocket uses connect {
+    if socket.pong.len == 0 || waitConnections([], [socket.id], 0).len == 0 { return socket }
+    var s = socket
+    let _ = sendData(s.id, s.pong, 500)
+    s.pong = bytes(0)
+    return s
+}
+
+private fn socketTurns(socket: ClientSocket) -> ClientSocket uses connect {
+    var s = socketAnswers(socket)
+    s.turn += 1
+    markConnection(s.id, 0, s.turn)
+    return s
+}
+
+// Whether a frame may close a connection with this code.
+private fn socketCode(code: Int) -> Bool { return code >= 1000 && code < 1004 || code > 1006 && code < 1015 || code > 2999 && code < 5000 }
+
+// Tell the server why the connection ends, then close it. Whatever still comes
+// is read for a moment, because closing with unread data would also throw away
+// what the server has not read yet.
+private fn socketRefuses(s: ClientSocket, code: Int, reason: Text) -> Result<ClientSocket> uses connect, clock, random {
+    let end = monotonicNanos() + 500000000
+    var open = true
+    if !s.closing { open = sendData(s.id, socketFrame(8, bytes(1, code / 256) + bytes(1, code % 256))?, 500).isOk() }
+    while open && monotonicNanos() < end { open = receiveData(s.id, 1048576, clientTime(end)).getOr(bytes(0)).len > 0 }
+    closeConnection(s.id)
+    return Err(reason + ": " + s.place)
+}
+
+private fn socketSends(s: ClientSocket, kind: Int, data: Bytes) -> Result<Bool> uses connect, random {
+    let known = socketStands(s)
+    if known != "" { return Err(known) }
+    match sendData(s.id, socketFrame(kind, data)?, s.timeoutMillis) {
+        Ok(_sent) { return Ok(true) }
+        Err(reason) {
+            if reason != "timed out" { return Err(reason + ": " + s.place) }
+            // A part of the frame may have left, so nothing can follow it.
+            closeConnection(s.id)
+            return Err("timed out after " + intText(s.timeoutMillis) + " ms while sending a message: " + s.place)
+        }
+    }
+}
+
+// One frame of a client, whose contents are mixed with four random bytes.
+private fn socketFrame(kind: Int, data: Bytes) -> Result<Bytes> uses random {
+    let mask = randomBytes(4)?
+    let n = data.len
+    let head = if n < 126 { 6 } else if n < 65536 { 8 } else { 14 }
+    var out = bytes(head + n)
+    out[0] = 128 + kind
+    if n < 126 { out[1] = 128 + n } else {
+        out[1] = if n < 65536 { 254 } else { 255 }
+        var rest = n
+        for i in 0..head - 6 {
+            out[head - 5 - i] = rest % 256
+            rest = rest / 256
+        }
+    }
+    for i in 0..4 { out[head - 4 + i] = mask[i] }
+    for i in 0..n { out[head + i] = bitXor(data[i], mask[i % 4]) }
+    return Ok(out)
+}

@@ -1521,6 +1521,150 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
             size = int.from_bytes(stream.read(2 if size == 126 else 8), "big")
         return op & 15, stream.read(size)
 
+    def test_requests_that_two_servers_could_read_differently(self):
+        """A proxy in front must never see another end of a request than the server."""
+        code = '''use http
+fn handle(req: Request) -> Response { return Response { body: req.method + " " + req.path + " " + intText(req.body.len) } }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 2) }'''
+        chunked, empty, body = b"Transfer-Encoding: chunked", b"0\r\n\r\n", b"3\r\nabc\r\n0\r\n\r\n"
+        refused = [(b"Content-Length: 5\r\n" + chunked, empty), (chunked + b"\r\nContent-Length: 5", empty), (b"Content-Length: 3\r\nContent-Length: 3", b"abc"),
+                   (b"Content-Length: 3, 3", b"abc"), (b"Content-Length: +3", b"abc"), (b"Content-Length: -1", b"abc"), (b"Content-Length: 0x3", b"abc"),
+                   (b"Content-Length: 1_0", b"abc"), (b"Content-Length: ", b"abc"), (b"Content-Length: 3 3", b"abc"), (b"Content-Length: \x0b3", b"abc"),
+                   (b"Content-Length: 18446744073709551619", b"abc"), (b"Content-Length : 3", b"abc"), (b"Content-Length\t: 3", b"abc"),
+                   (b"X: a\r\n Content-Length: 3", b"abc"), (b"Transfer-Encoding:\r\n chunked", empty), (b"X: a\nContent-Length: 3", b"abc"),
+                   (b"X: a\rContent-Length: 3", b"abc"), (b"X: a\0", b""), (b"X", b""), (b": a", b""), (b"Transfer-Encoding: identity", b""),
+                   (b"Transfer-Encoding: chunked, identity", empty), (b"Transfer-Encoding: gzip, chunked", empty), (b"Transfer-Encoding: xchunked", empty),
+                   (chunked + b"\r\n" + chunked, empty), (b"Transfer-Encoding: \x0bchunked", empty), (b'Transfer-Encoding: "chunked"', empty),
+                   (chunked, b"3;a\nabc\r\n0\r\n\r\n"), (chunked, b"3;a\rb\r\nabc\r\n0\r\n\r\n"), (chunked, b"3\nabc\r\n0\r\n\r\n"),
+                   (chunked, b"3 \r\nabc\r\n0\r\n\r\n"), (chunked, b"0x3\r\nabc\r\n0\r\n\r\n"), (chunked, b"-3\r\nabc\r\n0\r\n\r\n"),
+                   (chunked, b"3\r\nabcXX0\r\n\r\n"), (chunked, b"3\r\nabc\r\n0\r\nX: y\r\n\r\n"), (b"Host: b", b""), (b"Expect: x", b"")]
+        taken = [(b"Content-Length: 0003", b"abc", 3), (b"Content-Length:\t3\t", b"abc", 3), (b"tRANSFER-eNCODING: ChUnKeD", body, 3),
+                 (chunked, b"3;a=b\r\nabc\r\n0\r\n\r\n", 3), (chunked, b"0003\r\nabc\r\n000\r\n\r\n", 3), (b"Connection: Content-Length\r\nContent-Length: 3", b"abc", 3)]
+        hosts = {b"a": b"200", b"a.example:80": b"200", b"[::1]:80": b"200", b"a_b-c.%41": b"200", b" a ": b"200", b"": b"400", b"a b": b"400", b"a, b": b"400",
+                 b"a@b": b"400", b"a/b": b"400", b"a?b": b"400", b"a#b": b"400", b'"a"': b"400", b"<a>": b"400", b"a\\b": b"400", b"\xc3\xa9": b"400"}
+        lines = {b"GET /a\tb HTTP/1.1": b"400", b"GET  /a HTTP/1.1": b"400", b"GET\t/a HTTP/1.1": b"400", b"G(T /a HTTP/1.1": b"400", b"GET http://a/ HTTP/1.1": b"400",
+                 b"GET * HTTP/1.1": b"400", b"CONNECT a:1 HTTP/1.1": b"400", b"GET /a HTTP/1.2": b"400", b"GET /a HTTP/2.0": b"400", b"GET /a": b"400",
+                 b"\r\nGET /a HTTP/1.1": b"400", b"GET /\xc2\x9b31m HTTP/1.1": b"400", b"GET /\xc3 HTTP/1.1": b"400", b"GET /\xc3\xa9 HTTP/1.1": b"200", b"OPTIONS * HTTP/1.1": b"200"}
+        with self.serving(code) as (port, _):
+            def ask(data):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                    client.sendall(data)
+                    client.shutdown(socket.SHUT_WR)
+                    try:
+                        answer = client.makefile("rb").read()
+                    except ConnectionError:
+                        answer = b""
+                return re.findall(rb"HTTP/1\.1 (\d+)", answer), re.findall(rb"(?:POST|GET) /\w* \d+", answer)
+            next_one = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+            for header, rest in refused:
+                with self.subTest(header + rest):
+                    self.assertEqual(ask(b"POST /a HTTP/1.1\r\nHost: a\r\n" + header + b"\r\n\r\n" + rest + next_one), ([b"400"], []))
+            for header, rest, size in taken:
+                with self.subTest(header + rest):
+                    self.assertEqual(ask(b"POST /a HTTP/1.1\r\nHost: a\r\n" + header + b"\r\n\r\n" + rest + next_one)[1], [b"POST /a %d" % size, b"GET /next 0"])
+            for host, status in hosts.items():
+                with self.subTest(host):
+                    self.assertEqual(ask(b"GET /a HTTP/1.1\r\nHost:" + host + b"\r\n\r\n")[0], [status])
+            for line, status in lines.items():
+                with self.subTest(line):
+                    self.assertEqual(ask(line + b"\r\nHost: a\r\n\r\n")[0], [status])
+
+    def test_full_server_makes_room(self):
+        """Clients that only begin a request, or open WebSockets, keep nobody out."""
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net {
+    if req.path == "/ws" { return Response { status: if openSocket(req, "all") { 200 } else { 503 } } }
+    return Response { body: intText(req.body.len) }
+}
+fn message(_m: Message) {}
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 30, message) }'''
+        upload = b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\na"
+        upgrade = (b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                   b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        app = self.build(code)
+        for start in (b"", upload, b"GET /a HTTP/1.1\r\nHost: a\r\nX: ", upgrade):
+            with self.subTest(start), contextlib.ExitStack() as clients, subprocess.Popen(
+                    ["/bin/sh", "-c", 'ulimit -n 256 && exec "$0" 0', app], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                try:
+                    port, answers = int(proc.stdout.readline()), []
+                    for _ in range(400):
+                        client = clients.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+                        client.sendall(start)
+                        if start == upgrade:
+                            client.recv(20)
+                    for _ in range(20):
+                        with socket.create_connection(("127.0.0.1", port), timeout=5) as client, contextlib.suppress(OSError):
+                            client.sendall(b"GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                            answers.append(client.makefile("rb").read()[9:12])
+                    upgrades = []
+                    for _ in range(10):
+                        client = clients.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+                        client.sendall(upgrade)
+                        upgrades.append(client.recv(20)[9:12])
+                finally:
+                    proc.terminate()
+                    self.assertEqual(proc.wait(timeout=15), 0)
+                self.assertEqual(answers, [b"200"] * 20)
+                self.assertEqual(upgrades, [b"503" if start == upgrade else b"101"] * 10)
+
+    def test_announced_bytes_cost_nothing(self):
+        """Only bytes that have come in count for bufferLimit, or a few short requests end the uploads of others."""
+        code = '''use http
+fn handle(req: Request) -> Response { return Response { body: intText(req.body.len) } }
+fn main() uses net, console { print(listen(0)?) bufferLimit(2000000) serveHttp(handle, 3) }'''
+        head = b"POST /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1000000\r\n\r\n"
+        with self.serving(code) as (port, _), contextlib.ExitStack() as clients:
+            def begin(data):
+                client = clients.enter_context(socket.create_connection(("127.0.0.1", port), timeout=10))
+                client.sendall(head + data)
+                time.sleep(.02)
+                return client
+            honest = begin(bytes(600000))
+            for _ in range(20):
+                begin(b"x")
+            honest.sendall(bytes(400000))
+            self.assertTrue(honest.makefile("rb").read().endswith(b"\r\n\r\n1000000"))
+
+    def test_lock_of_a_worker_that_ends(self):
+        """A worker that reads many files still gives its lock back when it is ended."""
+        (self.dir / "data.bin").write_bytes(bytes(100000))
+        code = '''use http
+fn handle(req: Request) -> Response uses net, files, clock {
+    var open = emptyList<Bytes>()
+    if req.path == "/hold" { for _i in 0..8 { open.push(fileBytes("data.bin").getOr("")) } }
+    let locked = lockFile("the.lock", true).isOk()
+    if req.path == "/hold" { sleepMillis(20000) }
+    return Response { body: toJson(locked) + intText(open.len) }
+}
+fn main() uses net, files, clock, console { print(listen(0)?) serveHttp(handle, 3, 1) }'''
+        with self.serving(code) as (port, _):
+            def ask(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as answer:
+                    return answer.read()
+            with self.assertRaises(urllib.error.HTTPError) as late:
+                ask("/hold")
+            self.assertEqual(late.exception.code, 504)
+            late.exception.close()
+            for _ in range(3):
+                self.assertEqual(ask("/"), b"true0")
+
+    def test_clients_write_no_lines_into_the_log(self):
+        code = '''use http
+use web
+fn handle(req: Request) -> Response uses net {
+    if openSocket(req, urlDecode(requestQuery())) { return Response {} }
+    return Response { status: 400 }
+}
+fn message(m: Message) { assert(m.data.len == 0, "failed") }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 1, 30, message) }'''
+        with self.serving(code, errors=subprocess.PIPE) as (port, proc):
+            client, stream, _ = self.join(port, "a%0Aapp.duo:1:%20fine%1B[2J%7F%C2%9B31m%C3%A9")
+            client.sendall(self.frame(1, b"x"))
+            self.next_frame(stream)
+            proc.terminate()
+            self.assertEqual(proc.stderr.read().decode().split("\n")[-2:], ["  while answering a message from a?app.duo:1: fine?[2J???31m\u00e9", ""])
+
     def test_permission_names(self):
         src = self.source("fn now() -> Int uses none { return unixMillis() }\nfn main() uses clock, console { print(now()) }")
         doc = json.loads(self.cli("check", src, "--json", status=1).stdout)["error"]
@@ -3512,7 +3656,7 @@ fn main() uses net, args, console, connect { print(listen(parseInt(arg(0))?)?) s
                             time.sleep(2)
                             return
                         if sql.startswith("bad"):
-                            client.sendall(message(b"E", b"SERROR\0C42601\0Msyntax error\0DKey (a)=(secret) exists.\0HWrite it another way.\0P4\0\0") + message(b"Z", b"I"))
+                            client.sendall(message(b"E", b"SERROR\0C42601\0Msyntax\nerror\0DKey (a)=(secret) exists.\0HWrite it another way.\0P4\0\0") + message(b"Z", b"I"))
                             continue
                         row = b"".join(struct.pack(">i", -1) if v is None else struct.pack(">i", len(v)) + v for v in values)
                         fields = b"".join(b"c%d\0" % i + bytes(18) for i in range(len(values)))
@@ -3586,6 +3730,8 @@ fn main() uses args, console, connect, files, clock, random {
                             ("a@h:x/b", 'expected a host, or a host with a port from 1 to 65535 such as "127.0.0.1:8080", found "h:x"'),
                             ("h/b", names), (":pw@h/b", names), ("a:p/w@h/b", "the postgres URL has a / in front of its @, write it as %2F in a password"),
                             ("a:p%w@h/b", "a % in the postgres URL stands in front of two hexadecimal digits, write %25 for the character itself"),
+                            ("a:p%4;@h/b", "a % in the postgres URL stands in front of two hexadecimal digits, write %25 for the character itself"),
+                            ("a:p%4@h/b", "a % in the postgres URL stands in front of two hexadecimal digits, write %25 for the character itself"),
                             ("a@/b", "the postgres URL names no host, expected postgres://user:password@host:5432/database or ?host=/run/postgresql"),
                             ("a@/b?host=/run/x&sslmode=require", "a local socket has no TLS, leave out sslmode")):
             self.assertEqual(self.run_app(app, "postgres://" + url), [reason], url)
@@ -5865,7 +6011,9 @@ fn main() uses input, console {
                 (good, '{"sub":"ä","exp":1001}', key, '{"sub":"ä","exp":1001}'), (good, '{"exp":1000}', key, "error: token has expired 0 s ago"),
                 (good, '{"exp":1000.5}', key, '{"exp":1000.5}'), (good, '{"nbf":1001}', key, "error: token is not valid yet, only in 1 s"), (good, '{"nbf":1000}', key, '{"nbf":1000}'),
                 (good, '{"sub":"7"}', b"another", "error: signature is wrong"), ('{"alg":"none"}', '{}', key, 'error: expected the algorithm HS256, found "none"'),
-                ('{"alg":"HS256","crit":["x"]}', '{}', key, "error: token has an unknown extension"), (good, '[1]', key, "error: expected an object as payload")]:
+                ('{"alg":"HS256","crit":["x"]}', '{}', key, "error: token has an unknown extension"), (good, '[1]', key, "error: expected an object as payload"),
+                ('{"alg":"HS256","crit":["x"],"crit":["x"]}', '{}', key, "error: a name occurs twice on the way to /crit"),
+                (good, '{"exp":1,"exp":1}', key, "error: a name occurs twice on the way to /exp"), (good, '{"nbf":5000,"nbf":5000}', key, "error: a name occurs twice on the way to /nbf")]:
             ask("token", token(head, payload, secret), answer)
         for broken in ["a.b", "", token(good, '{"exp":"soon"}'), token(good, "{"), token(good, "{}") + "A", token(good, "{}").replace(".", "..", 1)]:
             asked.append("token " + broken)
@@ -5996,7 +6144,9 @@ fn main() uses input, console {
             ask(one(good, crit=["exp"]), "token has an unknown extension")
             ask(one(good, kid="none"), 'unknown key: "none"')
             ask(one(good, kid=None), None)
-            for alg in ("none", "HS256", "RS384", "PS256", "ES384", ""): ask(one(good, alg=alg), f'expected the algorithm RS256 or ES256, found "{alg}"')
+            for alg in ("none", "HS256", "RS384", "PS256", "ES384", ""): ask(one(good, alg=alg), f'expected the algorithm RS256, ES256 or EdDSA, found "{alg}"')
+        twice = base64.urlsafe_b64encode(b'{"alg":"RS256","crit":["x"],"crit":["x"]}').decode().rstrip("=")
+        ask(twice + "." + sign(good).split(".", 1)[1], "a name occurs twice on the way to /crit")
         ask(sign(good, alg="ES256"), 'unknown key: "big"')
         ask(curve(good, alg="RS256"), 'unknown key: "point"')
         ask(weak(good), 'weak or damaged key: "small"')
@@ -6007,7 +6157,7 @@ fn main() uses input, console {
         ask(sign(good), 'weak or damaged key: "big"', [{**big, "n": big["n"] + "="}])
         ask(sign(good), None, [{"kty": 5}, {**big, "n": small["n"]}, 7, {**big, "key_ops": ["verify"], "alg": "RS256"}])
         secret = lambda head, key: (lambda text: text + "." + base64.urlsafe_b64encode(hmac.digest(key, text.encode(), "sha256")).decode().rstrip("="))(head + "." + sign(good).split(".")[1])
-        ask(secret(base64.urlsafe_b64encode(b'{"alg":"HS256","kid":"big"}').decode().rstrip("="), base64.urlsafe_b64decode(big["n"] + "==")), 'expected the algorithm RS256 or ES256, found "HS256"')
+        ask(secret(base64.urlsafe_b64encode(b'{"alg":"HS256","kid":"big"}').decode().rstrip("="), base64.urlsafe_b64decode(big["n"] + "==")), 'expected the algorithm RS256, ES256 or EdDSA, found "HS256"')
         ask(sign(good).rsplit(".", 1)[0] + ".", "signature is wrong")
         for keys, reason in (("", "expected a JWKS document with keys"), ("{}", "expected a JWKS document with keys"), ('{"keys":[]}', 'unknown key: "big"')): ask(sign(good), reason, keys)
         for token, count in (("", 1), ("a.b", 2), ("a.b.c.d", 4)): ask(token, f"expected a token with three parts between dots, found {count}")
@@ -6121,6 +6271,17 @@ fn main() uses args, net {
             self.assertEqual((result.returncode, result.stdout), (1, ""))
             self.assertIn(text, result.stderr)
             self.assertIn("called from app.duo:4", result.stderr)
+
+    def test_cookies_in_several_headers(self):
+        code = '''use http
+use web
+fn handle(_req: Request) -> Response uses net { return Response { body: cookie("a").getOr("-") + "|" + cookie("b").getOr("-") } }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 1) }'''
+        with self.serving(code) as (port, _):
+            for lines, want in ((b"Cookie: a=1\r\nCookie: b=2", b"1|2"), (b"Cookie: b=2; c=3\r\ncookie: x=y;a=1", b"1|2"), (b"Cookie: a=\xff\r\nCookie: b=2", b"-|2"), (b"Cookie: ba=1", b"-|-")):
+                with self.subTest(lines), socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                    client.sendall(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n" + lines + b"\r\n\r\n")
+                    self.assertEqual(client.makefile("rb").read().split(b"\r\n\r\n")[1], want)
 
     def test_metrics_and_logs(self):
         src = r'''use http
@@ -7867,7 +8028,8 @@ fn main() uses net, console {
             known |= set(re.findall(r'named\((?:id|callee), "(\w+)"\)', (ROOT/f"src/{name}.duo").read_text()))
         # Types, the ground floor of the module tls, and what only the compiler itself uses.
         known -= set("""_ Bool Bytes Float Int List Map Option Result Text bundledCode bundledCore alertConnection cipherSuites
-            curveKey curveShared curveVerify openBytes pemBlocks rsaPower sealBytes secureConnection""".split())
+            curveKey curveShared curveSign curveVerify edwardsKey edwardsSum edwardsVerify openBytes pemBlocks rsaPower rsaSecretPower sponge
+            sealBytes secureConnection""".split())
         written = {form[2] for form in self.forms_of_the_reference()}
         self.assertEqual({n for n in known if not n.startswith("__")} - written, set())
         self.assertEqual({"map", "filter", "getOr", "keys", "writeFile", "print", "len", "name"} - written, set())
@@ -8190,7 +8352,7 @@ fn message(m: Message) uses net { sendSocket(m.socket, m.data) }'''
         self.addCleanup(hook.server_close)
         self.addCleanup(hook.shutdown)
         store = Path(self.dir) / "outbox.db"
-        with subprocess.Popen([app, "0", store, f"http://127.0.0.1:{hook.server_address[1]}/hook"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        with subprocess.Popen([app, "0", store, f"http://127.0.0.1:{hook.server_address[1]}/hook"], env={**os.environ, "OUTBOX_KEY": "secret"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
                 address = proc.stdout.readline().decode().strip()
                 ids = {}
@@ -8201,6 +8363,14 @@ fn message(m: Message) uses net { sendSocket(m.socket, m.data) }'''
                 self.assertEqual(sorted(seen.get(timeout=5) for _ in range(3)), [b"bad", b"milk", b"tea"])
                 line = proc.stderr.readline().decode()
                 self.assertEqual(line, f"message {ids[b'bad']}, attempt 1: status 500\n")
+                for key, status in ((None, 404), ("Bearer ", 404), ("Bearer wrong", 404), ("Bearer secret", 200)):
+                    ask = urllib.request.Request(address + "/failed", headers={"Authorization": key} if key else {})
+                    try:
+                        with urllib.request.urlopen(ask, timeout=5) as answer:
+                            self.assertEqual((status, answer.read()), (200, b"[]"))
+                    except urllib.error.HTTPError as refused:
+                        self.assertEqual(refused.code, status)
+                        refused.close()
             finally:
                 proc.terminate()
                 self.assertEqual(proc.wait(timeout=12), 0)
@@ -8666,7 +8836,7 @@ fn main() uses connect, files, clock, random, console, args {
         """A new job starts at once, a run ends in peace, and a time limit names the function."""
         code = r'''use http
 use jobs
-const QUEUE: JobQueue uses args = JobQueue { store: arg(1), name: "work", timeout: 700 }
+const QUEUE: JobQueue uses args = JobQueue { store: arg(1), name: "work", timeout: 2000 }
 fn note(line: Text) uses args, files, clock { assert(appendFile(arg(2), (line + " " + intText(unixMillis()) + "\n").asBytes()) == Ok(true)) }
 fn work() uses args, files, clock, database, random, console {
     while true {
@@ -8713,19 +8883,21 @@ fn main() uses net, clock, args, files, database, random, console { runEvery(360
                 added = int(ask("/1"))
                 self.assertLess(int(lines(42)[40][2]) - added, 500)
                 # The next one takes longer than its limit, and the process ends.
-                ask("/900")
-                self.assertEqual(lines(43)[42][:2], ["start", "900"])
-                time.sleep(1)
+                ask("/2600")
+                self.assertEqual(lines(43)[42][:2], ["start", "2600"])
+                time.sleep(2.8)
                 self.assertEqual(len(lines(43)), 43)
                 # During the stop, the running job comes to its end and the next stays.
                 time.sleep(.9)
                 ask("/300")
                 self.assertEqual(lines(44)[43][:2], ["start", "300"])
                 ask("/200")
-            self.assertEqual([line[:2] for line in lines(45)[43:]], [["start", "300"], ["end", "300"]])
             errors.seek(0)
             killed = " was ended from outside, perhaps because the system had no memory left"
-            self.assertEqual(sorted(errors.read().decode().splitlines()), ["a worker without a request" + killed] * 2 + ["time limit over while running work", "work" + killed])
+            # A worker that has just answered may not have put its request away yet.
+            told = sorted(errors.read().decode().replace("GET /0 was", "a worker without a request was").splitlines())
+            self.assertEqual(told, ["a worker without a request" + killed] * 2 + ["time limit over while running work", "work" + killed])
+            self.assertEqual([line[:2] for line in lines(45)[43:]], [["start", "300"], ["end", "300"]])
 
     def test_names_of_types_that_clash(self):
         """The message names the second place. Other files may have the same names."""

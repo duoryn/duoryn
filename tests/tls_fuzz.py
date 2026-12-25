@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
+import mlkem
 from opened import opened
 
 DUO = Path(__file__).resolve().parents[1] / "duoryn"
@@ -180,6 +181,11 @@ class Server:
             secret = x25519.X25519PrivateKey.generate()
             mine = secret.public_key().public_bytes(serialization.Encoding.Raw, form.Raw)
             shared = secret.exchange(x25519.X25519PublicKey.from_public_bytes(self.shares[29]))
+        elif self.group == 4588:
+            secret = x25519.X25519PrivateKey.generate()
+            sent, shared = mlkem.wrap(self.shares[4588][:1184], os.urandom(32))
+            mine = sent + secret.public_key().public_bytes(serialization.Encoding.Raw, form.Raw)
+            shared += secret.exchange(x25519.X25519PublicKey.from_public_bytes(self.shares[4588][1184:]))
         else:
             secret = ec.generate_private_key(ec.SECP256R1())
             mine = secret.public_key().public_bytes(serialization.Encoding.X962, form.UncompressedPoint)
@@ -444,18 +450,21 @@ def alter(data, rng):
 
 
 def check_flights(app, folder, root, middle, leaves, seconds, rng):
-    results, tally, wrong, total, batch = [], collections.Counter(), 0, 0, 150
+    # The limit of 150 ms keeps the rounds with damaged messages short, but a busy machine can need longer for a good
+    # connection. The client then says so with the alert 90. Some rounds have only good ones and a long limit, and there
+    # every refusal counts.
+    results, tally, wrong, total, batch, hybrid, good, slow = [], collections.Counter(), 0, 0, 150, [], True, 0
     def serve(server):
         while True:
             try:
                 client = server.accept()[0]
             except OSError:
                 return
-            way = rng.randrange(8)
+            way = 7 if good else rng.randrange(8)
             name = rng.choice(["hello", "settings", "certificate", "proof", "finished", "request", "retry"])
             leaf, touched = rng.choice(leaves), []
             s = Server(client, [leaf.der, middle.der], leaf.key, suite=rng.choice(list(SUITES)), wait=3,
-                       group=23 if name == "retry" or rng.random() < .15 else 29, ask=name == "request" or rng.random() < .1,
+                       group=23 if name == "retry" or rng.random() < .15 else rng.choice([29, 29, 4588]), ask=name == "request" or rng.random() < .1,
                        cookie=rng.randbytes(rng.choice([1, 40, 2000])) if rng.random() < .1 else b"", dummy=rng.random() < .8)
             def change(at, data):
                 if way > 2 or at != name:
@@ -493,18 +502,19 @@ def check_flights(app, folder, root, middle, leaves, seconds, rng):
                 s.read()
                 why = "no end"
             except (Refused, Closed, OSError) as error:
-                why = type(error).__name__
+                why = f"{type(error).__name__} {error}"
             except Exception as error:
                 why = f"{type(error).__name__} {error}"
             finally:
                 client.close()
+            if accepted and s.group == 4588: hybrid.append(s.suite)
             results.append((touched, accepted, why))
     with socket.create_server(("127.0.0.1", 0), backlog=16) as server:
         threading.Thread(target=serve, args=(server,), daemon=True).start()
         end = time.time() + seconds
         while time.time() < end:
             results.clear()
-            args = [app, "hands", str(server.getsockname()[1]), folder / "root.pem", "150", str(batch)]
+            args = [app, "hands", str(server.getsockname()[1]), folder / "root.pem", "5000" if good else "150", str(batch)]
             done = subprocess.run(args, capture_output=True, text=True, timeout=120)
             lines = done.stdout.splitlines()
             if done.returncode or len(lines) != batch:
@@ -519,10 +529,13 @@ def check_flights(app, folder, root, middle, leaves, seconds, rng):
                 # Changes of the first messages that change nothing are fine.
                 free = touched and touched[0].split()[-1] in ("hello", "retry", "settings", "request")
                 bad = not free and accepted != (not touched or touched == ["later"])
-                if bad:
+                if bad and not good and not accepted and why == "Refused 90":
+                    slow += 1
+                elif bad:
                     wrong += 1
-                    print("WRONG", touched, "accepted" if accepted else "refused", why)
-    print(f"{total} handshakes, {wrong} wrong:", ", ".join(f"{n} x {line}" for line, n in tally.most_common(6)))
+                    print("WRONG", "in a round of good ones" if good else "", touched, "accepted" if accepted else "refused", why)
+            good = total // batch % 4 == 0
+    print(f"{total} handshakes, {wrong} wrong, {slow} good ones too slow to judge, {len(hybrid)} good ones with ML-KEM:", ", ".join(f"{n} x {line}" for line, n in tally.most_common(6)))
     return wrong
 
 

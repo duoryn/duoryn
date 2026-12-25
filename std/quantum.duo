@@ -1,0 +1,575 @@
+// Cryptography that withstands quantum computers too, on SHA-3: ML-KEM-768 of
+// FIPS 203 to agree on keys, and ML-DSA-65 of FIPS 204 for signatures. Nothing
+// here divides a secret or uses one as a place in memory, and only signing
+// branches on secrets, where the standard throws an attempt away. Numbers modulo
+// a prime are never negative.
+
+/// What mlkemWrap gives: `sent` goes to the owner of the key, 1,088 bytes, and
+/// `shared` is what both sides then have in common, 32 bytes.
+record WrappedSecret {
+    sent: Bytes
+    shared: Bytes
+}
+
+/// The public ML-KEM-768 key of 1,184 bytes for a secret of 64 random bytes.
+fn mlkemKey(secret: Bytes) -> Result<Bytes> {
+    if secret.len != 64 { return Err("a secret for ML-KEM has 64 bytes, found " + intText(secret.len)) }
+    return Ok(kemPair(secret).open)
+}
+
+/// Agree on 32 secret bytes with the owner of a public key. `noise` has 32 new
+/// random bytes. Give the result to hkdfSha256 to get a key.
+fn mlkemWrap(theirs: Bytes, noise: Bytes) -> Result<WrappedSecret> {
+    if noise.len != 32 { return Err("the noise for ML-KEM has 32 bytes, found " + intText(noise.len)) }
+    if theirs.len != 1184 { return Err("a public key of ML-KEM-768 has 1184 bytes, found " + intText(theirs.len)) }
+    for part in 0..3 { if latticeUnpack(theirs, 384 * part, 12).any(x => x >= 3329) { return Err("the public key of ML-KEM is damaged") } }
+    let both = sponge(72, 6, noise + sponge(136, 6, theirs, 32), 64)
+    return Ok(WrappedSecret { sent: kemEncrypt(theirs, noise, both.slice(32, 64)), shared: both.take(32) })
+}
+
+/// The 32 bytes that somebody has agreed on with the owner of this secret. Bytes
+/// that were altered on the way give other bytes and no error, as the standard
+/// wants it, so the first message under the key tells whether all went well.
+fn mlkemOpen(secret: Bytes, sent: Bytes) -> Result<Bytes> {
+    if secret.len != 64 { return Err("a secret for ML-KEM has 64 bytes, found " + intText(secret.len)) }
+    if sent.len != 1088 { return Err("a wrapped secret of ML-KEM-768 has 1088 bytes, found " + intText(sent.len)) }
+    let pair = kemPair(secret)
+    var sum = kemZeros()
+    for i in 0..3 { sum = kemAddProduct(sum, pair.hidden[i], kemForward(kemWider(latticeUnpack(sent, 320 * i, 10), 10))) }
+    let hidden = kemInverse(sum)
+    var rest = kemWider(latticeUnpack(sent, 960, 4), 4)
+    for i in 0..256 { rest[i] = kemRest(rest[i] + 3329 - hidden[i]) }
+    let noise = latticePack(kemNarrow(rest, 1), 1)
+    let both = sponge(72, 6, noise + sponge(136, 6, pair.open, 32), 64)
+    let again = kemEncrypt(pair.open, noise, both.slice(32, 64))
+    // Take the right bytes or others that nobody can predict, in the same time.
+    let other = sponge(136, 31, secret.slice(32, 64) + sent, 32)
+    var differs = 0
+    for i in 0..1088 { differs = bitOr(differs, bitXor(sent[i], again[i])) }
+    let mask = 255 * shiftRight(differs + 255, 8)
+    var shared = both.take(32)
+    for i in 0..32 { shared[i] = bitXor(shared[i], bitAnd(mask, bitXor(shared[i], other[i]))) }
+    return Ok(shared)
+}
+
+// The public key, and the secret numbers ready for products.
+private record KemPair {
+    open: Bytes
+    hidden: List<List<Int>>
+}
+
+private fn kemPair(secret: Bytes) -> KemPair {
+    let both = sponge(72, 6, secret.take(32) + bytes(1, 3), 64)
+    let seed = both.take(32)
+    let grid = kemGrid(seed)
+    let hidden = [kemForward(kemNoise(both, 0)), kemForward(kemNoise(both, 1)), kemForward(kemNoise(both, 2))]
+    var open = bytes(0)
+    for i in 0..3 {
+        var sum = kemForward(kemNoise(both, 3 + i))
+        for j in 0..3 { sum = kemAddProduct(sum, grid[3 * i + j], hidden[j]) }
+        open = open + latticePack(sum, 12)
+    }
+    return KemPair { open: open + seed, hidden: hidden }
+}
+
+private fn kemEncrypt(theirs: Bytes, message: Bytes, random: Bytes) -> Bytes {
+    let grid = kemGrid(theirs.slice(1152, 1184))
+    let both = bytes(32) + random
+    let once = [kemForward(kemNoise(both, 0)), kemForward(kemNoise(both, 1)), kemForward(kemNoise(both, 2))]
+    var out = bytes(0)
+    var last = kemZeros()
+    for i in 0..3 {
+        var sum = kemZeros()
+        for j in 0..3 { sum = kemAddProduct(sum, grid[3 * j + i], once[j]) }
+        out = out + latticePack(kemNarrow(kemAdd(kemInverse(sum), kemNoise(both, 3 + i)), 10), 10)
+        last = kemAddProduct(last, latticeUnpack(theirs, 384 * i, 12), once[i])
+    }
+    let text = kemWider(latticeUnpack(message, 0, 1), 1)
+    return out + latticePack(kemNarrow(kemAdd(kemAdd(kemInverse(last), kemNoise(both, 6)), text), 4), 4)
+}
+
+// 17 to the power of each number of seven bits in reverse, modulo 3329.
+private const KEM_ROOTS: List<Int> = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746, 296, 2447, 1339, 1476,
+    3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821, 289, 331, 3253, 1756, 1197, 2304, 2277, 2055,
+    650, 1977, 2513, 632, 2865, 33, 1320, 1915, 2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648,
+    2474, 3110, 1227, 910, 17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641, 1584, 2298, 2037, 3220,
+    375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594, 2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+    1722, 1212, 1874, 1029, 2110, 2935, 885, 2154]
+
+// The rest after a division by 3329, for numbers below 2 to the 28th. The product
+// with 2 to the 40th divided by 3329 gives the exact quotient.
+private fn kemRest(x: Int) -> Int { return x - 3329 * shiftRight(x * 330282857, 40) }
+
+private fn kemZeros() -> List<Int> { return filledList(256, 0) }
+
+private fn kemAdd(a: List<Int>, b: List<Int>) -> List<Int> {
+    var out = a
+    for i in 0..256 { out[i] = kemRest(out[i] + b[i]) }
+    return out
+}
+
+// The transform that turns products of polynomials into products of pairs.
+private fn kemForward(f: List<Int>) -> List<Int> {
+    var a = f
+    var next = 1
+    var size = 128
+    while size > 1 {
+        for block in 0..128 / size {
+            let from = 2 * size * block
+            let root = KEM_ROOTS[next]
+            next += 1
+            for i in from..from + size {
+                // Each layer adds up to 3329, which kemRest at the end takes away.
+                let turned = kemRest(root * a[i + size])
+                a[i + size] = a[i] + 3329 - turned
+                a[i] += turned
+            }
+        }
+        size /= 2
+    }
+    for i in 0..256 { a[i] = kemRest(a[i]) }
+    return a
+}
+
+private fn kemInverse(f: List<Int>) -> List<Int> {
+    var a = f
+    var next = 127
+    var size = 2
+    while size < 256 {
+        for block in 0..128 / size {
+            let from = 2 * size * block
+            let root = KEM_ROOTS[next]
+            next -= 1
+            for i in from..from + size {
+                let old = a[i]
+                a[i] = kemRest(old + a[i + size])
+                a[i + size] = kemRest(root * (a[i + size] + 3329 - old))
+            }
+        }
+        size *= 2
+    }
+    // 3303 is 1 / 128.
+    for i in 0..256 { a[i] = kemRest(3303 * a[i]) }
+    return a
+}
+
+// sum + a * b, where each pair of numbers stands for a polynomial.
+private fn kemAddProduct(sum: List<Int>, a: List<Int>, b: List<Int>) -> List<Int> {
+    var out = sum
+    for block in 0..64 {
+        let root = KEM_ROOTS[64 + block]
+        for half in 0..2 {
+            let i = 4 * block + 2 * half
+            let turn = root + half * (3329 - 2 * root)
+            out[i] = kemRest(out[i] + a[i] * b[i] + kemRest(a[i + 1] * b[i + 1]) * turn)
+            out[i + 1] = kemRest(out[i + 1] + a[i] * b[i + 1] + a[i + 1] * b[i])
+        }
+    }
+    return out
+}
+
+// Nine polynomials that both sides compute from public bytes.
+private fn kemGrid(seed: Bytes) -> List<List<Int>> {
+    var grid = emptyList<List<Int>>()
+    for i in 0..3 { for j in 0..3 { grid.push(kemSpread(seed + bytes(1, j) + bytes(1, i))) } }
+    return grid
+}
+
+private fn kemSpread(seed: Bytes) -> List<Int> {
+    var out = emptyList<Int>()
+    var size = 504
+    while true {
+        // Nearly always the first 504 bytes give enough numbers below 3329.
+        let data = sponge(168, 31, seed, size)
+        for i in size / 504 * 168 - 168..size / 3 {
+            let low = data[3 * i] + 256 * (data[3 * i + 1] % 16)
+            let high = data[3 * i + 1] / 16 + 16 * data[3 * i + 2]
+            if low < 3329 && out.len < 256 { out.push(low) }
+            if high < 3329 && out.len < 256 { out.push(high) }
+        }
+        if out.len == 256 { return out }
+        size += 504
+    }
+}
+
+// Small random numbers from -2 to 2, from the secret in the second half.
+private fn kemNoise(both: Bytes, turn: Int) -> List<Int> {
+    let data = sponge(136, 31, both.slice(32, 64) + bytes(1, turn), 128)
+    var out = kemZeros()
+    for i in 0..256 {
+        let bits = shiftRight(data[i / 2], 4 * (i % 2))
+        out[i] = kemRest(3329 + bitAnd(bits, 1) + bitAnd(shiftRight(bits, 1), 1) - bitAnd(shiftRight(bits, 2), 1) - bitAnd(shiftRight(bits, 3), 1))
+    }
+    return out
+}
+
+// Round numbers to a few bits and back.
+private fn kemNarrow(f: List<Int>, bits: Int) -> List<Int> {
+    var out = f
+    for i in 0..256 { out[i] = bitAnd(shiftRight((shiftLeft(out[i], bits) + 1664) * 330282857, 40), shiftLeft(1, bits) - 1) }
+    return out
+}
+
+private fn kemWider(f: List<Int>, bits: Int) -> List<Int> {
+    var out = f
+    for i in 0..256 { out[i] = shiftRight(3329 * out[i] + shiftLeft(1, bits - 1), bits) }
+    return out
+}
+
+// 256 numbers of so many bits, the lowest bit first.
+private fn latticePack(f: List<Int>, bits: Int) -> Bytes {
+    var out = bytes(32 * bits)
+    var held = 0
+    var count = 0
+    var at = 0
+    for i in 0..256 {
+        held += shiftLeft(f[i], count)
+        count += bits
+        while count > 7 {
+            out[at] = bitAnd(held, 255)
+            held = shiftRight(held, 8)
+            count -= 8
+            at += 1
+        }
+    }
+    return out
+}
+
+private fn latticeUnpack(data: Bytes, from: Int, bits: Int) -> List<Int> {
+    var out = kemZeros()
+    var held = 0
+    var count = 0
+    var at = from
+    for i in 0..256 {
+        while count < bits {
+            held += shiftLeft(data[at], count)
+            count += 8
+            at += 1
+        }
+        out[i] = bitAnd(held, shiftLeft(1, bits) - 1)
+        held = shiftRight(held, bits)
+        count -= bits
+    }
+    return out
+}
+
+/// The public ML-DSA-65 key of 1,952 bytes for a secret of 32 random bytes.
+fn mldsaKey(secret: Bytes) -> Result<Bytes> {
+    if secret.len != 32 { return Err("a secret for ML-DSA has 32 bytes, found " + intText(secret.len)) }
+    return Ok(dsaPair(secret).open)
+}
+
+/// A signature of 3,309 bytes that everybody can check with the public key. The
+/// same message always gives the same one. The time differs between messages.
+fn mldsaSign(secret: Bytes, message: Bytes) -> Result<Bytes> {
+    if secret.len != 32 { return Err("a secret for ML-DSA has 32 bytes, found " + intText(secret.len)) }
+    let pair = dsaPair(secret)
+    let mark = dsaMark(pair.open, message)
+    let start = sponge(136, 31, pair.noise + bytes(32) + mark, 64)
+    let grid = dsaGrid(pair.open.take(32))
+    let first = pair.first.map(f => dsaForward(f))
+    let second = pair.second.map(f => dsaForward(f))
+    let low = pair.low.map(f => dsaForward(f))
+    var turn = 0
+    while true {
+        var mask = emptyList<List<Int>>()
+        for i in 0..5 { mask.push(dsaMask(start, turn + i)) }
+        turn += 5
+        let sums = dsaProducts(grid, mask.map(f => dsaForward(f)))
+        var heads = bytes(0)
+        for sum in sums { heads = heads + latticePack(sum.map(x => dsaHigh(x)), 4) }
+        let seal = sponge(136, 31, mark + heads, 48)
+        let ball = dsaForward(dsaBall(seal))
+        var out = seal
+        var fits = true
+        for i in 0..5 {
+            let z = dsaAdd(mask[i], dsaInverse(dsaProduct(ball, first[i])))
+            if dsaLargest(z) >= 524092 { fits = false }
+            out = out + latticePack(z.map(x => dsaRest(524288 + 8380417 - x)), 20)
+        }
+        var hints = bytes(61)
+        var count = 0
+        for i in 0..6 {
+            if fits {
+                let left = dsaLess(sums[i], dsaInverse(dsaProduct(ball, second[i])))
+                if dsaLargest(left.map(x => dsaLow(x))) >= 261692 { fits = false }
+                let part = dsaInverse(dsaProduct(ball, low[i]))
+                if dsaLargest(part) >= 261888 { fits = false }
+                let whole = dsaAdd(left, part)
+                for j in 0..256 {
+                    if fits && dsaHigh(whole[j]) != dsaHigh(left[j]) {
+                        if count == 55 { fits = false } else {
+                            hints[count] = j
+                            count += 1
+                        }
+                    }
+                }
+                hints[55 + i] = count
+            }
+        }
+        if fits { return Ok(out + hints) }
+    }
+}
+
+/// Whether the owner of this public key has signed the message.
+fn mldsaSigned(key: Bytes, message: Bytes, seal: Bytes) -> Bool {
+    if key.len != 1952 || seal.len != 3309 { return false }
+    let hints = seal.slice(3248, 3309)
+    var marked = filledList(1536, 0)
+    var at = 0
+    for i in 0..6 {
+        let to = hints[55 + i]
+        if to < at || to > 55 { return false }
+        for j in at..to {
+            // Each row lists its places in rising order, so that there is one form.
+            if j > at && hints[j] <= hints[j - 1] { return false }
+            marked[256 * i + hints[j]] = 1
+        }
+        at = to
+    }
+    for j in at..55 { if hints[j] != 0 { return false } }
+    var waves = emptyList<List<Int>>()
+    for i in 0..5 {
+        let z = latticeUnpack(seal, 48 + 640 * i, 20).map(x => dsaRest(524288 + 8380417 - x))
+        if dsaLargest(z) >= 524092 { return false }
+        waves.push(dsaForward(z))
+    }
+    let ball = dsaForward(dsaBall(seal.take(48)))
+    let sums = dsaProducts(dsaGrid(key.take(32)), waves)
+    var heads = bytes(0)
+    for i in 0..6 {
+        let high = dsaForward(latticeUnpack(key, 32 + 320 * i, 10).map(x => 8192 * x))
+        var row = dsaLess(sums[i], dsaInverse(dsaProduct(ball, high)))
+        for j in 0..256 {
+            let head = dsaHigh(row[j])
+            row[j] = if marked[256 * i + j] == 0 { head } else { (head + if dsaLow(row[j]) > 0 && dsaLow(row[j]) < 4190209 { 1 } else { 15 }) % 16 }
+        }
+        heads = heads + latticePack(row, 4)
+    }
+    return sponge(136, 31, dsaMark(key, message) + heads, 48) == seal.take(48)
+}
+
+// The public key, the two small secret vectors, the lower part of the sum and
+// the secret bytes for the masks.
+private record DsaPair {
+    open: Bytes
+    first: List<List<Int>>
+    second: List<List<Int>>
+    low: List<List<Int>>
+    noise: Bytes
+}
+
+private fn dsaPair(secret: Bytes) -> DsaPair {
+    let all = sponge(136, 31, secret + bytes(1, 6) + bytes(1, 5), 128)
+    let grid = dsaGrid(all.take(32))
+    var small = emptyList<List<Int>>()
+    for i in 0..11 { small.push(dsaSmall(all.slice(32, 96) + bytes(1, i) + bytes(1))) }
+    let sums = dsaProducts(grid, small.slice(0, 5).map(f => dsaForward(f)))
+    var open = all.take(32)
+    var low = emptyList<List<Int>>()
+    for i in 0..6 {
+        let sum = dsaAdd(sums[i], small[5 + i])
+        open = open + latticePack(sum.map(x => shiftRight(x + 4095, 13)), 10)
+        low.push(sum.map(x => dsaRest(x + 8380417 - shiftLeft(shiftRight(x + 4095, 13), 13))))
+    }
+    return DsaPair { open: open, first: small.slice(0, 5), second: small.slice(5, 11), low: low, noise: all.slice(96, 128) }
+}
+
+// What a signature covers: the key and the message without a context.
+private fn dsaMark(open: Bytes, message: Bytes) -> Bytes {
+    return sponge(136, 31, sponge(136, 31, open, 64) + bytes(2) + message, 64)
+}
+
+// 1753 to the power of each number of eight bits in reverse, modulo 8380417.
+private const DSA_ROOTS: List<Int> = [
+    1, 4808194, 3765607, 3761513, 5178923, 5496691, 5234739, 5178987, 7778734, 3542485, 2682288, 2129892,
+    3764867, 7375178, 557458, 7159240, 5010068, 4317364, 2663378, 6705802, 4855975, 7946292, 676590, 7044481,
+    5152541, 1714295, 2453983, 1460718, 7737789, 4795319, 2815639, 2283733, 3602218, 3182878, 2740543, 4793971,
+    5269599, 2101410, 3704823, 1159875, 394148, 928749, 1095468, 4874037, 2071829, 4361428, 3241972, 2156050,
+    3415069, 1759347, 7562881, 4805951, 3756790, 6444618, 6663429, 4430364, 5483103, 3192354, 556856, 3870317,
+    2917338, 1853806, 3345963, 1858416, 3073009, 1277625, 5744944, 3852015, 4183372, 5157610, 5258977, 8106357,
+    2508980, 2028118, 1937570, 4564692, 2811291, 5396636, 7270901, 4158088, 1528066, 482649, 1148858, 5418153,
+    7814814, 169688, 2462444, 5046034, 4213992, 4892034, 1987814, 5183169, 1736313, 235407, 5130263, 3258457,
+    5801164, 1787943, 5989328, 6125690, 3482206, 4197502, 7080401, 6018354, 7062739, 2461387, 3035980, 621164,
+    3901472, 7153756, 2925816, 3374250, 1356448, 5604662, 2683270, 5601629, 4912752, 2312838, 7727142, 7921254,
+    348812, 8052569, 1011223, 6026202, 4561790, 6458164, 6143691, 1744507, 1753, 6444997, 5720892, 6924527,
+    2660408, 6600190, 8321269, 2772600, 1182243, 87208, 636927, 4415111, 4423672, 6084020, 5095502, 4663471,
+    8352605, 822541, 1009365, 5926272, 6400920, 1596822, 4423473, 4620952, 6695264, 4969849, 2678278, 4611469,
+    4829411, 635956, 8129971, 5925040, 4234153, 6607829, 2192938, 6653329, 2387513, 4768667, 8111961, 5199961,
+    3747250, 2296099, 1239911, 4541938, 3195676, 2642980, 1254190, 8368000, 2998219, 141835, 8291116, 2513018,
+    7025525, 613238, 7070156, 6161950, 7921677, 6458423, 4040196, 4908348, 2039144, 6500539, 7561656, 6201452,
+    6757063, 2105286, 6006015, 6346610, 586241, 7200804, 527981, 5637006, 6903432, 1994046, 2491325, 6987258,
+    507927, 7192532, 7655613, 6545891, 5346675, 8041997, 2647994, 3009748, 5767564, 4148469, 749577, 4357667,
+    3980599, 2569011, 6764887, 1723229, 1665318, 2028038, 1163598, 5011144, 3994671, 8368538, 7009900, 3020393,
+    3363542, 214880, 545376, 7609976, 3105558, 7277073, 508145, 7826699, 860144, 3430436, 140244, 6866265,
+    6195333, 3123762, 2358373, 6187330, 5365997, 6663603, 2926054, 7987710, 8077412, 3531229, 4405932, 4606686,
+    1900052, 7598542, 1054478, 7648983]
+
+// The rest after a division by 8380417, for numbers below 2 to the 50th. The
+// estimate of the quotient is right or one too small.
+private fn dsaRest(x: Int) -> Int {
+    let rest = x - 8380417 * shiftRight(shiftRight(x, 20) * 8598330374, 36) - 8380417
+    return rest + 8380417 * shiftRight(rest, 63)
+}
+
+// A number is 523776 times its high part, from 0 to 15, and a low part around 0.
+private fn dsaHigh(x: Int) -> Int { return bitAnd(shiftRight(shiftRight(x + 127, 7) * 1025 + 2097152, 22), 15) }
+
+private fn dsaLow(x: Int) -> Int { return dsaRest(x + 8380417 - 523776 * dsaHigh(x)) }
+
+// The largest distance from 0, where numbers above the middle are negative.
+private fn dsaLargest(f: List<Int>) -> Int {
+    var most = 0
+    for x in f {
+        let far = x + shiftRight(4190208 - x, 63) * (8380417 - 2 * x)
+        most += shiftRight(most - far, 63) * (far - most)
+    }
+    return most
+}
+
+private fn dsaAdd(a: List<Int>, b: List<Int>) -> List<Int> {
+    var out = a
+    for i in 0..256 { out[i] = dsaRest(out[i] + b[i]) }
+    return out
+}
+
+private fn dsaLess(a: List<Int>, b: List<Int>) -> List<Int> {
+    var out = a
+    for i in 0..256 { out[i] = dsaRest(out[i] + 8380417 - b[i]) }
+    return out
+}
+
+private fn dsaProduct(a: List<Int>, b: List<Int>) -> List<Int> {
+    var out = a
+    for i in 0..256 { out[i] = dsaRest(out[i] * b[i]) }
+    return out
+}
+
+// The six sums of products of the grid with five transformed polynomials.
+private fn dsaProducts(grid: List<List<Int>>, f: List<List<Int>>) -> List<List<Int>> {
+    var out = emptyList<List<Int>>()
+    for i in 0..6 {
+        var sum = filledList(256, 0)
+        for j in 0..5 {
+            let row = grid[5 * i + j]
+            let other = f[j]
+            for n in 0..256 { sum[n] += row[n] * other[n] }
+        }
+        for n in 0..256 { sum[n] = dsaRest(sum[n]) }
+        out.push(dsaInverse(sum))
+    }
+    return out
+}
+
+private fn dsaForward(f: List<Int>) -> List<Int> {
+    var a = f
+    var next = 1
+    var size = 128
+    while size > 0 {
+        for block in 0..128 / size {
+            let from = 2 * size * block
+            let root = DSA_ROOTS[next]
+            next += 1
+            for i in from..from + size {
+                let turned = dsaRest(root * a[i + size])
+                a[i + size] = a[i] + 8380417 - turned
+                a[i] += turned
+            }
+        }
+        size /= 2
+    }
+    for i in 0..256 { a[i] = dsaRest(a[i]) }
+    return a
+}
+
+private fn dsaInverse(f: List<Int>) -> List<Int> {
+    var a = f
+    var next = 255
+    var size = 1
+    while size < 256 {
+        for block in 0..128 / size {
+            let from = 2 * size * block
+            let root = DSA_ROOTS[next]
+            next -= 1
+            for i in from..from + size {
+                let old = a[i]
+                a[i] = dsaRest(old + a[i + size])
+                a[i + size] = dsaRest(root * (a[i + size] + 8380417 - old))
+            }
+        }
+        size *= 2
+    }
+    // 8347681 is 1 / 256.
+    for i in 0..256 { a[i] = dsaRest(8347681 * a[i]) }
+    return a
+}
+
+// Thirty polynomials that everybody computes from public bytes.
+private fn dsaGrid(seed: Bytes) -> List<List<Int>> {
+    var grid = emptyList<List<Int>>()
+    for i in 0..6 { for j in 0..5 { grid.push(dsaSpread(seed + bytes(1, j) + bytes(1, i))) } }
+    return grid
+}
+
+private fn dsaSpread(seed: Bytes) -> List<Int> {
+    var out = emptyList<Int>()
+    var size = 840
+    while true {
+        let data = sponge(168, 31, seed, size)
+        for i in (size - 840) / 3..size / 3 {
+            let x = data[3 * i] + 256 * data[3 * i + 1] + 65536 * (data[3 * i + 2] % 128)
+            if x < 8380417 && out.len < 256 { out.push(x) }
+        }
+        if out.len == 256 { return out }
+        size += 840
+    }
+}
+
+// Small secret numbers from -4 to 4. The time tells how many halves of bytes
+// were of no use, which says nothing about the others.
+private fn dsaSmall(seed: Bytes) -> List<Int> {
+    var out = emptyList<Int>()
+    var size = 272
+    while true {
+        let data = sponge(136, 31, seed, size)
+        for i in 2 * size - 544..2 * size {
+            let half = bitAnd(shiftRight(data[i / 2], 4 * (i % 2)), 15)
+            if half < 9 && out.len < 256 { out.push(dsaRest(8380421 - half)) }
+        }
+        if out.len == 256 { return out }
+        size += 272
+    }
+}
+
+private fn dsaMask(start: Bytes, turn: Int) -> List<Int> {
+    let data = sponge(136, 31, start + bytes(1, turn % 256) + bytes(1, turn / 256), 640)
+    return latticeUnpack(data, 0, 20).map(x => dsaRest(524288 + 8380417 - x))
+}
+
+// 49 numbers that are 1 or -1, and zeros. All of it becomes public.
+private fn dsaBall(seal: Bytes) -> List<Int> {
+    var out = filledList(256, 0)
+    var size = 272
+    var data = sponge(136, 31, seal, size)
+    var at = 8
+    for n in 0..49 {
+        let i = 207 + n
+        while data[at] > i {
+            at += 1
+            if at == size {
+                size += 272
+                data = sponge(136, 31, seal, size)
+            }
+        }
+        out[i] = out[data[at]]
+        out[data[at]] = if bitAnd(shiftRight(data[n / 8], n % 8), 1) == 1 { 8380416 } else { 1 }
+        at += 1
+        if at == size {
+            size += 272
+            data = sponge(136, 31, seal, size)
+        }
+    }
+    return out
+}

@@ -1,10 +1,12 @@
 """Smoke-test an extracted GitHub asset on its actual host, including paths with spaces."""
 import hashlib
+import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 
@@ -54,6 +56,30 @@ def interactive(command, root, runtime=None):
     program.write_text("fn main() uses console {writeBytes(bytes(100000, 255))}")
     data = subprocess.check_output([*command, "run", str(program)], cwd=root, timeout=30)
     require(data == b"\xff" * 100000, "Binary output was truncated or decoded")
+
+
+def packing():
+    """The bytes of a package depend on its files and not on who builds it."""
+    sys.dont_write_bytecode = True
+    from release import digest, pack
+    made = set()
+    for mask in (0o022, 0o002, 0o077):
+        with tempfile.TemporaryDirectory() as tmp:
+            before = os.umask(mask)
+            folder = Path(tmp) / "package"
+            (folder / "examples").mkdir(parents=True)
+            (folder / "examples/hello.duo").write_text("fn main() {}")
+            (folder / "duoryn").write_text("#!/bin/sh")
+            (folder / "duoryn").chmod(0o777 & ~mask)
+            archive = pack(folder, Path(tmp))
+            os.umask(before)
+            with tarfile.open(archive) as files:
+                rights = {file.name: file.mode for file in files}
+            require(rights == {"package": 0o755, "package/duoryn": 0o755, "package/examples": 0o755,
+                               "package/examples/hello.duo": 0o644}, f"Unexpected rights {rights}")
+            made.add(digest(archive))
+    require(len(made) == 1, "The rights of new files change the package")
+    print("Packages have the same bytes for every umask")
 
 
 def test(tag, target, output):
@@ -118,7 +144,9 @@ def test(tag, target, output):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--console":
+    if sys.argv[1] == "--packing":
+        packing()
+    elif sys.argv[1] == "--console":
         with tempfile.TemporaryDirectory() as tmp:
             interactive(["node", str(Path(sys.argv[2]).resolve())], Path(tmp), "node")
     else:

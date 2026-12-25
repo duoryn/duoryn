@@ -10,7 +10,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 | Zig | A modern C without hidden steps, with code that runs while compiling | Embedded systems, building C and C++ for other systems, games |
 | Duoryn | Memory safety without lifetimes in the source, visible permissions and builds in 0.02 seconds | Small services and tools on Linux |
 
-**Duoryn is for small services and tools on Linux that should be safe, small and easy to check.** A JSON service written in it answers more requests than one in C++, Rust or Zig, needs 4.7 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on as if nothing was wrong. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
+**Duoryn is for small services and tools on Linux that should be safe, small and easy to check.** A JSON service written in it answers more requests than one in C++, Rust or Zig, needs 4.7 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on with a wrong result. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
 
 **Choose another language** for native programs on ARM64, macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
 
@@ -22,7 +22,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 | Many small services on one machine, with little memory and a quick start | Duoryn |
 | Programs that an AI assistant writes and a person has to check | Duoryn |
 
-All numbers were measured on 24 December 2026 in a virtual machine with 12 processors of an AMD EPYC 7763: Duoryn 0.5.0, whose optimizer is the same as in 0.5.1, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
+All numbers were measured on 24 December 2026 in a virtual machine with 16 processors of an AMD EPYC 7763: Duoryn 0.5.0, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
 
 ## What happens to a mistake
 
@@ -46,7 +46,7 @@ Each program contains one mistake that people and assistants make. The C and C++
 | A comparison in place of an assignment | not built | **goes on**, warning | **goes on**, warning | **goes on**, warning | not built |
 | A result that is calculated and never used | not built | **goes on**, warning | **goes on**, warning | **goes on**, warning | not built |
 
-*Not built* means that the compiler refuses the program. *Stops* means that the program ends with a message before it uses a wrong value. Duoryn always names the file and the line, and in a server only the request ends. *Crash* means that the program ends without a word. *Goes on* means that it continues as if nothing was wrong.
+*Not built* means that the compiler refuses the program. *Stops* means that the program ends with a message before it uses a wrong value. Duoryn always names the file and the line, and in a server only the request ends. *Crash* means that the program ends without a word. *Goes on* means that it continues with a wrong result.
 
 The function in the test calls itself on every path, which the Duoryn compiler sees. One that calls itself too often for another reason stops with a message. The copy in the test is a list that can grow. C++ copies its elements, while C and Zig copy only the pointer to them.
 
@@ -80,10 +80,12 @@ Each of these choices has a price:
 | --- | --- | --- | --- | --- |
 | HTTP server | yes | library | library | yes |
 | WebSocket | yes | library | library | in the server |
+| WebSocket client | yes | library | library | library |
 | HTTP client | yes, with TLS 1.3 | library | library | yes, with TLS 1.2 and 1.3 |
 | TLS for incoming connections | needs a proxy | library | library | library |
 | JSON to and from records | yes | library | library | yes |
-| PostgreSQL | yes | library | library | library |
+| PostgreSQL, Redis, mail and S3 stores | yes | library | library | library |
+| Signatures and keys against quantum computers | ML-KEM and ML-DSA | library | library | ML-KEM and ML-DSA |
 | A store in one file | yes | library | library | library |
 | Background jobs and schedules | yes | library | library | library |
 | Metrics for Prometheus | yes | library | library | library |
@@ -204,7 +206,7 @@ Duoryn has one kind of build, so its finished program is also the one for tests.
 ## What Duoryn does not have
 
 - **Other systems.** Native programs run on Linux x86-64. Elsewhere the [portable edition](../portable/README.md) runs console programs.
-- **Libraries of others.** The standard library has an HTTP server and client, TLS 1.3 for outgoing connections, PostgreSQL, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
+- **Libraries of others.** The standard library has an HTTP server and client, TLS 1.3 for outgoing connections, PostgreSQL, Redis, mail, object stores, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
 - **Threads with shared memory.** A server runs several processes. Data that requests share belongs in a store or a database.
 - **Direct access to hardware and C libraries.** Duoryn has no pointers and no way to call C, so it cannot replace C, C++, Rust or Zig in firmware, drivers or games.
 - **Functions as values, and a debugger with variables.**

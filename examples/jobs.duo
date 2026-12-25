@@ -1,6 +1,9 @@
 // A service that answers at once and delivers in the background.
 // Run: duoryn run examples/jobs.duo -- 8080 outbox.db http://127.0.0.1:9000/hook
+// With a secret in OUTBOX_KEY, GET /failed shows the dead letters to whoever sends
+// it in the header "Authorization: Bearer SECRET".
 use client
+use crypto
 use http
 use jobs
 
@@ -11,24 +14,36 @@ const OUTBOX: JobQueue uses args = JobQueue { store: arg(1), name: "deliver", at
 record Accepted { id: Text }
 
 // With the answer 202 the message is safe in the store.
-fn handle(req: Request) -> Response uses net, database, args, clock, random {
-    if req.path == "/failed" { return failed() }
+fn handle(req: Request) -> Response uses net, database, args, env, clock, random, console {
+    if req.path == "/failed" && mayLook() { return failed() }
     if req.method != "POST" || req.path != "/messages" { return jsonResponse(404, toJson("not found")) }
     match tryText(req.body) {
         Ok(text) {
             match addJob(OUTBOX, Job { payload: toJson(text) }) {
                 Ok(id) { return jsonResponse(202, toJson(Accepted { id: id })) }
-                Err(reason) { return jsonResponse(500, toJson(reason)) }
+                Err(reason) { return trouble(reason) }
             }
         }
         Err(reason) { return jsonResponse(400, toJson(reason)) }
     }
 }
 
-fn failed() -> Response uses database, args {
+// The dead letters hold what other clients have sent.
+fn mayLook() -> Bool uses net, env {
+    let key = environment("OUTBOX_KEY").getOr("")
+    return key != "" && sameSecret(requestHeader("Authorization").asBytes(), ("Bearer " + key).asBytes())
+}
+
+// The reason names files of the server, so it goes into the log and not to the client.
+fn trouble(reason: Text) -> Response uses console {
+    eprint(reason)
+    return jsonResponse(500, toJson("the store does not answer, try again later"))
+}
+
+fn failed() -> Response uses database, args, console {
     match failedJobs(OUTBOX, 100) {
         Ok(jobs) { return jsonResponse(200, toJson(jobs)) }
-        Err(reason) { return jsonResponse(500, toJson(reason)) }
+        Err(reason) { return trouble(reason) }
     }
 }
 
@@ -66,7 +81,7 @@ fn work() uses database, connect, files, clock, random, args, console {
     }
 }
 
-fn main() uses net, database, connect, files, clock, random, args, console {
+fn main() uses net, database, connect, files, clock, random, args, env, console {
     print("http://127.0.0.1:" + intText(listen(parseInt(arg(0))?)?))
     runEvery(1000, work)
     serveHttp(handle, 8)

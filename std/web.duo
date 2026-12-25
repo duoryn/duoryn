@@ -138,7 +138,8 @@ fn sameOrigin() -> Bool uses net {
 /// as a user or a room, in up to 112 bytes. Every message then goes to the
 /// message handler given to serveHttp, and `sockets(tag)` finds the open
 /// connections. The body of the returned response is an optional first
-/// message. False means that the request asks for no valid upgrade.
+/// message. False means that the request asks for no valid upgrade, or that
+/// WebSockets already use about three quarters of the server's descriptors.
 fn openSocket(req: Request, tag: Text) -> Bool uses net {
     if req.method != "GET" || !headerHas("Connection", "upgrade") || !headerHas("Upgrade", "websocket") || requestHeader("Sec-WebSocket-Version") != "13" { return false }
     let key = requestHeader("Sec-WebSocket-Key")
@@ -151,9 +152,12 @@ fn openSocket(req: Request, tag: Text) -> Bool uses net {
 
 /// Value of one cookie.
 fn cookie(name: Text) -> Option<Text> uses net {
-    for part in headerList("Cookie").split(";") {
-        let pair = part.trim()
-        if pair.startsWith(name + "=") { return Some(pair.slice(name.len + 1, pair.len)) }
+    // HTTP/2 splits the header, and not every proxy joins the parts again.
+    for header in requestHeaders("Cookie") {
+        for part in tryText(header).getOr("").split(";") {
+            let pair = part.trim()
+            if pair.startsWith(name + "=") { return Some(pair.slice(name.len + 1, pair.len)) }
+        }
     }
     return None
 }
@@ -190,7 +194,7 @@ fn sendCookie(c: Cookie) uses net {
 }
 
 /// Send a cookie for the whole site that lasts for `seconds`, with the careful
-/// settings of Cookie.
+/// settings of Cookie. 0 keeps it until the browser ends, and -1 deletes it.
 fn setCookie(name: Text, value: Text, seconds: Int) uses net { sendCookie(Cookie { name: name, value: value, seconds: seconds }) }
 
 // Why a browser would not take this cookie, or an empty text.
@@ -530,7 +534,9 @@ fn compressed(r: Response) -> Response uses net {
 /// tries index.html. A file name.br or name.gz beside the original is sent in
 /// its place, so a build can compress once. Without one, a text of up to 1 MiB
 /// is compressed each time. None leaves the request to the application. The
-/// server sends the files from the disk without holding them in memory.
+/// server sends the files from the disk without holding them in memory. A folder
+/// with files from users can hold pages with scripts, so give such a folder a
+/// domain of its own, or send the header `Content-Security-Policy: sandbox`.
 fn staticFile(root: Text, req: Request) -> Option<Response> uses files, net {
     if req.method != "GET" && req.method != "HEAD" { return None }
     match publicPath(req.path) {

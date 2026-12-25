@@ -1,10 +1,27 @@
 # Changelog
 
+## 0.6.0
+
+Not released yet.
+
+- **Clients for other services.** The new modules `redis`, `websocket`, `mail` and `s3` speak to Redis, to WebSocket servers, to mail servers and to stores with the S3 protocol, all of them also over TLS 1.3. Each was tested against a real server and against a server that answers wrongly on purpose.
+- **Signatures.** `crypto` signs with Ed25519, P-256 and RSA, reads private keys from PEM files, and makes tokens with RS256, ES256 and EdDSA for cloud services and for others who check them. `verifyToken` accepts EdDSA too.
+- **Ready for quantum computers.** `fetch`, `postgres` and all other clients agree on their keys with ML-KEM-768 and X25519 together when the server can. The new module `quantum` has ML-KEM-768 for keys and ML-DSA-65 for signatures, FIPS 203 and 204.
+- **More for logins and keys.** `loginCode` and `loginCodeStep` for authenticator apps, `hkdfSha256`, `exchangeKey` and `sharedSecret`, `sha512`, `hmacSha512` and `base32`.
+- **`tokenPayload` refuses three more tokens.** One with `exp`, `nbf` or `crit` twice counted as one without that name before, so it never ended. An empty key is an error, because everybody could sign with it.
+- **`HEAD` works for files of any size.** `fetch` refused the answer when the file was larger than `maxBytes`, although its bytes do not come.
+- **A broken `%4;` in the address of a PostgreSQL server is an error.** It became a wrong character before.
+- **A compiler that others can check.** `python3 scripts/reproduce.py` builds the compiler with the released one of an older version and compares the bytes. GitHub does this for every change. The packages of a release have the same bytes on every machine, whatever its `umask` is.
+- **The extension for VS Code never starts a program of the open folder.** Before, it did when the `PATH` had an entry such as `.` and the window was opened from that folder.
+- **A full server stays open for others.** Many clients that began a request and never ended it, or many WebSockets, could use up all descriptors, and everybody else got a 503. Now the client goes whose request has been coming in for the longest time, and WebSockets leave room for others.
+- **Announced bodies take no space.** A few short requests that announced large bodies could end the uploads of others with a 503. Now only bytes count that have come in.
+- **A lock is always given back.** When the time limit ended a worker that was reading four or more files, its `lockFile` stayed until the server ended.
+- **Clients write no lines into the log.** A line end in the tag of a WebSocket or in a message of PostgreSQL started a new line there.
+- **Stricter requests.** A `Host` with characters that no name has, and control characters in a path, get the status 400. `cookie(name)` reads every `Cookie` header, also when there are several.
+
 ## 0.5.1
 
-Released on 24 December 2026. It repairs two faults that the day under load found in 0.5.0. The language has not changed.
-
-- **The supervisor of a server keeps no memory of workers that ended.** In 0.5.0 it lost the text of the line that says why a worker ended. The memory of a server whose workers crash or are killed again and again grew without end.
+- **The supervisor of a server keeps no memory of workers that ended.** In 0.5.0 it lost about 75 bytes for each worker that was killed from outside, and more with long lines about it. The day under load found this.
 - **An idle worker gives all free memory back.** In 0.5.0 it could overlook large blocks that a request released as its very last step, and keep up to 64 MiB until a later request. Answers were not affected.
 
 ## 0.5.0

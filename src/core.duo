@@ -204,7 +204,12 @@ fn __printFailure(msg: Int) {
         work = 0
         if slot != 0 { work = __word(slot + 64) }
     }
-    if work > 0 { at = __note(__note(__note(at, "  while answering " + 24, 18), line, work), "\n" + 24, 1) }
+    if work > 0 {
+        let from = __note(at, "  while answering " + 24, 18)
+        at = __note(from, line, work)
+        __calm(from, at)
+        at = __note(at, "\n" + 24, 1)
+    }
     let job = __word(268500376)
     if job != 0 { at = __note(__note(__note(at, "  while running " + 24, 16), job + 24, __word(job)), "\n" + 24, 1) }
     __send(2, start, at - start)
@@ -241,6 +246,20 @@ fn __note(at: Int, p: Int, n: Int) -> Int {
     let size = __min(n, 268443648 - at)
     __copy(at, p, size)
     return at + size
+}
+
+// Put a question mark in the place of every control character. What a client has
+// sent must neither look like a line of its own nor give orders to a terminal.
+fn __calm(from: Int, end: Int) {
+    for p in from..end {
+        let c = __byte(p)
+        if c < 32 || c == 127 { __writeByte(p, 63) }
+        // In UTF-8, those from U+0080 to U+009F have two bytes.
+        if c == 194 && p + 1 < end && __byte(p + 1) < 160 {
+            __writeByte(p, 63)
+            __writeByte(p + 1, 63)
+        }
+    }
 }
 
 fn __fail(msg: Int) {
@@ -2249,12 +2268,22 @@ fn __openNamed(flags: Int) -> Int {
     let slot = __word(268438920)
     if slot != 0 && fd >= 0 {
         // Pool workers share one descriptor table. Record the file so that
-        // the supervisor can close it, and drop its lock, after a crash.
-        var i = 5
-        while i < 8 && __word(slot + 8 * i) != 0 { i += 1 }
-        if i < 8 { __store(slot + 8 * i, fd + 1) }
+        // the supervisor can close it, and drop its lock, after a crash. A
+        // function may read many files, but it has at most three locks, so there
+        // is always a place for those.
+        var i = 0
+        if flags != 2048 { i = 3 }
+        let end = i + 3
+        while i < end && __word(__openFile(slot, i)) != 0 { i += 1 }
+        if i < end { __store(__openFile(slot, i), fd + 1) }
     }
     return fd
+}
+
+// One of the six words of a worker for its open files.
+fn __openFile(slot: Int, i: Int) -> Int {
+    if i < 3 { return slot + 40 + 8 * i }
+    return slot + 208 + 8 * i
 }
 
 fn __close(fd: Int) -> Int {
@@ -2262,8 +2291,8 @@ fn __close(fd: Int) -> Int {
     if slot != 0 {
         // Unlock first. Ending between the next steps must not block others.
         __sys(73, fd, 8, 0, 0, 0, 0)
-        for i in 5..8 {
-            if __word(slot + 8 * i) == fd + 1 { __store(slot + 8 * i, 0) }
+        for i in 0..6 {
+            if __word(__openFile(slot, i)) == fd + 1 { __store(__openFile(slot, i), 0) }
         }
     }
     return __sys(3, fd, 0, 0, 0, 0, 0)
@@ -4651,6 +4680,17 @@ fn __httpValue(name: Int, from: Int, end: Int) -> Bool {
     return true
 }
 
+// Whether a Host header holds one name or address, perhaps with a port. Programs
+// compare it with other headers and write it into links.
+fn __httpHost(from: Int, end: Int) -> Bool {
+    let first = __space(from, end)
+    var last = end
+    while last > first && (__byte(last - 1) == 32 || __byte(last - 1) == 9) { last -= 1 }
+    let odd = "\"#/<>?@\\^`{|}"
+    for i in first..last { if __byte(i) < 33 || __byte(i) > 126 || __scan(odd + 24, __byte(i), 13) < 13 { return false } }
+    return last > first
+}
+
 // Whether a comma-separated header value contains one option.
 fn __httpList(name: Int, from: Int, end: Int) -> Bool {
     var p = from
@@ -4695,6 +4735,8 @@ fn __httpParse(data: Int, header: Int) -> Int {
     for i in first + 1..second {
         let c = __byte(i)
         if c <= 32 || c == 127 || c > 127 && i >= query { return -1 }
+        // The control characters from U+0080 to U+009F are no part of a path either.
+        if c == 194 && __byte(i + 1) < 160 { return -1 }
         if c > 127 { wide = true }
     }
     if wide {
@@ -4729,7 +4771,7 @@ fn __httpParse(data: Int, header: Int) -> Int {
         }
         let n = colon - p
         if n == 4 && __equalSpan("host", p, n) {
-            if host || __space(colon + 1, next) == next { return -1 }
+            if host || !__httpHost(colon + 1, next) { return -1 }
             host = true
         }
         // In HTTP/1.0 it has no meaning.
@@ -5231,10 +5273,10 @@ fn __endStream(response: Int) -> Bool {
 // at +1048 those that it cut off because too many bytes waited. The words at
 // +1056 and +1064 belong to __httpSeldom. Worker records of 256 bytes at +4096: process,
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
-// half, number of requests, up to three open files, from +64 on the length and the
-// text of what it answers, at +184 the number that __httpMark raises, and behind it
-// the words of __httpHold. The number of workers is at +80 and the number of those
-// that died at +88. Connection records of 128 bytes start at +135168: owner,
+// half, number of requests, up to three files that it reads, from +64 on the length
+// and the text of what it answers, at +184 the number that __httpMark raises, behind
+// it the words of __httpHold, and from +232 on up to three files that it writes or
+// locks. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +135168: owner,
 // generation, deadline, phase, store, stored
 // bytes, header length, end, four chunk fields, keep, start, reserved bytes
 // and flags. In phase 4 the store holds what waits in memory, from +40 to +56,
@@ -5503,26 +5545,59 @@ fn __httpTakes(fd: Int, look: Int) -> Bool {
     return before < 0 || left + 4096 <= before
 }
 
-// Close the idle connection closest to its deadline to make room for a client.
-fn __httpEvictIdle() -> Bool {
+// How many descriptors connections may use. The rest is for files and for what
+// waits in memory files.
+fn __httpPlaces(pool: Int) -> Int { return __word(pool + 40) - __word(pool + 40) / 8 - 32 }
+
+// Close one connection to make room for a new client. First comes the one that has
+// been idle for the longest time, then the client whose request has been coming in
+// for the longest time. So nobody keeps others out with many requests that never
+// end. A client that came within the last half second is about to send something and
+// goes last.
+fn __httpEvictOne() -> Bool {
     let pool = __word(268438912)
-    var victim = 0
-    var best = 0
+    let tick = __word(pool + 16)
+    var idle = 0
+    var slow = 0
+    var idleSince = 0
+    var slowSince = 0
     for fd in 0..__word(pool + 32) + 1 {
         let e = __httpEntry(fd)
-        if __word(e) == 1 && (__word(e + 24) == 0 || __word(e + 24) == 7) && (victim == 0 || __word(e + 16) < best) {
-            victim = fd + 1
-            best = __word(e + 16)
+        if __word(e) == 1 {
+            let phase = __word(e + 24)
+            if phase == 0 || phase == 7 {
+                // The patience of __httpRead, or of __keepConnection
+                var since = __word(e + 16) - 120
+                if phase == 0 { since += 100 if __word(e + 120) >= 2 { since -= 130 } }
+                if idle == 0 || since < idleSince {
+                    idle = fd + 1
+                    idleSince = since
+                }
+            } else if __httpArrives(phase) && (slow == 0 || __word(e + 104) < slowSince) {
+                slow = fd + 1
+                slowSince = __word(e + 104)
+            }
         }
     }
-    if victim == 0 { return false }
-    let e = __httpEntry(victim - 1)
+    if idle == 0 || slow != 0 && idleSince > tick - 2 { idle = slow }
+    if idle == 0 { return false }
+    let fd = idle - 1
+    let e = __httpEntry(fd)
     if __cas(e, 1, __word(268438928)) {
         let phase = __word(e + 24)
-        if phase == 7 { __linkDrop(pool, victim - 1, e) } else if phase == 0 { __httpClose(victim - 1, e) } else { __httpWait(victim - 1, e, __word(e + 16)) }
+        if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 0 { __httpClose(fd, e) } else if __httpArrives(phase) {
+            if phase < 5 {
+                if __httpSeldom(pool + 1064) { __eprint(__join(__join("a slow request was refused with 503, because the server has ", __intText(__httpOpen())), " connections and none of them is idle")) }
+                __httpTell(fd, __httpBusy(), false)
+            }
+            __httpClose(fd, e)
+        } else { __httpWait(fd, e, __word(e + 16)) }
     }
     return true
 }
+
+// Whether a request, or what follows a refused one, still comes in.
+fn __httpArrives(phase: Int) -> Bool { return phase > 0 && phase < 4 || phase == 5 }
 
 // Close the waiting client that holds the most bytes, at least so many. Between
 // equals the one closest to its deadline goes first. False when there is none.
@@ -5747,7 +5822,7 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
             __store(268439016, 0)
             return __httpRequest(body)
         }
-        let kept = n == -11 && __httpKeepBytes(e, header + length) && __httpSave(e, input, header, 0) && __httpSave(e, __addr(body, 0), got, header)
+        let kept = n == -11 && __httpKeepBytes(e, header + got) && __httpSave(e, input, header, 0) && __httpSave(e, __addr(body, 0), got, header)
         __drop(body)
         if !kept {
             if n == -11 { return __httpCrowded(fd, e) }
@@ -5789,7 +5864,7 @@ fn __httpBody(fd: Int, e: Int) -> Int {
                 __store(268439016, n)
             }
             if state >= 0 && count > 0 {
-                if chunked && !__httpKeepBytes(e, count) || !__httpSave(e, input, count, have) { state = -4 }
+                if !__httpKeepBytes(e, count) || !__httpSave(e, input, count, have) { state = -4 }
                 have += count
                 __store(e + 40, have)
             }
@@ -6088,12 +6163,12 @@ fn __httpAccept(callback: Int) {
             if held != 0 { __httpWait(held - 1, __httpEntry(held - 1), __word(pool + 16) + 20) }
             held = 0
             // The system always gives the lowest free number.
-            if fd > __word(pool + 40) - __word(pool + 40) / 8 - 32 && !__httpEvictIdle() {
+            if fd > __httpPlaces(pool) && !__httpEvictOne() {
                 if __httpSeldom(pool + 1064) { __eprint(__join(__join("a client was refused with 503, because the server has ", __intText(__httpOpen())), " connections and none of them is idle")) }
                 __httpReject(fd, e, __httpBusy())
             } else { held = fd + 1 }
         } else if fd == -23 || fd == -24 || fd == -12 || fd == -105 {
-            if !__httpEvictIdle() { __pause(1000000) }
+            if !__httpEvictOne() { __pause(1000000) }
         } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 {
             if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
             return
@@ -6239,6 +6314,7 @@ fn __wake(name: Int) -> Bool {
 fn __httpWork(slot: Int, job: Int) -> Int {
     if job >= 0 { return __dup(__word(268499992 + 24 * job + 16)) }
     if __word(slot + 64) == 0 { return "a worker without a request" }
+    __calm(slot + 72, slot + 72 + __word(slot + 64))
     return __span(slot + 72, __word(slot + 64))
 }
 
@@ -6468,8 +6544,9 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     __cas(__word(268438912) + 72, tag, 0)
     __endProgram(__programEnds(slot))
     __store(__word(268438912) + 104, 0)
-    for i in 5..8 {
-        let fd = __word(slot + 8 * i) - 1
+    for i in 0..6 {
+        let fd = __word(__openFile(slot, i)) - 1
+        __store(__openFile(slot, i), 0)
         if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
     }
     for fd in 0..__word(__word(268438912) + 32) + 1 {
@@ -7173,13 +7250,26 @@ fn __sockets(tag: Int) -> Int {
     return found
 }
 
+// WebSockets stay for long, so an eighth of the places is for other clients.
+// The system always gives the lowest free number, so with a low one it cannot be
+// that many, and nobody has to count.
+fn __socketFits(fd: Int) -> Bool {
+    let pool = __word(268438912)
+    let places = __httpPlaces(pool)
+    let most = places - places / 8
+    if fd < most { return true }
+    var open = 0
+    for i in 0..__word(pool + 32) + 1 { if __word(__httpEntry(i) + 24) == 6 { open += 1 } }
+    return open < most
+}
+
 // Accept an upgrade. The library has checked the request headers and
 // computed the key. The returned response supplies an optional first message.
 fn __startSocket(key: Int, tag: Int) -> Bool {
     let fd = __word(268435528) - 1
     let slot = __word(268438920)
     let n = __word(tag)
-    var ok = fd >= 0 && slot != 0 && __word(268439160) != 0 && __word(268439024) == 0 && __word(268439000) != 0 && n <= 112 && __word(key) == 28 && __word(__word(268438912)) == 0
+    var ok = fd >= 0 && slot != 0 && __socketFits(fd) && __word(268439160) != 0 && __word(268439024) == 0 && __word(268439000) != 0 && n <= 112 && __word(key) == 28 && __word(__word(268438912)) == 0
     if ok {
         let e = __httpEntry(fd)
         let place = __socketTag(fd)
@@ -11040,6 +11130,43 @@ fn __digest(bits: Int, v: Int) -> Int {
     return out
 }
 
+// SHA-3 and SHAKE. Each block has `rate` bytes, and `ending` tells the kinds apart.
+fn __sponge(rate: Int, ending: Int, v: Int, size: Int) -> Int {
+    if rate != 72 && rate != 136 && rate != 168 || ending != 6 && ending != 31 { __fail("expected a rate of 72, 136 or 168 bytes and the ending 6 or 31\n") }
+    if size < 1 || size > 1048576 { __fail("expected a digest of 1 to 1048576 bytes\n") }
+    let n = __word(v)
+    // The padded data stands behind the state of 200 bytes.
+    let all = (n / rate + 1) * rate
+    let c = __room(200 + all)
+    __fill(c, 0, 200)
+    __flatten(c + 200, v)
+    __drop(v)
+    __fill(c + 200 + n, 0, all - n)
+    __writeByte(c + 200 + n, ending)
+    __writeByte(c + 199 + all, __byte(c + 199 + all) + 128)
+    var at = 0
+    while at < all {
+        var i = 0
+        while i < rate {
+            __store(c + i, __xor(__word(c + i), __word(c + 200 + at + i)))
+            i += 8
+        }
+        __keccak(c)
+        at += rate
+    }
+    let out = __blank(size, size)
+    at = 0
+    while at < size {
+        if at > 0 { __keccak(c) }
+        let part = if size - at < rate { size - at } else { rate }
+        __copy(__word(out + 16) + at, c, part)
+        at += part
+    }
+    __fill(c, 0, 200 + all)
+    __free(c, 200 + all)
+    return out
+}
+
 // An HMAC adds to that the states after both halves of the key at +224 and
 // +288, a digest at +352 and a block at +416. HKDF works at +544.
 fn __macKey(m: Int, bits: Int, key: Int, n: Int) {
@@ -11288,14 +11415,12 @@ fn __digit(p: Int, i: Int) -> Int {
     return b / 16
 }
 
-// Whether a is less than b. Only for public numbers.
+// Whether a is less than b, in the same time for all numbers of this size: whether
+// a - b borrows in the end.
 fn __below(a: Int, b: Int, words: Int) -> Bool {
-    var i = 8 * words
-    while i > 0 {
-        i -= 1
-        if __byte(a + i) != __byte(b + i) { return __byte(a + i) < __byte(b + i) }
-    }
-    return false
+    var borrow = 0
+    for i in 0..8 * words { borrow = __shiftRight(__byte(a + i) - __byte(b + i) - borrow, 63) }
+    return borrow == 1
 }
 
 fn __zero(p: Int, words: Int) -> Bool {
@@ -11328,7 +11453,7 @@ fn __fieldStart(f: Int, words: Int, scale: Int) {
     for i in 0..squares { __run("AA*A", scale, f) }
 }
 
-// A = B^e for a public exponent of so many digits of four bits. C holds one,
+// A = B^e for a public exponent of so many digits of four bits. C holds one already,
 // and D to R are workspace for the powers up to 15.
 fn __fieldPower(f: Int, r: Int, e: Int, digits: Int) {
     let step = 268438256
@@ -11677,6 +11802,333 @@ fn __rsaPower(modulus: Int, exponent: Int, value: Int) -> Int {
             __turned(t, r, n)
             out = __success(__span(t, n), 1)
         }
+        __free(w, room)
+    }
+    __drop(modulus)
+    __drop(exponent)
+    __drop(value)
+    if out == 0 { return __error("invalid key") }
+    return out
+}
+
+// A signature r, s of a digest with a secret number and a second one that must
+// never serve twice. The time depends on neither. A number outside of
+// 1 to the group order gives an error.
+fn __curveSign(curve: Int, secret: Int, once: Int, digest: Int) -> Int {
+    if curve != 256 && curve != 384 { __fail("unknown curve\n") }
+    let w = __room(16384)
+    let size = __curveStart(w, curve)
+    let words = size / 8
+    let order = w + 144
+    let k = w + 12288
+    var ok = __word(secret) == size && __word(once) == size && __word(digest) >= 32 && __word(digest) <= 64
+    if ok {
+        __flatten(k + 256, once)
+        __turned(k, k + 256, size)
+        __flatten(k + 256, secret)
+        __turned(k + 64, k + 256, size)
+        ok = !__zero(k, words) && !__zero(k + 64, words) && __below(k, order, words) && __below(k + 64, order, words)
+    }
+    var out = 0
+    if ok {
+        __curveBase(w + 512, size, w)
+        __curveTable(w, size, w + 4096)
+        __curveTimes(w, size, k, w + 4096)
+        ok = __curveOut(w, size, k + 512)
+        // The first bits of the digest count.
+        let n = __min(__word(digest), size)
+        __flatten(k + 256, digest)
+        __fill(k + 128, 0, 64)
+        __turned(k + 128, k + 256, n)
+        // s = (digest + r * secret) / once modulo the group order. The registers
+        // from T on survive the division, and X holds a plain one.
+        let q = w + 8704
+        let field = w + 128
+        __fieldStart(field, words, q + 3 * size)
+        __copy(q + size, k, size)
+        __copy(q + 19 * size, k + 64, size)
+        __turned(q + 20 * size, k + 512, size)
+        __copy(q + 21 * size, k + 128, size)
+        __fill(q + 23 * size, 0, size)
+        __store(q + 23 * size, 1)
+        __run("CX*D BB*D TT*D UU*D VV*D WU*X TU*T TT+V", q, field)
+        __fieldInverse(field, q)
+        __run("AA*T AA*X", q, field)
+        ok = ok && !__zero(q + 22 * size, words) && !__zero(q, words)
+        if ok {
+            __turned(k + 512, q + 22 * size, size)
+            __turned(k + 512 + size, q, size)
+            out = __success(__span(k + 512, 2 * size), 1)
+        }
+    }
+    __drop(secret)
+    __drop(once)
+    __drop(digest)
+    __fill(w, 0, 16384)
+    __free(w, 16384)
+    if !ok { return __error("invalid key") }
+    return out
+}
+
+// Ed25519, the curve -x^2 + y^2 = 1 + d x^2 y^2. The work area holds the field
+// at 0, the field of the group order at 128, registers at 512, tables of
+// multiples at 4096 and 6400, registers for powers at 8704 and numbers at
+// 12288. A, B, C, D is a point with x = A/C, y = B/C and D = x y C, and E, F, G,
+// H another one. I holds 2d, R the scale and S a plain one.
+fn __edwardsStart(w: Int) {
+    let r = w + 512
+    __loadHex(w + 16, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", 32)
+    __loadHex(w + 144, "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed", 32)
+    __fieldStart(w, 4, r + 544)
+    __loadHex(r + 256, "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3", 32)
+    __fill(r + 576, 0, 32)
+    __store(r + 576, 1)
+    __run("II*R II+I", r, w)
+}
+
+fn __edwardsBase(r: Int, field: Int) {
+    __loadHex(r + 128, "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a", 32)
+    __loadHex(r + 160, "6666666666666666666666666666666666666666666666666666666666666658", 32)
+    __run("EE*R FF*R GS*R HE*F", r, field)
+}
+
+// Complete formulas by Hisil, Wong, Carter and Dawson. They hold for every
+// pair of points, also for equal ones and for zero.
+fn __edwardsAdd(r: Int, field: Int) {
+    __run("JB-A KF-E JJ*K KB+A LF+E KK*L LD*H LL*I MC*G MM+M NK-J OM-L PM+L QK+J AN*O BP*Q DN*Q CO*P", r, field)
+}
+
+fn __edwardsDouble(r: Int, field: Int) {
+    __run("JA*A KB*B LC*C LL+L QJ+K NA+B NN*N NQ-N PJ-K OL+P AN*O BP*Q DN*Q CO*P", r, field)
+}
+
+// A, B, C, D = zero.
+fn __edwardsZero(r: Int, field: Int) {
+    __fill(r, 0, 128)
+    __run("BS*R CS*R", r, field)
+}
+
+// Sixteen multiples of E, F, G, H, from zero on.
+fn __edwardsTable(w: Int, table: Int) {
+    let r = w + 512
+    __edwardsZero(r, w)
+    for i in 0..16 {
+        __copy(table + 128 * i, r, 128)
+        __edwardsAdd(r, w)
+    }
+}
+
+// Write y of A, B, C and the lowest bit of x as the highest bit.
+fn __edwardsOut(w: Int, out: Int) {
+    let r = w + 512
+    let p = w + 8704
+    __copy(p + 32, r + 64, 32)
+    __run("HS*R", r, w)
+    __copy(p + 64, r + 224, 32)
+    __fieldInverse(w, p)
+    __copy(r + 224, p, 32)
+    __run("AA*H BB*H AA*S BB*S", r, w)
+    __copy(out, r + 32, 32)
+    __writeByte(out + 31, __byte(out + 31) + __byte(r) % 2 * 128)
+}
+
+// Read a point into E, F, G, H. Refuse a y that is too large or on no point.
+fn __edwardsPoint(w: Int, from: Int) -> Bool {
+    let r = w + 512
+    let p = w + 8704
+    let odd = __byte(from + 31) / 128
+    __copy(r + 160, from, 32)
+    __writeByte(r + 191, __byte(from + 31) % 128)
+    if !__below(r + 160, w + 16, 4) { return false }
+    // x^2 = u / v with u = y^2 - 1 in J and v = d y^2 + 1 in K. Try the power
+    // u v^3 (u v^7)^(2^252 - 3), and that times the root of -1.
+    __loadHex(r + 352, "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3", 32)
+    __run("FF*R GS*R JF*F KL*R KK*J KK+G JJ-G LK*K LL*K ML*L MM*K MM*J LL*J", r, w)
+    __copy(p + 32, r + 384, 32)
+    __copy(p + 64, r + 192, 32)
+    let e = p + 640
+    __fill(e, 255, 32)
+    __writeByte(e, 253)
+    __writeByte(e + 31, 15)
+    __fieldPower(w, p, e, 64)
+    __copy(r + 384, p, 32)
+    __loadHex(r + 416, "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0", 32)
+    __run("NN*R EL*M OE*E OO*K PO-J QO+J", r, w)
+    if !__zero(r + 480, 4) {
+        if !__zero(r + 512, 4) { return false }
+        __run("EE*N", r, w)
+    }
+    __run("PE*S", r, w)
+    if __zero(r + 480, 4) && odd == 1 { return false }
+    if __byte(r + 480) % 2 != odd { __run("OE-E EO-E", r, w) }
+    __run("HE*F", r, w)
+    return true
+}
+
+// H = a number of up to 64 bytes modulo the group order, ready for products.
+// The registers start at q, with the scale of that field in D.
+fn __edwardsNumber(q: Int, field: Int, v: Int) {
+    __fill(q + 192, 0, 64)
+    __flatten(q + 192, v)
+    __run("GG*D HH*D HH*D HH+G", q, field)
+}
+
+// The point that is so many times the base point, in 32 bytes. The number has
+// up to 64 bytes with the lowest one first. The time does not depend on it.
+fn __edwardsKey(number: Int) -> Int {
+    if __word(number) > 64 { __fail("a number for this curve has at most 64 bytes\n") }
+    let w = __room(16384)
+    let r = w + 512
+    let k = w + 12288
+    __edwardsStart(w)
+    let q = w + 8704
+    __fieldStart(w + 128, 4, q + 96)
+    __edwardsNumber(q, w + 128, number)
+    __fill(q + 128, 0, 32)
+    __store(q + 128, 1)
+    __run("HH*E", q, w + 128)
+    __copy(k, q + 224, 32)
+    __drop(number)
+    __edwardsBase(r, w)
+    __edwardsTable(w, w + 4096)
+    __edwardsZero(r, w)
+    var i = 64
+    while i > 0 {
+        i -= 1
+        for twice in 0..4 { __edwardsDouble(r, w) }
+        __pick(w + 4096, 16, __digit(k, i), 16, r + 128)
+        __edwardsAdd(r, w)
+    }
+    __edwardsOut(w, k + 64)
+    let out = __span(k + 64, 32)
+    __fill(w, 0, 16384)
+    __free(w, 16384)
+    return out
+}
+
+// a + b c modulo the group order, in 32 bytes. The time depends on none of them.
+fn __edwardsSum(a: Int, b: Int, c: Int) -> Int {
+    if __word(a) > 64 || __word(b) > 64 || __word(c) > 64 { __fail("a number for this curve has at most 64 bytes\n") }
+    let w = __room(4096)
+    let q = w + 512
+    __loadHex(w + 16, "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed", 32)
+    __fieldStart(w, 4, q + 96)
+    __edwardsNumber(q, w, a)
+    __copy(q, q + 224, 32)
+    __edwardsNumber(q, w, b)
+    __copy(q + 32, q + 224, 32)
+    __edwardsNumber(q, w, c)
+    __fill(q + 128, 0, 32)
+    __store(q + 128, 1)
+    __run("BB*H AA+B AA*E", q, w)
+    __drop(a)
+    __drop(b)
+    __drop(c)
+    let out = __span(q, 32)
+    __fill(w, 0, 4096)
+    __free(w, 4096)
+    return out
+}
+
+// Whether s times the base point is R + number * key for a signature R, s.
+fn __edwardsVerify(key: Int, number: Int, signature: Int) -> Bool {
+    let w = __room(16384)
+    let r = w + 512
+    let k = w + 12288
+    __edwardsStart(w)
+    var ok = __word(key) == 32 && __word(number) <= 64 && __word(signature) == 64
+    if ok {
+        __flatten(k + 256, key)
+        __flatten(k + 320, signature)
+        // Only one s of all equal ones counts.
+        ok = __below(k + 352, w + 144, 4) && __edwardsPoint(w, k + 256)
+    }
+    if ok {
+        // The table of the key has its negative multiples.
+        __fill(r + 448, 0, 32)
+        __run("EO-E HO-H", r, w)
+        __edwardsTable(w, w + 6400)
+        __edwardsBase(r, w)
+        __edwardsTable(w, w + 4096)
+        let q = w + 8704
+        __fieldStart(w + 128, 4, q + 96)
+        __edwardsNumber(q, w + 128, number)
+        __fill(q + 128, 0, 32)
+        __store(q + 128, 1)
+        __run("HH*E", q, w + 128)
+        __copy(k, q + 224, 32)
+        __edwardsZero(r, w)
+        var i = 64
+        while i > 0 {
+            i -= 1
+            for twice in 0..4 { __edwardsDouble(r, w) }
+            let u = __digit(k + 352, i)
+            if u != 0 {
+                __copy(r + 128, w + 4096 + 128 * u, 128)
+                __edwardsAdd(r, w)
+            }
+            let v = __digit(k, i)
+            if v != 0 {
+                __copy(r + 128, w + 6400 + 128 * v, 128)
+                __edwardsAdd(r, w)
+            }
+        }
+        __edwardsOut(w, k + 128)
+        ok = __differ(k + 128, k + 320, 32) == 32
+    }
+    __drop(key)
+    __drop(number)
+    __drop(signature)
+    __free(w, 16384)
+    return ok
+}
+
+// value^exponent modulo a number of 2,048 to 8,192 bits with a secret exponent
+// of the same length. Every step reads the whole table of powers.
+fn __rsaSecretPower(modulus: Int, exponent: Int, value: Int) -> Int {
+    let n = __word(modulus)
+    let words = n / 8
+    let size = 8 * words
+    var ok = n >= 256 && n <= 1024 && n % 8 == 0 && __word(value) == n && __word(exponent) == n
+    var out = 0
+    if ok {
+        let room = 4096 + 24 * size
+        let w = __room(room)
+        __fill(w, 0, room)
+        let r = w + 2048
+        let table = r + 5 * size
+        let e = table + 16 * size
+        let t = e + size
+        __flatten(t, modulus)
+        __turned(w + 16, t, n)
+        ok = __byte(t) != 0 && __byte(w + 16) % 2 == 1
+        __flatten(t, value)
+        __turned(r + size, t, n)
+        ok = ok && __below(r + size, w + 16, words)
+        __flatten(t, exponent)
+        __turned(e, t, n)
+        if ok {
+            // A is the result, B the value, C the scale, D a plain one, E a power.
+            __fieldStart(w, words, r + 2 * size)
+            __store(r + 3 * size, 1)
+            __run("BB*C AD*C", r, w)
+            for i in 0..16 {
+                __copy(table + size * i, r, size)
+                __run("AA*B", r, w)
+            }
+            __copy(r, table, size)
+            var i = 2 * size
+            while i > 0 {
+                i -= 1
+                __run("AA*A AA*A AA*A AA*A", r, w)
+                __pick(table, 16, __digit(e, i), words, r + 4 * size)
+                __run("AA*E", r, w)
+            }
+            __run("AA*D", r, w)
+            __turned(t, r, n)
+            out = __success(__span(t, n), 1)
+        }
+        __fill(w, 0, room)
         __free(w, room)
     }
     __drop(modulus)

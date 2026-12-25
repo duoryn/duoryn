@@ -322,6 +322,13 @@ fn problem(status: Int, reason: Text) -> Response {
     return jsonResponse(status, toJson(Problem { error: reason }))
 }
 
+// The reason names files and settings of the server, so it goes into the log. The
+// client only learns that the request was not the problem.
+fn failed(reason: Text) -> Response uses console {
+    eprint(reason)
+    return problem(500, "the store does not answer, try again later")
+}
+
 // The question mark returns the error of a failed step to the caller.
 fn noteText(body: Bytes) -> Result<Text> {
     let note = fromJson<NewNote>(tryText(body)?)?
@@ -329,14 +336,14 @@ fn noteText(body: Bytes) -> Result<Text> {
     return Ok(note.text)
 }
 
-fn listNotes(store: Text) -> Response uses database {
+fn listNotes(store: Text) -> Response uses database, console {
     match dbKeys(store, "note/", "", 100) {
         Ok(keys) { return jsonResponse(200, toJson(keys.map(key => key.slice(5, key.len)))) }
-        Err(reason) { return problem(500, reason) }
+        Err(reason) { return failed(reason) }
     }
 }
 
-fn readNote(store: Text, id: Text) -> Response uses database {
+fn readNote(store: Text, id: Text) -> Response uses database, console {
     match dbGet(store, "note/" + id) {
         Ok(found) {
             match found {
@@ -344,23 +351,23 @@ fn readNote(store: Text, id: Text) -> Response uses database {
                 None { return problem(404, "there is no note " + id) }
             }
         }
-        Err(reason) { return problem(500, reason) }
+        Err(reason) { return failed(reason) }
     }
 }
 
-fn saveNote(store: Text, id: Text, body: Bytes) -> Response uses database {
+fn saveNote(store: Text, id: Text, body: Bytes) -> Response uses database, console {
     match noteText(body) {
         Ok(text) {
             match dbPut(store, "note/" + id, text) {
                 Ok(saved) { return jsonResponse(200, toJson(Note { id: id, text: text })) }
-                Err(reason) { return problem(500, reason) }
+                Err(reason) { return failed(reason) }
             }
         }
         Err(reason) { return problem(400, reason) }
     }
 }
 
-fn handle(req: Request) -> Response uses database, args {
+fn handle(req: Request) -> Response uses database, args, console {
     if req.path == "/health" { return jsonResponse(200, "{\"ok\":true}") }
     if req.path == "/notes" && req.method == "GET" { return listNotes(arg(1)) }
     let parts = req.path.split("/")
@@ -459,7 +466,7 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | Module | Main functions |
 | --- | --- |
 | `http` | `Request { method, path, body }`, `Response { status: 404, contentType: "text/html", body: text }`, where every field has a default and the body can be a Text or Bytes, `jsonResponse(status, text)` |
-| `web` | `queryValue(name)`, `formFields(text)`, `formParts(request)?` for forms with files, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for every text that you put into HTML, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(Cookie { name: "theme", value: "dark", httpOnly: false })`, `staticFile(folder, request)`, `compressed(response)`, `openSocket(request, tag)`, `lossyText(bytes)` |
+| `web` | `queryValue(name)`, `formFields(text)`, `formParts(request)?` for forms with files, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for every text that you put into HTML, `cookie(name)`, `setCookie(name, value, seconds)`, where -1 deletes it, `sendCookie(Cookie { name: "theme", value: "dark", httpOnly: false })`, `staticFile(folder, request)`, `compressed(response)`, `openSocket(request, tag)` for [WebSockets](language.md#websocket-connections-from-browsers), `lossyText(bytes)` |
 | `csv` | `csvMaps(text, ",")?` for a `List<Map<Text, Text>>` with the names from the first row, `csvRows(text, ",")?` for lists of fields, `csvText(rows, ",")`, `csvLine(fields, ",")` |
 | `cron` | `parseCron("0 2 * * *")?` for a `Cron`, `nextRun(cron, zone, after)` for the next time as an `Option<Int>` |
 | `metrics` | `observeRequest(method, route, status, started)`, `logRequest(request, status, started, proxied)`, `observe(name, labels, started)`, `metricLabel(value)`, `metricsText()` |
@@ -467,7 +474,12 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | `client` | `FetchRequest { url: url }`, `fetchRequest(method, url, body)`, `fetch(request)?`, `fetchAll(requests)`, `fetchedHeader(response, name)` |
 | `postgres` | `postgresAt(url)?`, `pgSelect<T>(db, sql, values)?`, `pgQuery(db, sql, values)?`, `pgValue(rows, row, column)`, `pgQueryAll(db, [pgStatement(sql, values)])`, `pgRecords<T>(answer)?`, `pgBegin(db)?`, `pgSelectOn<T>(id, db, sql, values)?`, `pgQueryOn(id, db, sql, values)?`, `pgFinish(id, db)` |
 | `jobs`, `pgjobs` | `addJob(queue, job)?`, `addJobs(queue, jobs)?`, `scheduleJob(queue, cron, zone, job)?`, `takeJob(queue)?`, `finishJob(queue, job, outcome)?`, `retryJob(queue, job, reason, runAt)?`, `dropJob(queue, job, reason)?`, `keepJob(queue, job)?`, `failedJobs(queue, limit)?`, `restartJob(queue, id)?`, `countJobs(queue)?`. In PostgreSQL also `createJobs(queue)?`, `addJobOn(id, queue, job)?` and `doneJobOn(id, queue, job)?`. |
-| `crypto` | `passwordHash(password)?` for a text to store, `passwordMatches(password, stored)`, `sha256(bytes)`, `hmacSha256(key, bytes)`, `pbkdf2Sha256(password, salt, rounds)`, `encryptBytes(key, bytes)?`, `decryptBytes(key, bytes)?`, `sameSecret(a, b)`, `uuid()`, `timeUuid()`, `signToken(payload, key)`, `tokenPayload(token, key, now)?`, `verifyToken(token, keys, TokenRules { issuer: url, audience: name }, now)?` for tokens of an OpenID provider with the text of its JWKS document, `hexText(bytes)`, `base64(bytes)`, `fromBase64(text)?` |
+| `crypto` | `passwordHash(password)?` for a text to store, `passwordMatches(password, stored)`, `sha256(bytes)`, `hmacSha256(key, bytes)`, `pbkdf2Sha256(password, salt, rounds)`, `encryptBytes(key, bytes)?`, `decryptBytes(key, bytes)?`, `sameSecret(a, b)`, `uuid()`, `timeUuid()`, `signToken(payload, key)`, `tokenPayload(token, key, now)?`, `verifyToken(token, keys, TokenRules { issuer: url, audience: name }, now)?` for tokens of an OpenID provider with the text of its JWKS document, `hexText(bytes)`, `base64(bytes)`, `fromBase64(text)?`. With a private key: `privateKey(pem)?`, `signTokenWith(payload, key, kid)?`, `signWith(key, bytes)?`, `publicJson(key, kid)?`, `ed25519Key(secret)?`, `ed25519Sign(secret, bytes)?`, `ed25519Signed(key, bytes, seal)`. Between two sides: `exchangeKey(secret)?`, `sharedSecret(secret, theirs)?`, `hkdfSha256(secret, salt, info, size)?`. For a second step at a login: `loginCodeStep(secret, code, seconds, last)` gives the number to pass as `last` next time, or `None` |
+| `redis` | `redisAt(url)?`, `redisCommand(db, ["HGET", key, field])?` gives a `RedisAnswer`: Nothing, Number(value), Data(value), Items(items) or Refused(reason), `redisAll(db, commands)`, `redisTransaction(db, commands)?`, `redisGet(db, key)?` as an `Option<Bytes>`, `redisSet(db, key, value, expireMillis)?` with 0 for no end, `redisSetNew(db, key, value, expireMillis)?`, `redisDelete(db, key)?`, `redisIncrement(db, key, by)?`, `redisExpire(db, key, millis)?`, `redisPublish(db, channel, bytes)?`, `redisSubscribe(db, channels)?` gives an id for `redisReceive(id, db, millis)?` |
+| `websocket` | A client: `var s = connectSocket(SocketRequest { url: url })?`, then in a loop `s = nextMessage(s, millis)?` and a `match` on `s.event`, which is Quiet, Message(text), Binary(data) or Closed(code, reason). `sendMessage(s, text)?`, `sendBinary(s, bytes)?`, `pingServer(s)?`, `endSocket(s, 1000, "")?` |
+| `mail` | `mailServer("smtps://user:password@host:465")?`, `sendMail(server, MailMessage { from: a, to: [b], subject: s, text: t })?` gives `answer` and `rejected`. A message also has `html`, `cc`, `bcc`, `replyTo`, `headers`, an `id` against second copies and `files` with `MailFile { name: n, data: bytes }`. `mailUnclear(reason)` |
+| `s3` | `S3Bucket { endpoint: url, region: r, name: n, keyId: k, secret: s }`, `s3Put(bucket, key, bytes, headers)?`, `s3Get(bucket, key)?` as an `Option<S3Object>` with `data`, `s3GetRange(bucket, key, from, to)?`, `s3Head(bucket, key)?`, `s3Delete(bucket, key)?`, `s3List(bucket, prefix, after)?` with `objects` and `next`, `s3Link(bucket, "GET", key, seconds, unixMillis())?` |
+| `quantum` | `mlkemKey(secret)?` with 64 random bytes, `mlkemWrap(theirs, noise)?` with 32 random bytes gives `sent` and `shared`, `mlkemOpen(secret, sent)?` gives the same `shared`. ML-KEM-768. For signatures ML-DSA-65: `mldsaKey(secret)?` with 32 random bytes, `mldsaSign(secret, bytes)?`, `mldsaSigned(key, bytes, seal)` |
 | `process` | `outputOf(program, arguments)?` gives the output as a Text, `runCommand(command)?` a result with `status`, `output` and `errors`. A `Command` has the fields `program`, `arguments`, `input`, `folder`, `variables`, `timeoutMillis` and `maxBytes`. |
 | `compress` | `compress("gzip", bytes)` or `compress("br", bytes)`, `crc32(bytes)` |
 | `pattern` | `pattern("\\d+")` for a pattern in the program, prepared once, `tryPattern(text)?` for one from outside, `matches(p, text)`, `firstMatch(p, text)` as an `Option` with `start`, `end` and `groups`, `allMatches(p, text)`, `replaceMatches(p, text, "$1")`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. The usual syntax without look around and `\\1`. Every search takes linear time. |

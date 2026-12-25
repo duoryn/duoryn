@@ -1,0 +1,361 @@
+use client
+use crypto
+use time
+use web
+
+/// A bucket of a store that speaks the S3 protocol. The `endpoint` is the
+/// address of the store, such as "https://s3.eu-central-1.amazonaws.com" or
+/// "http://127.0.0.1:9000". Requests go to endpoint/name, or with `hostStyle` to
+/// name.endpoint, which some stores demand. A `sessionToken` belongs to keys that
+/// hold only for a while. The secret never leaves this computer, it only signs.
+/// The time limit covers one whole request, and an object to read may have
+/// `maxBytes`. `roots` is a PEM file with an authority to trust, or empty for
+/// those of the system.
+record S3Bucket {
+    endpoint: Text
+    region: Text = "us-east-1"
+    name: Text
+    keyId: Text
+    secret: Text
+    sessionToken: Text = ""
+    hostStyle: Bool = false
+    timeoutMillis: Int = 30000
+    maxBytes: Int = 67108864
+    roots: Text = ""
+}
+
+/// An object. `size` is that of the whole object, also when `data` holds only a
+/// part of it or, after s3Head(), nothing. `modified` is in milliseconds since
+/// 1970. The `headers` are all of the answer, also "x-amz-meta-..." lines.
+record S3Object {
+    data: Bytes = bytes(0)
+    size: Int = 0
+    contentType: Text = ""
+    etag: Text = ""
+    modified: Int = 0
+    headers: List<Text> = []
+}
+
+/// A line of a list. Read the object with s3Get(bucket, key).
+record S3Entry {
+    key: Text
+    size: Int
+    etag: Text
+    modified: Int
+}
+
+/// Up to 1000 objects in the order of their keys. Give `next` to s3List() for
+/// more. It is empty at the end.
+record S3Page {
+    objects: List<S3Entry>
+    next: Text
+}
+
+/// Store an object, also in place of an old one, and return its ETag. `headers`
+/// are "Name: value" lines that the store keeps with it, such as
+/// "Content-Type: image/png", "Cache-Control: max-age=60" and "x-amz-meta-owner: 7".
+/// Many stores take "If-None-Match: *" for a new object only. The reason then
+/// starts with "PreconditionFailed". When the connection breaks, the request goes
+/// out a second time, which can then meet the object of the first one.
+fn s3Put(bucket: S3Bucket, key: Text, data: Bytes, headers: List<Text>) -> Result<Text> uses connect, files, clock, random {
+    let answer = s3Ask(bucket, "PUT", key, headers, data)?
+    if answer.status != 200 { return Err(s3Fault(bucket, answer)) }
+    return Ok(s3Tag(fetchedHeader(answer, "etag")))
+}
+
+/// Read an object, or None if there is none with this key. An error of the
+/// store starts with its code, such as "AccessDenied: Access Denied (status
+/// 403): 127.0.0.1:9000". Any other error is one of fetch().
+fn s3Get(bucket: S3Bucket, key: Text) -> Result<Option<S3Object>> uses connect, files, clock, random {
+    let answer = s3Ask(bucket, "GET", key, [], bytes(0))?
+    if s3Missing(answer) { return Ok(None) }
+    if answer.status != 200 { return Err(s3Fault(bucket, answer)) }
+    return Ok(Some(s3Object(answer)))
+}
+
+/// Read the bytes of an object from one position up to another, like slice().
+/// Fewer come when the object ends before, and a start behind its end is an error
+/// that starts with "InvalidRange".
+fn s3GetRange(bucket: S3Bucket, key: Text, from: Int, to: Int) -> Result<Option<S3Object>> uses connect, files, clock, random {
+    if from < 0 || to <= from { return Err("expected a range of at least one byte, found " + intText(from) + " to " + intText(to)) }
+    let answer = s3Ask(bucket, "GET", key, ["Range: bytes=" + intText(from) + "-" + intText(to - 1)], bytes(0))?
+    if s3Missing(answer) { return Ok(None) }
+    if answer.status != 206 {
+        if answer.status != 200 { return Err(s3Fault(bucket, answer)) }
+        return Err("the store has sent the whole object instead of a range: " + s3Place(bucket))
+    }
+    var found = s3Object(answer)
+    let range = fetchedHeader(answer, "content-range")
+    let start = "bytes " + intText(from) + "-" + intText(from + found.data.len - 1) + "/"
+    if !range.startsWith(start) || found.data.len > to - from { return Err("the store has sent another range than " + intText(from) + " to " + intText(to) + ", namely " + quoted(range) + ": " + s3Place(bucket)) }
+    found.size = parseInt(range.slice(start.len)).getOr(0)
+    return Ok(Some(found))
+}
+
+/// What s3Get() returns, without the data. A store cannot say more here, so None
+/// can also mean that the bucket is missing.
+fn s3Head(bucket: S3Bucket, key: Text) -> Result<Option<S3Object>> uses connect, files, clock, random {
+    let answer = s3Ask(bucket, "HEAD", key, [], bytes(0))?
+    if answer.status == 404 { return Ok(None) }
+    if answer.status != 200 { return Err(s3Fault(bucket, answer)) }
+    return Ok(Some(s3Object(answer)))
+}
+
+/// Delete an object. One that does not exist is no error.
+fn s3Delete(bucket: S3Bucket, key: Text) -> Result<Bool> uses connect, files, clock, random {
+    let answer = s3Ask(bucket, "DELETE", key, [], bytes(0))?
+    if answer.status != 204 && answer.status != 200 && !s3Missing(answer) { return Err(s3Fault(bucket, answer)) }
+    return Ok(true)
+}
+
+/// The objects whose keys start with `prefix`. `after` is empty at first, and then
+/// the `next` of the page before.
+fn s3List(bucket: S3Bucket, prefix: Text, after: Text) -> Result<S3Page> uses connect, files, clock, random {
+    var query = emptyMap<Text, Text>()
+    query["list-type"] = "2"
+    // Without it a key with a control character breaks the XML.
+    query["encoding-type"] = "url"
+    if prefix != "" { query["prefix"] = prefix }
+    if after != "" { query["continuation-token"] = after }
+    var request = s3Request(bucket, "GET", "", query, [], bytes(0), unixMillis())?
+    // Enough for 1000 keys of 1024 bytes in which every byte is encoded.
+    request.maxBytes = 8388608
+    let answer = fetch(request)?
+    if answer.status != 200 { return Err(s3Fault(bucket, answer)) }
+    let page = lossyText(answer.body)
+    let wrong = "expected a list of objects from the store: " + s3Place(bucket)
+    if !page.contains("<ListBucketResult") || !page.trim().endsWith("</ListBucketResult>") { return Err(wrong) }
+    let encoded = s3Field(page, "EncodingType") == "url"
+    var objects = emptyList<S3Entry>()
+    for part in s3Fields(page, "Contents") {
+        var key = s3Field(part, "Key")
+        if encoded { key = urlDecode(key.replace("+", " ")) }
+        match parseInt(s3Field(part, "Size")) {
+            Ok(size) { objects.push(S3Entry { key: key, size: size, etag: s3Tag(s3Field(part, "ETag")), modified: parseTime(s3Field(part, "LastModified")).getOr(0) }) }
+            Err(_reason) { return Err(wrong) }
+        }
+    }
+    let next = if s3Field(page, "IsTruncated") == "true" { s3Field(page, "NextContinuationToken") } else { "" }
+    if next == "" && s3Field(page, "IsTruncated") == "true" { return Err("the store has more objects but no token for them: " + s3Place(bucket)) }
+    if next != "" && next == after { return Err("the store gives the token of this page for the next one: " + s3Place(bucket)) }
+    return Ok(S3Page { objects: objects, next: next })
+}
+
+/// A URL with which anybody can read an object, with the method "GET", or store
+/// one with "PUT", without the keys of the bucket, for up to seven days. Give the current
+/// time, unixMillis(). Whoever has the URL has the right, so treat it like a
+/// password. Browsers and most programs take the parts "." and ".." out of a URL,
+/// so a key with one of them has no link that works.
+fn s3Link(bucket: S3Bucket, method: Text, key: Text, seconds: Int, now: Int) -> Result<Text> {
+    if key == "" { return Err("expected the key of an object, found an empty text") }
+    if method != "GET" && method != "PUT" && method != "HEAD" && method != "DELETE" { return Err("expected the method GET, PUT, HEAD or DELETE for a link, found " + quoted(method)) }
+    if seconds < 1 || seconds > 604800 { return Err("expected 1 to 604800 seconds for a link, found " + intText(seconds)) }
+    let place = s3At(bucket, key)?
+    let stamp = s3Stamp(now)
+    var query = emptyMap<Text, Text>()
+    query["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256"
+    query["X-Amz-Credential"] = bucket.keyId + "/" + s3Scope(bucket, stamp)
+    query["X-Amz-Date"] = stamp
+    query["X-Amz-Expires"] = intText(seconds)
+    query["X-Amz-SignedHeaders"] = "host"
+    if bucket.sessionToken != "" { query["X-Amz-Security-Token"] = bucket.sessionToken }
+    let words = s3Query(query)
+    let seal = s3Seal(bucket, stamp, [method, place.path, words, "host:" + place.host, "", "host", "UNSIGNED-PAYLOAD"].join("\n"))
+    return Ok(place.start + place.host + place.path + "?" + words + "&X-Amz-Signature=" + seal)
+}
+
+/// A signed request for fetch(), for operations that this module does not have. An
+/// empty key means the bucket itself. The store refuses a request that is
+/// more than some minutes old. Give the current time, unixMillis().
+fn s3Request(bucket: S3Bucket, method: Text, key: Text, query: Map<Text, Text>, headers: List<Text>, body: Bytes, now: Int) -> Result<FetchRequest> {
+    let place = s3At(bucket, key)?
+    let stamp = s3Stamp(now)
+    let hash = hexText(sha256(body))
+    var own = ["x-amz-content-sha256: " + hash, "x-amz-date: " + stamp]
+    if bucket.sessionToken != "" { own.push("x-amz-security-token: " + bucket.sessionToken) }
+    var values = emptyMap<Text, Text>()
+    values["host"] = place.host
+    for line in own + headers {
+        let colon = line.indexOf(":")
+        let name = line.slice(0, colon).lower()
+        if colon == 0 || colon == line.len { return Err("expected a header such as \"Content-Type: image/png\", found a line without a name and a colon") }
+        if values.has(name) || name == "authorization" { return Err("the header " + name + " stands there twice, or this module writes it") }
+        // Some stores sign a tab as a blank and others as it is.
+        if line.contains("\t") { return Err("the header " + name + " has a tab, expected blanks only") }
+        values[name] = line.slice(colon + 1).split(" ").filter(w => w != "").join(" ").trim()
+    }
+    let names = values.keys().sorted()
+    let words = s3Query(query)
+    let signed = names.join(";")
+    let seal = s3Seal(bucket, stamp, [method, place.path, words, names.map(n => n + ":" + values[n] + "\n").join(""), signed, hash].join("\n"))
+    let proof = "Authorization: AWS4-HMAC-SHA256 Credential=" + bucket.keyId + "/" + s3Scope(bucket, stamp) + ", SignedHeaders=" + signed + ", Signature=" + seal
+    let url = place.start + place.host + place.path + if words == "" { "" } else { "?" + words }
+    return Ok(FetchRequest { method: method, url: url, headers: own + headers.push(proof), body: body, timeoutMillis: bucket.timeoutMillis, maxBytes: bucket.maxBytes, roots: bucket.roots })
+}
+
+// Where an object is: "https://", the host and the path of the URL.
+private record S3Place {
+    start: Text
+    host: Text
+    path: Text
+}
+
+private fn s3At(bucket: S3Bucket, key: Text) -> Result<S3Place> {
+    let start = if bucket.endpoint.startsWith("https://") { "https://" } else { "http://" }
+    var host = if bucket.endpoint.startsWith(start) { bucket.endpoint.slice(start.len) } else { "" }
+    if host.endsWith("/") { host = host.slice(0, host.len - 1) }
+    // Browsers send the host in small letters and without the usual port, and the
+    // signature of a link has to fit.
+    host = host.lower()
+    let usual = if start == "https://" { ":443" } else { ":80" }
+    if host.endsWith(usual) { host = host.slice(0, host.len - usual.len) }
+    if !s3Plain(host, ".-_:[]") { return Err("expected an endpoint such as \"https://s3.example.org\" without a path, a user and a password") }
+    if !s3Plain(bucket.name, ".-_") || !s3Plain(bucket.region, "-_") { return Err("expected the name of a bucket and a region of letters, digits, dots and hyphens, found " + quoted(bucket.name) + " and " + quoted(bucket.region)) }
+    if bucket.keyId == "" || bucket.secret == "" { return Err("the bucket " + bucket.name + " needs a keyId and a secret") }
+    if s3Spaced(bucket.keyId) || s3Spaced(bucket.secret) || s3Spaced(bucket.sessionToken) { return Err("the keyId, the secret or the sessionToken of the bucket " + bucket.name + " has a blank or a line break") }
+    if key.len > 1024 { return Err("a key has at most 1024 bytes, found " + intText(key.len)) }
+    // Every byte is encoded once and nothing else changes, also not // or ..
+    let path = urlEncode(key).replace("%2F", "/")
+    if bucket.hostStyle { return Ok(S3Place { start: start, host: bucket.name + "." + host, path: "/" + path }) }
+    return Ok(S3Place { start: start, host: host, path: "/" + bucket.name + if key == "" { "" } else { "/" + path } })
+}
+
+// Whether a text has only letters, digits and these signs.
+private fn s3Plain(text: Text, signs: Text) -> Bool {
+    for c in text.lower().asBytes() { if (c < 97 || c > 122) && (c < 48 || c > 57) && signs.asBytes().indexOf(c) == signs.len { return false } }
+    return text != ""
+}
+
+private fn s3Spaced(text: Text) -> Bool {
+    for c in text.asBytes() { if c < 33 || c > 126 { return true } }
+    return false
+}
+
+// How messages call the store, the same way as those of fetch().
+private fn s3Place(bucket: S3Bucket) -> Text { return match s3At(bucket, "") { Ok(place) { place.host } Err(_reason) { bucket.endpoint } } }
+
+private fn s3Query(query: Map<Text, Text>) -> Text {
+    var values = emptyMap<Text, Text>()
+    for name in query.keys() { values[urlEncode(name)] = urlEncode(query[name]) }
+    return values.keys().sorted().map(n => n + "=" + values[n]).join("&")
+}
+
+// The time as 20261224T090500Z.
+private fn s3Stamp(now: Int) -> Text { return isoTime(now).slice(0, 19).replace("-", "").replace(":", "") + "Z" }
+
+private fn s3Scope(bucket: S3Bucket, stamp: Text) -> Text { return stamp.slice(0, 8) + "/" + bucket.region + "/s3/aws4_request" }
+
+// The signature of a request in its canonical form (AWS Signature Version 4).
+private fn s3Seal(bucket: S3Bucket, stamp: Text, request: Text) -> Text {
+    let scope = s3Scope(bucket, stamp)
+    var key = ("AWS4" + bucket.secret).asBytes()
+    for part in scope.split("/") { key = hmacSha256(key, part) }
+    return hexText(hmacSha256(key, "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hexText(sha256(request))))
+}
+
+private fn s3Ask(bucket: S3Bucket, method: Text, key: Text, headers: List<Text>, data: Bytes) -> Result<FetchResponse> uses connect, files, clock, random {
+    // An empty key would mean the whole bucket.
+    if key == "" { return Err("expected the key of an object, found an empty text") }
+    return fetch(s3Request(bucket, method, key, emptyMap(), headers, data, unixMillis())?)
+}
+
+// The text of an error, of which a few hundred bytes are usual.
+private fn s3Page(answer: FetchResponse) -> Text { return lossyText(answer.body.take(65536)) }
+
+private fn s3Missing(answer: FetchResponse) -> Bool { return answer.status == 404 && s3Field(s3Page(answer), "Code") == "NoSuchKey" }
+
+private fn s3Object(answer: FetchResponse) -> S3Object {
+    return S3Object {
+        data: answer.body,
+        size: parseInt(fetchedHeader(answer, "content-length")).getOr(answer.body.len),
+        contentType: fetchedHeader(answer, "content-type"),
+        etag: s3Tag(fetchedHeader(answer, "etag")),
+        modified: s3Date(fetchedHeader(answer, "last-modified")),
+        headers: answer.headers,
+    }
+}
+
+private fn s3Tag(etag: Text) -> Text { return etag.replace("\"", "") }
+
+private const S3_MONTHS: List<Text> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+// The moment of a date such as "Thu, 24 Dec 2026 09:05:00 GMT", or 0.
+private fn s3Date(date: Text) -> Int {
+    let words = date.split(" ")
+    if words.len != 6 { return 0 }
+    let month = intText(S3_MONTHS.indexOf(words[2]) + 1).padStart(2, "0")
+    return parseTime(words[3] + "-" + month + "-" + words[1] + "T" + words[4] + "Z").getOr(0)
+}
+
+// What the store says when it refuses something. The code comes first.
+private fn s3Fault(bucket: S3Bucket, answer: FetchResponse) -> Text {
+    let page = s3Page(answer)
+    var said = ""
+    if page.contains("<Error>") { said = s3Field(page, "Code") + ": " + s3Field(page, "Message") }
+    said = clientHidden(said, [bucket.secret, bucket.sessionToken])
+    let letters = said.chars()
+    if letters.len > 300 { said = letters.slice(0, 300).join("") + "..." }
+    said = if said == "" { "the store answered with status " + intText(answer.status) } else { said.lines().join(" ") + " (status " + intText(answer.status) + ")" }
+    let region = fetchedHeader(answer, "x-amz-bucket-region")
+    if region != "" && region != bucket.region { said += ", the bucket is in the region " + quoted(region) }
+    return said + ": " + s3Place(bucket)
+}
+
+// The content of the first element with this name, or an empty text.
+private fn s3Field(xml: Text, name: Text) -> Text {
+    let from = xml.indexOf("<" + name + ">") + name.len + 2
+    if from > xml.len { return "" }
+    return s3Unescaped(xml.slice(from, xml.indexOf("</" + name + ">", from)))
+}
+
+// The inside of all elements with this name, still with its escapes.
+private fn s3Fields(xml: Text, name: Text) -> List<Text> {
+    var found = emptyList<Text>()
+    var at = xml.indexOf("<" + name + ">")
+    while at < xml.len {
+        let from = at + name.len + 2
+        let to = xml.indexOf("</" + name + ">", from)
+        found.push(xml.slice(from, to))
+        at = xml.indexOf("<" + name + ">", to)
+    }
+    return found
+}
+
+private fn s3Unescaped(text: Text) -> Text {
+    let data = text.asBytes()
+    var out = bytes(0)
+    var at = 0
+    while true {
+        let sign = data.indexOf(38, at)
+        out += data.slice(at, sign)
+        if sign == data.len { return lossyText(out) }
+        // The longest name is that of a number such as #1114111.
+        let near = data.slice(sign + 1, min(sign + 12, data.len))
+        let stop = near.indexOf(59)
+        if stop == near.len {
+            out += "&"
+            at = sign + 1
+        } else {
+            let name = near.take(stop).asText()
+            out += match name {
+                "amp" { "&" }
+                "lt" { "<" }
+                "gt" { ">" }
+                "quot" { "\"" }
+                "apos" { "'" }
+                else { s3Sign(name) }
+            }
+            at = sign + stop + 2
+        }
+    }
+}
+
+// The character of a number such as #38 or #x26.
+private fn s3Sign(name: Text) -> Text {
+    let code = if name.startsWith("#x") { clientHex(name.slice(2)) } else if name.startsWith("#") { parseInt(name.slice(1)).getOr(-1) } else { -1 }
+    if code < 1 || code > 1114111 { return "&" + name + ";" }
+    if code < 128 { return bytes(1, code).asText() }
+    if code < 2048 { return lossyText(bytes(1, 192 + code / 64) + bytes(1, 128 + code % 64)) }
+    if code < 65536 { return lossyText(bytes(1, 224 + code / 4096) + bytes(1, 128 + code / 64 % 64) + bytes(1, 128 + code % 64)) }
+    return lossyText(bytes(1, 240 + code / 262144) + bytes(1, 128 + code / 4096 % 64) + bytes(1, 128 + code / 64 % 64) + bytes(1, 128 + code % 64))
+}

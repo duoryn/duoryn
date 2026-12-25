@@ -1,7 +1,7 @@
 // What duoryn --help says, and the answers to a line that no command
 // understands.
 
-const VERSION = "0.5.1"
+const VERSION = "0.6.0"
 
 // Groups, and behind each of them its commands: the form, two blanks and what
 // it does.

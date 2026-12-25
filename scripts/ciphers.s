@@ -1441,3 +1441,95 @@
     jmp 10b
 9:
 # END
+
+# PRIMITIVE __keccak 1 0
+# The permutation of SHA-3 with 24 rounds. __keccak(state) changes 25 words of
+# 64 bits. Every second round writes to the stack, which is cleared at the end.
+.macro column reg, from, at
+    mov \reg, [\from + \at]
+    xor \reg, [\from + \at + 40]
+    xor \reg, [\from + \at + 80]
+    xor \reg, [\from + \at + 120]
+    xor \reg, [\from + \at + 160]
+.endm
+.macro mix reg, before, after
+    mov \reg, \after
+    rol \reg, 1
+    xor \reg, \before
+.endm
+.macro lane reg, from, at, with, turn
+    mov \reg, [\from + \at]
+    xor \reg, \with
+    rol \reg, \turn
+.endm
+.macro blend to, a, b, c
+    mov r13, \b
+    not r13
+    and r13, \c
+    xor r13, \a
+    mov [\to], r13
+.endm
+.macro plane from, to, at, a0, d0, t0, a1, d1, t1, a2, d2, t2, a3, d3, t3, a4, d4, t4
+    lane rax, \from, \a0, \d0, \t0
+    lane rbx, \from, \a1, \d1, \t1
+    lane rcx, \from, \a2, \d2, \t2
+    lane rdx, \from, \a3, \d3, \t3
+    lane rbp, \from, \a4, \d4, \t4
+    blend "\to + \at", rax, rbx, rcx
+    blend "\to + \at + 8", rbx, rcx, rdx
+    blend "\to + \at + 16", rcx, rdx, rbp
+    blend "\to + \at + 24", rdx, rbp, rax
+    blend "\to + \at + 32", rbp, rax, rbx
+.endm
+.macro round from, to
+    column rax, \from, 0
+    column rbx, \from, 8
+    column rcx, \from, 16
+    column rdx, \from, 24
+    column rbp, \from, 32
+    mix r8, rbp, rbx
+    mix r9, rax, rcx
+    mix r10, rbx, rdx
+    mix r11, rcx, rbp
+    mix r12, rdx, rax
+    plane \from, \to, 0, 0, r8, 0, 48, r9, 44, 96, r10, 43, 144, r11, 21, 192, r12, 14
+    mov r13, [r15]
+    xor [\to], r13
+    add r15, 8
+    plane \from, \to, 40, 24, r11, 28, 72, r12, 20, 80, r8, 3, 128, r9, 45, 176, r10, 61
+    plane \from, \to, 80, 8, r9, 1, 56, r10, 6, 104, r11, 25, 152, r12, 8, 160, r8, 18
+    plane \from, \to, 120, 32, r12, 27, 40, r8, 36, 88, r9, 10, 136, r10, 15, 184, r11, 56
+    plane \from, \to, 160, 16, r10, 62, 64, r11, 55, 112, r12, 39, 120, r8, 41, 168, r9, 2
+.endm
+    pop rdi
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 200
+    lea r15, [rip + 2f]
+    lea r14, [r15 + 192]
+    jmp 1f
+    .balign 8
+2:  .quad 0x1, 0x8082, 0x800000000000808a, 0x8000000080008000, 0x808b, 0x80000001
+    .quad 0x8000000080008081, 0x8000000000008009, 0x8a, 0x88, 0x80008009, 0x8000000a
+    .quad 0x8000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003, 0x8000000000008002, 0x8000000000000080
+    .quad 0x800a, 0x800000008000000a, 0x8000000080008081, 0x8000000000008080, 0x80000001, 0x8000000080008008
+1:  round rdi, rsp
+    round rsp, rdi
+    cmp r15, r14
+    jne 1b
+    mov rdi, rsp
+    mov ecx, 25
+    xor eax, eax
+    rep stosq
+    add rsp, 200
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+# END

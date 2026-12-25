@@ -159,7 +159,26 @@ the gateway without TLS.
   change.
 - `python3 -B tests/token_fuzz.py --seconds 60` asks `verifyToken` about random
   and damaged tokens and compares each answer with a model and OpenSSL. It
-  needs the Python package `cryptography`, as does the next one.
+  needs the Python package `cryptography`, as do the next two.
+- `python3 -B tests/redis_fuzz.py --seconds 60` sends random commands to a real
+  Redis server and compares the answers with a client of its own, and talks to
+  a server that answers wrongly, late or without end.
+- `python3 -B tests/websocket_fuzz.py --seconds 60` does the same for the
+  WebSocket client, `tests/mail_fuzz.py` for mail and `tests/s3_fuzz.py` for
+  object stores. They need the Python packages in `tests/requirements.txt`.
+  `tests/s3_fuzz.py --store http://127.0.0.1:9000` works on a real store
+  instead, with the key in `S3_KEY_ID` and `S3_SECRET`. MinIO and versitygw
+  have passed.
+- `python3 -B tests/sign_fuzz.py --seconds 60` makes and checks signatures of
+  every kind, reads key files, also damaged ones, and compares the bytes with
+  OpenSSL.
+- `python3 -B tests/quantum_fuzz.py --seconds 60` compares ML-KEM-768 and SHA-3
+  with a model in Python. With OpenSSL from version 3.5 on, it also checks the
+  model and compares ML-DSA-65.
+- `python3 -B tests/secret_steps.py` runs signatures, key agreements and
+  comparisons with two different secrets, one machine instruction at a time.
+  Both have to take the same way through the program and use the same
+  addresses. It needs `objdump`.
 - `python3 -B tests/tls_fuzz.py --seconds 60` alters handshakes, records and
   certificates and compares every accepted certificate with OpenSSL.
 

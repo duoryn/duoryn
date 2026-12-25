@@ -1,0 +1,633 @@
+use client
+use crypto
+use time
+use tls
+use web
+
+/// How the connection to a mail server is protected: `Tls` from its first byte
+/// on, usually on port 465, `StartTls` after a few words in plain text, usually
+/// on port 587, or `Plain`, which protects nothing. `StartTls` never goes on
+/// without TLS.
+enum MailSecurity { Tls StartTls Plain }
+
+/// The server that takes the mails, also from mailServer(). Without a `user`
+/// there is no login. A `token` for OAuth 2 stands in place of the password. On a
+/// `Plain` connection a login is an error unless `plainLogin` allows it. TLS needs
+/// version 1.3 and a certificate of an authority that the system trusts, or of
+/// one in the PEM file `roots`. `name` is how this computer calls itself. A server
+/// that takes mails from strangers may want its full host name. The time limit
+/// covers one whole call of sendMail().
+record MailServer {
+    host: Text
+    port: Int = 587
+    security: MailSecurity = MailSecurity.StartTls
+    user: Text = ""
+    password: Text = ""
+    token: Text = ""
+    plainLogin: Bool = false
+    roots: Text = ""
+    name: Text = "localhost"
+    timeoutMillis: Int = 30000
+}
+
+/// A file in a mail. The module web has mimeType(name) for the type.
+record MailFile {
+    name: Text
+    contentType: Text = "application/octet-stream"
+    data: Bytes
+}
+
+/// One mail. An address is "ada@example.org" or "Ada Lovelace <ada@example.org>",
+/// and each item of a list is one address. Nobody sees the addresses in `bcc`.
+/// With both `text` and `html` the reader's program chooses. A line in `headers`
+/// is "Name: value". The `id` becomes the Message-ID. Give the same one, such as
+/// "order-17@example.org", when a mail is sent again, because many mail servers
+/// then drop the second copy. Without it every mail gets a random one.
+record MailMessage {
+    from: Text
+    to: List<Text> = []
+    cc: List<Text> = []
+    bcc: List<Text> = []
+    replyTo: List<Text> = []
+    subject: Text = ""
+    text: Text = ""
+    html: Text = ""
+    files: List<MailFile> = []
+    headers: List<Text> = []
+    id: Text = ""
+}
+
+/// What the server said when it took a mail. It delivers nothing to the
+/// addresses in `rejected`, so look at them.
+record MailReceipt {
+    id: Text
+    answer: Text
+    rejected: List<MailRejection> = []
+}
+
+/// An address that the server has refused, and its words such as
+/// "550 5.1.1 no such user".
+record MailRejection {
+    address: Text
+    answer: Text
+}
+
+/// Read "smtps://user:password@host:465" for TLS or
+/// "smtp://user:password@host:587" for STARTTLS. These are also the usual ports.
+/// Write %40 for an @ in the user or the password, %3F for a ? and %25 for a %.
+/// Options follow behind a question mark: `roots=/path/ca.pem`, `name=www.example.org` and
+/// `tls=none` for a server without TLS, usually on port 25. A password then needs
+/// `login=plain` as well.
+fn mailServer(url: Text) -> Result<MailServer> {
+    let secure = url.startsWith("smtps://")
+    if !secure && !url.startsWith("smtp://") { return Err("expected a URL that starts with smtps:// or smtp://, found " + urlStart(url)) }
+    let from = if secure { 8 } else { 7 }
+    let mark = url.indexOf("?", from)
+    let place = url.slice(from, mark)
+    // The last @ ends the password. One behind the host means that a sign of the
+    // password looks like the end of the host.
+    let parts = place.split("@")
+    if parts.len > 2 || url.slice(mark).contains("@") || parts[parts.len - 1].contains("/") { return Err("expected smtps://user:password@host:465, write an @ or a ? of a user or a password as %40 or %3F") }
+    var server = MailServer { host: "" }
+    if secure { server.security = MailSecurity.Tls }
+    var usual = if secure { 465 } else { 587 }
+    if parts.len == 2 {
+        let colon = parts[0].indexOf(":")
+        server.user = clientDecoded(parts[0].slice(0, colon), "mail")?
+        if colon < parts[0].len { server.password = clientDecoded(parts[0].slice(colon + 1), "mail")? }
+        if server.user == "" { return Err("the mail URL has an @ but no user in front of it") }
+    }
+    if mark < url.len {
+        for part in url.slice(mark + 1).split("&") {
+            let equal = part.indexOf("=")
+            let value = if equal < part.len { clientDecoded(part.slice(equal + 1), "mail")? } else { "" }
+            match part.slice(0, equal) {
+                "tls" {
+                    if value != "none" || secure { return Err("the option tls of the mail URL can only be tls=none behind smtp://") }
+                    server.security = MailSecurity.Plain
+                    usual = 25
+                }
+                "login" {
+                    if value != "plain" { return Err("the option login of the mail URL can only be login=plain") }
+                    server.plainLogin = true
+                }
+                "roots" { server.roots = value }
+                "name" { server.name = value }
+                else { return Err("unknown option " + quoted(part.slice(0, equal)) + " in the mail URL, there are tls, login, roots and name") }
+            }
+        }
+    }
+    match hostAndPort(parts[parts.len - 1], usual) {
+        Ok(found) {
+            server.host = found.host
+            server.port = found.port
+            return Ok(server)
+        }
+        // Without an @ the password stands in the place of the port.
+        Err(_reason) { return Err("expected a host, or a host with a port from 1 to 65535 in the mail URL, such as smtp://user:password@mail.example.org:587") }
+    }
+}
+
+/// Send one mail. The result is Ok as soon as the server has taken it for at
+/// least one address, and `rejected` names the others. An error means that the
+/// server has not taken the mail. There is one exception: when the connection
+/// breaks at the very end, nobody knows. mailUnclear(reason) recognises it. An
+/// error names the step, the words of the server and its place, such as "login
+/// failed: 535 5.7.8 wrong password: mail.example.org:587".
+fn sendMail(server: MailServer, message: MailMessage) -> Result<MailReceipt> uses connect, files, clock, random {
+    let fault = mailServerFault(server)
+    if fault != "" { return Err(fault) }
+    let letter = mailLetter(message)?
+    let end = clientEnd(server.timeoutMillis)?
+    let id = dial(server.host, server.port, "", end)?
+    let result = mailTalk(id, server, letter, end)
+    closeConnection(id)
+    match result {
+        Ok(receipt) { return Ok(receipt) }
+        Err(reason) { return Err(reason + ": " + placeText(server.host, server.port)) }
+    }
+}
+
+/// Whether an error of sendMail() leaves open if the server has taken the mail.
+/// Sending it again can then bring it twice. After any other error the server has
+/// not taken it.
+fn mailUnclear(reason: Text) -> Bool { return reason.startsWith(MAIL_UNCLEAR) }
+
+private const MAIL_UNCLEAR = "unclear whether the mail was sent: "
+
+private const MAIL_DAYS: List<Text> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+private const MAIL_MONTHS: List<Text> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+// Headers that the fields of a message write.
+private const MAIL_OWN: List<Text> = ["from", "to", "cc", "bcc", "resent-bcc", "reply-to", "subject", "date", "message-id", "mime-version"]
+
+// What is wrong with the settings, or an empty text.
+private fn mailServerFault(s: MailServer) -> Text {
+    if s.name == "" || mailOdd(s.name) < s.name.len || s.name.contains(" ") { return "expected a host name in the field name of the mail server, found " + quoted(s.name) }
+    if mailControl(s.user) < s.user.len || mailControl(s.password) < s.password.len || mailControl(s.token) < s.token.len { return "the login of the mail server has a line break or another control character" }
+    if s.user == "" && (s.password != "" || s.token != "") { return "the mail server has a password or a token but no user" }
+    if s.user != "" && s.password == "" && s.token == "" { return "the mail server has a user but no password and no token" }
+    if s.user != "" && s.security == MailSecurity.Plain && !s.plainLogin { return "a login without TLS shows the password to everybody on the way, use StartTls or Tls, or allow it with plainLogin" }
+    return ""
+}
+
+// The position of the first control character, or the length.
+private fn mailControl(text: Text) -> Int {
+    let data = text.asBytes()
+    for i in 0..data.len { if data[i] < 32 || data[i] == 127 { return i } }
+    return data.len
+}
+
+// The position of the first byte that is no visible ASCII and no blank.
+private fn mailOdd(text: Text) -> Int {
+    let data = text.asBytes()
+    for i in 0..data.len { if data[i] < 32 || data[i] > 126 { return i } }
+    return data.len
+}
+
+// One answer of the server. `text` is for people: in one line, without the
+// password and not too long.
+private record MailReply {
+    code: Int
+    lines: List<Text>
+    text: Text
+    more: Bool
+}
+
+private fn mailTalk(id: Int, server: MailServer, letter: MailLetter, end: Int) -> Result<MailReceipt> uses connect, files, clock, random {
+    if server.security == MailSecurity.Tls { mailSecure(id, server, end)? }
+    mailStep(id, server, "", "greeting", 220, end)?
+    let hello = "EHLO " + server.name
+    var offers = mailStep(id, server, hello, "EHLO", 250, end)?.lines
+    if server.security == MailSecurity.StartTls {
+        if mailOffer(offers, "STARTTLS").isNone() { return Err("STARTTLS failed: the server does not offer it") }
+        mailStep(id, server, "STARTTLS", "STARTTLS", 220, end)?
+        mailSecure(id, server, end)?
+        // Whatever the server said without TLS could come from somebody else.
+        offers = mailStep(id, server, hello, "EHLO", 250, end)?.lines
+    }
+    if server.user != "" { mailLogin(id, server, offers, end)? }
+    let most = parseInt(mailOffer(offers, "SIZE").getOr("")).getOr(0)
+    var options = ""
+    if mailOffer(offers, "SIZE").isSome() { options = " SIZE=" + intText(letter.data.len) }
+    if most > 0 && letter.data.len > most { return Err("the mail has " + intText(letter.data.len) + " bytes, the server takes at most " + intText(most)) }
+    if letter.wide {
+        if mailOffer(offers, "SMTPUTF8").isNone() { return Err("the mail has an address with other letters than those of ASCII, and the server does not offer SMTPUTF8 for it") }
+        options += " BODY=8BITMIME SMTPUTF8"
+    }
+    mailStep(id, server, "MAIL FROM:<" + letter.from + ">" + options, "the sender " + letter.from, 250, end)?
+    var rejected = emptyList<MailRejection>()
+    for address in letter.to {
+        let step = "the recipient " + address
+        match mailAsk(id, server, "RCPT TO:<" + address + ">", end) {
+            Ok(reply) {
+                if reply.code == 421 || reply.code < 400 && (reply.code / 10 != 25 || reply.more) { return Err(mailFailed(step, reply.text)) }
+                if reply.code >= 400 { rejected.push(MailRejection { address: address, answer: reply.text }) }
+            }
+            Err(reason) { return Err(mailFailed(step, reason)) }
+        }
+    }
+    if rejected.len == letter.to.len {
+        let shown = rejected.slice(0, min(10, rejected.len)).map(r => r.address + " (" + r.answer + ")").join(", ")
+        return Err("the server took no recipient: " + shown + if rejected.len > 10 { " and " + intText(rejected.len - 10) + " more" } else { "" })
+    }
+    mailStep(id, server, "DATA", "DATA", 354, end)?
+    // Without the dot at its end the server drops the mail, so up to there every
+    // failure is certain.
+    match mailSends(id, server, letter.data, end) { Ok(_sent) {} Err(reason) { return Err(mailFailed("the mail", reason)) } }
+    match mailAsk(id, server, ".", end) {
+        Ok(reply) {
+            if reply.code >= 400 { return Err(mailFailed("the mail", reply.text)) }
+            if reply.code / 100 != 2 { return Err(MAIL_UNCLEAR + reply.text) }
+            // It is taken, whatever happens now.
+            let _ = sendData(id, "QUIT\r\n", 500)
+            let _ = receiveData(id, 4096, min(500, clientTime(end)))
+            return Ok(MailReceipt { id: letter.id, answer: reply.text, rejected: rejected })
+        }
+        Err(reason) {
+            if reason.startsWith(MAIL_EARLY) { return Err(mailFailed("the mail", reason)) }
+            return Err(MAIL_UNCLEAR + reason)
+        }
+    }
+}
+
+private fn mailFailed(step: Text, reason: Text) -> Text { return step + " failed: " + reason }
+
+private fn mailSecure(id: Int, server: MailServer, end: Int) -> Result<Bytes> uses connect, files, clock, random {
+    match tlsStart(id, server.host, "", server.roots, end) {
+        Ok(binding) { return Ok(binding) }
+        Err(reason) { return Err(mailFailed("the TLS handshake", mailReason(server, reason))) }
+    }
+}
+
+private fn mailReason(server: MailServer, reason: Text) -> Text { return if reason == "timed out" { "timed out after " + intText(server.timeoutMillis) + " ms" } else { reason } }
+
+// Send a command, or only wait without one, and insist on an answer.
+private fn mailStep(id: Int, server: MailServer, line: Text, step: Text, wanted: Int, end: Int) -> Result<MailReply> uses connect, clock {
+    match if line == "" { mailHears(id, server, end) } else { mailAsk(id, server, line, end) } {
+        Ok(reply) {
+            if reply.code != wanted { return Err(mailFailed(step, reply.text)) }
+            // Somebody could have added these words before TLS began.
+            if reply.more { return Err(mailFailed(step, "the server said more than one answer")) }
+            return Ok(reply)
+        }
+        Err(reason) { return Err(mailFailed(step, reason)) }
+    }
+}
+
+// How a reason starts when nothing has been sent.
+private const MAIL_EARLY = "before the server was asked: "
+
+// Send a line and read the answer. What has arrived before belongs to no
+// question, and must not pass for the answer to this one.
+private fn mailAsk(id: Int, server: MailServer, line: Text, end: Int) -> Result<MailReply> uses connect, clock {
+    match receiveData(id, 4096, 0) {
+        Ok(early) { return Err(MAIL_EARLY + if early.len == 0 { "connection closed by the server" } else { mailShown(server, lossyText(early)) }) }
+        Err(reason) { if reason != "timed out" { return Err(MAIL_EARLY + reason) } }
+    }
+    mailSends(id, server, line + "\r\n", end)?
+    return mailHears(id, server, end)
+}
+
+private fn mailSends(id: Int, server: MailServer, data: Text, end: Int) -> Result<Bool> uses connect, clock {
+    match sendData(id, data, clientTime(end)) {
+        Ok(sent) { return Ok(sent) }
+        Err(reason) { return Err(mailReason(server, reason)) }
+    }
+}
+
+// Read one answer, which can have several lines: "250-first", "250 last".
+private fn mailHears(id: Int, server: MailServer, end: Int) -> Result<MailReply> uses connect, clock {
+    var raw = bytes(0)
+    var at = 0
+    var code = 0
+    var lines = emptyList<Text>()
+    while true {
+        let stop = raw.indexOf(10, at)
+        if stop < raw.len {
+            let line = lossyText(raw.slice(at, stop)).trim()
+            at = stop + 1
+            let number = if mailOdd(line) < min(4, line.len) || line.len < 3 { 0 } else { parseInt(line.asBytes().take(3).asText()).getOr(0) }
+            let last = line.len == 3 || line.len > 3 && line.asBytes()[3] == 32
+            if number < 200 || number > 599 || code != 0 && number != code || !last && line.asBytes()[3] != 45 { return Err("expected an answer such as \"250 OK\", found " + mailShown(server, line)) }
+            code = number
+            lines.push(if line.len > 4 { line.slice(4) } else { "" })
+            if last { return Ok(MailReply { code: code, lines: lines, text: mailShown(server, intText(code) + " " + lines.join(" ")), more: at < raw.len }) }
+        } else {
+            if raw.len > 65536 { return Err("the answer of the server is longer than 64 KiB") }
+            if monotonicNanos() >= end { return Err(mailReason(server, "timed out")) }
+            match receiveData(id, 16384, clientTime(end)) {
+                Ok(part) {
+                    if part.len == 0 { return Err("connection closed by the server") }
+                    raw += part
+                }
+                Err(reason) { return Err(mailReason(server, reason)) }
+            }
+        }
+    }
+}
+
+// Words of the server for a message. Some servers repeat what they do not
+// understand, which can be the login.
+private fn mailShown(server: MailServer, words: Text) -> Text {
+    var data = clientHidden(words, [mailPlain(server), mailBearer(server), base64(server.password), server.password, server.token]).asBytes()
+    for i in 0..data.len { if data[i] < 32 || data[i] == 127 { data[i] = 32 } }
+    var size = data.len
+    if size > 400 {
+        size = 400
+        while data[size] > 127 && data[size] < 192 { size -= 1 }
+    }
+    return data.take(size).asText().trim() + if size < data.len { "..." } else { "" }
+}
+
+// The rest of the line in which the server offers something.
+private fn mailOffer(offers: List<Text>, name: Text) -> Option<Text> {
+    for i in 1..offers.len {
+        let line = offers[i].upper()
+        if line == name { return Some("") }
+        if line.startsWith(name + " ") { return Some(line.slice(name.len + 1).trim()) }
+    }
+    return None
+}
+
+private fn mailPlain(s: MailServer) -> Text { return if s.password == "" { "" } else { base64("\u0000" + s.user + "\u0000" + s.password) } }
+
+private fn mailBearer(s: MailServer) -> Text { return if s.token == "" { "" } else { base64("user=" + s.user + "\u0001auth=Bearer " + s.token + "\u0001\u0001") } }
+
+private fn mailLogin(id: Int, server: MailServer, offers: List<Text>, end: Int) -> Result<MailReply> uses connect, clock {
+    let ways = mailOffer(offers, "AUTH").getOr("").split(" ")
+    if server.token != "" {
+        if !ways.contains("XOAUTH2") { return Err("login failed: the server does not offer XOAUTH2 for a token, it offers " + quoted(ways.join(" "))) }
+        match mailAsk(id, server, "AUTH XOAUTH2 " + mailBearer(server), end) {
+            Ok(reply) {
+                if reply.code == 235 && !reply.more { return Ok(reply) }
+                // The server explains itself only after one more line.
+                if reply.code == 334 {
+                    let reason = mailAsk(id, server, "", end)?.text
+                    return Err(mailFailed("login", reason))
+                }
+                return Err(mailFailed("login", reply.text))
+            }
+            Err(reason) { return Err(mailFailed("login", reason)) }
+        }
+    }
+    if ways.contains("PLAIN") { return mailStep(id, server, "AUTH PLAIN " + mailPlain(server), "login", 235, end) }
+    if !ways.contains("LOGIN") { return Err("login failed: the server offers neither PLAIN nor LOGIN for a password, it offers " + quoted(ways.join(" "))) }
+    mailStep(id, server, "AUTH LOGIN", "login", 334, end)?
+    mailStep(id, server, base64(server.user), "login", 334, end)?
+    return mailStep(id, server, base64(server.password), "login", 235, end)
+}
+
+// A message that is ready to go, with the addresses for the server.
+private record MailLetter {
+    id: Text
+    from: Text
+    to: List<Text>
+    wide: Bool
+    data: Text
+}
+
+private record MailAddress {
+    name: Text
+    address: Text
+}
+
+private fn mailLetter(m: MailMessage) -> Result<MailLetter> uses clock, random {
+    let from = mailAddress("from", m.from)?
+    var all = [from]
+    var to = emptyList<Text>()
+    var head = "Date: " + mailDate(unixMillis()) + "\r\nFrom: " + mailPerson(from)
+    let names = ["Reply-To", "To", "Cc", "Bcc"]
+    let lists = [m.replyTo, m.to, m.cc, m.bcc]
+    for i in 0..lists.len {
+        var shown = emptyList<Text>()
+        for value in lists[i] {
+            let person = mailAddress(names[i].lower(), value)?
+            shown.push(mailPerson(person))
+            all.push(person)
+            if i > 0 && !to.contains(person.address) { to.push(person.address) }
+        }
+        if i == 1 && m.to.len + m.cc.len == 0 { shown = ["undisclosed-recipients:;"] }
+        if shown.len > 0 && i < 3 { head += "\r\n" + names[i] + ": " + shown.join(",\r\n ") }
+    }
+    if to.len == 0 { return Err("the mail has no recipient in to, cc or bcc") }
+    head += "\r\n" + mailHeader("Subject", m.subject)?
+    var id = m.id
+    if id.startsWith("<") && id.endsWith(">") { id = id.slice(1, id.len - 1) }
+    if id == "" { id = uuid() + from.address.slice(from.address.indexOf("@")) } else if mailOdd(id) < id.len || id.contains(" ") || id.contains("<") || id.contains(">") || !id.contains("@") || id.len > 250 { return Err("expected an id such as \"order-17@example.org\" for the mail, found " + quoted(id)) }
+    head += "\r\nMessage-ID: <" + id + ">"
+    for line in m.headers { head += "\r\n" + mailExtra(line)? }
+    head += "\r\nMIME-Version: 1.0\r\n"
+    // No boundary may start with the other one, since a line belongs to a boundary
+    // as soon as it starts with it (RFC 2046).
+    let mark = hexText(randomBytes(16)?)
+    var body = ""
+    if m.html == "" { body = mailText("text/plain", m.text) } else if m.text == "" { body = mailText("text/html", m.html) } else {
+        body = mailParts("alternative", "=_a" + mark, [mailText("text/plain", m.text), mailText("text/html", m.html)])
+    }
+    if m.files.len > 0 {
+        var parts = [body]
+        for file in m.files { parts.push(mailFile(file)?) }
+        body = mailParts("mixed", "=_m" + mark, parts)
+    }
+    // A line that starts with a dot gets another one, since a dot alone ends the mail.
+    let data = (head + body + "\r\n").replace("\r\n.", "\r\n..")
+    return Ok(MailLetter { id: id, from: from.address, to: to, wide: all.any(a => mailOdd(a.address) < a.address.len), data: data })
+}
+
+// A date such as "Thu, 24 Dec 2026 09:05:00 +0000".
+private fn mailDate(millis: Int) -> Text {
+    let m = moment(millis)
+    return MAIL_DAYS[weekday(millis)] + ", " + intText(m.day) + " " + MAIL_MONTHS[m.month - 1] + " " + intText(m.year) + " " + isoTime(millis).slice(11, 19) + " +0000"
+}
+
+private fn mailAddress(what: Text, value: Text) -> Result<MailAddress> {
+    let at = mailControl(value)
+    if at < value.len { return Err("the address in " + what + " has a line break or another control character at position " + intText(at) + ": " + quoted(value)) }
+    var name = ""
+    var address = value.trim()
+    if address.endsWith(">") {
+        let parts = address.slice(0, address.len - 1).split("<")
+        address = parts[parts.len - 1]
+        name = parts.slice(0, parts.len - 1).join("<").trim()
+        if parts.len == 1 { return Err(mailWrong(what, value)) }
+        if name.len > 1 && name.startsWith("\"") && name.endsWith("\"") { name = mailUnquoted(name) }
+    }
+    let parts = address.split("@")
+    if parts.len != 2 || parts[0] == "" || parts[0].len > 64 || address.len > 254 { return Err(mailWrong(what, value)) }
+    let signs = " ()<>[]:;,\\\"".asBytes()
+    for c in parts[0].asBytes() { if signs.indexOf(c) < signs.len { return Err(mailWrong(what, value)) } }
+    for label in parts[1].split(".") {
+        if label == "" || label.len > 63 { return Err(mailWrong(what, value)) }
+        for c in label.lower().asBytes() { if c < 128 && c != 45 && c != 95 && (c < 48 || c > 57) && (c < 97 || c > 122) { return Err(mailWrong(what, value)) } }
+    }
+    return Ok(MailAddress { name: name, address: address })
+}
+
+private fn mailWrong(what: Text, value: Text) -> Text { return "expected an address such as \"ada@example.org\" or \"Ada <ada@example.org>\" in " + what + ", found " + quoted(value) }
+
+// The name without its quotes and the backslashes in front of its signs.
+private fn mailUnquoted(name: Text) -> Text {
+    let data = name.asBytes()
+    var out = bytes(data.len)
+    var n = 0
+    var i = 1
+    while i < data.len - 1 {
+        if data[i] == 92 && i < data.len - 2 { i += 1 }
+        out[n] = data[i]
+        n += 1
+        i += 1
+    }
+    return out.take(n).asText()
+}
+
+// An address for a header.
+private fn mailPerson(p: MailAddress) -> Text {
+    if p.name == "" { return p.address }
+    if p.name.len > 60 || mailOdd(p.name) < p.name.len || p.name.contains("=?") { return mailWords(p.name, 39) + "\r\n <" + p.address + ">" }
+    return mailInQuotes(p.name) + " <" + p.address + ">"
+}
+
+private fn mailInQuotes(text: Text) -> Text { return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" }
+
+// Encoded words (RFC 2047) of at most 72 characters, one in each line. The first
+// one takes fewer bytes, because the name of the header stands in front.
+private fn mailWords(text: Text, first: Int) -> Text {
+    var words = emptyList<Text>()
+    var part = ""
+    var room = first
+    for c in text.chars() {
+        if part.len + c.len > room {
+            words.push("=?UTF-8?B?" + base64(part) + "?=")
+            part = ""
+            room = 45
+        }
+        part += c
+    }
+    words.push("=?UTF-8?B?" + base64(part) + "?=")
+    return words.join("\r\n ")
+}
+
+// A header for people. A value that would not arrive as it is becomes encoded
+// words.
+private fn mailHeader(name: Text, value: Text) -> Result<Text> {
+    let at = mailControl(value)
+    if at < value.len { return Err("the header " + name + " has a line break or another control character at position " + intText(at)) }
+    if mailOdd(value) < value.len || value.contains("=?") || value.trim() != value || value.split(" ").any(w => w.len > 900) {
+        return Ok(name + if name.len > 40 { ":\r\n " + mailWords(value, 45) } else { ": " + mailWords(value, (62 - name.len) / 4 * 3) })
+    }
+    return Ok(mailFolded(name, value))
+}
+
+// A "Name: value" line of the caller. Programs read some of these, so only
+// letters outside of ASCII change their form.
+private fn mailExtra(line: Text) -> Result<Text> {
+    let colon = line.indexOf(":")
+    let name = line.slice(0, colon)
+    if colon == 0 || colon == line.len || name.len > 76 || mailOdd(name) < name.len || name.contains(" ") { return Err("expected a header such as \"List-Id: news.example.org\", found " + if colon == line.len { "a line without a colon" } else { "the name " + quoted(name) }) }
+    let value = line.slice(colon + 1).trim()
+    if MAIL_OWN.contains(name.lower()) || name.lower().startsWith("content-") { return Err("sendMail() writes the header " + name + " from the fields of the message, leave it out of headers") }
+    if mailOdd(value) < value.len { return mailHeader(name, value) }
+    if value.split(" ").any(w => w.len > 900) { return Err("the header " + name + " has a word of more than 900 bytes") }
+    return Ok(mailFolded(name, value))
+}
+
+// Go to a new line at a blank before a line is longer than 76 characters.
+private fn mailFolded(name: Text, value: Text) -> Text {
+    var out = name + ":"
+    var width = out.len
+    var first = true
+    for word in value.split(" ") {
+        if !first && word != "" && width + word.len > 75 {
+            out += "\r\n"
+            width = 0
+        }
+        out += " " + word
+        width += word.len + 1
+        first = false
+    }
+    return out
+}
+
+private fn mailParts(kind: Text, boundary: Text, parts: List<Text>) -> Text {
+    let line = "\r\n--" + boundary
+    return "Content-Type: multipart/" + kind + ";\r\n boundary=\"" + boundary + "\"\r\n" + line + "\r\n" + parts.join(line + "\r\n") + line + "--\r\n"
+}
+
+private fn mailText(kind: Text, text: Text) -> Text {
+    let even = text.replace("\r\n", "\n").replace("\r", "\n")
+    let odd = mailOddBytes(even)
+    let head = "Content-Type: " + kind + "; charset=utf-8\r\nContent-Transfer-Encoding: "
+    // Every other byte takes three characters, so base64 is shorter from some
+    // point on.
+    if odd * 6 > even.len { return head + "base64\r\n\r\n" + mailLines(even.replace("\n", "\r\n")) }
+    return head + "quoted-printable\r\n\r\n" + mailPrintable(even)
+}
+
+private fn mailOddBytes(text: Text) -> Int {
+    var n = 0
+    for c in text.asBytes() { if c > 126 || c == 61 || c < 32 && c != 10 { n += 1 } }
+    return n
+}
+
+// Base64 in lines of 76 characters.
+private fn mailLines(data: Bytes) -> Text {
+    let all = base64(data)
+    var lines = emptyList<Text>()
+    var at = 0
+    while at < all.len {
+        lines.push(all.slice(at, min(at + 76, all.len)))
+        at += 76
+    }
+    return lines.join("\r\n")
+}
+
+// Quoted-printable (RFC 2045) for lines that end with \n. No line is longer than
+// 76 characters, and none ends with a blank.
+private fn mailPrintable(text: Text) -> Text {
+    let data = text.asBytes()
+    let digits = "0123456789ABCDEF".asBytes()
+    var out = bytes(4 * data.len + 8)
+    var n = 0
+    var width = 0
+    for i in 0..data.len {
+        let c = data[i]
+        if c == 10 {
+            out[n] = 13
+            out[n + 1] = 10
+            n += 2
+            width = 0
+        } else {
+            let blank = c == 32 || c == 9
+            let same = if blank { i + 1 < data.len && data[i + 1] != 10 } else { c > 32 && c < 127 && c != 61 }
+            let size = if same { 1 } else { 3 }
+            if width + size > 75 {
+                out[n] = 61
+                out[n + 1] = 13
+                out[n + 2] = 10
+                n += 3
+                width = 0
+            }
+            if same { out[n] = c } else {
+                out[n] = 61
+                out[n + 1] = digits[c / 16]
+                out[n + 2] = digits[c % 16]
+            }
+            n += size
+            width += size
+        }
+    }
+    return out.take(n).asText()
+}
+
+private fn mailFile(file: MailFile) -> Result<Text> {
+    let kind = file.contentType.trim()
+    let slash = kind.indexOf("/")
+    if slash == 0 || slash + 1 >= kind.len || kind.len > 900 || mailOdd(kind) < kind.len || kind.slice(0, slash).contains(" ") { return Err("expected a contentType such as \"application/pdf\" for the file " + quoted(file.name) + ", found " + quoted(kind)) }
+    if kind.lower().startsWith("multipart/") || kind.lower().startsWith("message/") { return Err("a file in a mail cannot have the type " + quoted(kind) + ", use application/octet-stream") }
+    if file.name == "" || file.name.len > 255 || mailControl(file.name) < file.name.len { return Err("expected a file name of 1 to 255 bytes without control characters for the mail, found " + quoted(file.name)) }
+    // Many programs decode encoded words within quotes, or get backslashes wrong.
+    let hard = mailOdd(file.name) < file.name.len || file.name.contains("=?") || file.name.contains("\"") || file.name.contains("\\")
+    let name = if hard { "filename*=UTF-8''" + urlEncode(file.name) } else { "filename=\"" + file.name + "\"" }
+    return Ok("Content-Type: " + kind + "\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment;\r\n " + name + "\r\n\r\n" + mailLines(file.data))
+}

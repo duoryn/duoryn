@@ -8,6 +8,7 @@ on:
       - LICENSE
       - scripts/package.py
       - scripts/release.py
+      - scripts/reproduce.py
       - scripts/test_release.py
       - .github/workflows/release.yml
   workflow_dispatch:
@@ -38,14 +39,20 @@ jobs:
     outputs:
       source: ${{ steps.source.outputs.commit }}
       tag: ${{ steps.source.outputs.tag }}
+      checksums: ${{ steps.packages.outputs.checksums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
+      - name: Install Bun from its release and check its bytes
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fsSL --max-time 180 --retry 3 -o bun.zip \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+          echo "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e  bun.zip" | sha256sum --check
+          unzip -q bun.zip
+          echo "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
       - name: Verify tagged source or rehearse an untagged revision
         id: source
         run: |
@@ -62,15 +69,18 @@ jobs:
           echo "commit=$source" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Build native, portable and playground packages
+        id: packages
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
         run: |
-          umask 0022
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            python3 -B scripts/release.py "${{ steps.source.outputs.tag }}" packages --preview
+            python3 -B scripts/release.py "$TAG" packages --preview
           else
             python3 -B scripts/release.py "$TAG" packages
           fi
           cd packages
           sha256sum -c SHA256SUMS
+          echo "checksums=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: duoryn-packages
@@ -83,6 +93,7 @@ jobs:
     needs: build
     env:
       TAG: ${{ needs.build.outputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,9 +115,9 @@ jobs:
           name: duoryn-packages
           path: packages
       - if: runner.os != 'Windows'
-        run: python3 -B scripts/test_release.py "$TAG" "${{ matrix.platform }}" packages
+        run: python3 -B scripts/test_release.py "$TAG" "$PLATFORM" packages
       - if: runner.os == 'Windows'
-        run: python -B scripts/test_release.py "$env:TAG" "${{ matrix.platform }}" packages
+        run: python -B scripts/test_release.py "$env:TAG" "$env:PLATFORM" packages
 
   attest:
     needs: [build, verify]
@@ -125,9 +136,12 @@ jobs:
       - name: Require the reviewed compiler and packaging to share a revision
         env:
           SOURCE: ${{ needs.build.outputs.source }}
+          CHECKSUMS: ${{ needs.build.outputs.checksums }}
         run: |
           test "$SOURCE" = "$GITHUB_SHA"
-          (cd packages && sha256sum -c SHA256SUMS)
+          cd packages
+          echo "$CHECKSUMS  SHA256SUMS" | sha256sum -c
+          sha256sum -c SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: packages/*
@@ -160,8 +174,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SOURCE: ${{ needs.build.outputs.source }}
+          CHECKSUMS: ${{ needs.build.outputs.checksums }}
         run: |
-          (cd packages && sha256sum -c SHA256SUMS)
+          (cd packages && echo "$CHECKSUMS  SHA256SUMS" | sha256sum -c && sha256sum -c SHA256SUMS)
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$SOURCE"
           version=${TAG#v}
           cat > notes.md <<EOF
@@ -180,7 +195,7 @@ jobs:
 
           Portable archives include Node.js and run console programs through WebAssembly. They support check, run, explain and build to a runnable .mjs module. For servers, databases, files, workers and native executable output use the Linux x86-64 compiler. If you already have Node.js 24, use \`node duoryn-$version-portable.mjs run hello.duo\` with your own source. \`duoryn-$version.vsix\` is the extension for VS Code.
 
-          Check the download against SHA256SUMS. Verify provenance with \`gh attestation verify FILE --repo $GH_REPO --source-digest $SOURCE\`. Use trusted programs only. The playground archive supplies browser assets. GitHub's automatic source archives contain the original compiler revision.
+          Check the download against SHA256SUMS. Verify provenance with \`gh attestation verify FILE --repo $GH_REPO --signer-workflow $GH_REPO/.github/workflows/release.yml --source-digest $SOURCE\`, which needs version 2.68 of the GitHub CLI or a newer one. Use trusted programs only. The playground archive supplies browser assets. GitHub's automatic source archives contain the original compiler revision.
 
           [Compiler source](https://github.com/$GH_REPO/tree/$SOURCE) · [Portable source and instructions](https://github.com/$GH_REPO/tree/$GITHUB_SHA/portable) · [Build and platform tests](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
           EOF

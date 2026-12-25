@@ -1,4 +1,5 @@
 use crypto
+use quantum
 
 // Known answers for the operations beneath the modules crypto and tls, taken
 // from the RFCs named below. tests/handshake.duo has those for TLS itself.
@@ -94,6 +95,65 @@ fn curves() {
     checkSeal(384, "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720", "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
 }
 
+// RFC 8032, section 7.1, the third test, and RFC 6979, section A.2.5, by the module crypto.
+fn signatures() {
+    let secret = fromHex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let key = answered(ed25519Key(secret))
+    assert(hexText(key) == "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+    let seal = answered(ed25519Sign(secret, fromHex("af82")))
+    assert(hexText(seal) == "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    assert(ed25519Signed(key, fromHex("af82"), seal))
+    assert(!ed25519Signed(key, fromHex("af83"), seal))
+    let number = fromHex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let other = answered(p256Sign(number, "sample".asBytes()))
+    assert(hexText(other) == "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    assert(p256Signed(answered(p256Key(number)), "sample".asBytes(), other))
+    // RFC 5869, case 1, and RFC 6238, appendix B, with the last six digits.
+    assert(hexText(answered(hkdfSha256(bytes(22, 11), fromHex("000102030405060708090a0b0c"), "", 16))) == hexText(answered(hkdfSha256(bytes(22, 11), fromHex("000102030405060708090a0b0c"), "", 42)).take(16)))
+    assert(hexText(answered(hkdfSha256(bytes(22, 11), bytes(0), "", 42))) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+    assert(loginCode("12345678901234567890".asBytes(), 1111111109) == "081804")
+    // A code counts once, and so does the one before it.
+    let app = bytes(20, 7)
+    let old = loginCode(app, 1000)
+    let new = loginCode(app, 1030)
+    assert(loginCodeStep(app, old, 1030, 0) == Some(33) && loginCodeStep(app, new, 1030, 33) == Some(34) && loginCodeStep(app, new, 1010, 33) == Some(34))
+    assert(loginCodeStep(app, new, 1030, 34) == None && loginCodeStep(app, old, 1030, 34) == None && loginCodeStep(app, old, 1060, 0) == None)
+    // The first minute has no code before it, and a secret can be missing.
+    assert(loginCodeStep(app, "000000", 0, 0) == None && loginCodeStep(bytes(0), loginCode(bytes(0), 1000), 1000, 0) == None)
+    // Everybody could sign with an empty key.
+    match tokenPayload(signToken("{}", bytes(0)), bytes(0), 1000) {
+        Ok(_payload) { assert(false) }
+        Err(reason) { assert(reason == "the key for the tokens is empty") }
+    }
+}
+
+// Digests of what OpenSSL 3.5.5 makes from these secrets.
+fn quantumSafe() {
+    let open = answered(mlkemKey(bytes(64, 7)))
+    assert(hexText(sha256(open)) == "c12e9e39db6758fc2ba63a638785b04f8efe3d7df23ba09803b4e39ba2fbc707")
+    match mlkemWrap(open, bytes(32, 9)) {
+        Ok(w) {
+            assert(hexText(sha256(w.sent)) == "c0b6d6d88bc92832875f4056378739c46bffff32c369aa2e66b3ea8552784243" && hexText(w.shared) == "afcf18dfd6b710a09b5cf591d0eb8229d83aa10904934a3ca60a52da5ff36b96")
+            assert(answered(mlkemOpen(bytes(64, 7), w.sent)) == w.shared)
+            var other = w.sent
+            other[1087] = bitXor(other[1087], 1)
+            assert(answered(mlkemOpen(bytes(64, 7), other)) == sponge(136, 31, bytes(32, 7) + other, 32))
+        }
+        Err(_reason) { assert(false) }
+    }
+    let key = answered(mldsaKey(bytes(32, 5)))
+    let seal = answered(mldsaSign(bytes(32, 5), "sample".asBytes()))
+    assert(hexText(sha256(key)) == "db0229df233110413da2c2031249e0a28300b68245b20668e723d11c127acb51" && hexText(sha256(seal)) == "e9f44c90e8e37998782790e3a8ecef558d6abe6a7d153be97a6784c5f80d321b")
+    // Messages whose first attempts fail by one number, or have too many hints.
+    let rare = ["0 7b7ba110f733b638cfae8f5182ff46747e0ce69d0e31a7ca46390a0e49c79b9a", "44 72c6e5594b1c4412ea82b0d57326b395cb00b720e37d614c00b46a49ce15b937", "121 03b43d8c50e8771a6a6ecb0d033e435a6bcb9c93a6e5059a1e9b92a8fe77967f",
+        "1028 05f57d1302c575015cc046801388e0766500b14d5756ce156f79a2d26788f1df"]
+    for line in rare {
+        let parts = line.split(" ")
+        assert(hexText(sha256(answered(mldsaSign(bytes(32, 5), parts[0].asBytes())))) == parts[1])
+    }
+    assert(mldsaSigned(key, "sample".asBytes(), seal) && !mldsaSigned(key, "simple".asBytes(), seal))
+}
+
 fn checkSeal(bits: Int, key: Text, seal: Text) {
     let hash = digest(bits, "sample".asBytes())
     let right = fromHex(seal)
@@ -111,4 +171,6 @@ fn main() uses random {
     digests()
     ciphers()
     curves()
+    signatures()
+    quantumSafe()
 }

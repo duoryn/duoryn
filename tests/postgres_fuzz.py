@@ -73,7 +73,7 @@ class Table:
     def right(self, got, records):
         if self.problem:
             p = self.problem
-            return got == "-" + p["C"] + " " + p["M"] + (" at character " + p["P"] if "P" in p else "") + (". " + p["H"] if "H" in p else "")
+            return got == "-" + p["C"] + " " + p["M"].replace("\n", " ") + (" at character " + p["P"] if "P" in p else "") + (". " + p["H"] if "H" in p else "")
         if not got.startswith("+"): return False
         found = json.loads(got[1:])
         if records:

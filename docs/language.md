@@ -583,7 +583,12 @@ The compiler carries these modules. Load one with `use NAME`.
 | `time` | Dates in UTC and in the time zones of the system: `isoTime(millis)`, `parseTime(text)`, `moment(millis)`, `timeZone(name)`, `localTime(zone, millis)` and more. See [dates and time zones](#dates-and-time-zones). |
 | `client` | `fetch(FetchRequest { url: url })`, `fetchRequest(method, url, body)`, `fetchAll(requests)` for several at the same time, `fetchedHeader(response, name)`. See [requests to other services](#requests-to-other-services). And `dial(host, port, name, end)` for other protocols |
 | `postgres` | `postgresAt(url)`, `pgSelect<T>(db, sql, values)` for rows as records, `pgQuery(db, sql, values)`, `pgValue(rows, row, column)`, `pgQueryAll(db, statements)` with `pgStatement(sql, values)` and `pgRecords<T>(answer)` for several statements in one round trip, and `pgBegin(db)`, `pgSelectOn<T>(id, db, sql, values)`, `pgQueryOn(id, db, sql, values)`, `pgFinish(id, db)` for transactions. See [PostgreSQL](#postgresql). |
-| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `sha256`, `hmacSha256`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens). `sha1` exists for old protocols only. |
+| `redis` | `redisAt(url)`, `redisCommand(db, words)`, `redisAll(db, commands)`, `redisGet`, `redisSet` and more, see [Redis](#redis) |
+| `websocket` | A client: `connectSocket(SocketRequest { url: url })`, `nextMessage(socket, millis)`, `sendMessage(socket, text)`, see [WebSocket connections to others](#websocket-connections-to-others) |
+| `mail` | `mailServer(url)` and `sendMail(server, message)`, see [sending mail](#sending-mail) |
+| `s3` | `s3Put`, `s3Get`, `s3List`, `s3Link` and more for stores that speak the S3 protocol, see [files in an object store](#files-in-an-object-store) |
+| `quantum` | [Keys and signatures](#keys-and-signatures) that withstand quantum computers too: `mlkemKey`, `mlkemWrap`, `mlkemOpen`, `mldsaKey`, `mldsaSign` and `mldsaSigned` |
+| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `sha256`, `hmacSha256`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` exists for old protocols only. |
 | `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
 | `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text |
@@ -662,7 +667,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.5.1.vsix
+code --install-extension duoryn-0.6.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1093,6 +1098,170 @@ query: `postgres://app@/shop?host=/run/postgresql`, with `&port=5433` for
 another port than 5432. For encryption see
 [encrypted connections](#encrypted-connections).
 
+## Redis
+
+The module `redis` speaks to Redis and to servers with the same protocol:
+
+```duoryn
+use http
+use redis
+
+const DB: Result<Redis> = redisAt("redis://127.0.0.1:6379/0")
+
+fn visits(req: Request) -> Result<Int> uses connect, files, clock, random {
+    let db = DB?
+    let n = redisIncrement(db, "visits " + req.path, 1)?
+    if n == 1 { redisExpire(db, "visits " + req.path, 60000)? }
+    return Ok(n)
+}
+
+fn handle(req: Request) -> Response uses connect, files, clock, random, console {
+    match visits(req) {
+        Ok(n) { return if n > 100 { jsonResponse(429, "\"please wait a minute\"") } else { jsonResponse(200, intText(n)) } }
+        Err(reason) {
+            eprint(reason)
+            return jsonResponse(503, "\"please try again\"")
+        }
+    }
+}
+
+fn main() uses net, connect, files, clock, random, console {
+    listen(8080)?
+    serveHttp(handle, 8)
+}
+```
+
+| Function | Meaning |
+| --- | --- |
+| `redisAt(url)` | Reads `redis://user:password@host:6379/0`, `rediss://` for TLS 1.3 or `unix:///run/redis.sock?db=0` |
+| `redisCommand(db, ["HSET", "cart/7", "tea", "2"])` | Any command. The answer is `Nothing`, `Number(value)`, `Data(value)`, `Items(items)` or `Refused(reason)`. Each word arrives as it is, so a value can never become another command. |
+| `redisGet`, `redisSet`, `redisSetNew`, `redisDelete`, `redisIncrement`, `redisExpire`, `redisPublish` | The most frequent commands with fitting results. `redisSet(db, key, value, 60000)` keeps a value for one minute, and 0 keeps it for good. |
+| `redisAll(db, commands)` | Many commands in one round trip, with one result for each |
+| `redisTransaction(db, commands)` | The same with nobody between them (`MULTI`) |
+| `redisSubscribe(db, channels)`, `redisReceive(id, db, millis)` | Messages of channels, on a connection of its own. `closeConnection(id)` ends it. |
+
+All workers together keep up to `db.connections` connections open. `db.timeoutMillis` limits a whole call and `db.maxBytes` its answers. After a time-out the command may have run or not, and the module never sends it twice. Commands that change a shared connection, such as `SELECT` or `WATCH`, are an error. Use `EVAL` for a step that depends on a value read before. The module does not follow the redirects of a cluster.
+
+## WebSocket connections from browsers
+
+`openSocket(request, tag)` of the module `web` turns a request into a WebSocket. From then on every message of this client goes to a second function, whose name is the last value of `serveHttp`:
+
+```duoryn
+use http
+use web
+
+fn handle(req: Request) -> Response uses net {
+    if !req.path.startsWith("/rooms/") { return Response { status: 404 } }
+    if !sameOrigin() { return Response { status: 403 } }
+    if openSocket(req, req.path.slice(7)) { return Response { body: "welcome" } }
+    return Response { status: 426, body: "expected a WebSocket" }
+}
+
+fn received(message: Message) uses net {
+    if !message.text { return }
+    for id in sockets(message.tag) { sendSocket(id, message.data.asText()) }
+}
+
+fn main() uses net {
+    listen(8080)?
+    serveHttp(handle, 8, 30, received)
+}
+```
+
+The body of the response is the first message, or none if it is empty. The tag says what the connection belongs to, here a room. `sockets(tag)` finds all open ones in all workers, so a handler, a message or a job of `runEvery` can send to them. A `Message` has the fields `socket`, the id for `sendSocket` and `closeSocket`, `tag`, `text`, false for a binary message, and `data`. The `data` is always `Bytes`, and `sendSocket` sends `Bytes` as a binary message, so the example makes a `Text` of it again. No variable lives from one message to the next, because any worker may get it, so keep a state in the store. Check `sameOrigin()` first, since browsers let every page open a WebSocket and send the cookies along. `openSocket` also gives false when about three quarters of the descriptors of the server belong to WebSockets, so that room for requests stays.
+
+## WebSocket connections to others
+
+`connectSocket` opens a WebSocket to another server, for example to receive prices or the answers of an AI service:
+
+```duoryn
+use websocket
+
+fn follow(url: Text) -> Result<Text> uses connect, files, clock, random, console {
+    var socket = connectSocket(SocketRequest { url: url, headers: ["Authorization: Bearer secret"] })?
+    sendMessage(socket, "{\"subscribe\":\"prices\"}")?
+    while true {
+        socket = nextMessage(socket, 30000)?
+        match socket.event {
+            Message(text) { print(text) }
+            Binary(data) { print(data.len) }
+            Closed(code, reason) { return Ok(intText(code) + " " + reason) }
+            Quiet { pingServer(socket)? }
+        }
+    }
+}
+
+fn main() uses connect, files, clock, random, console {
+    match follow("wss://prices.example/live") {
+        Ok(end) { print("closed: " + end) }
+        Err(reason) { eprint(reason) }
+    }
+}
+```
+
+Go on with the socket that `nextMessage` returns. It answers pings by itself. `Quiet` means that no message came in time. When the server is gone, `nextMessage` gives an error, so call `connectSocket` again after a pause. In a server such a connection belongs into a function of `runEvery`, which connects and returns when the connection is over: the next run then connects again after the pause. Its loop asks `stopping()`, and what a handler wants to send waits in the store until the loop takes it, so give `nextMessage` a short time. `heardAt` is the time of the last sign of life. `endSocket(socket, 1000, "")` says goodbye. A message may have `maxBytes`, 1 MiB unless you choose another limit, and compression is not offered.
+
+## Sending mail
+
+```duoryn
+use mail
+
+fn welcome(url: Text, address: Text) -> Result<Text> uses connect, files, clock, random {
+    let server = mailServer(url)?
+    let receipt = sendMail(server, MailMessage {
+        from: "Shop <hello@shop.example>",
+        to: [address],
+        subject: "Welcome",
+        text: "Good to have you here.",
+        html: "<p>Good to have you here.</p>",
+        files: [MailFile { name: "terms.txt", contentType: "text/plain", data: "Be kind." }],
+        id: "welcome-" + address,
+    })?
+    return Ok(receipt.answer)
+}
+
+fn main() uses connect, files, clock, random, env, console {
+    print(welcome(environment("MAIL_URL")?, "ada@example.org")?)
+}
+```
+
+`smtps://user:password@host:465` uses TLS from the start and `smtp://user:password@host:587` turns it on before the login (STARTTLS). Without TLS there is no login unless the address says `?tls=none&login=plain`. `server.token` takes a token of OAuth 2 in place of the password.
+
+An address or a header with a line break is an error, so nobody can add recipients through a form. `rejected` in the receipt names addresses that the server refused. An error means that the mail was not taken, except when `mailUnclear(reason)` is true: then the connection broke at the very end. With the same `id` most servers drop a second copy. Send mail from a [background job](#background-jobs), so that a request does not wait and a failure gets another try.
+
+## Files in an object store
+
+The module `s3` stores files with every service that speaks the S3 protocol:
+
+```duoryn
+use s3
+
+fn main() uses connect, files, clock, random, env, console {
+    let bucket = S3Bucket { endpoint: "https://s3.example.com", region: "eu-1", name: "pictures", keyId: environment("S3_KEY_ID")?, secret: environment("S3_SECRET")? }
+    print(s3Put(bucket, "cats/ada.png", readFile("ada.png")?, ["Content-Type: image/png"])?)
+    match s3Get(bucket, "cats/ada.png")? {
+        Some(picture) { print(picture.contentType + " " + intText(picture.data.len)) }
+        None { print("no such picture") }
+    }
+    for entry in s3List(bucket, "cats/", "")?.objects { print(entry.key + " " + intText(entry.size)) }
+    print(s3Link(bucket, "GET", "cats/ada.png", 3600, unixMillis())?)
+}
+```
+
+`s3Link` makes an address that anybody can use for some time, so a browser can load or store a file without passing it through your service. `s3GetRange` reads a part, `s3Head` only the properties, and `s3Delete` removes an object. `s3List` gives up to 1,000 objects and the text `next` for the following ones. Set `hostStyle` when the store wants the name of the bucket in the host. `s3Put` can store an object a second time when a kept connection breaks, which only matters together with `If-None-Match: *`. An object is in memory as a whole, and `maxBytes` limits it to 64 MiB unless you choose another value. There are no uploads in parts yet. `s3Request` signs any other operation for `fetch`. This one makes the bucket itself:
+
+```duoryn
+use client
+use s3
+
+fn makeBucket(bucket: S3Bucket) -> Result<Bool> uses connect, files, clock, random {
+    let answer = fetch(s3Request(bucket, "PUT", "", emptyMap(), [], "", unixMillis())?)?
+    return Ok(answer.status == 200)
+}
+```
+
+Which keys are allowed depends on the store. Many refuse an empty part as in `a//b` and the parts `.` and `..`, which browsers also take out of a link. A file name from a form is best a part of a key behind an id of your own, such as `"up/" + timeUuid() + "/" + name`.
+
 ## Background jobs
 
 Work that must not delay an answer, or that has to survive a restart, belongs into a queue of the module `jobs`. The handler adds a job and answers, and a function of `runEvery` does the work beside the server:
@@ -1105,10 +1274,14 @@ record Mail { to: Text, text: Text }
 
 const MAILS = JobQueue { store: "shop.db", name: "mail", attempts: 5 }
 
-fn handle(req: Request) -> Response uses database, clock, random {
+fn handle(req: Request) -> Response uses database, clock, random, console {
     match addJob(MAILS, Job { payload: toJson(Mail { to: "a@example.org", text: "Thank you" }) }) {
         Ok(id) { return jsonResponse(202, toJson(id)) }
-        Err(reason) { return jsonResponse(500, toJson(reason)) }
+        Err(reason) {
+            // The reason names files of the server, so it is not for the client.
+            eprint(reason)
+            return jsonResponse(500, toJson("try again later"))
+        }
     }
 }
 
@@ -1411,11 +1584,53 @@ The address of the key document stands in the field `jwks_uri` of `/.well-known/
 
 `verifyToken` returns the payload only when all of this is true:
 
-- The token is signed with RS256 or ES256 by a key of the document. The key has the `kid` that the token names, is meant for signatures and for this algorithm, and has 2,048 bits or more, or lies on the curve P-256. Keys and addresses in the token itself count for nothing.
+- The token is signed with RS256, ES256 or EdDSA by a key of the document. The key has the `kid` that the token names, is meant for signatures and for this algorithm, and has 2,048 bits or more, or lies on the curve P-256 or Ed25519. Keys and addresses in the token itself count for nothing.
+- None of the names `alg`, `kid`, `crit`, `iss`, `aud`, `exp` and `nbf` stands there twice.
 - `iss` is the `issuer`, letter by letter, and the `audience` is in `aud`.
 - `exp` has not passed, and `nbf` is not in the future. `skew` allows for clocks that differ, by 60 seconds unless you choose another value.
 
 A reason that starts with `unknown key` can mean that the provider has a new key. Do not fetch the document for every such token, or strangers can make you send requests. A check takes about 0.06 ms for RS256 and 0.2 ms for ES256. For a login in a browser, also compare the `nonce` in the payload with the one that you sent.
+
+## Keys and signatures
+
+Many cloud services want a token that you sign with a private key. `privateKey` reads the file that they give you, with a key of the kind RSA, P-256 or Ed25519:
+
+```duoryn
+use crypto
+
+record Claims {
+    iss: Text
+    aud: Text
+    iat: Int
+    exp: Int
+}
+
+fn cloudToken(now: Int) -> Result<Text> uses files {
+    let key = privateKey(readText("service-key.pem")?)?
+    let claims = Claims { iss: "robot@shop.example", aud: "https://cloud.example/token", iat: now, exp: now + 3600 }
+    return signTokenWith(toJson(claims), key, "")
+}
+
+fn main() uses files, clock, console { print(cloudToken(unixMillis() / 1000)?) }
+```
+
+| Task | Operations |
+| --- | --- |
+| Sign tokens that others check | `signTokenWith(payload, key, kid)`. `publicJson(key, kid)` is the public half for your own list `{"keys":[...]}`, which others load. |
+| Sign files, messages or webhooks | `signWith(key, bytes)`, or without a file `ed25519Sign(secret, bytes)` with 32 random bytes as the secret. Others get `ed25519Key(secret)` and ask `ed25519Signed(key, bytes, seal)`. The names with `p256` do the same for that curve. |
+| Agree on a key with somebody else | Both sides send `exchangeKey(secret)` and get the same bytes from `sharedSecret(secret, theirs)`. Pass these through `hkdfSha256(shared, salt, "what it is for", 32)`, and use the result for `encryptBytes`. |
+| The same, also safe from quantum computers | The module `quantum` has ML-KEM-768 of the standard FIPS 203. The owner of 64 random bytes publishes `mlkemKey(secret)`. Somebody else calls `mlkemWrap(key, noise)` with 32 new random bytes, keeps `shared` and sends `sent`. The owner gets the same bytes from `mlkemOpen(secret, sent)`. Join them with those of `sharedSecret` and give both to `hkdfSha256`: then an attacker has to break both. |
+| Signatures that are also safe from quantum computers | `mldsaSign(secret, bytes)` of the module `quantum` with 32 random bytes as the secret. Others get `mldsaKey(secret)` and ask `mldsaSigned(key, bytes, seal)`. This is ML-DSA-65 of the standard FIPS 204. A key has 1,952 bytes and a signature 3,309, and signing takes about 2 ms. |
+| Several keys from one secret | `hkdfSha256` with another purpose for each |
+| A second step at the login | `loginCodeStep(secret, code, seconds, last)` accepts the six digits of an authenticator app and gives the number of their half minute, or `None`. Store this number for the person, pass it as `last` at the next login, and 0 at the first one. Then no code counts twice. The app gets `base32(secret)`. |
+
+Take `randomBytes(32)?` for every new secret. A signature with Ed25519 or P-256 takes about 0.2 ms, one with RSA and 2,048 bits a few milliseconds. The time of a signature does not depend on the key. These operations have passed the published test vectors and comparisons with OpenSSL. Nobody has reviewed them independently yet.
+
+- The time of `mldsaSign` tells how many attempts it took, as the standard allows. By what is known, that says nothing about the key.
+- A public key says who has signed only if it comes from a source that you trust. Some odd Ed25519 keys, which nobody gets by accident, accept the same signature for every message.
+- Whoever sees a P-256 signature can make a second right one for the same message. Do not use a signature as the name of a message, and do not count on seeing each only once.
+- `signWith` checks an RSA signature before it gives it to you, since a fault of the processor could reveal the key. It does not check the other kinds.
+- A secret stays in the memory of the process after its use, until something else takes the place.
 
 ## Encrypted connections
 
@@ -1466,15 +1681,19 @@ TLS: unknown certificate authority "Example CA", a PEM file with its certificate
   certificates. For a server that needs one of these, use the
   [gateway](server-trials.md#outgoing-requests).
 - The connection uses AES-GCM, or ChaCha20-Poly1305 when the processor has no
-  instructions for AES, with keys from X25519 or P-256.
+  instructions for AES. The keys come from ML-KEM-768 together with X25519
+  when the server knows this pair, so that nobody can record the connection
+  now and read it with a quantum computer later. Otherwise they come from
+  X25519 or P-256.
 - Kept connections stay encrypted when another worker continues them, so a
-  service pays for the handshake once. A handshake takes about one
-  millisecond of processor time.
+  service pays for the handshake once. A handshake takes about 1.3
+  milliseconds of processor time.
 - The implementation is part of Duoryn. It passed published test vectors and
   trials with OpenSSL, nginx and PostgreSQL. Nobody has reviewed it
   independently yet.
 
 The operations `sealBytes`, `openBytes`, `curveKey`, `curveShared`,
-`curveVerify`, `rsaPower`, `pemBlocks`, `cipherSuites`, `secureConnection`
-and `alertConnection` are the parts beneath. They serve the modules `tls`
-and `crypto`. Applications should use the modules.
+`curveVerify`, `curveSign`, `edwardsKey`, `edwardsSum`, `edwardsVerify`,
+`rsaPower`, `rsaSecretPower`, `sponge`, `pemBlocks`, `cipherSuites`,
+`secureConnection` and `alertConnection` are the parts beneath. They serve the
+modules `tls`, `crypto` and `quantum`. Applications should use the modules.

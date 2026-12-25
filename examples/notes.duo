@@ -10,6 +10,13 @@ fn problem(status: Int, reason: Text) -> Response {
     return jsonResponse(status, toJson(Problem { error: reason }))
 }
 
+// The reason names files and settings of the server, so it goes into the log. The
+// client only learns that the request was not the problem.
+fn failed(reason: Text) -> Response uses console {
+    eprint(reason)
+    return problem(500, "the store does not answer, try again later")
+}
+
 // The question mark returns the error of a failed step to the caller.
 fn noteText(body: Bytes) -> Result<Text> {
     let note = fromJson<NewNote>(tryText(body)?)?
@@ -17,14 +24,14 @@ fn noteText(body: Bytes) -> Result<Text> {
     return Ok(note.text)
 }
 
-fn listNotes(store: Text) -> Response uses database {
+fn listNotes(store: Text) -> Response uses database, console {
     match dbKeys(store, "note/", "", 100) {
         Ok(keys) { return jsonResponse(200, toJson(keys.map(key => key.slice(5, key.len)))) }
-        Err(reason) { return problem(500, reason) }
+        Err(reason) { return failed(reason) }
     }
 }
 
-fn readNote(store: Text, id: Text) -> Response uses database {
+fn readNote(store: Text, id: Text) -> Response uses database, console {
     match dbGet(store, "note/" + id) {
         Ok(found) {
             match found {
@@ -32,23 +39,23 @@ fn readNote(store: Text, id: Text) -> Response uses database {
                 None { return problem(404, "there is no note " + id) }
             }
         }
-        Err(reason) { return problem(500, reason) }
+        Err(reason) { return failed(reason) }
     }
 }
 
-fn saveNote(store: Text, id: Text, body: Bytes) -> Response uses database {
+fn saveNote(store: Text, id: Text, body: Bytes) -> Response uses database, console {
     match noteText(body) {
         Ok(text) {
             match dbPut(store, "note/" + id, text) {
                 Ok(saved) { return jsonResponse(200, toJson(Note { id: id, text: text })) }
-                Err(reason) { return problem(500, reason) }
+                Err(reason) { return failed(reason) }
             }
         }
         Err(reason) { return problem(400, reason) }
     }
 }
 
-fn handle(req: Request) -> Response uses database, args {
+fn handle(req: Request) -> Response uses database, args, console {
     if req.path == "/health" { return jsonResponse(200, "{\"ok\":true}") }
     if req.path == "/notes" && req.method == "GET" { return listNotes(arg(1)) }
     let parts = req.path.split("/")

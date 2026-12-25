@@ -67,7 +67,7 @@ cmp duoryn.next duoryn.check
 
 Use output paths in an existing directory. Rebuilding a marked executable stages an atomic replacement. The `bootstrap` command reads trusted core source explicitly. The following build uses the core embedded in the new compiler. On a release build the resulting files match byte for byte, including the installed `duoryn`. If a change affects the emitted machine code, iterate the build with the latest compiler and compare consecutive outputs.
 
-For the full verification, run `./duoryn verify` from the distribution root. It compares a rebuilt image with `./duoryn`, executes examples in separate processes and runs the standard library and runtime tests. For three rebuilds and an additional 100,000 deterministic checks of slices, snapshots, mutations, list access and release counters, run `./duoryn verify --production`. Long-running tests and measurements run independently. Reproducibility demonstrates consistency for these inputs. Correctness also depends on independent tests and review of the compiler and runtime.
+For the full verification, run `./duoryn verify` from the distribution root. It compares a rebuilt image with `./duoryn`, executes examples in separate processes and runs the standard library and runtime tests. For three rebuilds and an additional 100,000 deterministic checks of slices, snapshots, mutations, list access and release counters, run `./duoryn verify --production`. Long-running tests and measurements run independently. Reproducibility demonstrates consistency for these inputs. Correctness also depends on independent tests and review of the compiler and runtime. `python3 scripts/reproduce.py` builds the compiler with an [older release](releases.md#check-the-compiler), so that the file in the repository does not have to speak for itself.
 
 ## Compilation passes
 
@@ -132,7 +132,11 @@ After writing the files the installer checks the compiler bytes and marks the sl
 
 ### The server
 
-`serveHttp(handler, workers[, seconds[, messageHandler]])` starts 1–512 worker processes. They share one descriptor table and one readiness queue, so any free worker can continue with any connection. A connection waits in the queue while its client is slow. Its unfinished input or output then lies in an anonymous memory file. All of them together hold at most 64 MiB, or four times the body limit when that is more, or what `bufferLimit(bytes)` says. Above that the client with the most bytes loses its connection. A request that has not arrived completely gets a 503 first. When descriptors run short, the idle connection that has waited longest is closed.
+`serveHttp(handler, workers[, seconds[, messageHandler]])` starts 1–512 worker processes. They share one descriptor table and one readiness queue, so any free worker can continue with any connection. A connection waits in the queue while its client is slow. Its unfinished input or output then lies in an anonymous memory file. All of them together hold at most 64 MiB, or four times the body limit when that is more, or what `bufferLimit(bytes)` says. Above that the client with the most bytes loses its connection. A request that has not arrived completely gets a 503 first. Only bytes that have come in count, not the length that a request announces.
+
+Every connection needs a descriptor, and a slow one a second for its memory file. When they run short, the idle connection that has waited longest is closed. If none is idle, the client goes whose request has been coming in for the longest time, with a 503. WebSockets take at most about three quarters of the descriptors, and `openSocket` gives false above that. A client that takes a long answer slowly keeps its place as long as it takes 4 KiB in 10 seconds. Set the limit high enough for the clients that you expect, with `LimitNOFILE` in systemd or `ulimit -n`.
+
+The server knows no limits for one address or one user: it does not count connections, requests or wrong passwords of a client. A proxy does that, for example nginx with `limit_conn` and `limit_req`, and a program can count failed logins in its store.
 
 A body from `fileBytes` or `staticFile` needs no space at all. The kernel sends it from the file with `sendfile`, 2 MiB in one turn, so one large download does not keep a worker from the others.
 
@@ -159,7 +163,7 @@ A function that waits for a name sleeps on a number in the memory that all proce
 
 The pool answers 413 to a body above 1 MiB, or above the number of bytes in `bodyLimit(bytes)`. After `bodyLimit(bytes, true)` the handler answers instead: it gets such a request without the body, `bodyTooLarge()` is true, and the connection ends after the answer.
 
-A handler that calls `startStream(status, type)` sends its response in parts with `sendPart`. The returned response supplies the last part. `clientGone()` tells a long handler that nobody waits any more. `openSocket(request, tag)` turns a request into a WebSocket. Its messages go to `messageHandler`, and any worker can send to it.
+A handler that calls `startStream(status, type)` sends its response in parts with `sendPart`. The returned response supplies the last part. `clientGone()` tells a long handler that nobody waits any more. `sendPart` waits until the client has taken enough of the parts before, so a slow reader of a stream keeps its worker busy until the time limit of the handler. Give a server with streams more workers than such readers, or a proxy that buffers. `openSocket(request, tag)` turns a request into a WebSocket. Its messages go to `messageHandler`, and any worker can send to it.
 
 `sendSocket` never waits for a slow client. What the kernel does not take at once goes into an outbox, a memory file of this client, and the queue reports when there is room again. Whichever worker is free then sends the next part. Messages of several senders keep whole and in the order in which they were sent. Only a function that answers a message waits, and only for the client of this message, once it has sent it more than 1 MiB. `socketBacklog(id)` tells how much waits, so a program can leave out what is out of date. A close message goes out behind all that waits. When a worker dies in the middle of a message, the client gets the code 1011.
 
@@ -171,7 +175,7 @@ The module `tls` performs the handshake and checks certificates. The runtime the
 
 The machine code for digests, ciphers and big numbers comes from `scripts/ciphers.s`. `python3 scripts/ciphers.py` assembles it into `src/ciphers.duo`, and `--check` compares both. A program looks for the instructions for AES, carry-less products, SHA and wide products when it first needs them. Without them it takes a slower way, and ChaCha20-Poly1305 instead of AES. Operations on secret keys run the same instructions on the same addresses for every value. Used secrets are not wiped from the heap of a worker, apart from the record keys.
 
-A worker killed by a signal inside `open()` can leave one descriptor behind until the pool restarts.
+A worker killed by a signal inside `open()`, or while it makes a memory file, can leave one descriptor behind until the pool restarts.
 
 ### Jobs in a store
 

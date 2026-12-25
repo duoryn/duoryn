@@ -3,6 +3,8 @@
 // It needs no packages, so that nothing has to be installed besides this folder.
 const vscode = require("vscode");
 const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
 
 const FILES = { language: "duoryn", scheme: "file" };
 
@@ -13,6 +15,25 @@ const range = (r) => new vscode.Range(r.start.line, r.start.character, r.end.lin
 const location = (l) => new vscode.Location(vscode.Uri.parse(l.uri), range(l.range));
 const list = (value) => (Array.isArray(value) ? value : value ? [value] : []);
 const markdown = (text) => (text ? new vscode.MarkdownString(typeof text === "string" ? text : text.value) : undefined);
+
+// The full path of the compiler. A name is only looked up in the folders of the PATH that are full paths too:
+// an entry such as "." means the open folder in a terminal, and a foreign folder may bring its own `duoryn`.
+function compiler() {
+    const name = vscode.workspace.getConfiguration("duoryn").get("path") || "duoryn";
+    if (path.isAbsolute(name)) return name;
+    if (name !== path.basename(name)) throw new Error("the path of the compiler has to be a full path or only a name");
+    for (const folder of (process.env.PATH || "").split(path.delimiter)) {
+        if (!path.isAbsolute(folder)) continue;
+        const file = path.join(folder, name);
+        try {
+            fs.accessSync(file, fs.constants.X_OK);
+            if (fs.statSync(file).isFile()) return file;
+        } catch {
+            // The next folder may have it.
+        }
+    }
+    throw new Error(`no folder of the PATH has the program ${name}`);
+}
 
 class Server {
     constructor(log, findings) {
@@ -28,10 +49,11 @@ class Server {
     }
 
     start() {
-        const path = vscode.workspace.getConfiguration("duoryn").get("path") || "duoryn";
+        let program;
+        try { program = compiler(); } catch (error) { this.missing("duoryn", error); return; }
         this.starts = this.starts.filter((at) => Date.now() - at < 180000);
         this.starts.push(Date.now());
-        const child = spawn(path, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
+        const child = spawn(program, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
         this.child = child;
         let rest = Buffer.alloc(0);
         child.stdout.on("data", (data) => {
@@ -51,7 +73,7 @@ class Server {
         });
         child.stderr.on("data", (data) => this.log.append(data.toString()));
         child.stdin.on("error", () => {});
-        child.on("error", (error) => this.missing(path, error));
+        child.on("error", (error) => { this.child = null; this.missing(program, error); });
         child.on("exit", (status, signal) => this.ended(child, status, signal));
         this.send({ id: this.promise((abilities) => {
             this.ready = true;
@@ -82,12 +104,11 @@ class Server {
         setTimeout(() => child.kill(), 2000).unref();
     }
 
-    missing(path, error) {
-        this.child = null;
-        this.log.appendLine(`${path}: ${error.message}`);
+    missing(program, error) {
+        this.log.appendLine(`${program}: ${error.message}`);
         const where = process.platform === "linux" && process.arch === "x64" ? "" :
             " The compiler with the language server runs on Linux x86-64, for example in WSL, a container or over SSH.";
-        vscode.window.showErrorMessage(`Cannot start ${path}. Set the path of the Duoryn compiler.${where}`, "Open settings").then((answer) => {
+        vscode.window.showErrorMessage(`Cannot start ${program}: ${error.message}. Set the path of the Duoryn compiler.${where}`, "Open settings").then((answer) => {
             if (answer) vscode.commands.executeCommand("workbench.action.openSettings", "duoryn.path");
         });
     }
@@ -283,12 +304,13 @@ function providers(server) {
 async function start(action) {
     const editor = vscode.window.activeTextEditor;
     if (!editor || !vscode.workspace.isTrusted || !vscode.languages.match(FILES, editor.document)) return;
+    let program;
+    try { program = compiler(); } catch (error) { server.missing("duoryn", error); return; }
     await editor.document.save();
     const file = editor.document.uri;
-    const path = vscode.workspace.getConfiguration("duoryn").get("path") || "duoryn";
     const folder = vscode.workspace.getWorkspaceFolder(file);
     const task = new vscode.Task({ type: "duoryn", action }, folder || vscode.TaskScope.Workspace, `${action} ${vscode.workspace.asRelativePath(file)}`,
-        "duoryn", new vscode.ProcessExecution(path, [action, file.fsPath], folder && { cwd: folder.uri.fsPath }));
+        "duoryn", new vscode.ProcessExecution(program, [action, file.fsPath], folder && { cwd: folder.uri.fsPath }));
     task.presentationOptions = { clear: true };
     await vscode.tasks.executeTask(task);
 }
