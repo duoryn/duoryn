@@ -147,9 +147,9 @@ fn placeSteps(variable: Int, end: Int) -> Int uses workspace, console {
                 t = 1
             } else {
                 t = workGet(t + 1)
-                if rowFields(t) > 0 {
+                if rowWords(t) > 0 {
                     workSet(step, 6)
-                    workSet(step + 2, rowFields(t))
+                    workSet(step + 2, rowWords(t))
                 }
             }
         } else {
@@ -415,7 +415,7 @@ fn changePlace(call: Int) uses workspace, console {
     var steps = workGet(603)
     let intoBytes = form > 6 || form == 3 && t == 4
     let byteStep = steps > 0 && workGet(610 + 3 * (steps - 1)) == 3
-    let words = if kind(t) == 1 { rowFields(workGet(t + 1)) } else { 0 }
+    let words = if kind(t) == 1 { rowWords(workGet(t + 1)) } else { 0 }
     // Whether the new value keeps an owner of its own, when it is a row
     var owned = true
     let op = current()

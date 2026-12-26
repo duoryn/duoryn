@@ -206,9 +206,9 @@ fn constantNamed(id: Int) -> Int uses workspace {
     return 0
 }
 
-// The cells stand behind the fixed area of the runtime. Each has a state, 1
+// The cells stand behind the fixed area of the runtime and the words of given.duo. Each has a state, 1
 // when the value is ready and 2 while the program works it out, and the value.
-fn placeCells() uses workspace { workSet(26, 268502016) }
+fn placeCells() uses workspace { workSet(26, HANDED_WORDS + 128) }
 
 fn constantCell(f: Int) -> Int uses workspace { return workGet(26) + 16 * workGet(f + 16) }
 
@@ -255,6 +255,12 @@ fn constantValue(f: Int) -> Int uses workspace, console {
     if f == active() {
         workSet(2, at)
         stop("E211 the constant " + spelling(workGet(f)) + " needs its own value")
+    }
+    if isExact(t) && exactConstant(f) {
+        workSet(2, workGet(f + 1))
+        typedValue(t)
+        workSet(2, at + 1)
+        return t
     }
     if workGet(f + 17) > 0 || literalValue(f) {
         // The next pass finds a literal here and can choose shorter code.

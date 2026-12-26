@@ -4,6 +4,10 @@
 Python works out the exact values with whole numbers and fractions. Many of the
 numbers have groups of nine zeros, nines or a half, because carries, borrows and
 the estimates of a long division go wrong there first.
+
+Between them come random programs with the operators +, -, * and the comparisons, with
+numbers in the source and with print of several values. Python works out what each prints,
+also in which order the values are calculated.
 """
 import argparse, math, os, random, subprocess, sys, tempfile, time
 from fractions import Fraction
@@ -28,7 +32,12 @@ fn way(name: Text) -> Rounding {
 // The text, and whether the fields are the only ones for this value.
 fn shown(x: Decimal) -> Text {
     let text = decimalText(x)
-    assert(number(text) == x, "another form of " + text + ": " + toJson(x))
+    assert(number(text) == x, "another form of " + text)
+    assert(toJson(x) == text, "JSON writes " + toJson(x) + " for " + text)
+    for form in [text, jsonQuote(text)] {
+        let read = fromJson<Decimal>(form)
+        assert(read.isOk() && read.getOr(Decimal {}) == x, "JSON reads another number for " + form)
+    }
     return text
 }
 fn main() uses input, console {
@@ -166,20 +175,256 @@ def question(r):
     return f"shares {text(x)} {','.join(map(str, weights))} {places}", ",".join(text((-1 if x < 0 else 1) * Fraction(n, 10 ** places)) for n in out)
 
 
+HEAD = """use decimal
+const RATE: Decimal = 0.19
+const DEBT: Decimal = -1_000.50
+record Item { name: Text price: Decimal = 12.50 }
+fn said(x: Decimal, word: Text) -> Decimal { print(word) return x }
+fn told(x: Int, word: Text) -> Int { print(word) return x }
+fn same<T>(x: T) -> T { return x }
+fn total<T>(items: List<T>, start: T) -> T { var all = start for x in items { all += x } return all }
+fn using(x: Decimal, f: fn(Decimal) -> Decimal) -> Decimal { return f(x) }
+fn some(x: Decimal, there: Bool) -> Option<Decimal> { return if there { Some(x) } else { None } }
+fn below(a: Decimal, b: Decimal) -> Bool noalloc uses none { return a < b || a == b && 0 == 1 }
+"""
+
+
+class Program:
+    """A random program and the lines that it has to print. Each expression is its code and
+    a function that works out the value, which writes down what the calls print."""
+
+    def __init__(self, r):
+        self.r, self.names, self.whole, self.lines, self.out, self.n = r, [], [], [], [], 0
+        self.names += [("RATE", Fraction(19, 100)), ("DEBT", Fraction(-10005, 10))]
+
+    def literal(self):
+        """A number in the source, without a sign."""
+        r = self.r
+        word = r.choice([str(r.randrange(20)), str(r.randrange(10 ** 6)), f"{r.randrange(100)}.{r.randrange(1000):03}", f"0.{r.randrange(10 ** 12):012}",
+                         number(r).lstrip("-"), f"{r.randrange(1, 10)}.{r.randrange(100)}e{r.choice(['', '+', '-'])}{r.randrange(25)}", "0", "1", "0.1", "1.0", "0.000"])
+        if r.random() < .05:
+            n = r.randrange(2 ** r.randrange(1, 63))
+            return hex(n), Fraction(n)
+        x = value(word)
+        # Between two digits in front of the point
+        front = len(word) - len(word.lstrip("0123456789"))
+        if r.random() < .2 and front > 1:
+            at = r.randrange(1, front)
+            word = word[:at] + "_" + word[at:]
+        return word, x
+
+    def number(self, depth):
+        """Numbers alone, which their place makes exact."""
+        r = self.r
+        k = r.randrange(6) if depth else 0
+        if k < 3:
+            word, x = self.literal()
+            return word, lambda: x
+        if k == 3: code, f = self.number(0); return f"-{code}", lambda: -f()
+        a, f = self.number(depth - 1)
+        if k == 4: return f"({a})", f
+        return self.binary((a, f), self.number(depth - 1))
+
+    def binary(self, left, right):
+        op = self.r.choice("+-*")
+        (a, f), (b, g) = left, right
+        if self.r.random() < .5: a = f"({a})"
+        # Without parentheses the text would mean something else.
+        elif op == "*" and not simple(a): a = f"({a})"
+        if not simple(b): b = f"({b})"
+
+        def run():
+            x = f(); y = g()
+            return x + y if op == "+" else x - y if op == "-" else x * y
+        return f"{a} {op} {b}", run
+
+    def exact(self, depth, wanted=True):
+        """A Decimal. Where nothing says that one is wanted, not all of it can be numbers."""
+        r = self.r
+        if wanted and r.random() < .25: return self.number(min(depth, 2))
+        if not depth or r.random() < .1:
+            name, x = r.choice(self.names)
+            return name, lambda: x
+        k = r.randrange(17)
+        if k < 6:
+            sides = [self.exact(depth - 1, False), self.number(r.randrange(3)) if r.random() < .5 else self.exact(depth - 1, False)]
+            if r.random() < .5: sides.reverse()
+            return self.binary(*sides)
+        if k == 6: code, f = self.exact(depth - 1, False); return "-" + (code if simple(code) and code[0] != "-" else f"({code})"), lambda: -f()
+        if k == 7:
+            code, f = self.exact(depth - 1); word = f"s{r.randrange(100)}"
+
+            def run(): x = f(); self.out.append(word); return x
+            return f'said({code}, "{word}")', run
+        if k == 8:
+            c, h = self.truth(depth - 1); a, f = self.exact(depth - 1, False); b, g = self.exact(depth - 1)
+            return f"(if {c} {{ {a} }} else {{ {b} }})", lambda: f() if h() else g()
+        if k == 9:
+            a, f = self.exact(depth - 1); c, h = self.truth(0); b, g = self.exact(depth - 1)
+
+            def run(): x = f(); return x if h() else g()
+            return f"some({a}, {c}).getOr({b})", run
+        if k == 10: a, f = self.exact(depth - 1, False); return f"same({a})", f
+        if k == 11:
+            parts = [self.exact(depth - 1, i > 0) for i in range(r.randrange(1, 4))]; b, g = self.exact(depth - 1)
+
+            def run(): xs = [f() for _, f in parts]; return g() + sum(xs)
+            return f"total([{', '.join(c for c, _ in parts)}], {b})", run
+        if k == 12:
+            a, f = self.exact(depth - 1); word, x = self.literal(); op = r.choice("+-*")
+            inside = f"x {op} {word}" if r.random() < .5 else f"{word} {op} x"
+            sign = -1 if op == "-" and inside[0] != "x" else 1
+
+            def run(): y = f(); return y * x if op == "*" else y + x if op == "+" else sign * (y - x)
+            return f"using({a}, x => {inside})", run
+        if k == 13:
+            a, f = self.exact(depth - 1); return f'Item {{ name: "a", price: {a} }}.price', f
+        if k == 14: return 'Item { name: "b" }.price', lambda: Fraction(25, 2)
+        if k == 15:
+            # decimal takes a Text, an Int or a Float, and numbers in the source are exact in there too.
+            way = r.randrange(4)
+            if way == 0: a, f = self.number(r.randrange(3))
+            elif way == 1: n = r.randrange(-10 ** r.randrange(1, 18), 10 ** 18); a, f = f'told({n}, "w")', lambda: self.out.append("w") or Fraction(n)
+            elif way == 2: n = r.choice([0.1, 0.1 + 0.2, 1e-7, 1e22, 123456.789, r.random()]); a, f = f"abs({n!r})", lambda: Fraction(repr(n))
+            else: word = number(r); a, f = f'"{word}"', lambda: value(word)
+            return f"decimal({a}).getOr(77)", f
+        parts = [self.exact(depth - 1, i > 0) for i in range(r.randrange(1, 4))]
+        a, x = self.literal()
+        return f"[{', '.join(c for c, _ in parts)}].sum(x => {a} * x)", lambda: sum(x * y for y in [f() for _, f in parts])
+
+    def truth(self, depth):
+        r = self.r
+        k = r.randrange(8) if depth else r.randrange(4)
+        if k == 7:
+            (a, f), (b, g) = self.truth(depth - 1), self.truth(depth - 1)
+            if r.random() < .5: return f"({a} && {b})", lambda: f() and g()
+            return f"({a} || {b})", lambda: f() or g()
+        a, f = self.exact(depth, False)
+        if k == 6:
+            parts = [self.exact(0, i > 0) for i in range(r.randrange(1, 4))]
+
+            def run(): xs = [g() for _, g in parts]; return f() in xs
+            return f"[{', '.join(c for c, _ in parts)}].contains({a})", run
+        # The same number again in another form is as likely as any other.
+        b, g = self.number(r.randrange(3)) if r.random() < .6 else self.exact(depth, False)
+        if r.random() < .3:
+            name, x = r.choice(self.names)
+            a, f, b, g = name, lambda: x, plain(r, x), lambda: x
+        if k == 5: return f"below({a}, {b})", lambda: f() < g()
+        if r.random() < .5: a, f, b, g = b, g, a, f
+        op = r.choice(["==", "!=", "<", "<=", ">", ">="])
+
+        def run():
+            x = f(); y = g()
+            return {"==": x == y, "!=": x != y, "<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y}[op]
+        return f"{a} {op} {b}", run
+
+    def shown(self):
+        """An argument of print, and its text."""
+        r, k = self.r, self.r.randrange(9)
+        if k < 4: a, f = self.exact(3, False); return a, lambda: text(f())
+        if k == 4: a, f = self.truth(2); return a, lambda: str(f()).lower()
+        if k == 5:
+            n, word = r.choice([0, 7, -2 ** 63 + 1, 2 ** 63 - 1, r.randrange(-1000, 1000)]), f"t{r.randrange(100)}"
+
+            def run(): self.out.append(word); return str(n)
+            return f'told({n}, "{word}")', run
+        if k == 6: x = r.choice([0.5, -1.25, 0.1 + 0.2, 1e300, 1e-7, 123456.789]); return repr(x), lambda: repr(x).replace("e+", "e").replace("e-0", "e-")
+        if k == 7: w = r.choice(["", "a", "ä b", "x" * 30]); return f'"{w}"', lambda: w
+        # Around the 4096 bytes that a line without a joined text can have
+        n = r.choice([100, r.randrange(3900, 4120), 9000]); return f'"y".repeat({n})', lambda: "y" * n
+
+    def source(self):
+        r = self.r
+        changing = []
+        for _ in range(r.randrange(4, 14)):
+            k = r.randrange(10)
+            if k < 3:
+                self.n += 1
+                name, word = f"v{self.n}", r.choice(["let", "var"])
+                typed = r.random() < .5
+                a, f = self.exact(3, typed)
+                x = f()
+                self.lines.append(f"{word} {name}{': Decimal' if typed else ''} = {a}")
+                self.names.append((name, x))
+                if word == "var": changing.append(name)
+            elif k < 5 and changing:
+                name = r.choice(changing)
+                x = dict(self.names)[name]
+                a, f = self.exact(2)
+                op = r.choice(["", "+", "-", "*"])
+                y = f()
+                y = {"": y, "+": x + y, "-": x - y, "*": x * y}[op]
+                # What repeated products make would soon take all the time.
+                if y.numerator.bit_length() + y.denominator.bit_length() > 4000: return None
+                self.lines.append(f"{name} {op}= {a}")
+                self.names = [(n, y if n == name else z) for n, z in self.names]
+            elif k == 5:
+                a, f = self.truth(2)
+                yes = f()
+                self.lines.append(f"assert(({a}) == {str(yes).lower()})" if r.random() < .5 or not yes or "&&" in a or "||" in a else f"assert({a})")
+            else:
+                values = [self.shown() for _ in range(r.choice([0, 1, 1, 2, 3, 4, r.randrange(17)]))]
+                self.lines.append(f"print({', '.join(a for a, _ in values)})")
+                words = [f() for _, f in values]
+                self.out.append(" ".join(words))
+        for name, _ in self.names[2:]: self.lines.append(f"print({name})")
+        self.out += [text(x) for _, x in self.names[2:]]
+        return HEAD + "fn work() {\n    " + "\n    ".join(self.lines) + '\n}\nfn main() {\n    work()\n    assert(memoryLive() == 0, "memory stays")\n}\n'
+
+
+def simple(code):
+    """Whether an operand stands together without parentheses around it."""
+    depth = 0
+    for i, c in enumerate(code):
+        if c in "([{": depth += 1
+        if c in ")]}": depth -= 1
+        if c == " " and not depth: return False
+    return True
+
+
+def plain(r, x):
+    """A number of the source with this value, which can have zeros at its end."""
+    word = text(x)
+    if r.random() < .5: word += ("" if "." in word else ".") + "0" * r.randrange(1, 12)
+    return word
+
+
+def programs(r, compiler, folder, many):
+    """Run some random programs. The answer is their number."""
+    path = Path(folder, "program.duo")
+    for _ in range(many):
+        program = Program(r)
+        source = program.source()
+        if source is None: continue
+        path.write_text(source)
+        done = subprocess.run([compiler, "run", path], capture_output=True, timeout=60)
+        got, wanted = done.stdout.decode().split("\n"), program.out + [""]
+        if not done.returncode and got == wanted: continue
+        line = next((i for i, (a, b) in enumerate(zip(got, wanted)) if a != b), min(len(got), len(wanted)) - 1)
+        kept = Path(tempfile.gettempdir(), f"decimal-fuzz-{os.getpid()}.duo")
+        kept.write_text(source)
+        sys.exit(f"{kept}: line {line + 1}\nwanted {wanted[line][:300]}\ngot    {got[line][:300]}\n{done.stderr.decode()[:1000]}")
+    return many
+
+
 def main():
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--seconds", type=float, default=20)
     options.add_argument("--seed", type=int, default=1)
     options.add_argument("--compiler", type=Path, default=ROOT / "duoryn")
+    options.add_argument("--programs", action="store_true", help="only the random programs")
     options = options.parse_args()
     r = random.Random(options.seed)
     stop = time.monotonic() + options.seconds
-    count = 0
+    count = made = 0
     with tempfile.TemporaryDirectory() as folder:
         source, program = Path(folder, "decimals.duo"), Path(folder, "decimals")
         source.write_text(PROGRAM)
         subprocess.run([options.compiler, "build", source, "-o", program], check=True, stdout=subprocess.DEVNULL)
-        while time.monotonic() < stop or not count:
+        while time.monotonic() < stop or not made:
+            made += programs(r, options.compiler, folder, 10)
+            if options.programs: continue
             asked = [question(r) for _ in range(3000)]
             done = subprocess.run([program], input="\n".join(q for q, _ in asked).encode(), capture_output=True, timeout=60)
             got = done.stdout.decode().splitlines()
@@ -187,7 +432,7 @@ def main():
                 if wanted != answer: sys.exit(f"seed {options.seed}: {q}\nwanted {wanted}\ngot    {answer}")
             if done.returncode or len(got) != len(asked): sys.exit(f"seed {options.seed}: {asked[min(len(got), len(asked) - 1)][0]}\n{done.stderr.decode()[:2000]}")
             count += len(asked)
-    print(f"{count} results are exact")
+    print(f"{count} results are exact, {made} programs print what they have to")
 
 
 if __name__ == "__main__":

@@ -56,18 +56,19 @@ fn typedValue(t: Int) uses workspace, console {
 fn argumentType(id: Int, args: Int, count: Int, wanted: Int) -> Int uses workspace, console {
     let f = called(id)
     if f != 0 {
-        if count >= workGet(f + 3) { return 0 }
+        if count >= openParameters(f) { return 0 }
         let formal = workGet(f + 17 + 2 * count)
-        if workGet(f + 50) == 0 { return formal }
+        if workGet(f + 50) == 0 || kind(formal) == 10 { return formal }
         for i in 0..count {
-            if !infer(workGet(f + 17 + 2 * i), workGet(args + i), args + 16) { return 0 }
+            // A function still waits for the types of others.
+            if workGet(args + i) != 0 && !infer(workGet(f + 17 + 2 * i), workGet(args + i), args + 16) { return 0 }
         }
         return settledType(formal, args + 16, workGet(f + 4), wanted)
     }
     if count == 0 && (named(id, "Some") && kind(wanted) == 5 || named(id, "Ok") && kind(wanted) == 2) || count == 1 && named(id, "filledList") && kind(wanted) == 1 { return workGet(wanted + 1) }
     if count > 0 {
         let t = workGet(args)
-        if isMap(t) && count == 2 || kind(t) == 1 && (count == 1 && (named(id, "push") || named(id, "contains") || named(id, "indexOf")) || count == 2 && named(id, "withItem")) { return workGet(t + 1) }
+        if isMap(t) && count == 2 || kind(t) == 1 && (count == 1 && (named(id, "push") || named(id, "contains") || named(id, "indexOf")) || count == 2 && (named(id, "withItem") || named(id, "insert"))) { return workGet(t + 1) }
     }
     // Only these need a type from outside.
     if current() == 91 || named(current(), "None") || named(current(), "Some") || named(current(), "emptyList") || named(current(), "emptyMap") { return listedType(id, args, count) }
@@ -233,9 +234,9 @@ fn mapCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     }
     if count == 1 && (named(id, "keys") || named(id, "values")) {
         effect(64)
-        if named(id, "values") && rowFields(value) > 0 {
+        if named(id, "values") && rowWords(value) > 0 {
             emit("6a")
-            out(rowFields(value))
+            out(rowWords(value))
             runtime("__mapRows")
             return typeOf(1, value)
         }
@@ -380,9 +381,9 @@ fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     }
     if count == 3 && named(id, "insert") && workGet(args + 1) == 1 && suits(workGet(args + 2), item) {
         effect(64)
-        if rowFields(item) > 0 {
+        if rowWords(item) > 0 {
             emit("58 5a 59")
-            rowChange("__rowGap", rowFields(item), true)
+            rowChange("__rowGap", rowWords(item), true)
         } else { runtime("__listInsert") }
         return t
     }
@@ -476,6 +477,7 @@ fn callEntry(id: Int, t: Int, at: Int) -> Int uses workspace, console {
 fn eachExample(what: Int, item: Int) -> Text uses workspace {
     var part = "item"
     if kind(item) == 3 && workGet(item + 2) > 0 { part = "item." + spelling(workGet(workGet(item + 3))) }
+    if isExact(item) { part = "item.decimalOrder()" }
     if what > 1 && what < 7 { part += " == ..." }
     return "item => " + part
 }
@@ -493,7 +495,7 @@ fn needsEach(id: Int, what: Int, item: Int) uses workspace, console {
 // The variable of such a loop. The list keeps its item, but a row is a value of its own
 // in each round, which the loop itself can need behind the expression.
 fn eachVariable(p: Int, item: Int) uses workspace {
-    if rowFields(item) > 0 {
+    if rowWords(item) > 0 {
         workSet(p + 2, KEEPS)
         noteRow(p)
     } else if managed(item) { workSet(p + 2, 2) }
@@ -512,8 +514,8 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     let collects = what == 1 || what == 8
     let tests = !collects && what != 7
     // The words of each item and of each result when they are rows
-    let words = rowFields(item)
-    let made = if what == 1 { rowFields(workGet(note)) } else { 0 }
+    let words = rowWords(item)
+    let made = if what == 1 { rowWords(workGet(note)) } else { 0 }
     var result = 0
     if collects || what == 2 || what == 5 { effect(64) }
     if collects {
@@ -535,7 +537,8 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     } else if what > 5 {
         var total = 1
         if what == 7 && workGet(note) == 5 { total = 5 }
-        immediate(0)
+        if what == 7 && isExact(workGet(note)) { total = workGet(EXACT) }
+        immediate(if isExact(total) { NO_NUMBERS } else { 0 })
         result = declare(0, total, false)
         save(result)
     }
@@ -616,6 +619,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         enter()
         workSet(52, at)
         got = callArgs(f, item, 0)
+        want(41)
         exitLevel()
         if tests && got != 2 || got == 0 {
             workSet(2, at)
@@ -643,9 +647,9 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         loadInto(1, result)
         if words > 0 { pushRow(result, false, words, false) } else { pushItem(result, false) }
     } else if what == 6 { incrementIndex(result) } else if what == 7 {
-        if got != 1 && got != 5 {
+        if got != 1 && got != 5 && !isExact(got) {
             workSet(2, at)
-            stop("E206 sum adds Int or Float values, got " + describeType(got))
+            stop("E206 sum adds Int or Float values, got " + describeType(got) + if got == 3 { ", texts.join(\"\") puts texts together" } else { "" })
         }
         workSet(result + 1, got)
         pushValue()
@@ -687,7 +691,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         if got == 2 || enumOf(got) != 0 && !managed(got) { key = 1 }
         if key != 1 && key != 3 && key != 5 {
             workSet(2, at)
-            stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got))
+            stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got) + if isExact(got) { ", write .decimalOrder() behind it" } else { "" })
         }
         load(list)
         pushValue()
@@ -715,6 +719,8 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
 // missing value works out the other one.
 fn valueOr(t: Int) -> Int uses workspace, console {
     let item = workGet(t + 1)
+    // A text or a number alone cannot stand for a missing Option. Anything longer can work one out.
+    if kind(t) == 2 && kind(item) == 5 && current() >= 128 && current() <= 130 && token(cursor() + 1) == 41 { stop("E206 this Result has an Option inside" + howToOpen(t)) }
     emit("48 83 78 20 00 0f 85")
     let found = reserve()
     dropValue()

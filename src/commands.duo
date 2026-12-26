@@ -10,7 +10,8 @@ fn describeType(t: Int) -> Text uses workspace {
     if kind(t) == 3 { return fullName(workGet(t + 1)) }
     if kind(t) == 6 { return "Map<Text, " + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 7 { return "Map<Int, " + describeType(workGet(t + 1)) + ">" }
-    if kind(t) == 4 { return typeParameter(workGet(NAMING), workGet(t + 1)) }
+    if kind(t) == 10 { return functionTypeText(t) }
+    if kind(t) == 4 { return ownTypeParameter(workGet(t + 1)) }
     if enumOf(t) != 0 { return fullName(workGet(enumOf(t) + 1)) }
     return "Unit"
 }
@@ -39,7 +40,8 @@ fn effectList(mask: Int) -> Text {
 }
 
 fn exported(f: Int) -> Bool uses workspace {
-    return workGet(f + 10) != 1 && !unneeded(f) && (workGet(f + 48) == 0 || workGet(f + 48) == 2) && (workGet(f + 50) == 0 || workGet(f + 59) != 0)
+    if workGet(f + 10) == 1 || unneeded(f) || workGet(f + 48) != 0 && workGet(f + 48) != 2 { return false }
+    return takesFunctions(f) || !template(f) && shownAs(f) == f
 }
 
 // Whether this is a generic function itself and none of its versions.
@@ -48,7 +50,22 @@ fn generic(f: Int) -> Bool uses workspace { return workGet(f + 50) != 0 && workG
 // The name behind fn NAME< with this number.
 fn typeParameter(f: Int, i: Int) -> Text uses workspace { return spelling(token(workGet(f + 15) + 3 + 2 * i)) }
 
+// The same for the function whose signature is being written, or else for the one that is
+// being compiled. A function behind => has the names of the one around it.
+fn ownTypeParameter(i: Int) -> Text uses workspace {
+    var f = if workGet(NAMING) != 0 { workGet(NAMING) } else { active() }
+    while f != 0 && unnamed(f) && givenOf(f) != 0 { f = workGet(givenOf(f)) }
+    return if f != 0 && i < workGet(f + 50) { typeParameter(f, i) } else { "T" }
+}
+
 fn signatureText(f: Int) -> Text uses workspace {
+    let before = workGet(NAMING)
+    let text = signatureOf(f)
+    workSet(NAMING, before)
+    return text
+}
+
+fn signatureOf(f: Int) -> Text uses workspace {
     if workGet(f + 48) == 2 { return "const " + fullName(workGet(f)) + ": " + describeType(workGet(f + 4)) }
     workSet(NAMING, f)
     var text = "fn " + fullName(workGet(f))
@@ -88,7 +105,7 @@ fn declaration(f: Int) -> Text uses workspace {
 // function have a body for a proof.
 fn retained(f: Int) -> Text uses workspace {
     if workGet(f + 9) >= 0 { return intText(workGet(f + 9)) }
-    if workGet(f + 62) >= 0 && !generic(f) { return intText(workGet(f + 62)) }
+    if workGet(f + 62) >= 0 && !template(f) { return intText(workGet(f + 62)) }
     return "null"
 }
 
@@ -112,9 +129,12 @@ fn contract(f: Int, detail: Bool) -> Text uses workspace {
         for i in 0..workGet(10) {
             let edge = callCells(i)
             let to = workGet(edge + 1)
-            if workGet(edge) == f && to != 0 && exported(to) && workGet(to + 11) != -f {
-                calls = listEntry(calls, jsonQuote(fullName(workGet(to))))
-                workSet(to + 11, -f)
+            if workGet(edge) != 0 && to != 0 && shownAs(workGet(edge)) == f && !unnamed(to) {
+                let shown = shownAs(to)
+                if exported(shown) && workGet(shown + 11) != -f {
+                    calls = listEntry(calls, jsonQuote(fullName(workGet(shown))))
+                    workSet(shown + 11, -f)
+                }
             }
         }
         result += ",\"line\":" + intText(line(workGet(f + 15))) + ",\"completion_events\":[" + events + "],\"calls\":[" + calls + "]"
@@ -481,7 +501,7 @@ fn snapshot() -> List<ApiEntry> uses workspace, console {
     var entries = emptyList<ApiEntry>()
     for i in 0..workGet(6) {
         let f = func(i)
-        if workGet(f + 10) != 1 && !unneeded(f) && (workGet(f + 48) == 0 || workGet(f + 48) == 2) && !privateEntry(workGet(f)) {
+        if (exported(f) || generic(f)) && !unneeded(f) && !privateEntry(workGet(f)) {
             let name = fullName(workGet(f))
             var key = name
             if workGet(f + 59) != 0 {
@@ -568,7 +588,7 @@ fn memoryEntries(f: Int, json: Bool) -> Text uses workspace {
     var result = ""
     while e < workGet(42) {
         let count = workGet(e + 4)
-        if workGet(e) == f {
+        if shownAs(workGet(e)) == f {
             let node = workGet(e + 1)
             let t = workGet(node + 1)
             let name = spelling(workGet(node + 2))
@@ -600,10 +620,12 @@ fn memoryEntries(f: Int, json: Bool) -> Text uses workspace {
             if json {
                 var item = "{\"binding\":" + jsonQuote(name) + ",\"line\":" + row + ",\"action\":" + jsonQuote(action)
                 item += ",\"positions\":[" + positions + "],\"fields\":[" + fields + "],\"retained_bytes\":" + size
-                result = listEntry(result, item + ",\"reason\":" + jsonQuote(reason) + "}")
+                item += ",\"reason\":" + jsonQuote(reason) + "}"
+                // Several versions of a function can say the same.
+                if workGet(e) == f || !result.contains(item) { result = listEntry(result, item) }
             } else {
-                if result.len != 0 { result += "\n" }
-                result += "  line " + row + "  " + action + "  " + name + "  " + detail + " (" + reason + ")"
+                let item = "  line " + row + "  " + action + "  " + name + "  " + detail + " (" + reason + ")"
+                if workGet(e) == f || !result.contains(item) { result += if result.len == 0 { item } else { "\n" + item } }
             }
         }
         e += 7 + count
@@ -616,7 +638,7 @@ fn memoryEntries(f: Int, json: Bool) -> Text uses workspace {
 fn inGeneric(id: Int, itself: Int) -> Bool uses workspace {
     for i in workGet(32)..workGet(6) {
         let f = func(i)
-        if f != itself && workGet(f + 50) != 0 && workGet(f + 60) == 0 {
+        if f != itself && template(f) && workGet(f + 60) == 0 {
             for at in workGet(f + 1)..workGet(f + 2) { if token(at) == id { return true } }
         }
     }
@@ -634,6 +656,20 @@ fn lintBraces(first: Int, body: Int, last: Int) uses workspace, console {
             if id != 0 && !toldAt(begin(at)) {
                 workSet(2, at)
                 warn("E503 {" + spelling(id) + "} in a text stays as it is, " + joinParts(id))
+            }
+        }
+    }
+}
+
+// A loop such as 3..0 has no round. Many expect that it counts down.
+fn lintBounds(body: Int, last: Int) uses workspace, console {
+    for at in body..last {
+        if named(token(at), "in") && token(at + 1) == 128 && token(at + 2) == 46 * 257 && token(at + 3) == 128 && !toldAt(begin(at + 1)) {
+            let from = spanText(begin(at + 1), end(at + 1))
+            let to = spanText(begin(at + 3), end(at + 3))
+            if parseInt(from).getOr(0) > parseInt(to).getOr(9223372036854775807) {
+                workSet(2, at + 1)
+                warn("E504 " + from + ".." + to + " has no numbers, to count down write for i in " + to + ".." + from + " and use " + from + " - 1 - i")
             }
         }
     }
@@ -669,7 +705,8 @@ fn lintBindings(complete: Bool) uses workspace, console {
             }
         }
         lintBraces(workGet(f + 15), workGet(f + 1), last)
-        if complete && workGet(f + 10) == 0 && workGet(f + 48) == 0 && workGet(f + 11) == 0 && workGet(f + 60) == 0 && privateEntry(workGet(f)) && !inGeneric(workGet(f), f) {
+        lintBounds(workGet(f + 1), last)
+        if complete && workGet(f + 10) == 0 && workGet(f + 48) == 0 && workGet(f + 11) == 0 && workGet(f + 59) == 0 && !hasCallers(f) && privateEntry(workGet(f)) && !inGeneric(workGet(f), f) {
             workSet(2, workGet(f + 15) + 1)
             warn("E501 unused private function " + spelling(workGet(f)))
         }

@@ -93,6 +93,8 @@ fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses connect,
 /// the same expression in one queue need different keys.
 fn scheduleJob(queue: JobQueue, cron: Text, zone: Text, job: Job) -> Result<Bool> uses connect, files, clock, random {
     let table = tableOf(queue)?
+    // A wrong schedule needs no answer of the database.
+    let _readable = lastSlot(cron, zone, 0, 0)?
     // The last time stands in the table as well, in a row with a state of its own.
     let next = slotJob(queue.name, cron, zone, job, 1)?
     let place = Some("slot " + toJson([queue.name, cron, zone, next.key]))
@@ -188,7 +190,8 @@ fn failJob(queue: JobQueue, job: Job, reason: Text) -> Result<Bool> uses connect
 }
 
 /// The attempt has failed, and the program itself chooses the time of the next
-/// one in Unix milliseconds.
+/// one in Unix milliseconds. The attempts of the queue do not limit it, so
+/// compare job.attempt yourself and call dropJob after the last one.
 fn retryJob(queue: JobQueue, job: Job, reason: Text, runAt: Int) -> Result<Bool> uses connect, files, clock, random {
     return settle(queue, job, "run_at = $3::int8, held_until = 0, error = $4", [Some(intText(max(0, min(runAt, JOB_LAST)))), kept(reason)])
 }

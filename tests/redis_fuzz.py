@@ -344,7 +344,7 @@ def damaged(rng, data):
 class Fake:
     """A server with a plan for the call that the program makes at this moment."""
     def __init__(self, rng):
-        self.rng, self.plan, self.seen, self.running, self.connections = rng, None, collections.Counter(), 0, 0
+        self.rng, self.plan, self.plans, self.seen, self.running, self.connections = rng, None, {}, collections.Counter(), 0, 0
         self.idle = threading.Condition()
         self.socket = socket.create_server(("127.0.0.1", 0))
         self.port = self.socket.getsockname()[1]
@@ -389,7 +389,8 @@ class Fake:
         with contextlib.suppress(OSError, EOFError), client, stream:
             while True:
                 first = words()
-                plan = self.plan
+                # On a busy machine a call that has given up is read only when the next one is on its way.
+                plan = self.plans.get(first[0].split(b".")[0], self.plan)
                 with self.idle: self.running += 1
                 try:
                     got = [first] + [words() for _ in range(len(plan["commands"]) - 1)]
@@ -447,6 +448,8 @@ def against_fake(name, seed, end, path):
             answers = [random_answer(rng) for _ in commands]
             data, want = b"".join(a for a, _ in answers), [s for _, s in answers]
             plan = server.plan = {"turn": turn, "commands": commands, "send": damaged(rng, data) if way == "damaged" else data, "way": way, "pause": .09, "silent": silent, "wrong": ""}
+            server.plans[b"C%d" % turn] = plan
+            server.plans.pop(b"C%d" % (turn - 50), None)
             small = way == "fine" and rng.random() < .05
             got = program.ask(url, kind, commands, timeoutMillis=limit, **({"maxBytes": max(1, len(data) // 2)} if small else {}))
             results = got["results"]

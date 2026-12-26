@@ -1,7 +1,10 @@
 // Lists of rows. A record with 1 to 16 fields that are all plain is a row, and the list
-// holds the fields of its items one behind the other instead of a record for each. Its
-// type alone tells that. Field j of item i stands at 32 + 8 * (i * fields + j), and
-// src/core.duo explains the first words of such a list.
+// holds the fields of its items one behind the other instead of a record for each. So is
+// an enum whose variants have only plain values: the number of the variant comes first,
+// and behind it there is room for the values of the largest one. The words that a variant
+// does not use are 0. A value of such an enum has the same words wherever it stands. The
+// type alone tells whether it is a row. Word j of item i stands at 32 + 8 * (i * words + j),
+// and src/core.duo explains the first words of such a list.
 //
 // Whoever needs an item as a whole makes a record of the fields. The optimizer opens a
 // record that never leaves its function and drops the reads that nobody uses, so the
@@ -13,15 +16,31 @@ const MOST_FIELDS = 16
 // The token of a row that the statement let or var gives a name, see namesRow.
 const NAMED_ROW = 970
 
-// The number of fields of a row, or 0 for any other type.
-fn rowFields(t: Int) -> Int uses workspace {
+// The number of words of a row, or 0 for any other type.
+fn rowWords(t: Int) -> Int uses workspace {
+    if kind(t) == 8 { return variantWords(t) }
     if kind(t) != 3 || workGet(t + 2) > MOST_FIELDS { return 0 }
     for i in 0..workGet(t + 2) { if managed(workGet(workGet(t + 3) + 2 * i + 1)) { return 0 } }
     return workGet(t + 2)
 }
 
+// The same for an enum with values: its number and the values of the largest variant.
+fn variantWords(e: Int) -> Int uses workspace {
+    var words = 0
+    for v in 0..workGet(e + 2) {
+        let n = workGet(variantValues(e, v))
+        if n >= MOST_FIELDS { return 0 }
+        for i in 0..n { if managed(valueType(e, v, i)) { return 0 } }
+        words = max(words, 1 + n)
+    }
+    return words
+}
+
+// How many words the record of a variant has.
+fn wordsOfVariant(e: Int, v: Int) -> Int uses workspace { return max(1 + workGet(variantValues(e, v)), variantWords(e)) }
+
 // Whether a list of this type holds items with owners of their own.
-fn ownsItems(item: Int) -> Bool uses workspace { return managed(item) && rowFields(item) == 0 }
+fn ownsItems(item: Int) -> Bool uses workspace { return managed(item) && rowWords(item) == 0 }
 
 // Turn the index in RAX, RCX or RDX, by the number of the register, into the place of
 // its row among the words of the list.
@@ -92,7 +111,7 @@ fn pushRow(p: Int, through: Bool, fields: Int, owned: Bool) uses workspace, cons
     rowPlace(2, fields)
     emit("48 3b 51 18 0f 8d")
     let full = reserve()
-    later([shared, full], p, 4 * fields + if through { PUSHES_AT } else { PUSHES })
+    later([shared, full], p, 8 * fields + if through { PUSHES_AT } else { PUSHES })
     rowWrite(fields, owned)
     emit("48 ff 01")
 }
@@ -154,15 +173,25 @@ fn rowOfValue(fields: Int) uses workspace, console {
 }
 
 // A row that let or var gives a name needs no memory of its own as long as the lines
-// behind it only read its fields. Anything else that takes a whole row counts as an
-// allocation, for the record can leave the function. The path to the row starts at a
-// token and ends at the cursor.
-fn namesRow(at: Int) uses workspace, console {
+// behind it only look at it. Anything else that takes a whole row counts as an
+// allocation, for the record can leave the function. The path to the row starts at a token
+// and ends at the cursor.
+fn namesRow(t: Int, at: Int) uses workspace, console {
+    if onlyLooked(t, at) { return }
     var i = workGet(STATEMENT)
     let names = named(token(i), "let") || named(token(i), "var")
     while names && i < at && token(i) != 61 { i += 1 }
     let next = current()
     if names && i == at - 1 && next != 46 && next != 91 && next != 63 && precedence(next) == 0 { workSet(NAMED_ROW, at) } else { effect(64) }
+}
+
+// Whether the path from a token to the cursor gives a row that only gets looked at: its
+// field or name follows, a match takes it apart, or it is compared with a variant without
+// values.
+fn onlyLooked(t: Int, at: Int) -> Bool uses workspace {
+    if current() == 123 { return named(token(at - 1), "match") }
+    if precedence(current()) == 3 { return bareVariant(t, cursor() + 1) >= 0 }
+    return readsOn(t) || kind(t) == 8 && current() == 46 && named(token(cursor() + 1), "name") && token(cursor() + 2) != 40
 }
 
 // Whether a variable has got its record from a list of rows

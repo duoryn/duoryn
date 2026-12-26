@@ -35,9 +35,10 @@ const ANSWER = -1
 // name, with one parameter and a result of these types.
 fn workerAt(id: Int, from: Int, to: Int) -> Int uses workspace, console {
     let at = cursor()
+    if arrowHere(at) { stop("E206 " + spelling(id) + " needs the name of a function here, because another process calls it") }
     let word = if current() >= 1120000 { identifier() } else { 0 }
-    let f = if word == 0 { 0 } else { called(word) }
-    if f != 0 && workGet(f + 50) == 0 && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0 && workGet(f + 4) < 6) { return f }
+    let f = if word == 0 { 0 } else { calledAlone(id, word) }
+    if f != 0 && !template(f) && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0 && workGet(f + 4) < 6) { return f }
     workSet(2, at)
     if f == 0 && word != 0 { unknownName("E205 unknown function", word) }
     let gives = if to == 0 { " without a result" } else if to == ANSWER { " to Int, Bool, Float, Text or Bytes" } else { " to " + describeType(to) }
@@ -65,8 +66,8 @@ fn typeArguments(f: Int, bindings: Int) uses workspace, console {
     want(62)
 }
 
-// Whether a dot or a bracket follows the call that starts with this name, so
-// that the type of the whole expression says nothing about the call.
+// Whether a dot, a bracket or a comparison follows the call that starts with this
+// name, so that the type of the whole expression says nothing about the call.
 fn goesOn(at: Int) -> Bool uses workspace {
     var i = at
     while token(i) != 40 { i += 1 }
@@ -76,7 +77,8 @@ fn goesOn(at: Int) -> Bool uses workspace {
         if token(i) == 40 { depth += 1 }
         if token(i) == 41 { depth -= 1 }
     }
-    return token(i + 1) == 46 || token(i + 1) == 91 || token(i + 1) == 63
+    let next = token(i + 1)
+    return next == 46 || next == 91 || next == 63 || precedence(next) == 3 || precedence(next) == 4
 }
 
 fn callArgs(id: Int, receiver: Int, origin: Int) -> Int uses workspace, console {
@@ -94,7 +96,8 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
     var wanted = 0
     if workGet(95) == calleeToken && !goesOn(calleeToken) { wanted = workGet(94) }
     // items.map(f) names a function without parentheses of its own.
-    if workGet(52) == calleeToken { workSet(52, 0) } else { want(40) }
+    let alone = workGet(52) == calleeToken
+    if alone { workSet(52, 0) } else { want(40) }
     if internal() && receiver == 0 && (named(id, "__word") || named(id, "__byte") || named(id, "__store") || named(id, "__writeByte")) { return memoryAccess(id) }
     if named(id, "serveHttp") && receiver == 0 {
         let handler = workerAt(id, httpType(true), httpType(false))
@@ -149,8 +152,8 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         pushValue()
         want(44)
         let at = cursor()
-        let job = called(identifier())
-        if job == 0 || workGet(job + 50) != 0 || workGet(job + 3) != 0 || workGet(job + 4) != 0 {
+        let job = calledAlone(id, identifier())
+        if job == 0 || template(job) || workGet(job + 3) != 0 || workGet(job + 4) != 0 {
             workSet(2, at)
             stop("E206 runEvery needs the name of a function without parameters and result, such as runEvery(60000, cleanUp)")
         }
@@ -182,7 +185,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         if receiver == 0 { want(44) }
         let worker = workerAt(id, workGet(t + 1), ANSWER)
         let answer = workGet(worker + 4)
-        workSet(worker + 49, 1)
+        workSet(if givenOf(worker) != 0 { givenOf(worker) + 8 } else { worker + 49 }, 1)
         emit("48 8d 05")
         fixup(worker)
         waits(false)
@@ -192,7 +195,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         pushValue()
         immediate(if managed(answer) { 1 } else { 0 })
         pushValue()
-        immediate(rowFields(workGet(t + 1)))
+        immediate(rowWords(workGet(t + 1)))
         pushValue()
         runtime("__parallel")
         effect(64)
@@ -213,7 +216,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
     if isMap(receiver) && called(id) == 0 && (named(id, "getOr") || named(id, "has") || named(id, "get")) { return mapLookup(id, receiver) }
     // Only a list takes an expression with =>. A function of the program has the
     // first right to the name when it can take the list.
-    if kind(receiver) == 1 && eachKind(id) != 0 && (arrow(cursor() + 1) || !takes(called(id), receiver)) { return eachCall(id, receiver, eachKind(id)) }
+    if kind(receiver) == 1 && eachKind(id) != 0 && (arrow(cursor() + 1) && !takesFunctions(called(id)) || !takes(called(id), receiver)) { return eachCall(id, receiver, eachKind(id)) }
     if (kind(receiver) == 2 || kind(receiver) == 5) && called(id) == 0 && named(id, "getOr") { return valueOr(receiver) }
     let origins = 3764100 + workGet(15) * 16
     workSet(origins, origin)
@@ -229,8 +232,20 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
     var first = workGet(16)
     var second = -1
     var third = -1
-    if receiver > 0 { waits(managed(receiver)) }
-    if current() != 41 {
+    if receiver > 0 {
+        if isExact(receiver) && printsHere(id) {
+            callExact("decimalText")
+            workSet(args, 3)
+            sig = 3
+            waits(true)
+        } else { waits(managed(receiver)) }
+    }
+    // The functions among the arguments, see functionArgument, and the parameters whose
+    // function had to wait for the types of later ones.
+    var given = emptyList<Int>()
+    var open = emptyList<Int>()
+    if called(id) != 0 && takesFunctions(called(id)) { for i in count..16 { workSet(args + i, 0) } }
+    if !alone && current() != 41 {
         var more = true
         while more {
             let lo = cursor()
@@ -242,9 +257,28 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
                 workSet(608, calleeToken + 2)
             }
             let argument = argumentType(id, args, count, wanted)
-            expect(argument)
+            if kind(argument) == 10 {
+                let read = functionArgument(called(id), count, args, wanted, false)
+                if read.len == 0 {
+                    open += [count, cursor()]
+                    workSet(2, if arrowHere(cursor()) { behindFunction(cursor()) } else { cursor() + 1 })
+                } else {
+                    workSet(args + count, read[0])
+                    given += [count, read[1], read[2]]
+                }
+                sig = -1
+                workSet(origins + count, 0)
+                count += 1
+                more = eat(44)
+                continue
+            }
+            expect(if count == 0 && readsExact(called(id)) && token(behindNumbers(lo, 1)) == 41 { workGet(EXACT) } else { argument })
             var t = expression(1)
             if suits(t, argument) { t = argument }
+            if isExact(t) && printsHere(id) {
+                callExact("decimalText")
+                t = 3
+            }
             workSet(607, list)
             workSet(608, index)
             if t == 0 { givesNothing() }
@@ -269,34 +303,59 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
             more = eat(44)
         }
     }
-    if current() != 41 { expected("E100 expected a comma or ) behind an argument") }
-    advance()
-    arrived(count)
+    if !alone {
+        if current() != 41 { expected("E100 expected a comma or ) behind an argument") }
+        advance()
+    }
+    arrived(count - given.len / 3 - open.len / 2)
+    if open.len > 0 {
+        let end = cursor()
+        for i in 0..open.len / 2 {
+            workSet(2, open[2 * i + 1])
+            let read = functionArgument(called(id), open[2 * i], args, wanted, true)
+            workSet(args + open[2 * i], read[0])
+            given += [open[2 * i], read[1], read[2]]
+        }
+        workSet(2, end)
+        given = inOrder(called(id), given)
+    }
     if count == 0 && called(id) == 0 { id = farEntry(id, 0) }
     workSet(81, calleeToken)
     blame(calleeToken)
+    // The own parameter of the function around, called by its name
+    let named = givenNamed(active(), id)
+    if named != 0 { given = [0, workGet(named + 1), workGet(named + 2)] }
+    let variables = variablesOf(given)
+    giveVariables(variables)
     releaseTarget()
     let peak = workGet(active() + 61)
     if peak > 0 && named(id, "bytes") && first > peak {
         stop("E306 this buffer of " + intText(first) + " bytes is larger than peak " + intText(peak) + "B")
     }
     workSet(16, callBound(id, first, second, third))
-    let f = called(id)
+    var f = called(id)
+    if count == 1 && readsExact(f) {
+        if workGet(args) == 1 || isExact(workGet(args)) { return readDecimal(workGet(args)) }
+        if workGet(args) == 5 { f = exactFunction("decimalOfFloat") }
+    }
     if f != 0 {
         if workGet(f + 48) == 2 {
             workSet(2, calleeToken)
             stop("E205 " + spelling(id) + " is a constant, write it without parentheses")
         }
-        let callee = specialize(f, args, count, wanted)
+        let callee = specialize(f, args, count, wanted, given)
         if callee == active() && alwaysAgain(callee, calleeToken) { stop("E216 " + spelling(id) + " calls itself each time and never ends, " + if formsOf(spelling(id)) != "" { "so give it another name than the operation of the language" } else { "a repetition is written while true { }" }) }
-        resolveArgs(callee, origins, count)
+        if given.len > 0 && named == 0 { onlyValues(f, origins) }
+        resolveArgs(callee, origins, openParameters(callee))
         invoke(callee)
+        if variables.len > 0 { takeVariablesBack(variables, workGet(callee + 4) != 0) }
         workSet(16, workGet(callee + 9))
         if workGet(40) == 2 && workGet(16) < 0 && (workGet(callee + 4) == 3 || workGet(callee + 4) == 4) {
             workSet(16, workGet(irTable(callee) + 18))
         }
         return workGet(callee + 4)
     }
+    if printsHere(id) { return printed(id, args, count) }
     let usual = lastArgument(id, args, count)
     if usual != 0 {
         workSet(args + count, usual)
@@ -352,7 +411,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         }
     }
     if sig == 3 && named(id, "Err") {
-        var result = workGet(active() + 4)
+        var result = resultAsked(active())
         if kind(wanted) == 2 { result = wanted }
         if kind(result) != 2 { stop("E209 use Err<T>(message) outside a Result function") }
         effect(64)
@@ -424,7 +483,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
     if count >= 2 && kind(workGet(args)) == 1 {
         let list = workGet(args)
         let item = workGet(list + 1)
-        let words = rowFields(item)
+        let words = rowWords(item)
         if count == 2 && named(id, "tryGet") {
             checkType(workGet(args + 1), 1)
             effect(64)
@@ -451,7 +510,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
                 typed(1, 1)
                 want(44)
                 waits(false)
-                typed(1, item)
+                typedValue(item)
                 arrived(4)
                 want(41)
                 pushValue()
@@ -473,7 +532,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
     if count == 2 && named(id, "filledList") {
         checkType(workGet(args), 1)
         effect(64)
-        let words = rowFields(workGet(args + 1))
+        let words = rowWords(workGet(args + 1))
         emit("6a")
         out(if words > 0 { words } else if managed(workGet(args + 1)) { 1 } else { 0 })
         runtime(if words > 0 { "__filledRows" } else { "__filledList" })
@@ -498,6 +557,7 @@ fn primary() -> Int uses workspace, console {
         if eat(93) { return emptyValue(1, cursor() - 2) }
         return listLiteral()
     }
+    if (current() == 128 || current() == 130) && exactHere(cursor()) { return exactLiteral(false) }
     if current() == 130 {
         floatLiteral()
         return 5
@@ -527,12 +587,16 @@ fn primary() -> Int uses workspace, console {
     if eat(40) {
         // What stands in parentheses has the type that its place wants, unless
         // something else is made of it.
-        if workGet(95) == cursor() - 1 && !goesOn(cursor() - 1) { workSet(95, cursor()) }
+        let open = cursor() - 1
+        if workGet(95) == open && (!goesOn(open) || isExact(workGet(94)) && precedence(token(closing(open, 40, 41))) > 0) { workSet(95, cursor()) }
         let t = expression(1)
         want(41)
         return t
     }
+    let place = cursor()
     if sign() {
+        if exactHere(place) { return exactLiteral(true) }
+        if workGet(95) == place && isExact(workGet(94)) { workSet(95, cursor()) }
         if current() == 128 && smallestInt() {
             advance()
             immediate(-9223372036854775807 - 1)
@@ -542,6 +606,14 @@ fn primary() -> Int uses workspace, console {
         if operand == 5 {
             emit("48 0f ba f8 3f")
             return 5
+        }
+        if isExact(operand) {
+            callExact("negated")
+            return operand
+        }
+        if operand == 3 {
+            workSet(2, place)
+            stop("E206 a Text has no sign, parseInt(text) reads a number, and .reversed() behind sortedBy turns an order around")
         }
         checkType(operand, 1)
         workSet(16, -1)
@@ -622,6 +694,7 @@ fn primary() -> Int uses workspace, console {
             workSet(2, callee)
             unknownName("E205 unknown function", token(callee))
         }
+        if givenNamed(active(), id) != 0 { stop("E205 " + spelling(id) + " is a function and no value, call it with " + spelling(id) + "(...) or hand it on as an argument") }
         if called(id) != 0 || standsAlone(id) { stop("E205 " + spelling(id) + " is a function, a call is written " + spelling(id) + "(...)") }
         unknownName("E205 unknown variable", id)
     }
@@ -656,12 +729,12 @@ fn readVariable(p: Int, t: Int) -> Int uses workspace, console {
             return workGet(t + 1)
         }
         if !readsOn(t) {
-            if holdsRow(p) { effect(64) }
+            if holdsRow(p) && !onlyLooked(t, at) { effect(64) }
             giveAway(p, lastRead(use))
             return t
         }
     }
-    if holdsRow(p) && !readsOn(t) { effect(64) }
+    if holdsRow(p) && !onlyLooked(t, at) { effect(64) }
     let part = directRead(p, t, use)
     endsHere(p, use)
     return part
@@ -712,7 +785,12 @@ fn exitLevel() uses workspace {
 }
 
 fn expression(minimum: Int) -> Int uses workspace, console {
+    if workGet(READ_AHEAD) != 0 {
+        let right = knownRight()
+        if right >= 0 { return right }
+    }
     enter()
+    if workGet(EXACT) != 0 { numbersFirst(minimum) }
     let start = pc()
     let edges = workGet(10)
     let exprStart = cursor()
@@ -731,7 +809,7 @@ fn expression(minimum: Int) -> Int uses workspace, console {
             typed(1, 1)
             arrived(1)
             want(93)
-            let words = if t == 4 { 0 } else { rowFields(workGet(t + 1)) }
+            let words = if t == 4 { 0 } else { rowWords(workGet(t + 1)) }
             if words > 0 {
                 effect(64)
                 rowOfValue(words)
@@ -769,6 +847,10 @@ fn expression(minimum: Int) -> Int uses workspace, console {
             blame(exprStart)
             checkType(t, workGet(t + 1))
         }
+        if (t == 3 || t == 4) && (rank > 5 || op == 45) {
+            workSet(2, sign)
+            stop("E206 a Text has no " + spanText(begin(sign), end(sign)) + if op == 42 { ", text.repeat(n) repeats it" } else { ", parseInt(text) and parseFloat(text) read a number" })
+        }
         if rank <= 2 {
             blame(exprStart)
             checkType(t, 2)
@@ -791,8 +873,8 @@ fn expression(minimum: Int) -> Int uses workspace, console {
         } else {
             let left = workGet(16)
             waits(managed(t))
-            if kind(t) == 1 { expect(t) }
-            typed(rank + 1, t)
+            if kind(t) == 1 || isExact(t) { expectRight(t) }
+            if workGet(EXACT) != 0 && (t == 1 || t == 5) { typedBeside(rank + 1, t, exprStart) } else { typed(rank + 1, t) }
             arrived(1)
             let right = workGet(16)
             // Two numbers that are known give one, unless it would not fit.
@@ -940,7 +1022,7 @@ fn armEntry(floor: Int, lo: Int, hi: Int, after: Int) uses workspace, console {
     for i in floor..locals() {
         let p = local(i)
         let id = workGet(p)
-        if id != 0 && managed(workGet(p + 1)) && workGet(p + 3) == 1 && workGet(id + 3) < after {
+        if id != 0 && managed(workGet(p + 1)) && workGet(p + 3) == 1 && workGet(id + 3) < after && !isHidden(id) {
             var j = lo
             while j < hi && token(j) != id { j += 1 }
             if j == hi {
@@ -1131,7 +1213,7 @@ fn statement(floor: Int) -> Bool uses workspace, console {
             return false
         }
         let p = declare(id, t, writable)
-        if workGet(NAMED_ROW) == init && rowFields(t) > 0 { noteRow(p) }
+        if workGet(NAMED_ROW) == init && rowWords(t) > 0 { noteRow(p) }
         unusedName(id, t, before + 1)
         if workGet(40) == 1 && t == 4 && freshBytes(init, cursor()) { workSet(binding(p) + 6, 1) }
         if !writable {
@@ -1269,11 +1351,15 @@ fn block(first: Int) -> Bool uses workspace, console {
 fn lastPlaces(f: Int) uses workspace {
     // A parameter that the body does not use has no last place.
     for i in 0..workGet(f + 3) { workSet(workGet(f + 16 + 2 * i) + 3, 0) }
+    let given = givenOf(f) != 0 && workGet(givenOf(f) + 2) > 0
     for i in workGet(f + 1)..workGet(f + 2) {
         let id = token(i)
+        if given && id >= 1120000 { lastPlacesOf(f, id, i) }
         // A field or a function of the same name is not the variable.
         if id >= 1120000 && token(i - 1) != 46 && token(i + 1) != 40 { workSet(id + 3, i) }
     }
+    // A variable that goes back to the caller lives to the end.
+    for i in 0..workGet(f + 3) { if comesBack(f, i) { workSet(workGet(f + 16 + 2 * i) + 3, workGet(f + 2)) } }
 }
 
 fn compileFunction(f: Int) uses workspace, console {
@@ -1298,7 +1384,10 @@ fn compileFunction(f: Int) uses workspace, console {
     emit("55 48 89 e5 48 81 ec")
     let frame = reserve()
     let n = workGet(f + 3)
-    for i in 0..n { let _ = declare(workGet(f + 16 + i * 2), workGet(f + 17 + i * 2), false) }
+    for i in 0..n {
+        let _ = declare(workGet(f + 16 + i * 2), workGet(f + 17 + i * 2), comesBack(f, i))
+        if comesBack(f, i) { workSet(3761024 + i, 2) }
+    }
     if workGet(f + 61) > 0 {
         immediate(workGet(f + 61))
         pushValue()
@@ -1306,7 +1395,7 @@ fn compileFunction(f: Int) uses workspace, console {
         save(declare(0, 1, false))
     }
     if workGet(f + 48) == 1 && workGet(f + 51) > 0 { testInputs(f) }
-    if workGet(f + 48) > 1 { constantBody(f) } else if !block(0) {
+    if unnamed(f) { unnamedBody(f) } else if workGet(f + 48) > 1 { constantBody(f) } else if !block(0) {
         if workGet(f + 4) != 0 && workGet(54) == 0 {
             workSet(2, cursor() - 1)
             stop("E204 " + spelling(workGet(f)) + " can come to its end without " + oneOf(workGet(f + 4)) + ", so every way through it needs a return")

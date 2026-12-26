@@ -20,6 +20,7 @@ function build(name, source, status = 0) {
 	return done.stderr;
 }
 const source = `use crypto
+use decimal
 
 record Order { cents: List<Int>, percent: Int = 19, note: Option<Text> }
 record Total { net: Int, tax: Int as "vat", note: Option<Text> }
@@ -45,6 +46,7 @@ fn sum(a: Int, b: Int) -> Int { return a + b }
 fn say(word: Text) { print("hello " + word) print("=[1]") }
 fn same(value: Text) -> Text { return value }
 fn whole(value: Float) -> Float { return value }
+fn gross(prices: List<Decimal>, tax: Decimal) -> Decimal { return prices.sum(p => p) * (1 + tax) }
 fn maybe(value: Option<Int>) -> Option<Int> { return value }
 fn digest(value: Text) -> Text { return hexText(sha256(value)) }
 fn deep(n: Int) -> Int { if n == 0 { return 0 } return 1 + deep(n - 1) }
@@ -86,6 +88,16 @@ try {
 	for (let i = 0; i < 2; i++) same(duo("build", "large.duo", "-o", "large"), [0, "large\n", ""], "a program for Linux");
 	if (process.platform === "linux" && process.arch === "x64") same(spawnSync(join(folder, "large"), { encoding: "utf8" }).stdout, 10 * 3 * 44850 + "\n", "the program for Linux");
 	same(duo("build", "large.duo", "-o", "large.duo")[0], 1, "the source instead of a program");
+	// A shorter program leaves nothing of the longer one, and a file of somebody else stays as it is.
+	const fresh = readFileSync(join(folder, "large"));
+	writeFileSync(join(folder, "again"), Buffer.concat([Buffer.alloc(5000, 7), fresh]));
+	same(duo("build", "large.duo", "-o", "again"), [0, "again\n", ""], "a new program over an old one");
+	same(readFileSync(join(folder, "again")).equals(fresh), true, "the bytes of the new program");
+	for (const text of ["", "notes of somebody"]) {
+		writeFileSync(join(folder, "notes"), text);
+		same(duo("build", "large.duo", "-o", "notes")[0], 1, "a file of somebody else");
+		same(readFileSync(join(folder, "notes"), "utf8"), text, "the file of somebody else");
+	}
 	console.log("programs with several files passed");
 
 	build("prices", source);
@@ -102,7 +114,7 @@ try {
 		}
 		throw Error("no error: " + message);
 	};
-	same(Object.keys(prices), ["total", "area", "at", "sum", "say", "same", "whole", "maybe", "digest", "deep", "many", "now", "letter"], "functions");
+	same(Object.keys(prices), ["total", "area", "at", "sum", "say", "same", "whole", "gross", "maybe", "digest", "deep", "many", "now", "letter"], "functions");
 	same(prices.total({ cents: [100, 200] }), { net: 300, vat: 57, note: null }, "default values");
 	same(prices.total({ cents: [100], percent: 7, note: "ü\n\u2028\"" }), { net: 100, vat: 7, note: "ü\n\u2028\"" }, "all values");
 	same(prices.area({ a: { kind: "circle", r: 2 }, b: { kind: "Dot" } }, "low"), 12, "enums");
@@ -116,9 +128,16 @@ try {
 	} catch (error) {
 		if (!(error instanceof RangeError) || !error.message.startsWith("the Int 9007199254740993 does not fit")) throw error;
 	}
+	same([prices.gross([0.1, 0.2], 0), prices.gross(["19.99", 5], "0.19"), prices.gross([1e-7], 0)], [0.3, 29.7381, 1e-7], "Decimal");
+	try {
+		prices.gross(["1234567.01234567891"], 0);
+		throw Error("a Decimal was rounded");
+	} catch (error) {
+		if (!(error instanceof RangeError) || !error.message.startsWith("the Decimal 1234567.01234567891 does not fit")) throw error;
+	}
 	fails(() => prices.total({ cents: [-1] }), "less than\n nothing", false);
 	fails(() => prices.total({ cents: 3 }), "order: expected a list at /cents, found another number", false);
-	fails(() => prices.at([1, 2], 5), "prices.duo:22: list index 5 outside range, the list has 2 items", true);
+	fails(() => prices.at([1, 2], 5), "prices.duo:23: list index 5 outside range, the list has 2 items", true);
 	same(prices.at([7], 0), 7, "a call after a failure");
 	fails(() => prices.letter("/etc/passwd"), "Work with files needs Duoryn for Linux x86-64. A portable program can use the console, arguments, input, memory, the clock and random numbers.", true);
 	same(prices.digest("abc").slice(0, 16), "ba7816bf8f01cfea", "a module of the language");
@@ -141,7 +160,7 @@ try {
 	same(said, ["hello x\n=[1]"], "what a function prints");
 	// Two loads share nothing.
 	const other = load(module);
-	fails(() => other.at([], 0), "prices.duo:22: list index 0 outside range, the list has 0 items", true);
+	fails(() => other.at([], 0), "prices.duo:23: list index 0 outside range, the list has 0 items", true);
 	const from = performance.now();
 	for (let i = 0; i < 20000; i++) if (prices.at([i, i + 1], 1) !== i + 1) throw Error("call " + i);
 	const each = (performance.now() - from) / 20000;

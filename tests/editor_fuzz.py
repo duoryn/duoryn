@@ -70,6 +70,17 @@ fn largest<T>(items: List<T>, first: T) -> T {
     return best
 }
 
+fn visit<T>(items: List<T>, body: fn(T, Int) -> Bool, done: fn() uses none) -> Int {
+    var seen = 0
+    for item in items { if body(item, seen) { seen += 1 } }
+    done()
+    return seen
+}
+
+fn cheap(items: List<Item>, allowed: fn(Item) -> Bool) -> Int {
+    return visit(items, (item, at) => allowed(item) && at < LIMIT, () => { let _ = 0 })
+}
+
 fn main() {
     var basket = Basket { items: [Item { name: "a", cents: 5 }, Item { cents: 7, name: "ü😀" }] }
     basket.items.push(Item { name: "c", cents: LIMIT })
@@ -84,6 +95,12 @@ fn main() {
     print(text + intText(sum) + intText(counts.len))
     print(describe(State.Paid(costs.total(basket.items), "me")))
     print(largest([1, 2, 3], 0) + largest([4], 1))
+    var finished = false
+    let most = visit(names, (name, at) => {
+        let long = name.len > 1
+        long || at < sum
+    }, () => { finished = true })
+    if finished { print(most + cheap(basket.items, item => item.cents < most)) }
     match basket.note {
         Some(note) { print(note) }
         None { print("no note") }

@@ -76,6 +76,7 @@ fn findLive() uses workspace {
 // program does not need are still checked.
 fn analyze() uses workspace, console {
     findLive()
+    if workGet(FUNCTION_TYPES) != 0 { for i in 0..workGet(6) { workSet(func(i) + 14, workGet(func(i) + 7)) } }
     var changed = true
     while changed {
         changed = false
@@ -97,21 +98,28 @@ fn analyze() uses workspace, console {
         }
     }
     let limits = fileLimits()
+    ownEffects()
     for i in 0..workGet(6) {
         let f = func(i)
         let file = fileAt(begin(workGet(f + 15)))
         let limit = limits.getOr(file, 0)
         // A module of the compiler acts for the file that calls it.
-        if workGet(f + 12) == 1 && workGet(f + 10) != 1 && !standardFile(file) && merge(limit, 65) != merge(merge(limit, 65), workGet(f + 7)) {
+        if workGet(f + 12) == 1 && workGet(f + 10) != 1 && !standardFile(file) && merge(limit, 65) != merge(merge(limit, 65), workGet(f + 14)) {
             workSet(2, workGet(f + 15))
-            let missing = permissionNames(workGet(f + 7), limit)
-            problem("E307 a package may use only what duoryn.toml allows it, and " + if workGet(f + 48) == 1 { "this test" } else { fullName(workGet(f)) } + " uses " + missing + ". When that is right, add it there: " + spelling(workGet(file + 4)) + " = { path = \"...\", uses = [\"" + permissionNames(workGet(f + 7), 1).replace(", ", "\", \"") + "\"] }")
+            let missing = permissionNames(workGet(f + 14), limit)
+            problem("E307 a package may use only what duoryn.toml allows it, and " + if workGet(f + 48) == 1 { "this test" } else { functionName(f) } + " uses " + missing + ". When that is right, add it there: " + spelling(workGet(file + 4)) + " = { path = \"...\", uses = [\"" + permissionNames(workGet(f + 14), 1).replace(", ", "\", \"") + "\"] }")
         }
         workSet(2, workGet(f + 15))
         if workGet(f + 48) < 3 { advance() }
         let actual = workGet(f + 7)
         let allowed = workGet(f + 6)
-        if merge(allowed + 64, actual) != allowed + 64 {
+        if unnamed(f) && merge(allowed + 64, actual) != allowed + 64 {
+            let missing = permissionNames(actual, allowed)
+            let target = workGet(givenOf(f) + 6)
+            let where = neededBy(f)
+            let what = if target != 0 { spelling(workGet(f)) + " needs " + missing } else if where == "" { "what stands behind this => needs " + missing } else { where.slice(2) }
+            problem("E303 " + what + ", but the type " + functionTypeText(workGet(givenOf(f) + 5)) + " of this argument does not allow it. Write uses " + permissionNames(merge(allowed, actual), 0) + " behind that type")
+        } else if merge(allowed + 64, actual) != allowed + 64 {
             var what = ""
             if workGet(f + 48) == 1 {
                 let title = workGet(f + 15) + 1
@@ -119,14 +127,59 @@ fn analyze() uses workspace, console {
             } else if workGet(f + 48) == 2 { what = " in constant " + fullName(workGet(f)) } else { what = " in function " + fullName(workGet(f)) }
             problem("E303 missing permission " + permissionNames(actual, allowed) + what + neededBy(f) + ". Write uses " + permissionNames(actual, 0))
         }
-        if workGet(f + 49) == 1 && merge(actual, 64) != 64 {
-            problem("E305 parallelMap needs a function without permissions, but " + fullName(workGet(f)) + " uses " + permissionNames(actual, 0))
+        if (workGet(f + 49) == 1 || givenOf(f) != 0 && workGet(givenOf(f) + 8) == 1) && merge(actual, 64) != 64 {
+            problem("E305 parallelMap needs a function without permissions, but " + functionName(f) + if unnamed(f) && workGet(givenOf(f) + 6) == STAND_IN { " can use " + permissionNames(actual, 0) + ", so write uses none behind its type" } else { " uses " + permissionNames(actual, 0) })
         }
         if workGet(f + 8) == 1 && (actual != 0 || managed(workGet(f + 4))) {
             let used = permissionNames(actual, 0)
             problem("E302 the function " + fullName(workGet(f)) + " is noalloc, but it " + if used == "" { "takes memory" } else { "uses " + used })
         }
+        // A declaration has the effects of its own code in all versions, and those that the
+        // types of its functions allow, whoever calls it.
+        let shown = shownAs(f)
+        if shown != f && !unnamed(f) { workSet(shown + 7, merge(workGet(shown + 7), workGet(f + 14))) }
+        if takesFunctions(f) {
+            for j in 0..workGet(f + 3) {
+                let t = workGet(f + 17 + 2 * j)
+                if kind(t) == 10 { workSet(f + 7, merge(workGet(f + 7), allowedBy(t))) }
+            }
+        }
     }
+}
+
+// What a function is responsible for: a package that calls its parameter does not use the
+// permissions of a function that another file gives it. The file that gives it uses them.
+// The answer stands in +14, which later has the place of the code.
+fn ownEffects() uses workspace {
+    if workGet(FUNCTION_TYPES) == 0 {
+        for i in 0..workGet(6) { workSet(func(i) + 14, workGet(func(i) + 7)) }
+        return
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..workGet(10) {
+            let caller = workGet(callCells(i))
+            let callee = workGet(callCells(i) + 1)
+            if caller != 0 && !callsGiven(caller, callee) { changed = takesEffects(caller, callee) || changed }
+        }
+        for i in 0..workGet(6) {
+            let f = func(i)
+            if unnamed(f) && workGet(givenOf(f)) != 0 { changed = takesEffects(workGet(givenOf(f)), f) || changed }
+        }
+        var note = workGet(HANDED_OVER)
+        while note != 0 {
+            changed = takesEffects(workGet(note + 1), workGet(note + 2)) || changed
+            note = workGet(note)
+        }
+    }
+}
+
+fn takesEffects(caller: Int, callee: Int) -> Bool uses workspace {
+    let mask = merge(workGet(caller + 14), workGet(callee + 14))
+    if mask == workGet(caller + 14) { return false }
+    workSet(caller + 14, mask)
+    return true
 }
 
 // The code of a function that the program needs moves down to its final place.
@@ -165,7 +218,7 @@ fn link() uses workspace, console {
     for ch in "\nDuoryn ELF v1\n".asBytes() { out(ch) }
     patch(96, pc())
     patch(104, pc())
-    var room = 66560
+    var room = HANDED_WORDS + 128 - 268435456
     if workGet(25) > 0 { room = workGet(26) - 268435456 + 16 * workGet(25) }
     patch(160, room)
 }
@@ -176,7 +229,7 @@ fn linkSymbols() uses workspace, console {
     let names = pc()
     for name in ["", ".text", ".symtab", ".strtab"] { symbolName(name) }
     let first = pc() - names
-    for i in 0..workGet(6) { if workGet(func(i) + 12) == 1 { symbolName(fullName(workGet(func(i)))) } }
+    for i in 0..workGet(6) { if workGet(func(i) + 12) == 1 { symbolName(functionName(func(i))) } }
     while pc() % 8 != 0 { out(0) }
     let table = pc()
     for i in 0..3 { bits(0, 8) }
@@ -189,7 +242,7 @@ fn linkSymbols() uses workspace, console {
             bits(18 + 65536, 4)
             bits(4194304 + workGet(f + 14), 8)
             bits(workGet(f + 13) - workGet(f + 5), 8)
-            at += fullName(workGet(f)).len + 1
+            at += functionName(f).len + 1
         }
     }
     let sections = pc()
@@ -215,7 +268,7 @@ fn linkProfile() uses workspace, console {
     for i in 0..workGet(6) {
         let f = func(i)
         if workGet(f + 12) == 1 {
-            let name = fullName(workGet(f))
+            let name = functionName(f)
             let own = !name.startsWith("__")
             let place = if own { placeText(workGet(f + 15)) } else { "" }
             let line = if own { name + "  " + place } else { name.slice(2) + "  of the language" }

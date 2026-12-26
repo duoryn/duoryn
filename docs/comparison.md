@@ -68,7 +68,7 @@ We chose the list, so it favors what Duoryn was made for. Rust can also stop at 
 
 Each of these choices has a price:
 
-- **Memory without a collector and without lifetimes.** The memory of a service stays small and nothing pauses it. In return a record with a text, a list or another record in it is an object of its own in a list, and the program counts owners when such objects move. Records with nothing but numbers, `Bool` values and enums without values stand in the list itself.
+- **Memory without a collector and without lifetimes.** The memory of a service stays small and nothing pauses it. In return a record with a text, a list or another record in it is an object of its own in a list, and the program counts owners when such objects move. Records with nothing but numbers, `Bool` values and enums without values stand in the list itself, and so do enums with such values.
 - **Processes in place of threads.** No request can damage the memory of another one, and there are no locks. In return a cache in memory exists once for each worker, and whatever requests share goes through the store, a counter or a database.
 - **A generator of its own.** One small file builds a program in 0.02 seconds, on a machine without any other tool. In return it uses no vector instructions for loops of your own, and there is native code for Linux x86-64 only.
 
@@ -148,9 +148,19 @@ What programs do all the time, written the same way in Duoryn and Rust. Median i
 | Taking a formula apart and working it out | 7.9 | 4.0 | 1.98 |
 | A list of records, changed in place | 1.7 | 0.8 | 2.12 |
 
-Over all of them (geometric mean) Duoryn takes as long as Rust. It is quicker at sorting, trees, maps in their order and calls. It is slower where enum values stand in lists, and where a text is split into many small ones, because each of them is an object of its own.
+Over all of them (geometric mean) Duoryn takes as long as Rust. It is quicker at sorting, trees, maps in their order and calls. It is slower where a text is split into many small ones, because each of them is an object of its own. Lists of records and of enum values were slower as well in the version of this table.
 
-Records of numbers have been part of their list since 0.8.0. In 25 runs of both versions on 25 December 2026, the least time for the list of records fell from 1.7 to 1.1 milliseconds and for the shortest way from 4.5 to 2.8. Rust needed 0.8 and 2.5 on the same machine. The other rows did not change by more than the measurement varies.
+The table is older than two improvements. Records of numbers have been part of their list since 0.8.0, and enum values of numbers since 0.9.0. On 26 December 2026 we ran 0.8.0, 0.9.0 and Rust 25 times side by side on one machine and took the least time of each, in milliseconds:
+
+| Work | 0.8.0 | 0.9.0 | Rust | 0.9.0 / Rust |
+| --- | ---: | ---: | ---: | ---: |
+| Taking a formula apart and working it out | 9.3 | 3.9 | 4.0 | 0.96 |
+| A text of 900,000 parts | 10.5 | 6.0 | 7.4 | 0.82 |
+| A list of records, changed in place | 1.1 | 1.1 | 0.8 | 1.41 |
+| Shortest way with a heap of records | 2.8 | 2.8 | 2.5 | 1.14 |
+| Searching in a long text | 6.0 | 6.6 | 6.7 | 0.98 |
+
+Searching takes 9 percent longer than in 0.8.0. The other rows differ from 0.8.0 by less than 7 percent.
 
 ## Work of a typical service
 

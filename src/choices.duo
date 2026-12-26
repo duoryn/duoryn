@@ -39,14 +39,16 @@ fn choice(wanted: Int, settled: Bool) -> Int uses workspace, console {
         workSet(2, start)
         stop("E206 an if that gives a value needs an else")
     }
+    // An Err behind => can say nothing yet about the type of the value.
+    let clear = yes != 0 && !isUnsettled(yes)
     var t = wanted
-    if yes != 0 { t = yes }
+    if clear { t = yes }
     openBlock(ARM_BLOCK, ways, true)
     if keyword("if") {
-        t = choice(t, settled || yes != 0)
+        t = choice(t, settled || clear)
         if t == 0 { blockLeaves(NOT_AT_ALL, 0) }
     } else {
-        t = part(locals(), t, settled || yes != 0)
+        t = part(locals(), t, settled || clear)
     }
     closeBlock()
     closeChoice(ways, false)
@@ -69,7 +71,8 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
     let steps = if cursor() < at { keepSteps() } else { [] }
     while cursor() < at {
         workSet(84, 0)
-        if statement(own) || workGet(84) == 1 { stop("E204 unreachable statement") }
+        let wrong = (workGet(54) != 0 || lenient()) && leftOut(cursor())
+        if !wrong && (statement(own) || workGet(84) == 1) { stop("E204 unreachable statement") }
         eat(59)
         retire(own, false)
     }
@@ -98,6 +101,7 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
     if suits(t, wanted) { t = wanted }
     if settled && t != wanted {
         workSet(2, at)
+        exactTooLate(t, wanted)
         checkType(t, wanted)
     }
     advance()
@@ -270,7 +274,7 @@ fn resultArms(t: Int, value: Int, lent: Int, head: Int, ways: Int, wanted: Int) 
     var done = 0
     if one != 0 { done = jump() }
     bind(other)
-    let two = resultArm(t, failureFirst, value, lent, head, ways, if wanted >= 0 && one != 0 { one } else { wanted }, one != 0)
+    let two = resultArm(t, failureFirst, value, lent, head, ways, if wanted >= 0 && one != 0 && !isUnsettled(one) { one } else { wanted }, one != 0 && !isUnsettled(one))
     if done != 0 { bind(done) }
     want(125)
     return if two == 0 { one } else { two }

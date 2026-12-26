@@ -29,6 +29,7 @@ import argparse
 import base64
 import collections
 import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -67,6 +68,7 @@ class Secure:
         self.plain, self.rng, self.held, self.ready = plain, run.rng, b"", False
         self.come, self.go = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.inner = run.context.wrap_bio(self.come, self.go, server_hostname="localhost")
+        self.pulled = time.monotonic()
         self.setblocking, self.setsockopt, self.getsockname = plain.setblocking, plain.setsockopt, plain.getsockname
 
     def flush(self):
@@ -82,10 +84,12 @@ class Secure:
 
     def pull(self):
         data = self.plain.recv(65536)
+        self.pulled = time.monotonic()
         if data:
             self.come.write(data)
         else:
             self.come.write_eof()
+        return data
 
     def begin(self):
         if self.ready:
@@ -116,6 +120,13 @@ class Secure:
             # The server has closed. What it has sent before that is still there to be read.
             self.held = b""
         self.begin()
+        # What was taken at once can last for many small answers. On a busy machine that is
+        # longer than the server waits for a client that takes nothing. The system tells the
+        # server about new room only when a good part of its buffer is free, so take all.
+        if time.monotonic() - self.pulled > 2:
+            with contextlib.suppress(OSError):
+                while self.pull():
+                    pass
         while True:
             try:
                 return self.inner.read(size)
@@ -181,6 +192,9 @@ class Client:
     def write(self):
         if not self.out:
             return False
+        if len(self.out) > 1 and time.monotonic() - self.born > 4:
+            # A request has to be complete in time, also when the rounds are slow.
+            self.out = [b"".join(self.out)]
         try:
             sent = self.socket.send(self.out[0])
         except BlockingIOError:
@@ -760,6 +774,8 @@ class Run:
 
     def settle(self, seconds):
         """With no client left, everything must be back where it started."""
+        # The connections of a room know each other, and Python would keep them for hours.
+        gc.collect()
         time.sleep(3)
         if left := self.left_running():
             self.problems.append(f"{left} started programs still run")

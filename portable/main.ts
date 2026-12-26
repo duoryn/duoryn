@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, ftruncateSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { basename } from "node:path";
 import { compile, program, type Reader } from "./host";
 import { report, runApplication, runWorker } from "./app";
@@ -96,10 +96,25 @@ const project: Reader = {
 // The same file that Duoryn on Linux makes. Only an earlier build is replaced.
 function writeProgram(output: string, image: Uint8Array) {
 	if (/\.(exe|js|cmd)$/i.test(output)) throw Error("Expected a name ending in .mjs for a program that runs here, or another one for a program for Linux x86-64.");
-	if (existsSync(output) && !readFileSync(output).toString("latin1").endsWith("\nDuoryn ELF v1\n"))
-		throw Error("another file has this name, choose a new one with -o: " + output);
-	writeFileSync(output, image);
-	chmodSync(output, 0o755);
+	// The file stays open from the look at it until its end, so nobody can exchange it in between.
+	let file: number;
+	let earlier = false;
+	try {
+		file = openSync(output, "wx", 0o755);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		file = openSync(output, "r+");
+		earlier = true;
+	}
+	try {
+		if (earlier && !readFileSync(file).toString("latin1").endsWith("\nDuoryn ELF v1\n"))
+			throw Error("another file has this name, choose a new one with -o: " + output);
+		ftruncateSync(file);
+		for (let at = 0; at < image.length; ) at += writeSync(file, image, at, image.length - at, at);
+		fchmodSync(file, 0o755);
+	} finally {
+		closeSync(file);
+	}
 	console.log(output);
 }
 

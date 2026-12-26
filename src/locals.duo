@@ -20,11 +20,16 @@ fn lookup(id: Int) -> Int uses workspace {
 
 // The place of a name that a variable is about to get, at or before the cursor.
 fn declaredAt(id: Int) -> Int uses workspace {
-    let body = workGet(active() + 1)
+    var f = active()
     var at = cursor()
-    while at > workGet(active() + 15) {
-        if token(at) == id && bindsHere(at, at > body) { return at }
-        at -= 1
+    while f != 0 {
+        let body = if unnamed(f) { 0 } else { workGet(f + 1) }
+        while at > workGet(f + 15) || unnamed(f) && at == workGet(f + 15) {
+            if token(at) == id && bindsHere(at, at > body) { return at }
+            at -= 1
+        }
+        // The variables of the function around a function behind =>
+        f = if unnamed(f) { workGet(givenOf(f)) } else { 0 }
     }
     return cursor() - 1
 }
@@ -43,7 +48,7 @@ fn declare(word: Int, t: Int, writable: Bool) -> Int uses workspace, console {
         stop(if nameAt(at) == "" { "E206 a variable needs a value" } else { "E206 " + nameAt(at) + " gives no value" })
     }
     if workGet(54) != 0 && id != 0 { probed(3, t, id) }
-    if id != 0 && lookup(id) != 0 {
+    if id != 0 && (lookup(id) != 0 || givenNamed(active(), id) != 0) {
         workSet(2, declaredAt(id))
         stop("E205 " + spelling(id) + " is the name of another variable of this function, choose a new one")
     }
@@ -146,6 +151,9 @@ fn dropLocal(p: Int) uses workspace, console {
     dropValue()
 }
 
+// Whether a parameter is a variable of the caller, who takes its last value back.
+fn handsBack(p: Int) -> Bool uses workspace { return workGet(3761024 + (p - 3700000) / 4) == 2 }
+
 // Only retire locals declared in this block. A parent may need its
 // values after a branch or on another iteration. Return paths have their
 // own cleanup code and must leave compiler state for other paths intact.
@@ -154,7 +162,7 @@ fn dropLocal(p: Int) uses workspace, console {
 fn retire(first: Int, leaving: Bool) uses workspace, console {
     for i in first..locals() {
         let p = local(first + locals() - 1 - i)
-        if managed(workGet(p + 1)) && workGet(p + 3) == 1 {
+        if managed(workGet(p + 1)) && workGet(p + 3) == 1 && !handsBack(p) {
             if leaving || workGet(workGet(p) + 3) < cursor() {
                 dropLocal(p)
                 if !leaving {
@@ -182,7 +190,7 @@ fn finishFunction(result: Int) uses workspace, console {
     var cleaning = false
     for i in 0..locals() {
         let p = local(i)
-        if managed(workGet(p + 1)) && workGet(p + 3) == 1 { cleaning = true }
+        if managed(workGet(p + 1)) && workGet(p + 3) == 1 && !handsBack(p) { cleaning = true }
     }
     if cleaning {
         if result != 0 { pushValue() }
@@ -196,6 +204,7 @@ fn finishFunction(result: Int) uses workspace, console {
         runtime("__leavePeak")
         if result != 0 { out(88) }
     }
+    if givenOf(active()) != 0 { handBack(active(), result != 0) }
     emit("c9 c3")
 }
 

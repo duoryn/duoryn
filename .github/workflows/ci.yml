@@ -43,7 +43,7 @@ jobs:
           printf '#!/bin/sh\nexec bun "%s/build/portable/duoryn.mjs" "$@"\n' "$PWD" > build/portable/duoryn
           chmod +x build/portable/duoryn
           export DUORYN="$PWD/build/portable/duoryn"
-          printf '%s\n' flow arithmetic enum data parts json |
+          printf '%s\n' flow arithmetic enum data parts json function |
             xargs -P 3 -I{} python3 -B tests/{}_fuzz.py --seconds 30 --seed "$SEED"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

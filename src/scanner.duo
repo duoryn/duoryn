@@ -154,7 +154,10 @@ fn shown(text: Text) -> Text {
 }
 
 fn showAt(path: Text, row: Int, start: Int, where: Int, message: Text) uses workspace, console {
-    let col = intText(where - start + 1)
+    // An editor counts characters, and only the first byte of one is not 128 to 191.
+    var column = 1
+    for i in start..where { if source(i) / 64 != 2 { column += 1 } }
+    let col = intText(column)
     let code = errorCode(message)
     let detail = shown(message.asBytes().slice(5).asText())
     if workGet(48) != 0 && !noticed(path, row, start, where, code, detail) { return }

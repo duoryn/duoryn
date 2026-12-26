@@ -178,7 +178,7 @@ fn main() { let a = 1.5 % 2.0 }
 => 1:25 E206 Float has the operators +, -, * and / and the comparisons
 
 fn main() { let a = "a" - "b" }
-=> 1:25 E206 Text has only the operator + and the comparisons
+=> 1:25 E206 a Text has no -, parseInt(text) and parseFloat(text) read a number
 
 fn main() { let a = "a" + 5 print(a) }
 => 1:27 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
@@ -207,16 +207,16 @@ fn main() { }
 => 1:1 E110 a module is loaded with use name, use folder/name or use ../folder/name, each with as other for another name
 
 fn main() { x = 5 }
-=> 1:13 E205 unknown variable: x
+=> 1:13 E205 unknown variable: x, a new variable is written let x = ..., or var for one that changes
 
 fn main() { var x = 5; x++ }
 => 1:26 E104 expected a value, found +, write i += 1
 
 fn main() { let xs = [1, 2, 3] print(xs) }
-=> 1:32 E206 print requires Int, Bool, Float or Text, got List<Int>, join several values with + and intText(n), toJson(value) shows any other value
+=> 1:32 E206 print requires Int, Bool, Float, Decimal or Text, got List<Int>, write print(toJson(xs))
 
 fn main() { let xs = [1, 2, 3] print(xs[0.5]) }
-=> 1:41 E206 type mismatch: expected Int, got Float, x.toInt() makes an Int without the decimals, toFloat(n) a Float
+=> 1:41 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float
 
 fn main() { let x = 3 print("x is " + x) }
 => 1:39 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
@@ -235,7 +235,7 @@ fn main() { print(add(1, 2)) }
 => 1:33 E213 nothing uses the Int from this line, assign it, or write let _ = in front when only the work matters
 
 fn main() { let t = "abc" print(t[0]) }
-=> 1:35 E206 a Text has no items, use text.asBytes()[i]
+=> 1:35 E206 a Text has no items, text.slice(from, to) is a part, text.chars()[i] a character and text.asBytes()[i] a byte
 
 fn main() { let x = null }
 => 1:21 E205 unknown variable: null, Duoryn has None<T>()
@@ -264,10 +264,10 @@ fn main() { print(1) } // ok
 => 2:1 E103 expected fn, record, enum, const, test or use, found #, a comment starts with //
 
 fn main() { let r = readText("a") print(r) }
-=> 1:35 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+=> 1:35 E206 print cannot show a Result<Text>, r in line 1 is a Result, write ? behind readText(...) there, or take it apart with match
 
 fn main() uses files { let r = readText("a") print(r) }
-=> 1:46 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
+=> 1:46 E206 print cannot show a Result<Text>, r in line 1 is a Result, write ? behind readText(...) there, or take it apart with match
 
 fn main() uses files { print(readText("a")) }
 => 1:24 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
@@ -432,7 +432,7 @@ fn main() {
 => 3:29 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
 
 fn main() { print(5 / 2.0) }
-=> 1:23 E206 type mismatch: expected Int, got Float, x.toInt() makes an Int without the decimals, toFloat(n) a Float
+=> 1:23 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float
 
 fn main() { let r = [] }
 => 1:21 E206 an empty list needs its type here, such as emptyList<Int>()
@@ -475,7 +475,7 @@ fn main() { let x = 5; let x = 6 print(x) }
 
 fn outer() { fn inner() { } }
 fn main() { }
-=> 1:14 E104 fn is a word of the language and gives no value, a function stands outside of all others, and a small expression is written items.map(item => item.name)
+=> 1:14 E104 fn is a word of the language and gives no value, a function stands outside of all others, and a small one in an argument is written item => item.name
 
 fn main() { var i = 0 while i < 3 { i = i + 1 } else { } }
 => 1:49 E104 else is a word of the language and gives no value, it stands only right behind the last brace of an if
@@ -493,7 +493,7 @@ fn main() { let ok = !5 }
 => 1:23 E206 type mismatch: expected Bool, got Int, a condition compares, such as n != 0
 
 fn main() { let n = -"a" }
-=> 1:26 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+=> 1:21 E206 a Text has no sign, parseInt(text) reads a number, and .reversed() behind sortedBy turns an order around
 
 fn main() { let f = "a" < 5 }
 => 1:27 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
@@ -522,10 +522,6 @@ fn swap(a: Int, b: Text) -> (Text, Int) { return (b, a) }
 fn main() { }
 => 1:29 E104 expected a type, found (, several values together are a record with a name for each
 
-fn twice(f: fn(Int) -> Int, x: Int) -> Int { return f(f(x)) }
-fn main() { }
-=> 1:13 E104 a function is no value that others can hold, so it has no type, a function stands outside of all others, and a small expression is written items.map(item => item.name)
-
 fn main() { let (a, b) = 5 }
 => 1:17 E104 let names one whole value, so give it a name and read its parts from there, such as pair.first or items[0]
 
@@ -534,19 +530,19 @@ fn main() { }
 => 1:12 E104 expected a type such as Int or List<Text>, found [
 
 fn main() uses files, console { for line in readFile("a.txt")?.lines() { print(line) } }
-=> 1:64 E205 wrong arguments to lines: got (Bytes), write text.lines() -> List<Text>, tryText(data) makes a Text, readText(path) reads a file as one
+=> 1:64 E205 wrong arguments to lines: got (Bytes), write text.lines() -> List<Text>, tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text
 
 fn main() uses files, console { print(parseInt(readFile("a.txt")?).getOr(0)) }
-=> 1:39 E205 wrong arguments to parseInt: got (Bytes), write parseInt(text: Text) -> Result<Int>, tryText(data) makes a Text, readText(path) reads a file as one
+=> 1:39 E205 wrong arguments to parseInt: got (Bytes), write parseInt(text: Text) -> Result<Int>, tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text
 
 fn main() uses files, console { print(readFile("a.txt")?) }
-=> 1:33 E206 print cannot show Bytes, tryText(data) makes a Text, readText(path) reads a file as one
+=> 1:33 E206 print cannot show Bytes, tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text
 
 fn main() uses files, console { print(readFile("a.txt")?.contains("x")) }
-=> 1:58 E205 wrong arguments to contains: got (Bytes, Text), write text.contains(part: Text) -> Bool or items.contains(value: T) -> Bool, tryText(data) makes a Text, readText(path) reads a file as one
+=> 1:58 E205 wrong arguments to contains: got (Bytes, Text), write text.contains(part: Text) -> Bool or items.contains(value: T) -> Bool, tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text
 
 fn main() { print(min(1, 2.0)) }
-=> 1:19 E205 wrong arguments to min: got (Int, Float), write min(a: Int, b: Int) -> Int or min(a: Float, b: Float) -> Float, x.toInt() makes an Int without the decimals, toFloat(n) a Float
+=> 1:19 E205 wrong arguments to min: got (Int, Float), write min(a: Int, b: Int) -> Int or min(a: Float, b: Float) -> Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float
 
 fn main() { print(intText("5")) }
 => 1:19 E205 wrong arguments to intText: got (Text), write intText(n: Int) -> Text, the value is a Text already
@@ -583,3 +579,923 @@ fn main() { let ages = emptyMap<Text, Int>() print(ages.get("Ada") + 1) }
 record User { name: Text }
 fn main() { let users = emptyMap<Text, User>() print(users.get("Ada").name) }
 => 2:71 E210 unknown field name of Option<User>, take the Option apart with match or getOr(value)
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { let g = f print(1) }
+=> 2:21 E205 f is a function, a call is written f(...)
+
+fn f(b: fn(Int) -> Int) -> Int {
+    let c = b
+    return c(1)
+}
+fn main() { print(f(x => x)) }
+=> 2:13 E205 b is a function and no value, call it with b(...) or hand it on as an argument
+
+record R { f: fn(Int) -> Int }
+fn main() { print(1) }
+=> 1:15 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+
+fn f() -> fn(Int) -> Int { return 1 }
+fn main() { print(1) }
+=> 1:11 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+
+fn f(b: List<fn(Int)>) { }
+fn main() { print(1) }
+=> 1:14 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+
+fn main() { let f: fn(Int) = 1 }
+=> 1:20 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+
+fn f(b: fn(x: Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => x)) }
+=> 1:12 E104 the type of a function names only types, such as fn(Int, Text) -> Bool
+
+fn f(b: fn(Int) uses files) { b(1) }
+fn main() { f(x => print(x)) }
+=> 1:6 E303 b can use files, so f, which calls it, needs uses console, files as well, or write less behind the type, such as uses none
+
+fn f(b: fn(Int)) { b(1) }
+fn main() uses console, files { f(x => { let _ = readText("a") }) }
+=> 2:35 E303 readText in line 2 needs files, but the type fn(Int) of this argument does not allow it. Write uses console, files behind that type
+
+fn f(b: fn(Int)) { b(1) }
+fn load(n: Int) uses files, console { let _ = readText("a") }
+fn main() uses console, files { f(load) }
+=> 3:35 E303 load needs files, but the type fn(Int) of this argument does not allow it. Write uses console, files behind that type
+
+fn f(b: fn(Int) uses none) { b(1) }
+fn main() { f(x => print(x)) }
+=> 2:15 E303 print in line 2 needs console, but the type fn(Int) uses none of this argument does not allow it. Write uses console behind that type
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f((a, b) => a + b)) }
+=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function, got 2 names in front of =>
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(3)) }
+=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => "a")) }
+=> 2:26 E206 an Int is needed behind =>, got Text, parseInt(text) reads a number
+
+fn f(b: fn(Int) -> Int) -> Int { return b("x") }
+fn main() { print(f(x => x)) }
+=> 1:41 E206 wrong arguments to b: got (Text), it is a fn(Int) -> Int, parseInt(text) reads a number
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => { return x })) }
+=> 2:35 E206 return leaves the whole function and not only what stands behind =>, where the last line gives the value without return
+
+fn f(b: fn(Int)) { b(1) }
+fn main() {
+    for i in 0..3 { f(x => { break }) }
+}
+=> 3:30 E205 break cannot leave a loop around the =>, for what stands behind it is a function of its own
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn g() -> Result<Int> { return Ok(f(x => parseInt("1")?)) }
+fn main() { print(g().getOr(1)) }
+=> 2:55 E209 ? ends only the function behind this =>, which gives an Int, so take the value apart with match, or give the parameter a type with a Result
+
+fn f(n: Int, b: fn(Int) -> Int) -> Int {
+    if n == 0 { return b(1) }
+    return f(n - 1, x => b(x) + 1)
+}
+fn main() { print(f(3, x => x)) }
+=> 3:12 E216 f gets a new function from itself each time, so its versions never end, hand its own parameter on as it is, or write a loop
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn two(a: Int, b: Int) -> Int { return a }
+fn main() { print(f(two)) }
+=> 3:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function, got fn two(a: Int, b: Int) -> Int
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(nothere)) }
+=> 2:21 E205 unknown function: nothere
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() {
+    let x = 1
+    print(f(x => x))
+}
+=> 4:13 E205 x is the name of another variable of this function, choose a new one
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() {
+    let x = 1
+    print(f(y => { x += 1  y }))
+}
+=> 4:22 E208 x cannot change, declare it with var in line 3
+
+fn f<T>(b: fn() -> T) -> T { return b() }
+fn main() { let x = f(() => None()) }
+=> 2:29 E206 None needs its type here, such as None<Int>()
+
+fn f<T>(b: fn(T) -> Int) -> Int { return 1 }
+fn main() { print(f(x => 1)) }
+=> 2:21 E212 nothing tells the types in front of this =>, write f<Type>(...)
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(f)) }
+=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function, got fn f(b: fn(Int) -> Int) -> Int
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f()) }
+=> 2:19 E206 wrong arguments to f: got (), it is declared as fn f(b: fn(Int) -> Int) -> Int
+
+fn f(b: fn(Int) -> Int) -> Int { return 1 + "a" }
+fn main() { print(1) }
+=> 1:45 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+fn f<T>(b: fn(T) -> Int) noalloc { }
+fn g(b: fn() -> Text) -> Int noalloc { return b().len }
+fn main() { let n = 3 print(g(() => intText(n) + "a")) }
+=> 2:4 E302 the function g is noalloc, but it takes memory
+
+fn f(b: fn(Int)) uses none { b(1) }
+fn main() { f(x => print(x)) }
+=> 1:6 E303 b can use console, so f, which calls it, needs uses console as well, or write less behind the type, such as uses none
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => { print(x) })) }
+=> 2:37 E206 this part needs a value, so its last line has to be an expression, or return, break or continue
+
+fn f(b: fn(Int)) { b(1) }
+fn main() { f(x => x + 1) }
+=> 2:20 E213 nothing uses the Int from this line, assign it, or write let _ = in front when only the work matters
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() {
+    let k = 5
+    print(f(x => { let k = 2  x + k }))
+}
+=> 4:24 E205 k is the name of another variable of this function, choose a new one
+
+fn f(b: fn(Int) -> Int) -> Int {
+    let b = 2
+    return b
+}
+fn main() { print(f(x => x)) }
+=> 2:9 E205 b is the name of another variable of this function, choose a new one
+
+test "a" (b: fn(Int)) { }
+=> 1:14 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+
+fn main() { let g = x => x + 1 }
+=> 1:21 E205 => stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => x) + f(y => y, 2)) }
+=> 2:31 E206 wrong arguments to f: got (fn(Int) -> Int, Int), it is declared as fn f(b: fn(Int) -> Int) -> Int
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn g(b: fn(Text) -> Int) -> Int { return f(b) }
+fn main() { print(g(x => x.len)) }
+=> 2:42 E206 wrong arguments to f: got (fn(Text) -> Int), it is declared as fn f(b: fn(Int) -> Int) -> Int
+
+fn f(b: fn(Int) uses none) uses none { b(1) }
+fn g(b: fn(Int)) { f(b) }
+fn main() { g(x => print(x)) }
+=> 2:22 E303 b can use console, but the type of b in f allows nothing
+
+fn f(b: fn(Int, Int) -> Int) -> Int { return b(1) }
+fn main() { print(f((a, b) => a + b)) }
+=> 1:46 E206 wrong arguments to b: got (Int), it is a fn(Int, Int) -> Int
+
+fn f(b: fn(Int, Int) -> Int) -> Int { return b(1, 2) }
+fn main() { print(f((a, a) => a)) }
+=> 2:25 E205 a is the name of another variable of this function, choose a new one
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() {
+    let a = 1 let b = 1 let c = 1 let d = 1 let e = 1 let g = 1 let h = 1 let i = 1 let j = 1 let k = 1 let l = 1 let m = 1 let n = 1 let o = 1 let p = 1 let q = 1
+    print(f(x => x + a + b + c + d + e + g + h + i + j + k + l + m + n + o + p + q))
+}
+=> 4:13 E105 a function has at most 16 parameters, and the variables that it reads behind => count as well. Here are 17, so put several values into a record
+
+fn f(b: fn(Int)) { b(1) }
+fn main() {
+    var data = bytes(10)
+    f(x => { retains data <= 5B  print(data[x]) })
+}
+=> 4:27 E304 data belongs to the function around this =>, write retains there
+
+use http
+fn main() uses net, console { serveHttp(r => jsonResponse(200, "x"), 80) }
+=> 2:41 E206 serveHttp needs the name of a function here, because another process calls it
+
+fn even(n: Int) -> Bool { return n % 2 == 0 }
+fn main() { print([1, 2].map(even).len) let k = even(b: 3) }
+=> 2:54 E205 unknown variable: b, arguments have no names, write only the value
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn f2(b: fn(Int) -> Int) -> Int { return f2(b) }
+fn main() { print(f2(x => x)) }
+=> 2:42 E216 f2 calls itself each time and never ends, a repetition is written while true { }
+
+fn f(b: fn(Int) -> Int, n: Int) -> Int { return b(n) }
+fn main() { print(f(x => x)) }
+=> 2:19 E206 wrong arguments to f: got (fn(Int) -> Int), it is declared as fn f(b: fn(Int) -> Int, n: Int) -> Int
+
+fn f(b: fn(Int) -> Int, n: Int) -> Int { return b(n) }
+fn main() { print(f(5, x => x)) }
+=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function
+
+fn f(b: fn(Int -> Int)) { }
+fn main() { }
+=> 1:16 E100 expected a comma or ) in the type of a function, found ->
+
+fn f(b: fn Int) { }
+fn main() { }
+=> 1:12 E100 expected (, found Int
+
+fn f(n: Int, b: fn(Int) -> Int) -> Int { return b(n) }
+fn g(n: Int, b: fn(Int) -> Int) -> Int { if n == 0 { return b(1) } return h(n - 1, x => b(x)) }
+fn h(n: Int, b: fn(Int) -> Int) -> Int { return g(n, b) }
+fn main() { print(g(3, x => x)) }
+=> 3:49 E216 g gets a new function from itself each time, so its versions never end, hand its own parameter on as it is, or write a loop
+
+fn apply<T, U>(x: T, b: fn(T) -> U) -> U { return b(x) }
+fn main() {
+    let a: Int = apply("abc", s => s.len)
+    let b: Text = apply(3, n => n)
+    print(a) print(b)
+}
+=> 4:33 E206 a Text is needed behind =>, got Int, intText(n) makes a Text
+
+fn apply<T, U>(x: T, b: fn(T) -> U) -> U { return b(x) }
+fn main() { apply(3, n => print(n)) }
+=> 2:27 E206 print gives no value
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => f(y => x + y))) print(f(f(x => x))) }
+=> 2:50 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function
+
+fn f(b: fn(Int)) { b(1) }
+fn main() {
+    let xs = [1]
+    f(x => { xs.push(x) })
+    print(xs.len)
+}
+=> 4:14 E208 xs cannot change, declare it with var in line 3
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f(x => exitProgram(3))) }
+=> 2:26 E206 exitProgram gives no value
+
+fn deep<T>(x: T, n: Int, body: fn(Int) -> Int) -> Int {
+    if n == 0 { return body(1) }
+    return deep([x], n - 1, body)
+}
+fn main() { print(deep(1, 3, x => x)) }
+=> 3:12 E212 endless versions of deep, it calls itself with another type each time
+
+fn f(b: fn(Int) -> Int) -> Int { return b(1) }
+fn main() { print(f((x) => x)) }
+=> 2:22 E100 one name in front of => stands without parentheses, such as x => x + 1
+
+fn twice(f: (Int) => Int, n: Int) -> Int { return f(f(n)) }
+fn main() { }
+=> 1:13 E104 expected a type, found (, a parameter that is a function has a type such as fn(Int) -> Bool
+
+fn later(f: Function) { }
+fn main() { }
+=> 1:13 E210 unknown type: Function, a parameter that is a function has a type such as fn(Int) -> Text
+
+fn main() { let n = readLine().getOr("") print(n) }
+=> 1:38 E206 this Result has an Option inside, write ?.getOr(value) behind the call, the ? passes its failure on and getOr replaces a missing value
+
+fn main() { let name = readLine() print(name) }
+=> 1:35 E206 print cannot show a Result<Option<Text>>, name in line 1 is a Result, write ?.getOr(value) behind readLine(...) there, or take it apart with match
+
+fn main() { print("x" * 3) }
+=> 1:23 E206 a Text has no *, text.repeat(n) repeats it
+
+fn main() { let a = "7" print(a - 3) }
+=> 1:33 E206 a Text has no -, parseInt(text) and parseFloat(text) read a number
+
+fn main() { print(1e400) }
+=> 1:19 E108 1e400 is outside of Float, which ends at 1.7976931348623157e308
+
+fn main() { let total = 7 print(total / 2.0) }
+=> 1:41 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float
+
+enum S { Open Paid(n: Int) }
+fn main() { let s = S.from("Open")? }
+=> 2:23 E210 S.from needs an enum without values, compare the text and write S.Open
+
+fn main() { print([1, 2].keepWhere(b => b != 0).len) }
+=> 1:36 E205 unknown function: keepWhere, a list has map, filter, find, any, all, count, sum and sortedBy
+
+fn main() { print("ä€😀" + missing) }
+=> 1:27 E205 unknown variable: missing
+
+use decimal
+fn main() {
+    let a = decimal(floatText(0.1))
+    let b = decimal(floatText(0.2))
+    print(a.plus(b)?.decimalText())
+}
+=> 5:13 E206 wrong arguments to plus: got (Result<Decimal>, Result<Decimal>), it is declared as fn plus(a: Decimal, b: Decimal) -> Decimal, a in line 3 is a Result, write ? behind decimal(...) there, or take it apart with match
+
+use decimal
+fn main() { let a = decimal("1") print(a + 1) }
+=> 2:40 E206 type mismatch: expected Decimal, got Result<Decimal>, a in line 2 is a Result, write ? behind decimal(...) there, or take it apart with match
+
+use decimal
+fn main() { let n = 3 let p: Decimal = 2 print(n * p) }
+=> 2:48 E206 an Int and a Decimal do not go together, write decimalOf(n), or write n: Decimal = 3 in line 2
+
+use decimal
+fn main() { let n = 3 let p: Decimal = 2 print(p * n) }
+=> 2:52 E206 type mismatch: expected Decimal, got Int, write decimalOf(n), or write n: Decimal = 3 in line 2
+
+use decimal
+fn main() { let x = 0.5 let p: Decimal = x print(p) }
+=> 2:42 E206 type mismatch: expected Decimal, got Float, write decimalOfFloat(x)?, or write x: Decimal = 0.5 in line 2
+
+use decimal
+fn main() { let x = 0.5 let p: Decimal = 2 assert(x < p) }
+=> 2:51 E206 a Float and a Decimal do not go together, write decimalOfFloat(x)?, or write x: Decimal = 0.5 in line 2
+
+use decimal
+fn main() { let p: Decimal = 2 print(p / 3) }
+=> 2:40 E206 a Decimal has no /, because a quotient has to be rounded, write a.dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round
+
+use decimal
+fn main() { let p: Decimal = 2 print(10 % p) }
+=> 2:41 E206 a Decimal has no %, write a.remainder(b)
+
+use decimal
+fn main() { var p: Decimal = 2 p /= 3 print(p) }
+=> 2:39 E206 a Decimal has no /, because a quotient has to be rounded, write a.dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round
+
+use decimal
+fn main() { let p: Decimal = 2 print("a " + p) }
+=> 2:45 E206 type mismatch: expected Text, got Decimal, a.decimalText() makes a Text
+
+use decimal
+fn main() { let p: Decimal = 2 let l = [0.5, p] print(l.len) }
+=> 2:46 E206 this is a Decimal, but the value in front of it is a Float, so say first what is meant, such as let price: Decimal = ... or let prices: List<Decimal> = [...]
+
+use decimal
+fn main() { let p: Decimal = 2 let l = if p > 1 { 0 } else { p } print(l) }
+=> 2:62 E206 this is a Decimal, but the value in front of it is an Int, so say first what is meant, such as let price: Decimal = ... or let prices: List<Decimal> = [...]
+
+use decimal
+fn main() { let p: Decimal = 1e10001 print(p) }
+=> 2:30 E108 a Decimal has up to 10000 digits on each side of the point
+
+use decimal
+fn main() { let p: Decimal = "1.5" print(p) }
+=> 2:30 E206 type mismatch: expected Decimal, got Text, decimal(text)? reads a Decimal
+
+use decimal
+fn main() { let p: Decimal = 2 let n: Int = p print(n) }
+=> 2:45 E206 type mismatch: expected Int, got Decimal, a.decimalInt()? makes an Int of a Decimal without a fraction
+
+use decimal
+fn main() { let p: Decimal = 2 print([p].sorted().len) }
+=> 2:42 E206 sorted() needs a list of Int, Float or Text, write sortedBy(item => item.decimalOrder()) for the order of a list of Decimal
+
+use decimal
+fn main() { let p: Decimal = 2 print([p, p].sortedBy(x => x).len) }
+=> 2:54 E206 sortedBy needs Int, Float or Text values, got Decimal, write .decimalOrder() behind it
+
+use decimal
+record Decimal { x: Int }
+fn main() { let a = Decimal { x: 1 } print((a + a).x) }
+=> 3:47 E206 Decimal has only the operators == and !=
+
+fn main() { let items = [1] print("a", items, 3) }
+=> 1:40 E206 print requires Int, Bool, Float, Decimal or Text, got List<Int>, write toJson(items)
+
+record P { x: Int }
+fn main() { let p = P { x: 1 } print(p) }
+=> 2:32 E206 print requires Int, Bool, Float, Decimal or Text, got P, write print(toJson(p))
+
+fn main() { let found = [1].find(n => n == 1) print(found) }
+=> 1:47 E206 print cannot show an Option<Int>, write print(found.getOr(0)), or take the Option apart with match
+
+fn f(x: Option<Int>) -> Int { return x + 1 }
+fn main() { print(f(Some(1))) }
+=> 1:38 E206 type mismatch: expected Int, got Option<Int>, x is an Option, write x.getOr(value), or take it apart with match
+
+fn f(n: Int) -> Int {
+    let x = parseInt("1")
+    return n + x
+}
+fn main() { print(f(1)) }
+=> 3:16 E206 type mismatch: expected Int, got Result<Int>, x in line 2 is a Result, write .getOr(value) behind parseInt(...) there, or take it apart with match
+
+fn main() {
+    let t = readText("x")
+    if t == "a" { print(t) }
+}
+=> 3:13 E206 type mismatch: expected Result<Text>, got Text, t in line 2 is a Result, write ? behind readText(...) there, or take it apart with match
+
+fn main() {
+    let t = readText("x")
+    print(t.len)
+}
+=> 3:13 E210 unknown field len of Result<Text>, t in line 2 is a Result, write ? behind readText(...) there, or take it apart with match
+
+fn main() {
+    let data = readFile("x")
+    for x in data { print(x) }
+}
+=> 3:14 E206 for needs a List, Bytes or a range, got Result<Bytes>, data in line 2 is a Result, write ? behind readFile(...) there, or take it apart with match
+
+use decimal
+const VAT = 0.19
+fn main() { let p: Decimal = 2 print(VAT * p) }
+=> 3:38 E206 a Float and a Decimal do not go together, write decimalOfFloat(VAT)?, or write VAT: Decimal = 0.19 in line 2
+
+use decimal
+fn main() { print(decimal(true).isOk()) }
+=> 2:19 E206 wrong arguments to decimal: got (Bool), it is declared as fn decimal(text: Text) -> Result<Decimal>, decimal takes a Text, an Int or a Float
+
+use decimal
+fn main() { print(decimal("1", 2).isOk()) }
+=> 2:19 E206 wrong arguments to decimal: got (Text, Int), it is declared as fn decimal(text: Text) -> Result<Decimal>, decimal takes a Text, an Int or a Float
+
+use decimal
+fn main() { for count in 0..3 { let p: Decimal = count print(p) } }
+=> 2:50 E206 type mismatch: expected Decimal, got Int, write decimalOf(count)
+
+use decimal
+record Item { qty: Int }
+fn main() { let item = Item { qty: 1 } let p: Decimal = 3 print(item.qty * p) }
+=> 3:65 E206 an Int and a Decimal do not go together, write decimalOf(item.qty)
+
+use decimal
+fn half(x: Decimal) -> Decimal { return x * 0.5 }
+fn main() { for n in 0..3 { print(half(n)) } }
+=> 3:35 E206 wrong arguments to half: got (Int), it is declared as fn half(x: Decimal) -> Decimal, write decimalOf(n)
+
+use decimal
+fn main() { for n in 0..3 { let l: List<Decimal> = [n] print(l.len) } }
+=> 2:53 E206 type mismatch: expected Decimal, got Int, write decimalOf(n)
+
+use decimal
+fn main() { let x = 2.5 * 2.0 let p: Decimal = 1 if p > x { print(p) } }
+=> 2:57 E206 type mismatch: expected Decimal, got Float, write decimalOfFloat(x)?
+
+use decimal
+fn main() { let text = "3" let p: Decimal = 1 if p > text { print(p) } }
+=> 2:54 E206 type mismatch: expected Decimal, got Text, write decimal(text)?
+
+use decimal
+fn main() { let p: Decimal = 5 / 2 print(p) }
+=> 2:32 E206 a Decimal has no /, because a quotient has to be rounded, write a.dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round
+
+fn main() { print(floatText(1)) }
+=> 1:19 E205 wrong arguments to floatText: got (Int), write floatText(x: Float) -> Text, write floatText(1.0) or intText(1)
+
+fn main() { let n = 1 print(floatText(n)) }
+=> 1:29 E205 wrong arguments to floatText: got (Int), write floatText(x: Float) -> Text, write floatText(toFloat(n)) or intText(n)
+
+fn main() { let items = [1] items.print() }
+=> 1:35 E206 print requires Int, Bool, Float, Decimal or Text, got List<Int>, write print(toJson(items))
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let x = 5. print(x)
+}
+=> 4:22 E205 unknown variable: x
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    total = 5
+}
+=> 4:5 E205 unknown variable: total, a new variable is written let total = ..., or var for one that changes
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    int price = 250
+}
+=> 4:5 E205 unknown variable: int, a new variable is written let price = ..., or var for one that changes
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    var total: Int
+}
+=> 4:19 E100 expected =, found } in line 5, a variable needs its first value, such as var x = 0
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let mut n = 5
+}
+=> 4:13 E100 expected =, found n, a variable that changes is written var x = 0
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    var a = 1 var b = 2 a, b = b, a
+}
+=> 4:25 E213 nothing uses the Int from this line, assign it, or write let _ = in front when only the work matters
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(LIMIt)
+}
+=> 4:11 E205 unknown variable: LIMIt, did you mean LIMIT?
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(true and false)
+}
+=> 4:16 E100 expected a comma or ) behind an argument, found and, conditions use &&, || and !
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let n = 3 print(1 < n < 5)
+}
+=> 4:29 E206 type mismatch: expected Bool, got Int, compare one after the other, such as 0 < n && n < 5
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let n = 3 if n == 1 || 2 { }
+}
+=> 4:28 E206 type mismatch: expected Bool, got Int, both sides compare, such as n == 1 || n == 2
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let n = 3 print(!n == 3)
+}
+=> 4:22 E206 type mismatch: expected Bool, got Int, write != or put the comparison in parentheses
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let n = 3 let t = n == 1 ? "a" : "b"
+}
+=> 4:30 E209 ? stands behind a Result or an Option, got Int, a choice between two values is written if n == 1 { a } else { b }
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(5 <> 6)
+}
+=> 4:14 E104 expected a value, found >, values that differ are compared with !=
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let n = 3 print(n => 5)
+}
+=> 4:21 E205 => stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(2 ** 3)
+}
+=> 4:14 E104 expected a value, found *, pow(x, y) of the module math raises a Float to a power
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("ab" * 3)
+}
+=> 4:16 E206 a Text has no *, text.repeat(n) repeats it
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let z = [0] * 5
+}
+=> 4:19 E206 type mismatch: expected List<Int>, got Int
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("open: " + true)
+}
+=> 4:22 E206 type mismatch: expected Text, got Bool, toJson(value) makes a Text
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("list: " + [1, 2])
+}
+=> 4:22 E206 type mismatch: expected Text, got List<Int>, toJson(value) makes a Text
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    for (int i = 0; i < 3; i++) { }
+}
+=> 4:9 E104 expected a name, found (, a loop is written for i in 0..n { }
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    for n in 5 { }
+}
+=> 4:14 E206 for needs a List, Bytes or a range, got Int, such as for i in 0..n { }
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    for n in 0..10 step 2 { }
+}
+=> 4:20 E100 expected {, found step, a loop with other steps is written while i < n { }
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let r = 0..3
+}
+=> 4:14 E104 expected a value, found .., a range stands only behind in, such as for i in 0..n { }
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    for i in 0..3 { break 2 }
+}
+=> 4:27 E204 unreachable statement
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let day = 3 print(match day { 1..5 { "a" } else { "b" } })
+}
+=> 4:36 E100 expected {, found .., match compares with single values, use if for a range
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let day = 3 print(match day { 6: "a" else { "b" } })
+}
+=> 4:29 E210 unknown record: day, an arm is written 6 { } without a colon
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    record A { n: Int }
+}
+=> 4:5 E205 unknown variable: record
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    import math
+}
+=> 4:5 E205 unknown variable: import, a module is loaded with use name at the start of the file
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    area(width: 4, height: 5)
+}
+=> 4:10 E205 unknown variable: width, arguments have no names, write only the value
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console, input {
+    print(readLine().getOr(""))
+}
+=> 4:28 E206 this Result has an Option inside, write ?.getOr(value) behind the call, the ? passes its failure on and getOr replaces a missing value
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console, input {
+    print(readLine() + "!")
+}
+=> 4:11 E206 type mismatch: expected Option<Text>, got Result<Option<Text>>, write ?.getOr(value) behind the call, the ? passes its failure on and getOr replaces a missing value
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(log(8.0))
+}
+=> 4:11 E205 unknown function: log, Duoryn has print, and ln, log2 and log10 in the module math
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    write("a")
+}
+=> 4:5 E205 unknown function: write, Duoryn has print and writeBytes
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    assertEqual(1, 2)
+}
+=> 4:5 E205 unknown function: assertEqual, Duoryn has assert(a == b)
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    eprint(["a"])
+}
+=> 4:5 E206 eprint requires Int, Bool, Float, Decimal or Text, got List<Text>, write eprint(toJson(["a"]))
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(memoryLive(5))
+}
+=> 4:11 E205 wrong arguments to memoryLive: got (Int), write memoryLive() -> Int
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("hello"[1..3])
+}
+=> 4:19 E206 a Text has no items, text.slice(from, to) is a part, text.chars()[i] a character and text.asBytes()[i] a byte
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("hello"[0])
+}
+=> 4:19 E206 a Text has no items, text.slice(from, to) is a part, text.chars()[i] a character and text.asBytes()[i] a byte
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print([1, 2, 3][0..2])
+}
+=> 4:22 E100 expected ], found .., a part is written items.slice(from, to)
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    var names = ["a", "b"] names.remove("b")
+}
+=> 4:41 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(["b", "a"].sortedBy(w => -w))
+}
+=> 4:36 E206 a Text has no sign, parseInt(text) reads a number, and .reversed() behind sortedBy turns an order around
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(bytes("tea").len)
+}
+=> 4:11 E205 wrong arguments to bytes: got (Text), write bytes(n: Int) -> Bytes or bytes(n: Int, value: Int) -> Bytes, text.asBytes() makes Bytes of a Text
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(crc32c(5))
+}
+=> 4:11 E205 wrong arguments to crc32c: got (Int), write crc32c(data: Bytes) -> Int or crc32c(data: Bytes, before: Int) -> Int
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print([1, 2].join(", "))
+}
+=> 4:18 E205 wrong arguments to join: got (List<Int>, Text), write texts.join(separator: Text) -> Text, write items.map(intText).join(separator)
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(["a", "b"].sum())
+}
+=> 4:26 E206 sum adds Int or Float values, got Text, texts.join("") puts texts together
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    var list = [1] list.push([3, 4])
+}
+=> 4:30 E206 type mismatch: expected Int, got List<Int>, items += part adds a whole List
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let stock = emptyMap<Text, Int>() print(stock.tea)
+}
+=> 4:51 E210 unknown field tea of Map<Text, Int>, the value of a key is map[key], or map.getOr(key, other) when it can be missing
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("abc".reversed())
+}
+=> 4:17 E205 wrong arguments to reversed: got (Text), write items.reversed() -> List<T>, write text.chars().reversed().join("")
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("hello".take(2))
+}
+=> 4:19 E205 wrong arguments to take: got (Text, Int), write data.take(n: Int) -> Bytes, write text.slice(0, n)
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(["a"].indexOf("a", 1))
+}
+=> 4:17 E205 wrong arguments to indexOf: got (List<Text>, Text, Int), write text.indexOf(part: Text) -> Int or text.indexOf(part: Text, from: Int) -> Int or data.indexOf(byte: Int) -> Int or data.indexOf(byte: Int, from: Int) -> Int or data.indexOf(part: Bytes) -> Int or data.indexOf(part: Bytes, from: Int) -> Int or items.indexOf(value: T) -> Int, toJson(value) makes a Text
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console, files {
+    writeFile("a.txt", 7)?
+}
+=> 4:5 E205 wrong arguments to writeFile: got (Text, Int), write writeFile(path: Text, data: Bytes) -> Result<Bool> uses files
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console, process {
+    runCommand("ls")
+}
+=> 4:5 E205 unknown function: runCommand, add use process
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(Some(0).map(intText))
+}
+=> 4:23 E205 unknown variable: intText
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let text = "a" text.append("b")
+}
+=> 4:25 E205 unknown function: append, Duoryn has push
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let a = [1, 2] print(a.last())
+}
+=> 4:28 E205 unknown function: last, write items[items.len - 1]
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print("a" + 'b')
+}
+=> 4:17 E104 expected a value, found ', a text needs double quotes
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let s = "x" s[0] = "y"
+}
+=> 4:17 E208 s cannot change, declare it with var in line 4
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    print(f"total {5}")
+}
+=> 4:11 E205 unknown variable: f, join texts with + and intText(n)
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    const N = 5
+}
+=> 4:5 E205 unknown variable: const, a name inside a function is declared with let
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    return 5
+}
+=> 4:5 E206 main gives no result, exitProgram(code) ends the program with a number
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let a = null
+}
+=> 4:13 E205 unknown variable: null, Duoryn has None<T>()
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    if x = 5 { }
+}
+=> 4:8 E205 unknown variable: x
+
+const LIMIT = 5
+fn area(width: Int, height: Int) -> Int { return width * height }
+fn main() uses console {
+    let t = (1, 2)
+}
+=> 4:15 E100 expected ), found a comma, there are no tuples, use a record

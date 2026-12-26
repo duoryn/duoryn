@@ -83,7 +83,8 @@ fn run(job: Job) -> Result<Bool> uses clock, args, EFFECTS, random {
     if work.kind == "hang" && job.attempt == 1 { while true { } }
     if work.kind == "slow" && job.attempt == 1 {
         sleepMillis(400)
-        note("over " + job.id + " 1 ")
+        // A server that is asked to stop ends the pause, so this may be before the limit.
+        note(if stopping() { "early " } else { "over " } + job.id + " 1 ")
     }
     if work.kind == "long" {
         for _part in 0..3 {
@@ -265,9 +266,9 @@ def check(own, url):
         errors.seek(0)
         said = errors.read().decode()
         # A process that is killed while it writes can leave a part of its line in front of the next one.
-        words = re.compile("(try|back|not|time|over|start|ran|failed|done) ([^ ]+) ([0-9]+) ([^ ]*) [0-9]+$")
+        words = re.compile("(try|back|not|time|over|early|start|ran|failed|done) ([^ ]+) ([0-9]+) ([^ ]*) [0-9]+$")
         with log.open() as file: events = [found.groups() for found in map(words.search, file) if found]
-    done, running, keys, last, attempts = {}, {}, {}, {}, collections.Counter()
+    done, running, keys, last, attempts, early = {}, {}, {}, {}, collections.Counter(), 0
     backs, planned = collections.Counter(), collections.defaultdict(set)
     for event, id, attempt, key in events:
         attempt = int(attempt)
@@ -275,6 +276,9 @@ def check(own, url):
             backs[event, key] += 1
             continue
         if key.startswith("s"): planned[key].add(id)
+        if event == "early":
+            early += 1
+            continue
         if event == "time": wrong.append(f"{id} has another time than its schedule")
         elif event == "over": wrong.append(f"{id} went on after its time limit")
         elif event == "start":
@@ -300,7 +304,7 @@ def check(own, url):
         sure, unknown, jobs = backs["back", key], backs["try", key] - backs["back", key] - backs["not", key], len(planned[key])
         if not sure <= jobs <= sure + unknown: wrong.append(f"{jobs} jobs of the schedule {key} for {sure} to {sure + unknown} times")
     late = said.count("time limit over while running work")
-    print(f"jobs kill seed {options.seed}: {sent[0]} sent, {len(given)} ids, {len(done)} reported done and {sum(id not in done for id in attempts)} killed after it, {sum(attempts.values())} attempts, {kills} kills, {late} by the time limit, {restarts} restarts, {sum(map(len, planned.values()))} jobs of schedules for {sum(n for (event, _), n in backs.items() if event == 'back')} times, {crashes} crashes of the database, {len(wrong)} wrong")
+    print(f"jobs kill seed {options.seed}: {sent[0]} sent, {len(given)} ids, {len(done)} reported done and {sum(id not in done for id in attempts)} killed after it, {sum(attempts.values())} attempts, {kills} kills, {late} by the time limit, {restarts} restarts, {early} pauses ended by them, {sum(map(len, planned.values()))} jobs of schedules for {sum(n for (event, _), n in backs.items() if event == 'back')} times, {crashes} crashes of the database, {len(wrong)} wrong")
     for one in wrong[:5]: print("  " + one)
     if wrong: print(said[:1000])
     return len(wrong) > 0

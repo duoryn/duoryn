@@ -14,6 +14,7 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [demand.duo](../src/demand.duo) | Typed memory operations, argument ownership and local retention limits |
 | [moves.duo](../src/moves.duo) | Which read of a variable is its last one on every way through a function, so that the value moves on without a copy |
 | [reads.duo](../src/reads.duo) | Reads of a part of a variable, comparisons of texts and stores of single bytes, without counting owners |
+| [given.duo](../src/given.duo) | Functions as arguments: what stands behind `=>`, the variables that it takes along, and the versions of the functions that get it |
 | [inline.duo](../src/inline.duo) | Small functions in the place of their calls |
 | [cache.duo](../src/cache.duo) | Embedding and restoring relocatable runtime code |
 | [parser.duo](../src/parser.duo) and [locals.duo](../src/locals.duo) | Typed expressions, control flow, retention checks and consumer lifetimes |
@@ -33,7 +34,8 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [assertions.duo](../src/assertions.duo) | `assert`, and the values in its message |
 | [builtins.duo](../src/builtins.duo) | Checked runtime calls and their required effects |
 | [arithmetic.duo](../src/arithmetic.duo) | Checked operators |
-| [rows.duo](../src/rows.duo) | Lists that hold the plain fields of their records themselves |
+| [exact.duo](../src/exact.duo) | Numbers in the source and operators for the type `Decimal` of the module `decimal` |
+| [rows.duo](../src/rows.duo) | Lists that hold the plain words of their records and enum values themselves |
 | [equality.duo](../src/equality.duo) | Comparison of lists, maps, records, options and other values with parts |
 | [native.duo](../src/native.duo) and [linker.duo](../src/linker.duo) | Instruction encoding, ELF headers, call resolution, effect propagation and removal of unreachable code |
 | [optimizer.duo](../src/optimizer.duo) | The stages of the optimizer, for each function that a program needs |
@@ -74,6 +76,7 @@ For the full verification, run `./duoryn verify` from the distribution root. It 
 
 1. The scanner interns names and preserves file locations. The header pass resolves declarations and parameter types before bodies are checked.
 2. The first pass over the functions resolves types and versions of generic functions. For each variable it notes where it is read and changed, and the blocks around these places: the parts of an `if` or a `match`, the bodies of loops, and how each of them ends. Then a walk from the last use of every variable to its first one finds out for each read whether any way from there needs the value again.
+   What stands behind `=>` in an argument is a function without a name. This pass compiles it in the middle of the function around it, because the type of its result can settle a type parameter of the called function. The variables around it that it reads become further parameters, and the called function gets a version that hands them on. A variable that it changes is given away with its owner and comes back in a word with a fixed place, so there is no pointer to a variable and no object for a function.
 3. The second pass writes simple machine code with these answers. The last read of a variable hands its value on, any other one adds an owner. Every expression leaves its value in RAX, every variable has a word in the frame, and every operation is checked. This code never runs.
 4. The linker finds the functions that a program can reach, propagates permissions through their calls and rejects those that are missing.
 5. The optimizer reads the simple code of each reachable function back into values and blocks and writes its finished code.
@@ -87,7 +90,7 @@ A value is what one instruction computes, and it never changes. A variable that 
 
 | Stage | What it does |
 | --- | --- |
-| Values | Reads the simple code. A function whose finished code has at most about 100 bytes stands in the place of its calls, also inside other such bodies and up to twice in itself. Functions of the runtime only stand in others of the runtime. Of longer functions the callers take in the first question when one of its answers returns at once. |
+| Values | Reads the simple code. A function whose finished code has at most about 100 bytes stands in the place of its calls, also inside other such bodies and up to twice in itself. A function that is an argument, or takes one, does so up to about 1,000 bytes when it has only one call. The variables that it changes then go on as values, without the words in memory. Functions of the runtime only stand in others of the runtime. Of longer functions the callers take in the first question when one of its answers returns at once. |
 | Objects | Records, Options, Results and values of enums that never leave the function become variables. They need no memory, and no owners are counted. |
 | Owners | An argument that a function only looks at is lent: its caller releases it. Counting up and down again between two places falls away when another owner holds the value all the time. What remains becomes ordinary questions about the number of owners. |
 | Reuse | Leaves out what is known: a value worked out before, a word of memory that has not changed since, a check that cannot fail because of an earlier question or a loop, an overflow that the operands exclude. Divisions by constants become products and shifts. |

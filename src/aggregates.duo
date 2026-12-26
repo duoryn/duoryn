@@ -113,23 +113,45 @@ fn typeList(args: Int, count: Int) -> Text uses workspace {
 fn wrongArguments(f: Int, args: Int, count: Int) uses workspace, console {
     workSet(2, workGet(81))
     var way = ""
-    if count == workGet(f + 3) {
+    if count == openParameters(f) {
         for i in 0..count {
             let wanted = workGet(f + 17 + 2 * i)
-            if way == "" && !suits(workGet(args + i), wanted) { way = conversion(wanted, workGet(args + i)) }
+            if way == "" && !suits(workGet(args + i), wanted) { way = argumentConversion(i, wanted, workGet(args + i)) }
         }
     }
+    if readsExact(f) { way = ", decimal takes a Text, an Int or a Float" }
+    if unnamed(f) { stop("E206 wrong arguments to " + nameAt(cursor()) + ": got " + typeList(args, count) + ", it is a " + functionTypeText(workGet(givenOf(f) + 5)) + way) }
     stop("E206 wrong arguments to " + fullName(workGet(f)) + ": got " + typeList(args, count) + ", it is declared as " + signatureText(f) + way)
 }
+
+// Whether a function only makes another type of its value.
+fn changesType(name: Text) -> Bool { return name.startsWith("to") || name.startsWith("as") || name.startsWith("parse") || name.endsWith("Text") }
 
 // How the values of a call get the types that an operation takes. Of several
 // forms the one counts that the call comes closest to.
 fn wayToForm(name: Text, args: Int, count: Int) -> Text uses workspace {
+    if name == "floatText" && count == 1 && workGet(args) == 1 {
+        let value = argumentText(cursor(), 0)
+        var at = argumentAt(cursor(), 0)
+        if token(at) == 45 || token(at) == SIGN { at += 1 }
+        let number = token(at) == 128 && token(at + 1) == 41 && !value.contains("x")
+        if value != "" { return ", write floatText(" + if number { value + ".0" } else { "toFloat(" + value + ")" } + ") or intText(" + value + ")" }
+    }
+    let source = if count > 0 { workGet(args) } else { 0 }
+    if source == 3 {
+        if name == "bytes" { return ", text.asBytes() makes Bytes of a Text" }
+        if name == "take" { return ", write text.slice(0, n)" }
+        if name == "reversed" || name == "sorted" { return ", write text.chars()." + name + "().join(\"\")" }
+    }
+    if name == "join" && count == 2 && kind(source) == 1 && workGet(args + 1) == 3 {
+        let item = workGet(source + 1)
+        return ", write items.map(" + if item == 1 { "intText" } else if item == 5 { "floatText" } else if isExact(item) { "decimalText" } else { "item => toJson(item)" } + ").join(separator)"
+    }
     var fewest = count + 1
     var way = ""
     for line in referenceLines(name) {
         let types = typesOfForm(line)
-        if count == 1 && partOfLine(line, 2).endsWith("-> " + describeType(workGet(args))) { return ", the value is " + oneOf(workGet(args)) + " already" }
+        if count == 1 && changesType(name) && partOfLine(line, 2).endsWith("-> " + describeType(workGet(args))) { return ", the value is " + oneOf(workGet(args)) + " already" }
         if types.len == count {
             var wrong = 0
             var first = ""
@@ -139,7 +161,7 @@ fn wayToForm(name: Text, args: Int, count: Int) -> Text uses workspace {
                 let fits = if wanted < 6 { suits(got, wanted) } else { types[i].len < 2 || beforeSign(types[i], 60) == beforeSign(describeType(got), 60) }
                 if !fits {
                     wrong += 1
-                    if first == "" { first = conversion(wanted, got) }
+                    if first == "" { first = argumentConversion(i, wanted, got) }
                 }
             }
             if wrong < fewest {
@@ -228,6 +250,11 @@ fn infer(formal: Int, actual: Int, bindings: Int) -> Bool uses workspace, consol
         return true
     }
     if (k == 1 || k == 2 || k > 4 && k < 8) && kind(actual) == k { return infer(workGet(formal + 1), workGet(actual + 1), bindings) }
+    if k == 10 && kind(actual) == 10 {
+        if partCount(formal) != partCount(actual) || (resultOf(formal) == 0) != (resultOf(actual) == 0) { return false }
+        for i in 0..partCount(formal) { if !infer(partType(formal, i), partType(actual, i), bindings) { return false } }
+        return resultOf(formal) == 0 || infer(resultOf(formal), resultOf(actual), bindings)
+    }
     return actual == formal
 }
 
@@ -238,6 +265,11 @@ fn substitute(t: Int, bindings: Int) -> Int uses workspace, console {
     }
     if k == 1 || k == 2 || k > 4 && k < 8 {
         return typeOf(k, substitute(workGet(t + 1), bindings))
+    }
+    if k == 10 {
+        var parts = emptyList<Int>()
+        for i in 0..partCount(t) { parts.push(substitute(partType(t, i), bindings)) }
+        return functionTypeOf(parts, substitute(resultOf(t), bindings), allowedBy(t))
     }
     return t
 }
@@ -283,24 +315,27 @@ fn typeDepth(t: Int) -> Int uses workspace {
 // other types each time would never come to an end.
 const MOST_VERSIONS = 5000
 
+fn endlessTypes(f: Int) uses workspace, console { stop("E212 endless versions of " + fullName(workGet(f)) + ", it calls itself with another type each time") }
+
 // The version of a generic function for these arguments. Types that the call
-// names already stand behind them. The place of the call can want a type.
-fn specialize(f: Int, args: Int, n: Int, wanted: Int) -> Int uses workspace, console {
-    if n != workGet(f + 3) { wrongArguments(f, args, n) }
+// names already stand behind them. The place of the call can want a type. For the
+// functions among the arguments see given.duo.
+fn specialize(f: Int, args: Int, n: Int, wanted: Int, given: List<Int>) -> Int uses workspace, console {
+    if n != openParameters(f) { wrongArguments(f, args, n) }
     let bindings = args + 16
     for i in 0..n {
         if suits(workGet(args + i), workGet(f + 17 + 2 * i)) { workSet(args + i, workGet(f + 17 + 2 * i)) }
         if !infer(workGet(f + 17 + 2 * i), workGet(args + i), bindings) { wrongArguments(f, args, n) }
     }
-    if workGet(f + 50) == 0 {
-        return f
-    }
+    // What stands behind => knows the types of the function around it, and has them already.
+    if unnamed(f) || workGet(f + 50) == 0 && !takesFunctions(f) { return f }
     for i in 0..workGet(f + 50) {
         if workGet(bindings + i) == 0 && (wanted == 0 || !infer(workGet(f + 4), wanted, bindings) || workGet(bindings + i) == 0) {
             workSet(2, workGet(81))
             stop("E212 nothing tells the type " + spelling(workGet(f + 51 + i)) + " of " + fullName(workGet(f)) + ", write " + fullName(workGet(f)) + "<Type>(...)")
         }
     }
+    if takesFunctions(f) { return versionWith(f, bindings, given) }
     var variant = workGet(f + 60)
     var versions = 0
     while variant != 0 {
@@ -318,15 +353,11 @@ fn specialize(f: Int, args: Int, n: Int, wanted: Int) -> Int uses workspace, con
         }
         variant = workGet(variant + 60)
     }
-    let p = func(workGet(6))
-    if p + 64 > workGet(1007) { tooLarge("E404", "functions and versions of generic ones", 1006, 64) }
     for i in 0..workGet(f + 50) {
-        if versions == MOST_VERSIONS || typeDepth(workGet(bindings + i)) > 40 { stop("E212 endless versions of " + fullName(workGet(f)) + ", it calls itself with another type each time") }
+        if versions == MOST_VERSIONS || typeDepth(workGet(bindings + i)) > 40 { endlessTypes(f) }
     }
-    workSet(6, workGet(6) + 1)
-    for i in 0..64 {
-        workSet(p + i, workGet(f + i))
-    }
+    let p = newFunction()
+    for i in 0..64 { workSet(p + i, workGet(f + i)) }
     workSet(f + 60, p)
     workSet(p + 59, f)
     workSet(p + 4, substitute(workGet(f + 4), bindings))
@@ -429,7 +460,7 @@ fn listLiteral() -> Int uses workspace, console {
     if workGet(95) == cursor() - 1 && kind(workGet(94)) == 1 { hint = workGet(workGet(94) + 1) }
     // The first pass finds the type of the items.
     let note = noteIR()
-    let words = rowFields(workGet(note))
+    let words = rowWords(workGet(note))
     out(184)
     let capacity = reserve()
     pushValue()
@@ -448,11 +479,16 @@ fn listLiteral() -> Int uses workspace, console {
         var field = expression(1)
         arrived(1)
         if suits(field, hint) { field = hint }
+        if isExact(hint) && (field == 1 || field == 5) {
+            workSet(2, at)
+            checkType(field, hint)
+        }
         if item == 0 { item = field }
         if suits(field, item) { field = item }
         if field == 0 { givesNothing() }
         if field != item {
             workSet(2, at)
+            exactTooLate(field, item)
             checkType(field, item)
         }
         bound = withPart(bound, field)
@@ -513,6 +549,7 @@ fn givesField(t: Int, field: Int) -> Bool uses workspace {
 }
 
 fn unknownField(t: Int, field: Int) uses workspace, console {
+    if token(cursor() - 1) == field { workSet(2, cursor() - 1) }
     var names = emptyList<Text>()
     if kind(t) == 3 { for i in 0..workGet(t + 2) { names.push(spelling(workGet(workGet(t + 3) + 2 * i))) } }
     var known = if names.len > 1 { meant(spelling(field), names) } else { "" }
@@ -521,9 +558,9 @@ fn unknownField(t: Int, field: Int) uses workspace, console {
         known += names.join(", ")
     }
     if (kind(t) == 1 || t == 3 || t == 4 || isMap(t)) && (otherWord(spelling(field)) == "len" || meant(spelling(field), ["len", "length"]) != "") { known = ", use len" }
+    if known == "" && isMap(t) && canName(field) { known = ", the value of a key is map[key], or map.getOr(key, other) when it can be missing" }
     if enumOf(t) != 0 { known = ", an enum has only name, take its values apart with match" }
     if (kind(t) == 2 || kind(t) == 5) && givesField(workGet(t + 1), field) { known = howToOpen(t) }
-    if token(cursor() - 1) == field { workSet(2, cursor() - 1) }
     stop("E210 unknown field " + spelling(field) + " of " + describeType(t) + known)
 }
 
@@ -531,7 +568,7 @@ fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
     if t != 4 && kind(t) != 1 {
         if isMap(t) { stop("E206 for needs a List, Bytes or a range, map.keys() and map.values() make lists") }
         if t == 3 { stop("E206 for needs a List, Bytes or a range, text.asBytes() makes Bytes") }
-        stop("E206 for needs a List, Bytes or a range, got " + describeType(t) + openForItems(t))
+        stop("E206 for needs a List, Bytes or a range, got " + describeType(t) + if t == 1 { ", such as for i in 0..n { }" } else { openForItems(t) })
     }
     let collection = declare(0, t, false)
     save(collection)
@@ -549,7 +586,7 @@ fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
     load(index)
     loadInto(1, collection)
     let item = if t == 4 { 1 } else { workGet(t + 1) }
-    let words = rowFields(item)
+    let words = rowWords(item)
     if words > 0 { rowRead(words) } else { elementRead(t, true) }
     let floor = locals()
     let element = declare(id, item, false)
@@ -717,7 +754,7 @@ fn exactDecimal(at: Int) -> Int uses workspace {
     return (exponent + 1022) * 4503599627370496 + bits
 }
 
-fn floatConstant(at: Int) -> Int uses workspace {
+fn floatConstant(at: Int) -> Int uses workspace, console {
     var value = 0
     var scale = 1
     var fraction = false
@@ -740,6 +777,10 @@ fn floatConstant(at: Int) -> Int uses workspace {
     let known = 3753600 + 2 * (at % 200)
     if workGet(known) != at + 1 {
         workSet(known + 1, exactDecimal(at))
+        if workGet(known + 1) >= 9218868437227405312 {
+            workSet(2, at)
+            stop("E108 " + spanText(begin(at), end(at)) + " is outside of Float, which ends at 1.7976931348623157e308")
+        }
         workSet(known, at + 1)
     }
     return workGet(known + 1)

@@ -155,6 +155,10 @@ const RECORD = 3700079
 const MADE = 3700080
 const ADDER = 3700084
 const SEARCHES = 3700085
+// The functions that join two texts, make one of a number, and do both at once
+const JOINER = 3700089
+const NUMBER_TEXT = 3700090
+const NUMBER_JOINER = 3700091
 
 // What callers know about a finished function stands in one word: a bit for each
 // register that it changes, 0..15 and 16..31 for the vector registers, KNOWN_CHANGES,
@@ -1249,6 +1253,22 @@ fn ownedWhen(condition: Int, flag: Int, word: Int, next: Int) -> Int uses worksp
     return n
 }
 
+// text + intText(n) needs no text for the number: its digits go to the end of the other
+// one. The joining function would take over the only owner of that text, so nobody else
+// can have it when it comes from the last call. The function for both does it the long way
+// when there is no room.
+fn joinsNumber() -> Bool uses workspace, console {
+    let args = waitingList(2)
+    let n = workGet(args + 1)
+    if n != workGet(workGet(HOME) + 3) || workGet(n) != CALL || calledBy(n) != workGet(NUMBER_TEXT) { return false }
+    workSet(args + 1, workGet(workGet(n + 1)))
+    workSet(n + 1, args)
+    workSet(n + 2, 2)
+    workSet(n + 6, cellsLike(workGet(n + 6), workGet(NUMBER_JOINER)))
+    setVariable(0, n)
+    return true
+}
+
 fn readCall() uses workspace, console {
     let call = callHere(workGet(READ))
     assert(call >= 0)
@@ -1260,6 +1280,7 @@ fn readCall() uses workspace, console {
         setVariable(0, value)
         return
     }
+    if f == workGet(JOINER) && workGet(BODY) != workGet(NUMBER_JOINER) && joinsNumber() { return }
     let n = make(CALL, waitingList(workGet(f + 3)), workGet(f + 3))
     workSet(n + 6, cellsHere(call))
     if pairOf(f) > 0 { workSet(MADE, 1) }

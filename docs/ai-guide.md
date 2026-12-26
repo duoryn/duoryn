@@ -184,8 +184,9 @@ fn main() {
 | `text[0]`, `text.length` | `text.asBytes()[0]`, `text.len`. Both count bytes. |
 | `list[-1]`, `data[2:5]`, `[...a, ...b]` | `list[list.len - 1]`, `data.slice(2, 5)`, `data.slice(2)` up to the end, `a + b` |
 | `x & 1`, `1 << 3`, `0xff` | `bitAnd(x, 1)`, `shiftLeft(1, 3)`, `255` |
-| `(x) => x.price`, `x => { ... }` | `x => x.price`, without parentheses, in `map`, `filter`, `find`, `any`, `all`, `count`, `sum` and `sortedBy` of a list only. It can use all variables around it. Several steps stand in braces, and the last line is the value without `return`: `x => { let net = x.price * 80 net / 100 }`. |
+| `(x) => x.price`, `x => { ... }` | `x => x.price`, without parentheses for one name, in the operations of a list and as the argument of a function with a parameter such as `price: fn(Item) -> Int`. It can use all variables around it, and change those with `var`. Several steps stand in braces, and the last line is the value without `return`: `x => { let net = x.price * 80 net / 100 }`. |
 | `items.reduce(...)`, `items.forEach(...)` | `items.sum(x => x.price)` or a `for` loop |
+| A function in a variable, a field or a list, `return x => ...` | Only a parameter can be a function: `fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T>`, called as `retry(3, () => load(id))` or with a name. It can be called and handed on. `?` in it ends only the function behind `=>`. Write `fn(Text) uses files` when it needs more than `console`. |
 | `a ?? b`, `value.unwrap_or(b)` | `value.getOr(b)` for an `Option` or a `Result` |
 | `await`, `async` | Nothing. A call waits, and other workers go on. `fetchAll` sends several requests at once. |
 | `Buffer.from(text)`, `text.encode()` | Nothing. A `Text` can stand wherever `Bytes` are wanted, without a copy. The way back is `tryText(bytes)?`. |
@@ -197,7 +198,9 @@ fn main() {
 | `Point(1, 2)`, a constructor, `new Point()` | `Point { x: 1, y: 2 }`, in any order. A field declared as `x: Int = 0` can be left out. |
 | `1 + 1.5` | `toFloat(1) + 1.5`. Nothing converts by itself. |
 
-Numbers of either type have `min(a, b)`, `max(a, b)` and `abs(x)`. A `Float` has `sqrt`, `floor`, `ceil` and `round`, which give a `Float`, `toInt()`, which drops the decimals, and `fixed(n)`, which gives a `Text` with n decimals: `(2.0 / 3.0).fixed(2)` is `0.67`. Keep money as whole cents in an `Int`.
+Numbers of either type have `min(a, b)`, `max(a, b)` and `abs(x)`. A `Float` has `sqrt`, `floor`, `ceil` and `round`, which give a `Float`, `toInt()`, which drops the decimals, and `fixed(n)`, which gives a `Text` with n decimals: `(2.0 / 3.0).fixed(2)` is `0.67`. Money is a `Decimal` of the module `decimal`, or whole cents in an `Int`.
+
+`print("total", 3, true)` writes several values on one line with a blank between them, each a `Text`, `Int`, `Float`, `Bool` or `Decimal`. `print()` writes an empty line, and `print(toJson(value))` shows any other value.
 
 A function that only calculates in a few words costs no call, so give conditions and formulas names: `fn isLate(order: Order, now: Int) -> Bool { return order.due < now }`.
 
@@ -487,7 +490,7 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | `process` | `outputOf(program, arguments)?` gives the output as a Text, `runCommand(command)?` a result with `status`, `output` and `errors`. A `Command` has the fields `program`, `arguments`, `input`, `folder`, `variables`, `timeoutMillis` and `maxBytes`. |
 | `compress` | `compress("gzip", bytes)` or `compress("br", bytes)`, `crc32(bytes)` |
 | `pattern` | `pattern("\\d+")` for a pattern in the program, prepared once, `tryPattern(text)?` for one from outside, `matches(p, text)`, `firstMatch(p, text)` as an `Option` with `start`, `end` and `groups`, `allMatches(p, text)`, `replaceMatches(p, text, "$1")`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. The usual syntax without look around and `\\1`. Every search takes linear time. |
-| `decimal` | Exact numbers for money: `decimal("12.50")?`, `decimalOf(3)`, `a.plus(b)`, `a.minus(b)`, `a.times(b)`, `a.dividedBy(b, 2, Rounding.HalfEven)`, `a.rounded(2, Rounding.HalfUp)`, `a.compared(b) < 0`, `a.decimalText()`, `a.decimalFixed(2, Rounding.HalfEven)`, `amount.shares([1, 1, 1], 2)`. Never use a `Float` for money. |
+| `decimal` | Exact numbers for money: `let price: Decimal = 12.50`. A number in the source is exact wherever a `Decimal` is expected. `+`, `-`, `*`, `==` and `<` work between two of them, as in `price * 0.19` or `total > 0`. An `Int` variable needs `decimalOf(n)`, and `decimal(value)?` reads a Text, an Int or a Float. There is no `/`: `a.dividedBy(b, 2, Rounding.HalfEven)`, `a.rounded(2, Rounding.HalfUp)`. `print` shows it, a text needs `a.decimalText()`, `a.decimalFixed(2, Rounding.HalfEven)`, `amount.shares([1, 1, 1], 2)`. Never use a `Float` for money. In JSON it is a number with all its digits. |
 | `math` | `exp`, `ln`, `log2`, `log10`, `pow(x, y)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pi()`, `mean(list)`, `clamp(x, low, high)`, `dot(a, b)`, `argmax(list)`, `randomInt(low, high)` with both ends included |
 
 Available without `use`: everything above, `intText`, `parseInt`, `floatText`, `parseFloat`, `toFloat`, `x.toInt()`, `jsonQuote(text)`, `bytes(n)`, `filledList(n, value)`, `items.parallelMap(work)`. The [reference](reference.md) lists all operations with their types.
@@ -517,4 +520,4 @@ fn main() {}
 - Native programs run on Linux x86-64. The [portable edition](../portable/README.md) runs console programs on other systems. There `build FILE --library -o NAME.js` makes the public functions of a file without `main` callable from JavaScript, with types for TypeScript. Their values travel as JSON.
 - A request body has at most 1 MiB. `bodyLimit(bytes)` before `serveHttp` changes that, and a larger request gets the status 413. What waits for slow clients has at most 64 MiB, which `bufferLimit(bytes)` changes. Bodies from `staticFile` and `fileBytes` do not count.
 - An answer of `fetch` has at most 8 MiB unless `maxBytes` says otherwise, and one of PostgreSQL 64 MiB. A store has at most 240 MiB of current data, and a function at most 16 parameters.
-- There are no closures, no threads with shared memory and no debugger yet.
+- Only a parameter can hold a function. There are no threads with shared memory and there is no debugger yet.

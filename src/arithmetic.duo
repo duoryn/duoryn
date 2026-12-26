@@ -54,6 +54,9 @@ fn joinChain(first: Int, owned: Bool) -> Int uses workspace, console {
 
 fn combine(op: Int, t: Int) -> Int uses workspace, console {
     let rank = precedence(op)
+    if isExact(t) {
+        return combineExact(op)
+    }
     if t == 5 {
         return floating(op)
     }

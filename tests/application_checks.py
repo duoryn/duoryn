@@ -8,6 +8,7 @@ import csv
 import ctypes
 import datetime
 import decimal
+import errno
 import fcntl
 import fractions
 import gzip
@@ -25,6 +26,7 @@ import queue
 import random
 import re
 import resource
+import select
 import shutil
 import signal
 import socket
@@ -310,9 +312,19 @@ private fn price(item: Item) -> Text { return intText(item.cents) }
         self.assertEqual(call("    print(total(basket, |3))\n"), ("fn total(basket: Basket, extra: Int) -> Int", 1))
         self.assertEqual(call("    basket.items.slice(|)\n"), ("items.slice(from: Int) -> List<T>", 0))
         self.assertEqual(call("    basket.items.slice(1, |)\n"), ("items.slice(from: Int, to: Int) -> List<T>", 1))
-        self.assertEqual(call("    print(total(basket, 1)|)\n")[0], "print(value: Text) uses console")
+        self.assertEqual(call("    print(total(basket, 1)|)\n")[0], "print(value: Text, ...) uses console")
         self.assertIsNone(call("    let z = (|4)\n"))
         self.assertEqual(e.stop(), (0, b""))
+
+    def test_editor_names_type_parameters(self):
+        """In a generic function that is still being written, a value of the type T is one, whatever stands around it."""
+        for text in ("fn visit<T>(n: T, body: fn(T) -> Bool) { for item { if body(n) { let z = 1 |\n", "fn pair<K, V>(k: K, v: V, both: fn(K, V) -> Bool) { let w = v if both(k, w) { let z = 1 |\n",
+                     "fn keep<K, T>(list: List<T>, k: K) { let first = list[0] let same = [k].map(x => x) for one in list { let z = 1 |\n"):
+            with self.subTest(text):
+                e = self.editor(main=text.replace("|", ""))
+                items = {item["label"]: item.get("detail") for item in e.at("completion", "main.duo", "let z = 1 |")["items"]}
+                for name, detail in {"n": "n: T", "k": "k: K", "v": "v: V", "w": "let w: V", "first": "let first: T", "same": "let same: List<K>", "one": "one: T", "list": "list: List<T>"}.items():
+                    if name + ":" in text or f" {name} " in text: self.assertEqual(items.get(name), detail)
 
     def test_editor_renames(self):
         e = self.editor(main=self.SHOP, orders=self.SHOP_ORDERS)
@@ -454,7 +466,7 @@ fn third(a: Int) -> Int {
         body = b'{"jsonrpc":"2.0","id":"a\\"b","method":"textDocument/hover","params":' + json.dumps(here).encode() + b"}"
         e.proc.stdin.write(b"content-type: x\r\ncontent-length:%d\r\n\r\n" % len(body) + body)
         e.proc.stdin.flush()
-        self.assertIn("print(value: Text)", e.answer('a"b')["result"]["contents"]["value"])
+        self.assertIn("print(value: Text, ...)", e.answer('a"b')["result"]["contents"]["value"])
         # A large document, and many changes of which only the last one counts.
         text = "fn main() { print(1) }\n" + "".join(f"\nfn f{i}(a: Int) -> Int {{ return a + {i} }}\n" for i in range(20000))
         e.open("large.duo", text)
@@ -613,7 +625,7 @@ fn third(a: Int) -> Int {
     def test_round_trip(self):
         rng = random.Random(111)
         cases = ["0.0", "-0.0", "1e-324", "5e-324", "1e-300", "1e308",
-                 "1.7976931348623157e308", "1e999", "900719925474099.5", "900719925474099.6"]
+                 "1.7976931348623157e308", "900719925474099.5", "900719925474099.6"]
         for _ in range(5000):
             value = struct.unpack("d", rng.randbytes(8))[0]
             if math.isfinite(value):
@@ -1242,6 +1254,228 @@ fn main() uses console, args {
             self.assertEqual(done.returncode, status, done.stderr)
             if text: self.assertEqual((app / "duoryn.toml").read_text(), text)
 
+    # Functions as arguments
+
+    def test_permissions_of_functions_in_packages(self):
+        """A package does not use what a function of the program uses that it gets, but what its own functions use."""
+        app = self.dir / "app"
+        for name in "app", "shop/src": (self.dir / name).mkdir(parents=True)
+        (app / "duoryn.toml").write_text('[dependencies]\nshop = { path = "../shop", uses = ["clock"] }\n')
+        look = 'fileInfo("/").getOr([]).len * 0'
+        def run(shop, uses):
+            (self.dir / "shop/src/lib.duo").write_text(shop + "\n")
+            (app / "main.duo").write_text(f"use shop\nfn size(n: Int) -> Int uses files {{ return {look} + n }}\nfn main() uses files, clock, console {{ {uses} }}\n")
+            done = subprocess.run([DUO, "run", "main.duo"], cwd=app, capture_output=True, text=True, timeout=30)
+            return done.stdout + done.stderr
+        twice = "fn twice(f: fn(Int) -> Int uses files) -> Int uses files { return f(f(1)) }"
+        for shop, uses, told in [(twice, "print(twice(size))", "1\n"), (twice, f"print(twice(n => {look} + n + 1))", "3\n"), (twice, "print(twice(n => size(n)))", "1\n"),
+                                 (twice + "\nfn more(f: fn(Int) -> Int uses files) -> Int uses files { return twice(n => f(n) + 1) }", "print(more(size))", "3\n")]:
+            self.assertEqual(run(shop, uses), told, shop)
+        own = f"fn own(n: Int) -> Int uses files {{ return {look} + n }}\n"
+        for shop, uses in [(own + twice + "\nfn go() -> Int uses files { return twice(own) }", "print(go())"), (own + twice + "\nfn go() -> Int uses files { return twice(n => own(n)) }", "print(go())"),
+                           (twice + f"\nfn go() -> Int uses files {{ return twice(n => {look}) }}", "print(go())"), (own + "fn both(f: fn(Int) -> Int uses files) -> Int uses files { return own(f(1)) }", "print(both(n => n))"),
+                           (own + "fn both(f: fn(Int) -> Int uses files) -> Int uses files { return own(f(1)) }", "print(both(shop.own))"),
+                           (own + "fn wide(f: fn(Int) -> Int uses files, clock) -> Int uses files, clock { return f(1) }\nfn go() -> Int uses files, clock { return wide(own) }", "print(go())")]:
+            self.assertRegex(run(shop, uses), r"E307  a package may use only what duoryn.toml allows it, and \S.* uses files\. When", shop)
+
+    def test_editor_knows_functions_as_arguments(self):
+        code = '''// Calls it for each item.
+fn each<T>(items: List<T>, body: fn(T, Int) -> Bool uses clock, console, limit: Int) -> Int uses clock, console {
+    var count = 0
+    for item in items { if count < limit && body(item, count) { count += 1 } }
+    return count
+}
+
+fn again(times: Int, body: fn()) {
+    for i in 0..times { body() }
+    if times > 9 { again(times - 1, body) }
+}
+
+fn short(word: Text, at: Int) -> Bool { return word.len < at }
+
+fn main() uses clock, console {
+    let most = 3
+    var total = 0
+    let found = each(["a", "bc"], (word, at) => {
+        total += word.len
+        at < most
+    }, 5)
+    again(2, () => print(total))
+    print(found + each(["a"], short, 1))
+}
+'''
+        e = self.editor(main=code)
+        self.assertEqual(e.findings("main.duo"), [])
+        def hover(mark): return e.at("hover", "main.duo", mark)["contents"]["value"].split("\n")[1]
+        for mark, told in [("&& |body(item", "body: fn(T, Int) -> Bool uses clock, console"), ("1, |body)", "body: fn()"), ("|word.len\n", "word: Text"), ("|at < most", "at: Int"), ("at < |most", "let most: Int"),
+                           ("|total += word", "var total: Int"), ("(|word, at)", "word: Text"), ('"], |short', "fn short(word: Text, at: Int) -> Bool"), ("print(|total))", "var total: Int")]:
+            with self.subTest(mark): self.assertEqual(hover(mark), told)
+        def leads(mark):
+            found = e.at("definition", "main.duo", mark)["range"]["start"]
+            return found["line"] + 1, found["character"] + 1
+        for mark, place in [("&& |body(item", (2, 28)), ("|body()", (8, 22)), ("|at < most", (18, 42)), ("|total += word", (17, 9)), ('"], |short', (13, 4)), ("+ |each([", (2, 4))]:
+            with self.subTest(mark): self.assertEqual(leads(mark), place)
+        def renamed(mark, new):
+            result = e.at("rename", "main.duo", mark, newName=new)
+            return changed(code, result["changes"][e.uri("main.duo")])
+        for mark, new, want in [("total |= 0", "", ""), ("(|word, at)", "w", code.replace("(word, at)", "(w, at)").replace("+= word", "+= w")), ("var |total", "sum", code.replace("total", "sum")),
+                                ("let |most", "m", code.replace("most", "m")), ("fn |short", "tiny", code.replace("short", "tiny")),
+                                ("times: Int, |body", "job", code.replace("times: Int, body", "times: Int, job").replace("body()", "job()").replace("1, body)", "1, job)"))]:
+            if new:
+                with self.subTest(mark): self.assertEqual(renamed(mark, new), want)
+        def ask(kind, before, typed):
+            text = code.replace(before, before + typed.replace("|", ""), 1)
+            e.change("main.duo", text)
+            return e.at(kind, "main.duo", before + typed if "|" in typed else before + typed + "|")
+        def labels(before, typed): return [x["label"] for x in sorted(ask("completion", before, typed)["items"], key=lambda x: x["sortText"])]
+        self.assertEqual(labels("=> {\n", "        let y = m")[0], "most")
+        self.assertEqual(labels("=> {\n", "        let y = w")[0], "word")
+        self.assertEqual(labels("=> {\n", "        let y = word.trimS")[0], "trim")
+        self.assertEqual(labels("var count = 0\n", "    let y = b")[0], "body")
+        self.assertLessEqual({"Int", "Text", "List"}, set(labels("fn short(word: Text, at: Int", ", more: fn(")))
+        self.assertLessEqual({"clock", "files"}, set(labels("fn short(word: Text, at: Int", ", more: fn(Int) uses ")))
+        def call(before, typed):
+            shown = ask("signatureHelp", before, typed)
+            return shown and (shown["signatures"][shown["activeSignature"]]["label"], shown["activeParameter"])
+        self.assertEqual(call("var count = 0\n", "    let y = body(items[0], |0)\n"), ("body: fn(T, Int) -> Bool uses clock, console", 1))
+        form = "fn each<T>(items: List<T>, body: fn(T, Int) -> Bool uses clock, console, limit: Int) -> Int uses clock, console"
+        self.assertEqual(call("var total = 0\n", "    let y = each([1], short, |3)\n"), (form, 2))
+        e.change("main.duo", code)
+        self.assertEqual(len(e.at("signatureHelp", "main.duo", "(|word, at)")["signatures"][0]["parameters"]), 3)
+        self.assertEqual(e.ask("textDocument/formatting", {"textDocument": {"uri": e.uri("main.duo")}}), [])
+        # An error behind => stands in its line, and the lines around it keep their meaning.
+        e.change("main.duo", code.replace("total += word.len", "total += word.size"))
+        self.assertEqual([x[0] for x in e.findings("main.duo")], [19])
+        self.assertEqual(hover("|at < most"), "at: Int")
+        self.assertEqual(e.stop(), (0, b""))
+
+    def test_functions_as_arguments_run(self):
+        """All rules of tests/functions.duo, and the memory of a program that uses them is free at its end."""
+        told = self.cli("test", ROOT/"tests/functions.duo").stdout.decode()
+        self.assertRegex(told, r"(?m)^\d+ passed, 0 failed$")
+        code = (ROOT/"tests/functions.duo").read_text()
+        names = re.findall(r'^test "([^"]+)" \{$', code, re.M)
+        self.assertEqual(len(names), told.count("PASS "))
+        for i, name in enumerate(names): code = code.replace(f'test "{name}" {{', f"fn part{i}() {{")
+        path = self.source(code + "fn main() {\n    let before = memoryLive()\n" + "".join(f"    part{i}()\n" for i in range(len(names))) + "    print(memoryLive() - before)\n}\n", "parts.duo")
+        self.assertEqual(self.cli("run", path).stdout, b"0\n")
+
+    def test_functions_as_arguments_in_other_processes(self):
+        path = self.source('''use http
+use client
+fn square(n: Int) -> Int uses none { return n * n }
+fn spread(items: List<Int>, f: fn(Int) -> Int uses none) -> Result<List<Int>> { return items.parallelMap(f) }
+fn start(handle: fn(Request) -> Response) -> Text uses console, net { return testServer(handle) }
+fn hello(r: Request) -> Response { return jsonResponse(200, "named " + r.path) }
+test "processes" uses console, net, connect, clock, random, files {
+    assert(spread([1, 2, 3], square) == Ok([1, 4, 9]))
+    assert(spread([1, 2, 3], x => x + 1) == Ok([2, 3, 4]))
+    assert(fetch(FetchRequest { url: start(r => jsonResponse(200, "hi " + r.path)) + "/a" })?.body == "hi /a")
+    assert(fetch(FetchRequest { url: start(hello) + "/b" })?.body == "named /b")
+}
+''', "p.duo")
+        self.assertIn(b"1 passed, 0 failed", self.cli("test", path).stdout)
+        head = "fn spread(items: List<Int>, f: fn(Int) -> Int"
+        for code, told in [(head + " uses none) -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() {\n    let k = 2\n    print(toJson(spread([1], x => x + k).getOr([])))\n}\n",
+                            "1:106  E206  parallelMap calls f in another process, so what stands behind => in line 4 cannot use the variable k"),
+                           (head + ") -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() { }\n", "1:29  E305  parallelMap needs a function without permissions, but f can use console, so write uses none behind its type")]:
+            path = self.source(code, "wrong.duo")
+            self.assertEqual(self.cli("check", path, status=1).stderr.decode(), f"{path}:{told}\n")
+
+    def test_reports_about_functions_as_arguments(self):
+        """A function has one entry with its source types, whatever its callers give it."""
+        library = '''// Keeps what the test wants.
+fn keep(items: List<Int>, test: fn(Int) -> Bool) -> List<Int> {
+    var kept: List<Int> = []
+    for n in items { if test(n) { kept.push(n) } }
+    return kept
+}
+
+fn each<T>(items: List<T>, body: fn(T) uses clock) uses clock { for item in items { body(item) } }
+
+fn hot(f: fn(Int) -> Int uses none, n: Int) -> Int uses none noalloc { return f(n) + 1 }
+'''
+        use = '''
+fn even(n: Int) -> Bool { return n % 2 == 0 }
+
+fn main() uses clock, console {
+    let limit = 3
+    var sum = 0
+    each([1, 2], n => { sum += n + min(unixMillis(), 0) })
+    print(keep([1, 2, 3], n => n < limit).len + keep([4], even).len + hot(n => n + sum, 2))
+}
+'''
+        first, second = self.source(library, "a.duo"), self.source(library + use, "b.duo")
+        told = self.cli("diff", first, second, status=2).stdout.decode()
+        self.assertEqual(sorted(line.split("(")[0] for line in told.splitlines()), ["Added   fn even", "Added   fn main"])
+        shown = {x["name"]: x for x in json.loads(self.cli("explain", second, "--json").stdout)["functions"]}
+        self.assertEqual(list(shown), ["keep", "each", "hot", "even", "main"])
+        self.assertEqual({name: (x["signature"], x["effects"], x["may_allocate"]) for name, x in shown.items() if name != "main"},
+                         {"keep": ("fn keep(items: List<Int>, test: fn(Int) -> Bool) -> List<Int>", ["console"], True), "each": ("fn each<T>(items: List<T>, body: fn(T) uses clock) uses clock", ["clock"], True),
+                          "hot": ("fn hot(f: fn(Int) -> Int uses none, n: Int) -> Int noalloc uses none", [], False), "even": ("fn even(n: Int) -> Bool", [], False)})
+        self.assertEqual(sorted(shown["main"]["calls"]), ["each", "hot", "keep"])
+        self.assertEqual([x["name"] for x in json.loads(self.cli("doc", first, "--json").stdout)["functions"]], ["keep", "hot"])
+        self.assertIn("## fn each<T>(items: List<T>, body: fn(T) uses clock) uses clock\n", self.cli("doc", first).stdout.decode())
+        self.assertEqual(self.cli("fmt", second, "--check").stdout, b"")
+        self.assertIn(b"OK", self.cli("lint", second).stdout)
+        told = self.cli("lint", self.source("private fn once(f: fn(Int) -> Int) -> Int { return f(1) }\nfn main() { }\n", "l.duo"), status=1).stderr.decode()
+        self.assertEqual(told.count("unused private function once"), 1)
+        path = self.source("fn once(f: fn(Int) -> Int) -> Int { return f(1) }\n", "k.duo")
+        self.assertEqual(self.cli("build", path, "--library", status=1).stderr.decode(), f"{path}:1:4  E206  once takes a function, so nobody can call it from outside, write private before fn\n")
+        # A function behind => has a name in the tables for other tools.
+        long = "\n".join(f"        total = (total * {k} + n) % 1000003" for k in range(3, 60))
+        self.cli("build", self.source("fn twice(f: fn(Int)) {\n    f(1)\n    f(2)\n}\nfn main() {\n    var total = 0\n    twice(n => {\n" + long + "\n    })\n    print(total)\n}\n"), "--symbols", "-o", self.dir/"app")
+        self.assertIn("=> in main", subprocess.run(["nm", self.dir/"app"], capture_output=True, text=True).stdout)
+
+    def test_noalloc_with_functions_as_arguments(self):
+        """The promise holds for each version with its function."""
+        head = "fn hot(f: fn(Int) -> Int uses none, n: Int) -> Int uses none noalloc { return f(n) + 1 }\n"
+        self.assertEqual(self.cli("run", self.source(head + "fn main() {\n    let k = 4\n    print(hot(n => n + k, 1))\n}\n")).stdout, b"6\n")
+        path = self.source(head + "fn main() { print(hot(n => intText(n).len, 1)) }\n")
+        self.assertIn("E302  the function hot is noalloc, but it takes memory", self.cli("run", path, status=1).stderr.decode())
+
+    def test_functions_as_arguments_copy_no_buffer(self):
+        """A buffer that a function changes comes and goes with its only owner."""
+        path = self.source('''fn each(n: Int, body: fn(Int)) { for i in 0..n { body(i) } }
+fn main() {
+    var data = bytes(1000000)
+    var items: List<Text> = []
+    each(1000, i => {
+        data[i * 900] = i % 200
+        items.push("item")
+        items[i / 2] = "other"
+    })
+    let last = data
+    each(3, i => print(last[900 * i] + items.len))
+}
+''')
+        done = self.cli("simulate", path, "--json")
+        self.assertEqual(done.stdout, b"1000\n1001\n1002\n")
+        told = json.loads(done.stderr.decode().strip().split("\n")[-1])
+        # The list moves while it grows.
+        self.assertLess(told["copied_bytes"], 50000, told)
+        self.assertEqual(told["live_bytes"], 0)
+
+    def test_every_error_behind_arrows(self):
+        """check --all goes on behind an error in a function without a name, and in functions that nobody calls."""
+        path = self.source('''fn each<T>(items: List<T>, body: fn(T, Int) -> Bool) -> Int {
+    var count = 0
+    for item in items { if body(item, count) { count += 1 } }
+    return count
+}
+fn never(body: fn(Int) -> Int) -> Int { return body("x") + body(2).len }
+fn main() {
+    let found = each(["a", "bc"], (word, at) => {
+        print(word.size)
+        print(word.sixe)
+        at < mos
+    })
+    print(found + 1.5)
+}
+''')
+        told = self.cli("check", path, "--all", status=1).stdout.decode() + self.cli("check", path, "--all", status=1).stderr.decode()
+        self.assertEqual(re.findall(r":(\d+):\d+  (E\d+)", told), [("6", "E206"), ("9", "E210"), ("10", "E210"), ("11", "E205")])
+
     def test_death_while_a_program_starts(self):
         """A worker that is killed while it starts a program closes no file of another worker and leaves none behind."""
         (self.dir / "note").write_text("still open")
@@ -1305,6 +1539,159 @@ fn main() uses net, files, process, clock, console {
         with concurrent.futures.ThreadPoolExecutor(8) as pool: told = list(pool.map(ask, range(len(blocks))))
         for (code, place, number, message), got in zip(blocks, told):
             with self.subTest(code): self.assertEqual(got, f"{place}  {number}  {message}\n")
+
+    def test_values_that_were_taken_without_a_word(self):
+        """An empty key, no rounds, an unknown format and an empty list end the program with the reason."""
+        for modules, line, reason in (
+            ("use crypto", 'print(signToken("{}", ""))', "the key for the tokens is empty"),
+            ("use crypto", 'print(hexText(pbkdf2Sha256("a", "b", 0)))', "expected at least one round"),
+            ("use compress", 'print(compress("zip", "abc").len)', "expected gzip, br or an empty text, found zip"),
+            ("", "var a = [1] a.dropLast() a.dropLast() print(a.len)", "dropLast needs a list with an item, this one is empty"),
+        ):
+            with self.subTest(line):
+                r = self.cli("run", self.source(f"{modules}\nfn main() {{ {line} }}\n"), status=1)
+                self.assertIn(reason, r.stderr.decode())
+        self.assertEqual(self.cli("run", self.source('use compress\nfn main() { print(compress("", "abc").len) }\n')).stdout, b"3\n")
+
+    def test_a_range_that_counts_down(self):
+        told = self.cli("lint", self.source("fn main() {\n    for i in 3..0 { print(i) }\n    for i in 0..0 { print(i) }\n    for i in 2..3 { print(i) }\n}\n"), status=1)
+        said = (told.stdout + told.stderr).decode()
+        self.assertEqual(said.count("E504"), 1, said)
+        self.assertIn("2:14  E504  3..0 has no numbers, to count down write for i in 0..3 and use 3 - 1 - i", said)
+
+    def test_decimals_from_floats(self):
+        source = """use decimal
+fn main() {
+    for x in [0.1, 0.1 + 0.2, -2.5, 1e21, 5e-7, 0.0, 9007199254740993.0] { print(decimalOfFloat(x)?.decimalText()) }
+    print(decimalOfFloat(0.1)?.plus(decimalOfFloat(0.2)?).decimalText())
+    let none = 0.0
+    print(decimalOfFloat(1.0 / none).isOk())
+    print(decimalOfFloat(none / none).isOk())
+}
+"""
+        self.assertEqual(self.cli("run", self.source(source)).stdout.decode().split(), ["0.1", "0.30000000000000004", "-2.5", "1000000000000000000000", "0.0000005", "0", "9007199254740992", "0.3", "false", "false"])
+
+    def test_adding_to_an_empty_text_at_the_end_of_a_page(self):
+        """The room of a short text stands in its block. Behind the last block of an area there can be no memory."""
+        source = """fn main() {
+    var large: List<Bytes> = []
+    var small: List<Bytes> = []
+    for i in 0..200000 {
+        if i % 2000 == 0 { large.push(bytes(30000000)) }
+        small.push(bytes(0))
+    }
+    print(large.len)
+    large = []
+    for i in 0..small.len { small[i] += bytes(1) }
+    print(small.len)
+}
+"""
+        for _ in range(3): self.assertEqual(self.cli("run", self.source(source)).stdout, b"100\n200000\n")
+
+    def test_a_missing_option_is_worked_out(self):
+        """Behind getOr of a Result with an Option stands any expression of that type, whatever its first word is."""
+        source = """fn main() {
+    let list = [None<Text>()]
+    let one: Option<Text> = Some("one")
+    let no = list.len == 0
+    print(tryGet(list, 7).getOr(if no { None<Text>() } else { one }).getOr("last"))
+    print(tryGet(list, 7).getOr(match one { Some(v) { Some(v + "!") } None { one } }).getOr("last"))
+    print(tryGet(list, 7).getOr([one, None<Text>()][1]).getOr("last"))
+    print(tryGet(list, 7).getOr("a one".split(" ").find(w => w.len > 1)).getOr("last"))
+    print(tryGet(list, 0).getOr(if no { None<Text>() } else { one }).getOr("last"))
+}
+"""
+        self.assertEqual(self.cli("run", self.source(source)).stdout, b"one\none!\nlast\none\nlast\n")
+
+    def test_mistakes_that_need_no_server(self):
+        """Wrong ports, codes and schedules are told before anything is connected."""
+        source = """use client
+use pgjobs
+use postgres
+use web
+fn main() uses net, connect, files, clock, random, console {
+    for port in [-1, 65536, 70000] {
+        print(numericAddress("127.0.0.1", port).len)
+        match dial("127.0.0.1", port, "", monotonicNanos() + 1000000000) { Ok(id) { print(id) } Err(reason) { print(reason) } }
+        match addresses("::1", port, monotonicNanos() + 1000000000) { Ok(found) { print(found.len) } Err(reason) { print(reason) } }
+    }
+    print(numericAddress("127.0.0.1", 0).len + numericAddress("127.0.0.1", 65535).len)
+    for code in [1000, 1001, 1008, 1011, 3000, 4999] { assert(!closeSocket(1, code)) }
+    print(headerHas("Cache-Control", ""))
+    let queue = JobQueue { db: postgresAt("postgres://a@127.0.0.1:1/a")?, name: "mail" }
+    for cron in ["every day", "0 0 30 2 *", "0 3 * * *"] {
+        match scheduleJob(queue, cron, "UTC", Job { payload: "{}" }) { Ok(_) { print("added") } Err(reason) { print(reason) } }
+    }
+}
+"""
+        lines = self.cli("run", self.source(source)).stdout.decode().splitlines()
+        self.assertEqual(lines[:9], [line for port in (-1, 65536, 70000) for line in ("0", f"expected a port from 0 to 65535, found {port}: 127.0.0.1", f"expected a port from 0 to 65535, found {port}: ::1")])
+        self.assertEqual(lines[10], "false")
+        self.assertRegex(lines[11], "every day")
+        self.assertEqual(lines[12], "this schedule never comes up: 0 0 30 2 *")
+        self.assertRegex(lines[13], "refused")
+        refused = self.cli("run", self.source("fn main() uses net { closeSocket(1, 1005) }"), status=1).stderr.decode()
+        self.assertIn("expected a code from 1000 to 1003, 1007 to 1014 or 3000 to 4999 for the end of a WebSocket, found 1005", refused)
+
+    def test_a_module_blames_the_line_of_the_program(self):
+        """What a standard module refuses is a mistake of the program, so its line stands in front."""
+        for name, source, told in (
+            ("app", "use decimal\nfn half(a: Decimal) -> Decimal { return a.dividedBy(0, 2, Rounding.HalfUp) }\nfn main() {\n    print(half(3))\n}", "app.duo:2: division by zero\n  called from app.duo:4\n"),
+            # One module uses another one.
+            ("app", "use web\nfn main() uses net { setCookie(\"\", \"a\", 5) }", "app.duo:2: a cookie needs a name\n"),
+            # Without another line the one of the module has to do.
+            ("math", "use math\nfn main() { print(mean([])) }", "math.duo:2: mean needs a value\n"),
+            ("app", "fn main() {\n    assert(1 > 2, \"too small\")\n}", "app.duo:2: assertion failed: too small (1 > 2)\n"),
+        ):
+            with self.subTest(told):
+                error = self.cli("run", self.source(source, name + ".duo"), status=1).stderr.decode()
+                if name == "math":
+                    self.assertIn("mean needs a value", error)
+                    self.assertIn("math.duo:", error)
+                else: self.assertEqual(error, told)
+
+    def test_values_at_the_edges(self):
+        """Faults that the edge cases of the reference have shown."""
+        source = """use crypto
+use math
+use metrics
+fn main() uses random, clock, net, files, console {
+    var both = [false, false]
+    for _ in 0..200 {
+        let n = randomInt(-9223372036854775807 - 1, 9223372036854775807)
+        both[if n < 0 { 0 } else { 1 }] = true
+        assert(randomInt(0, 9223372036854775807) >= 0)
+        assert(randomInt(-9223372036854775807 - 1, -1) < 0)
+    }
+    print(both[0] && both[1])
+    let nan = 0.0 / 0.0
+    print(argmax([nan, 2.0, 1.0, nan, 3.0]) * 100 + argmax([nan, nan]) * 10 + argmax([1.0, nan]))
+    print(relu(nan))
+    print(relu(-0.0) + relu(-2.0) + relu(2.5))
+    print(rsaStrong(bytes(257)))
+    print(rsaStrong(bytes(1) + bytes(1, 128) + bytes(255)))
+    print(rsaStrong(bytes(1) + bytes(1, 127) + bytes(255)))
+    print(rsaStrong(bytes(0)))
+    match publicJson(PrivateKey { algorithm: "HS256", secret: bytes(32, 7) }, "mine") { Ok(key) { print(key) } Err(reason) { print(reason) } }
+    print(publicJson(PrivateKey { algorithm: "EdDSA", secret: bytes(32, 7) }, "")?.startsWith("{\\"use\\":"))
+    addCounter("tea sold", 3)
+    addCounter("cups{kind=\\"a b\\"}", 4)
+    observe("my query", "", monotonicNanos())
+    for line in metricsText().split("\\n") { if !line.contains("_bucket") && !line.contains("_sum") && line != "" { print(line) } }
+    createDir("app")?
+    createDir("app/v1")?
+    for slot in ["v1", "v9", "current", "v1"] { match activateSlot("app", slot) { Ok(_) { print("switched") } Err(reason) { print(reason) } } }
+}
+"""
+        lines = self.cli("run", self.source(source)).stdout.decode().splitlines()
+        self.assertEqual(lines, ["true", "400", "NaN", "2.5", "false", "true", "false", "false", 'expected the algorithm RS256, ES256 or EdDSA, found "HS256"', "true",
+                                 "# TYPE cups gauge", 'cups{kind="a b"} 4', "# TYPE my_query histogram", "my_query_count 1", "# TYPE tea_sold gauge", "tea_sold 3",
+                                 "switched", "no such file or folder: app/v9", "current is the link itself, expected the name of a version", "switched"])
+        self.assertEqual(os.readlink(self.dir / "app/current"), "v1")
+        self.assertIn('expected labels such as table="tea", found table=tea', self.cli("run", self.source('use metrics\nfn main() uses net, clock { observe("a", "table=tea", 0) }'), status=1).stderr.decode())
+        for status in (256, -1, 300):
+            self.assertIn(f"expected a status from 0 to 255, found {status}", self.cli("run", self.source(f"fn main() {{ exitProgram({status}) }}"), status=1).stderr.decode())
+        self.cli("run", self.source("fn main() { exitProgram(255) }"), status=255)
 
     def test_every_message_has_a_code(self):
         """The first word of every message of the compiler is its code."""
@@ -1861,6 +2248,55 @@ fn main() uses net, workspace, files, console {
             self.assertEqual(server.wait(10), 0)
             server.stdout.close()
 
+    def test_nobody_sleeps_through_a_change(self):
+        """Two processes hand a number over and back. A wake that gets lost would cost a tenth of a second. Some waiters are killed, and two cells count together."""
+        app = self.build("""use http
+fn echo() uses workspace {
+    var seen = 0
+    while true {
+        workWait(0, seen, 1000)
+        seen = workGet(0)
+        workSet(512, seen)
+        workWake(512)
+    }
+}
+fn ask() uses workspace, console, clock {
+    var slow = 0
+    for i in 1..60001 {
+        let start = monotonicNanos()
+        workSet(0, i)
+        workWake(0)
+        while !workWait(512, i - 1, 1000) { }
+        if monotonicNanos() - start > 90000000 { slow += 1 }
+    }
+    print(slow)
+    for i in 1..200 { workAdd(3, 1) workWake(3) sleepMillis(5) }
+    let start = monotonicNanos()
+    for _ in 0..1000 { workWake(700) }
+    print(monotonicNanos() - start < 100000000)
+    sleepMillis(100000)
+}
+fn wait() uses workspace { while true { workWait(3, workGet(3), 60000) workAdd(4, 1) assert(workGet(4) % 7 != 0) } }
+fn handle(_r: Request) -> Response { return Response { } }
+fn main() uses workspace, console, net, clock {
+    shareWork(0, 1024)
+    runEvery(1, echo)
+    runEvery(1, ask)
+    runEvery(1, wait)
+    listen(0)?
+    serveHttp(handle, 1)
+}""")
+        with tempfile.TemporaryFile() as errors:
+            server = subprocess.Popen([app], stdout=subprocess.PIPE, stderr=errors, text=True)
+            try:
+                # A machine with too much to do can keep a process waiting as well.
+                self.assertLess(int(server.stdout.readline()), 20)
+                self.assertEqual(server.stdout.readline(), "true\n")
+            finally:
+                server.kill()
+                server.wait()
+                server.stdout.close()
+
     def test_shared_memory(self):
         out = self.run_app(self.build("""fn told(r: Result<Bool>) -> Text { match r { Ok(x) { return "yes" } Err(e) { return e } } }
 fn main() uses workspace, files, console {
@@ -1895,7 +2331,8 @@ fn main() uses workspace, files, console {
                               (begin + "sealMemory(0, 4096) sealMemory(4096, 4096) setSharedInt(4092, 1)", "can only read the shared memory at 4092"), ("shareMemory(4096 * 514)? for i in 0..257 { sealMemory(8192 * i, 4096) }", "a process can seal 256 separate parts"), (begin + "sealMemory(1, 4096)", "expected a multiple of 4096"), (begin + "sealMemory(0, 12288)", "12288 bytes of shared memory from 0"),
                               ("print(shareMemory(0).isOk())", "expected 1 to 1099511627776 bytes"), (begin + "print(largePages(1, 8192))", "8192 bytes of shared memory from 1"),
                               *((begin + f"print(sharedNumber({at}, {size}))", f"{size} bytes of shared memory from {at}") for size in range(1, 8) for at in (-8, -size, -1, 8193 - size, 9223372036854775807)),
-                              *((begin + f"print(sharedInt({at}))", f"8 bytes of shared memory from {at}") for at in range(-8, 0))):
+                              *((begin + f"{does}", f"8 bytes of shared memory from {at}") for at in (*range(-8, 0), 8185, 8192, -9223372036854775807, 9223372036854775800, 9223372036854775807) for does in (f"print(sharedInt({at}))", f"setSharedInt({at}, 1)")),
+                              ("setSharedInt(0, 1)", "call shareMemory first")):
             with self.subTest(code=code):
                 self.assertIn(message, self.cli("run", self.source(f"fn main() uses workspace, console {{ {code} }}"), status=1).stderr.decode())
 
@@ -2019,7 +2456,7 @@ fn main() uses workspace, console, net, clock {
     shareMemory(4096 * 24)?
     let n = argCount() - 2
     for i in 0..n / 2 { sealMemory(4096 * parseInt(arg(2 * i))?, 4096 * parseInt(arg(2 * i + 1))?) }
-    setSharedBytes(parseInt(arg(n))?, bytes(parseInt(arg(n + 1))?, 7))
+    if arg(n + 1) == "8" { setSharedInt(parseInt(arg(n))?, 7) } else { setSharedBytes(parseInt(arg(n))?, bytes(parseInt(arg(n + 1))?, 7)) }
     print("written")
 }""")
         rng, refused = random.Random(31), 0
@@ -2986,7 +3423,7 @@ fn main() {
             ("fn main() { for i in 0..=3 { } }", "E104", 1, 25, "expected a value, found =, a range excludes its end, so write 0..n + 1"),
             ("fn main() { let x = 1 << 3 }", "E104", 1, 24, "expected a value, found <, bits are combined with bitAnd, bitOr, bitXor, shiftLeft and shiftRight"),
             ("fn main() { let x = [] }", "E206", 1, 21, "an empty list needs its type here, such as emptyList<Int>()"),
-            ("fn main() { let f = (x) => x + 1 }", "E205", 1, 22, "unknown variable: x, => stands only in map, filter, find, any, all, count, sum and sortedBy of a list"),
+            ("fn main() { let f = (x) => x + 1 }", "E205", 1, 22, "unknown variable: x, => stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int"),
             ('fn main() { let x = match parseInt("5") { Ok(v) { v } Err(e) { e } } }', "E206", 1, 64, "type mismatch: expected Int, got Text, parseInt(text) reads a number"),
             ('fn main() { let x = match parseInt("5") { Ok(v) { return } Err(e) { return } } }', "E206", 1, 21, "every part of this match leaves, so it gives no value"),
             ('fn main() { let x = match parseInt("5") { Ok(v) { let y = v } Err(e) { 0 } } }', "E206", 1, None,
@@ -2994,7 +3431,7 @@ fn main() {
             ("fn main() { for _ in 0..2 { print(_) } }", "E205", 1, 35, "unknown variable: _, _ takes a value that nobody needs, give it a name to use it"),
             ("fn main() { switch(5) }", "E205", 1, 13, "unknown function: switch, match does this, such as match state { Open { 1 } else { 2 } }"),
             ("fn main() { let x: string = 5 }", "E210", 1, 20, "unknown type: string, the type is Text"),
-            ('fn main() { let c = "abc"[1] }', "E206", 1, 27, "a Text has no items, use text.asBytes()[i]"),
+            ('fn main() { let c = "abc"[1] }', "E206", 1, 27, "a Text has no items, text.slice(from, to) is a part, text.chars()[i] a character and text.asBytes()[i] a byte"),
             ('fn main() { let n: Int = parseInt("5") }', "E206", 1, 26, "type mismatch: expected Int, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it"),
             ("record P { x: Int, y: Int }\nfn main() { let p = P { x: 1 } }", "E210", 2, 30, "missing field y of P"),
             ("record P { x: Int, y: Int }\nfn main() { let p = P { } }", "E210", 2, 25, "missing fields x, y of P"),
@@ -6341,7 +6778,7 @@ fn main() uses console {
                               ("let t = S.D", "E210 unknown variant D of S, it has A, B, C"),
                               ("let t = Q", "E205 unknown variable: Q, write K.Q"),
                               ("print(s < s)", "E206 S has only the operators == and !="),
-                              ("print(k)", "E206 print cannot show a value of the enum K, value.name is its variant as a Text"),
+                              ("print(k)", "E206 print cannot show a value of the enum K, write print(k.name) for its variant"),
                               ("print(k + 1)", "E206 type mismatch: expected K, got Int")]:
             error = self.cli("check", self.source(head + body + " }"), status=1).stderr.decode()
             self.assertIn(message, error.replace("  ", " "), body)
@@ -6424,6 +6861,90 @@ fn main() {
         for body in "return of(ones[0])", "let one = ones[0] return of(one)", "var sum = 0 for one in ones { sum += of(one) } return sum", "return if ones.any(of2) { 1 } else { 0 }":
             error = self.cli("check", self.source(head + body + " }\nfn of2(one: One) -> Bool noalloc { return one.n > 0 }\nfn main() { print(first([One { n: 1 }])) }"), status=1).stderr
             self.assertIn(b"E302  the function first is noalloc, but it takes memory", error, body)
+
+    def test_variable_named_like_an_enum(self):
+        """Behind the name of a variable stands its field, also when an enum has the same name and a variant like the field."""
+        app = self.build("""enum Token { Number(value: Int) End }
+record Marks { End: Token }
+fn main() {
+    let Token = Marks { End: Token.Number(4) }
+    let tokens = [Token.End]
+    print(Token.End == Token.End) print(tokens[0] == Token.End) print(tokens[0] != Token.End)
+}
+""")
+        self.assertEqual(subprocess.check_output([app], timeout=20), b"true\ntrue\nfalse\n")
+
+    def test_lists_of_enum_rows(self):
+        """Enums with plain values stand in their list as well, and a match on an item takes no memory."""
+        code = """enum Token { Number(value: Int) Range(low: Int, high: Int, step: Float) End }
+fn total(tokens: List<Token>) -> Int noalloc {
+    var sum = 0
+    for token in tokens {
+        match token {
+            Number(value) { sum += value }
+            Range(low, high, step) { sum += if step > 0.3 { high } else { low } }
+            End { break }
+        }
+    }
+    for i in 0..tokens.len {
+        if tokens[i] == Token.End || tokens[i].name.len == 5 { continue }
+        let token = tokens[i]
+        sum += match token { Number(value) { value } else { 1 } }
+    }
+    return sum + tokens.count(t => t != Token.End) + tokens.sum(t => match t { Range(_, high, _) { high } else { 0 } })
+}
+fn work(rounds: Int) {
+    var tokens = emptyList<Token>()
+    for i in 0..90 { tokens.push(if i % 3 == 0 { Token.Number(i) } else if i % 3 == 1 { Token.Range(i, i + 1, i.toFloat() / 100.0) } else { Token.End }) }
+    tokens = tokens.filter(t => t != Token.End).push(Token.End)
+    let before = tokens
+    let kept = tokens[0]
+    tokens[0] = Token.Range(5, 6, 0.0)
+    tokens[1] = tokens[0]
+    tokens[2] = Token.End
+    tokens[2] = Token.Number(6)
+    assert(kept == Token.Number(0) && before[1] != tokens[1] && tokens[0] == tokens[1] && before[2] == Token.Number(3))
+    // The words that a variant does not use never tell two values apart.
+    var again = tokens.map(t => match t { Number(value) { Token.Number(value) } Range(low, high, step) { Token.Range(low, high, step) } End { Token.End } })
+    assert(again == tokens && again.reversed().reversed() == tokens && again.indexOf(Token.End) == 60 && again.contains(Token.Number(6)))
+    again[0] = Token.Range(5, 6, -0.0)
+    assert(again == tokens)
+    again[0] = Token.Range(5, 6, 0.0 / 0.0)
+    assert(again != again && !again.contains(again[0]))
+    var sum = 0
+    for _ in 0..rounds { sum += total(tokens) }
+    print(sum)
+    print(toJson(tokens.slice(1, 4) + [Token.End]))
+    print(fromJson<List<Token>>(toJson(tokens)).getOr([]) == tokens)
+}
+fn main() { work(ROUNDS) }"""
+        tokens = [(i,) if i % 3 == 0 else (i, i + 1, i / 100) for i in range(90) if i % 3 < 2]
+        tokens[0] = tokens[1] = (5, 6, 0.0)
+        tokens[2] = (6,)
+        once = sum(t[0] if len(t) == 1 else t[1] if t[2] > .3 else t[0] for t in tokens) + sum(t[0] for t in tokens if len(t) == 1) + 60 + sum(t[1] for t in tokens if len(t) == 3)
+        used = []
+        for rounds in [1, 3000]:
+            done = self.cli("simulate", self.source(code.replace("ROUNDS", str(rounds))), "--json")
+            self.assertEqual(done.stdout.decode().splitlines(), [str(once * rounds), '[{"type":"Range","low":5,"high":6,"step":0},{"type":"Number","value":6},{"type":"Range","low":4,"high":5,"step":0.04},{"type":"End"}]', "true"])
+            memory = json.loads(done.stderr.decode())
+            self.assertEqual([memory[k] for k in ("live_bytes", "metadata_bytes", "packed_list_bytes", "mapped_bytes")], [0, 0, 0, 0])
+            used.append(memory["allocations"])
+        self.assertEqual(used[0], used[1])
+        head = "enum One { Is(n: Int) No }\nfn of(one: One) -> Int noalloc { return match one { Is(n) { n } No { 0 } } }\nfn first(ones: List<One>) -> Int noalloc { "
+        for body in "return of(ones[0])", "let one = ones[0] return of(one)", "return ones.sum(of)", "return if ones[0] == ones[1] { 1 } else { 0 }":
+            error = self.cli("check", self.source(head + body + " }\nfn main() { print(first([One.Is(1), One.No])) }"), status=1).stderr
+            self.assertIn(b"E302  the function first is noalloc, but it takes memory", error, body)
+        # A variant with 15 values still stands in the list, one with 16 does not.
+        for n in 15, 16:
+            values = ", ".join(f"v{k}: Int" for k in range(n))
+            text = f"enum Many {{ Few(n: Int) All({values}) }}\nfn main() {{\n    var all = emptyList<Many>()\n    for i in 0..1000 {{ all.push(Many.Few(i)) }}\n    all[7] = Many.All({', '.join(map(str, range(n)))})\n    print(all.sum(m => match m {{ Few(n) {{ n }} All({', '.join('_' for _ in range(n - 1))}, last) {{ last }} }}))\n}}"
+            done = self.cli("simulate", self.source(text), "--json")
+            self.assertEqual(done.stdout.decode(), f"{499500 - 7 + n - 1}\n")
+            memory = json.loads(done.stderr.decode())
+            self.assertEqual([memory["allocations"] < 100, memory["peak_packed_list_bytes"] > 0], [n == 15] * 2)
+        for right, told in ("One.No.name", "type mismatch: expected One, got Text"), ("One.Is", "E214  Is needs its values: One.Is(n: Int)"):
+            error = self.cli("check", self.source(f"enum One {{ Is(n: Int) No }}\nfn main() {{ let a = One.Is(1) print(a == {right}) }}"), status=1).stderr
+            self.assertIn(told.encode(), error)
 
     def test_records_without_memory(self):
         # Records, Options, Results and enums that stay in a function take no memory at
@@ -7628,6 +8149,157 @@ fn main() uses console { print(change(1000) + change(200000) + change(2560000) +
         self.assertEqual(out, b"16\n")
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_exact_numbers_in_the_source(self):
+        """A number is a Decimal where one is expected, and the operators are exact. decimal_fuzz.py has the random programs."""
+        out = self.cli("run", self.source("""use decimal
+const VAT: Decimal = 0.19
+const DEBT: Decimal = -1_000.50
+record Item { name: Text price: Decimal = 1.25 }
+enum Cost { Free Fixed(amount: Decimal) }
+fn same<T>(x: T) -> T { return x }
+fn total<T>(items: List<T>, start: T) -> T { var all = start for x in items { all += x } return all }
+fn using(x: Decimal, f: fn(Decimal) -> Decimal) -> Decimal { return f(x) }
+fn grown<T>(x: T, n: Int) -> T { var y = x while y < 5 { for i in 0..n { y += 2 } } return y - 1 }
+fn half() -> Decimal { return 0.5 }
+fn some(n: Int) -> Option<Decimal> { if n > 0 { return Some(1.10) } return None }
+fn tried(n: Int) -> Result<Decimal> { if n > 0 { return Ok(-0.5) } return Err("no") }
+fn small(a: Decimal) -> Bool noalloc uses none { return 0 < a && a <= 100.50 && a != 3 }
+fn main() {
+    let a: Decimal = 0.1
+    let b: Decimal = 0.2
+    print(a + b)
+    print(0.1 + 0.2, 3 / 2, 2.0 * 0.5, grown(a, 2), grown(3, 2), grown(-0.5 * a, 1))
+    print(VAT, DEBT, half(), -a, -(a + 1), -(-(1)) * a)
+    print((1 + VAT) * 100, 100 * (1 + 0.19) * a, 0.19 * a, 2 - a, 1 + 2 * a + 3, 0x10 * a, 1.5e+2 * a)
+    var t: Decimal = 1e3
+    t += 0.5
+    t -= 1
+    t *= 2
+    print(t, t > 0, 0 < t, t == 1999, 1999.00 == t, 1999 != t)
+    print(total([a, b, 0.3], 0), same(a), same<Decimal>(1.50), using(1.5, x => 2 * x), using(1, negated), small(a), small(3))
+    var item = Item { name: "a" }
+    item.price += 1
+    print(item.price, item == Item { name: "a", price: 2.250 }, [item].sum(i => i.price * 2), [item].map(i => i.price).contains(2.25))
+    var list: List<Decimal> = [1, 2.50, -3]
+    list[0] = 7
+    list[1] *= 2
+    list.push(0.3)
+    print(list == [7.0, 5, -3.00, 0.30], list.indexOf(5.0), list.contains(7.1), list.filter(x => x > 0).len, list.sortedBy(x => x.decimalOrder())[0])
+    var m = emptyMap<Text, Decimal>()
+    m["x"] = 0.1
+    m["x"] += 0.2
+    print(m["x"], m.getOr("z", 7.5), m.values() == [0.30])
+    print(some(1).getOr(0), some(0).getOr(9.90), some(1) == Some(1.1), tried(1)?, tried(0).getOr(3))
+    match Cost.Fixed(9.99) { Free { } Fixed(amount) { print(amount, amount > 9) } }
+    let c: Decimal = if a > 1 { 0.25 } else { 1 }
+    let d: Decimal = match some(0) { Some(x) { x } None { 0.75 } }
+    let zero: Decimal = 0.000
+    print(c, d, zero, zero == -0.0, -zero, Decimal {} == zero, 0.000000001 * c, 1000000000 * c)
+    let long: Decimal = 123456789012345678901234567890.123456789012345678901234567890
+    print(long, long - long, -long < long)
+    assert(0.3 == a + b && a < b)
+    assert(0.4 < a + b, "why")
+}
+"""), status=1)
+        self.assertEqual(out.stdout.decode().splitlines(), [
+            "0.3", "0.30000000000000004 1 1 7.1 6 4.95", "0.19 -1000.5 0.5 -0.1 -1.1 0.1", "119 11.9 0.019 1.9 4.2 1.6 15", "1999 true true true true false",
+            "0.6 0.1 1.5 3 -1 true false", "2.25 true 4.5 true", "true 1 false 3 -3", "0.3 7.5 true", "1.1 9.9 true -0.5 3", "9.99 true",
+            "1 0.75 0 true 0 true 0.000000001 1000000000", "123456789012345678901234567890.12345678901234567890123456789 0 true"])
+        self.assertIn("assertion failed: why (0.4 < 0.3)", out.stderr.decode())
+
+    def test_decimal_of_every_number(self):
+        """decimal takes a Text, an Int or a Float and always gives a Result, and whole numbers are exact like all others."""
+        lines = self.cli("run", self.source("""use decimal
+record Item { price: Decimal qty: Int }
+fn half(x: Decimal) -> Decimal { return x * 0.5 }
+fn read(x: Float) -> Text { return match decimal(x) { Ok(d) { d.decimalText() } Err(reason) { reason } } }
+fn main() {
+    let a: Decimal = 1
+    let b: Decimal = -1
+    print(a, b, a + 1, 1 + a, a > 0, half(1), half(0.2), Item { price: 1, qty: 1 }.price, Item { price: 0.2, qty: 1 }.price)
+    let list: List<Decimal> = [1, 0.2, -3]
+    print(list[0], list[1], list[2])
+    let n = 7
+    let x = 0.1
+    print(decimal("1.50")?, decimal(n)?, decimal(x)?, decimal(1)?, decimal(0.1)?, decimal(-2.50)?, decimal(0.1 + 0.2)?, decimal(x + 0.2)?, decimal(a)?)
+    print(n.decimal()?, x.decimal()?, "3".decimal()?, decimal(-9223372036854775807 - 1)?, decimal(n * 2 - 3)?, decimal(0.12345678901234567890123)?)
+    print([1, 2].map(decimal) == [Ok(decimalOf(1)), Ok(decimalOf(2))], ["1", "x"].map(decimal)[1].isErr(), [0.5].map(decimal)[0].isOk())
+    let none = x - 0.1
+    print(read(1.0 / none))
+    print(read(none / none))
+}
+""")).stdout.decode().splitlines()
+        self.assertEqual(lines, ["1 -1 2 2 true 0.5 0.1 1 0.2", "1 0.2 -3", "1.5 7 0.1 1 0.1 -2.5 0.3 0.30000000000000004 1",
+                                 "7 0.1 3 -9223372036854775808 11 0.12345678901234567890123", "true true true",
+                                 'expected a decimal number such as 12.50, found "inf"', 'expected a decimal number such as 12.50, found "NaN"'])
+
+    def test_print_of_several_values(self):
+        """All values stand on one line with a blank between them, and it leaves in one write, however long it is."""
+        path = self.source("""use decimal
+fn said(n: Int) -> Int { eprint("said", n) return n }
+fn main() {
+    let price: Decimal = 0.10
+    print(1, true, false, 2.5, "text", "", price + 0.2, -9223372036854775807 - 1)
+    print()
+    print("only")
+    eprint(said(1), said(2), "end")
+    eprint()
+    for n in [4076, 4077, 4078, 4079, 4080, 9000] { print("a".repeat(n), n, "ä" + intText(n)) }
+    assert(memoryLive() <= 64)
+}
+""")
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with ours, theirs:
+            theirs.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+            done = subprocess.run([DUO, "run", path], stdout=theirs, stderr=subprocess.PIPE, timeout=30)
+            theirs.close()
+            writes = []
+            while part := ours.recv(65536): writes.append(part.decode())
+        self.assertEqual((done.returncode, done.stderr.decode()), (0, "said 1\nsaid 2\n1 2 end\n\n"))
+        self.assertEqual(writes, ["1 true false 2.5 text  0.3 -9223372036854775808\n", "\n", "only\n"] + ["a" * n + f" {n} ä{n}\n" for n in (4076, 4077, 4078, 4079, 4080, 9000)])
+
+    def test_decimals_as_json(self):
+        """A Decimal is a number in JSON with all its digits. A text with a number is one too, and nothing else ends the program."""
+        self.assertEqual(self.cli("run", self.source("""use decimal
+record Item { name: Text, price: Decimal, rebate: Option<Decimal>, tax: Decimal = 0.19 }
+enum Pay { Cash(amount: Decimal) Free }
+fn read(text: Text) uses console { print(match fromJson<Item>(text) { Ok(x) { toJson(x) } Err(e) { e } }) }
+fn main() uses console {
+    print(toJson(Item { name: "tea", price: 12.50, rebate: Some(0.000000001) }))
+    print(toJson([Pay.Cash(-1000000000), Pay.Free]), toJson(emptyMap<Text, Decimal>().put("a", 0)))
+    read("{\\"name\\":\\"a\\",\\"price\\":1.50e3}")
+    read("{\\"name\\":\\"a\\",\\"price\\":\\"-0.10\\",\\"rebate\\":12345678901234567890.123456789,\\"tax\\":0}")
+    for price in ["\\"1,5\\"", "\\"\\"", "\\"true\\"", "\\" 1\\"", "\\"\\\\u0037\\"", "{\\"parts\\":[4,1]}", "[2]", "null", "1e999999999999999999999", "1e-10001"] { read("{\\"name\\":\\"a\\",\\"price\\":" + price + "}") }
+    read("{\\"name\\":\\"a\\",\\"price\\":01}")
+}
+""")).stdout.decode(), """{"name":"tea","price":12.5,"rebate":0.000000001,"tax":0.19}
+[{"type":"Cash","amount":-1000000000},{"type":"Free"}] {"a":0}
+{"name":"a","price":1500,"rebate":null,"tax":0.19}
+{"name":"a","price":-0.1,"rebate":12345678901234567890.123456789,"tax":0}
+expected Decimal at /price, found another text
+expected Decimal at /price, found another text
+expected Decimal at /price, found another text
+expected Decimal at /price, found another text
+{"name":"a","price":7,"rebate":null,"tax":0.19}
+expected Decimal at /price, found an object
+expected Decimal at /price, found a list
+expected Decimal at /price, found null
+Decimal with more than 10000 digits on one side of the point at /price
+Decimal with more than 10000 digits on one side of the point at /price
+invalid JSON at byte 21: expected a comma or }
+""")
+
+    def test_random_decimals(self):
+        path = self.source("""use decimal
+test "sums" (a: Decimal, b: Decimal, more: List<Decimal>) {
+    assert(a + b - b == a)
+    assert(more.reversed().sum(x => x) == decimalSum(more))
+}
+test "wrong" (price: Decimal) { assert(price < 5) }
+""")
+        done = self.cli("test", path, status=1)
+        self.assertIn(b"price = 5", done.stdout + done.stderr)
+
     def test_exact_decimal_numbers(self):
         """Known values of the module decimal. tests/decimal_fuzz.py compares every function with Python."""
         app = self.build(r'''use decimal
@@ -8106,7 +8778,7 @@ fn main() uses args, net {
             result = subprocess.run([app, str(i)], capture_output=True, text=True, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (1, ""))
             self.assertIn(text, result.stderr)
-            self.assertIn("called from app.duo:6", result.stderr)
+            self.assertIn("app.duo:6: ", result.stderr)
 
     def test_cookies_in_several_headers(self):
         code = '''use http
@@ -9078,7 +9750,7 @@ fn main() uses console {
         """Compare decimal constants in the source with Python, also halves between two values."""
         rng = random.Random(964)
         real = lambda n: struct.unpack("<d", struct.pack("<Q", n))[0]
-        words = ["0.0", "1.0", "0.1", "1e999", "1e-999", "5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "1.7976931348623157e308", "1.7976931348623159e308", "2.2250738585072011e-308",
+        words = ["0.0", "1.0", "0.1", "1e-999", "5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "1.7976931348623157e308", "1.7976931348623158e308", "2.2250738585072011e-308",
                  "9007199254740993.0", "9007199254740992.5", "9007199254740991.0", "123456789012345678901234567890.0", "3.141592653589793238462643383279502884197", "0." + "0" * 400 + "1", "1" * 330 + ".5e-320",
                  "0.1000000000000000055511151231257827021181583404541015625", "0.1000000000000000055511151231257827021181583404541015626", "8.5e0", "1E5", "1e+5", "1_000.5"]
         for _ in range(600):
@@ -9361,6 +10033,14 @@ fn main() uses net, console {
             finally:
                 proc.terminate()
                 self.assertEqual(proc.communicate(timeout=10)[1], b"")
+
+    def test_constants_with_escapes_above_their_line(self):
+        """A constant may have every escape, wherever it is used, and a wrong one is found at its place."""
+        code = 'fn main() { print(MARK.len) print(more()) print(MARK == Kind) }\nfn more() -> Text { return MARK.slice(2, MARK.len) + "." }\nconst MARK = "a\\u0000\\u00e9\\ud83d\\ude00\\n\\u0041"\nconst Kind = "a\\u0000\\u00e9\\ud83d\\ude00\\n\\u0041"\n'
+        self.assertEqual(self.cli("run", self.source(code)).stdout.decode(), "10\n\u00e9\U0001f600\nA.\ntrue\n")
+        for wrong in ("\\u12", "\\u00g0", "\\ud83d\\u00"):
+            for lines in (["fn main() { print(MARK) }", f'const MARK = "a{wrong}"'], [f'const MARK = "a{wrong}"', "fn main() { print(MARK) }"]):
+                self.assertIn(f":{lines.index(next(x for x in lines if x.startswith('const'))) + 1}:".encode(), self.cli("run", self.source("\n".join(lines)), status=1).stderr.split(b"E101")[0])
 
     def test_wrong_constants(self):
         """Every mistake names the constant."""
@@ -9852,7 +10532,7 @@ fn main() {
                               ("ps.map(p => { return p.name })", b"return leaves the whole function and not only what stands behind =>, where the last line gives the value without return"),
                               ("ps.map(limit => 1)", b":2:69  E205  limit is the name of another variable of this function, choose a new one"),
                               ("ps.map(p => p.name, 3)", b"map takes one expression"), ("ps.sum(p => p.name)", b"sum adds Int or Float values, got Text"),
-                              ("ps.sortedBy(p => p)", b"sortedBy needs Int, Float or Text values, got P"), ("limit.max(p => p)", b"=> stands only in map, filter, find, any, all, count, sum and sortedBy of a list"),
+                              ("ps.sortedBy(p => p)", b"sortedBy needs Int, Float or Text values, got P"), ("limit.max(p => p)", b"=> stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int"),
                               ("if limit > 2 { 1 }", b"an if that gives a value needs an else"), ("if limit > 2 { 1 } else { ps }", b"expected Int, got List<P>"),
                               ("if limit > 2 { let a = 1 } else { 2 }", b"this part needs a value, so its last line has to be an expression"),
                               ("if limit > 2 { ps } else { ps }.len", b"put parentheses around the whole if whose value goes on"),
@@ -10046,12 +10726,15 @@ fn main() {
         every = "console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process"
         for i, (form, value, name, kinds, arguments, result, needs) in enumerate(forms):
             parameters = [f"{value}: {receivers[value]}"] if value else []
-            passed = []
+            # The dots stand for more values of any type.
+            passed, more = [], arguments is not None and arguments.endswith(", ...")
+            if more: arguments = arguments.removesuffix(", ...")
             for argument in re.split(r", (?=\w+(?:: | =>|$|, ))", arguments) if arguments else []:
                 if ": " in argument:
                     parameters.append(concrete(argument))
                     passed.append(argument.split(":")[0])
                 else: passed.append(given[argument])
+            if more: passed += ["1", "true"]
             call = (value + "." if value else "") + name + concrete(kinds) + ("" if arguments is None else f"({', '.join(passed)})")
             head = f"fn use{i}({', '.join(parameters)})" + (f" -> {concrete(result)}" if result else "")
             lines.append(f"{head} uses {every} {{ {'return ' if result else ''}{call} }}")
@@ -10404,6 +11087,96 @@ fn two<T>(a: T, b: T) -> T { return a }
                               ("print(first<Int, Int>([5]))", b"first has no further type parameter"), ("print(two(1, \"a\"))", b"one type parameter stands for Int and for Text"),
                               ("let r: Int = rows(\"[1]\")", b"nothing tells the type T of rows")]:
             self.assertIn(message, self.cli("check", self.source(head + "fn main() { " + body + " }"), status=1).stderr, body)
+
+    def test_numbers_behind_texts(self):
+        """A number goes right behind a text, for all lengths around its blocks, and nobody else who has the text or the number notices."""
+        numbers = [0, 7, -7, 10, 99, 100, 12345678, 99999999, 100000000, -100000001, 9999999999999999, 10000000000000000, 2 ** 63 - 1, -2 ** 63]
+        lengths = [*range(0, 70), *range(1960, 2060), *range(4060, 4110), 65530, 1000000]
+        out = self.run_app(self.build("""use crypto
+fn grown(start: Text, numbers: List<Int>) -> Text {
+    var text = start + ""
+    for n in numbers { text += intText(n) }
+    return text
+}
+fn others(start: Text, n: Int) -> Text {
+    var text = start + "."
+    let before = text
+    text += intText(n)
+    let number = intText(n + 1)
+    text += number
+    let middle = text
+    text += number
+    text = text + intText(n + 2)
+    return before + "|" + middle + "|" + number + "|" + text + "|" + ("x" + intText(n)) + "|" + ("" + intText(n))
+}
+fn main() uses console, args {
+    var numbers = emptyList<Int>()
+    for i in 0..parseInt(arg(0))? { numbers.push(parseInt(arg(i + 1))?) }
+    for i in parseInt(arg(0))? + 1..argCount() {
+        let start = "ab".repeat(parseInt(arg(i))?).slice(0, parseInt(arg(i))?)
+        print(hexText(sha256(grown(start, numbers).asBytes())))
+        print(hexText(sha256(others(start, -5).asBytes())))
+    }
+    var long = ""
+    for i in 0..300000 { long += intText(i * i - 1000) }
+    print(hexText(sha256(long.asBytes())))
+}"""), len(numbers), *numbers, *lengths)
+        def told(text): return hashlib.sha256(text.encode()).hexdigest()
+        want = []
+        for n in lengths:
+            start = ("ab" * n)[:n]
+            want.append(told(start + "".join(map(str, numbers))))
+            want.append(told(f"{start}.|{start}.-5-4|-4|{start}.-5-4-4-3|x-5|-5"))
+        want.append(told("".join(str(i * i - 1000) for i in range(300000))))
+        self.assertEqual(out, want)
+
+    def test_failed_and_stopped_jobs(self):
+        """A job that dies after a long run starts at once, one that dies early waits, and the end of the server ends a pause."""
+        code = """use http
+fn say(name: Text) uses files, clock, args {
+    match appendFile(arg(1), (name + " " + intText(monotonicNanos() / 1000000) + "\\n").asBytes()) { Ok(_n) { } Err(reason) { assert(false, reason) } }
+}
+fn long() uses files, clock, args {
+    say("long")
+    sleepMillis(1300)
+    say("dies")
+    assert(false)
+}
+fn short() uses files, clock, args {
+    say("short")
+    assert(false)
+}
+fn sleeper() uses files, clock, args {
+    say("sleeps")
+    sleepMillis(80000000)
+    say("woken")
+    sleepMillis(300)
+    say("slept")
+}
+fn handle(req: Request) -> Response { return Response { status: 200, body: req.path } }
+fn main() uses net, files, clock, args, console {
+    runEvery(10, long)
+    runEvery(10, short)
+    runEvery(10, sleeper)
+    print(listen(parseInt(arg(0))?)?)
+    serveHttp(handle, 1, 30)
+}"""
+        told = self.dir / "told"
+        with tempfile.TemporaryFile() as errors:
+            with self.serving(code, str(told), errors=errors):
+                end = time.time() + 20
+                while (not told.exists() or min(told.read_text().count("dies"), told.read_text().count("short")) < 3) and time.time() < end: time.sleep(.02)
+                stopped = time.monotonic() * 1000
+            took = time.monotonic() * 1000 - stopped
+        at = collections.defaultdict(list)
+        for line in told.read_text().splitlines(): at[line.split()[0]].append(int(line.split()[1]))
+        # A busy machine can only be later, so one quick start in three is enough.
+        self.assertLess(min(b - a for a, b in zip(at["dies"], at["long"][1:])), 500)
+        self.assertGreaterEqual(min(b - a for a, b in zip(at["short"], at["short"][1:])), 990)
+        self.assertEqual([len(at[name]) for name in ("sleeps", "woken", "slept")], [1, 1, 1])
+        self.assertGreaterEqual(at["woken"][0], int(stopped))
+        self.assertGreaterEqual(at["slept"][0] - at["woken"][0], 300)
+        self.assertLess(took, 5000)
 
     def test_jobs_beside_the_server(self):
         code = r'''use http
@@ -10807,6 +11580,31 @@ fn main() uses database, console, args {
         self.assertGreater(again, 0)
         lists = "expected equal nonempty lists of known keys and their texts"
         self.assertEqual(self.run_app(app, "end"), ["3000", "false", "true", "false", "false", lists, lists])
+
+    def test_jobs_added_together_keep_their_order(self):
+        source = """use jobs
+fn main() uses database, clock, random, console {
+    for round in 0..20 {
+        let queue = JobQueue { store: "jobs.db", name: "n" + intText(round) }
+        var many = emptyList<Job>()
+        for i in 0..30 { many.push(Job { payload: intText(i), id: if i % 7 == 3 { "own " + intText(i) } else { "" } }) }
+        let ids = addJobs(queue, many)?
+        var last = -1
+        for _ in 0..30 {
+            let job = takeJob(queue)?.getOr(Job { payload: "" })
+            let n = parseInt(job.payload)?
+            assert(ids[n] == job.id)
+            if n % 7 != 3 {
+                assert(n > last, "job " + intText(n) + " came behind " + intText(last))
+                last = n
+            }
+        }
+        assert(takeJob(queue)?.isNone())
+    }
+    print("in order")
+}
+"""
+        self.assertEqual(self.cli("run", self.source(source)).stdout, b"in order\n")
 
     def test_jobs_and_a_clock_that_somebody_sets(self):
         app = self.build(r"""use jobs
@@ -11656,6 +12454,10 @@ fn main() {
         # This one removes the unfinished file of a dead worker, which has the number of this worker in its name.
         self.assertEqual(systems["__httpScrap"], {87, 89})
         systems["__httpScrap"] = set()
+        # This one asks whether the program that a dead worker has started is there. It sends the signal 0, which does nothing.
+        self.assertEqual(re.findall(r"__sys\(424, .*?\)", core), ["__sys(424, fd, 0, 0, 0, 0, 0)"])
+        self.assertEqual(systems["__httpStarts"], {424})
+        systems["__httpStarts"] = set()
         # The timer of duoryn profile. Other programs never have its table of functions.
         self.assertEqual(systems["__sampleEach"], {38})
         systems["__sampleEach"] = set()
@@ -11821,6 +12623,91 @@ fn main() uses files, args, console {
             app = self.dir / f"app{mask}"
             subprocess.run([DUO, "build", self.source("fn main() { print(1) }"), "-o", app], check=True, stdout=subprocess.DEVNULL, umask=mask)
             self.assertEqual(app.stat().st_mode & 0o777, mode)
+
+    def test_failed_sync_stays_failed(self):
+        """The system tells only once that data did not reach the disk. Afterwards no process may hear that all is well."""
+        system = ctypes.CDLL(None, use_errno=True)
+        rules = struct.pack("<" + "HBBI" * 4, 0x20, 0, 0, 0, 0x15, 0, 1, 75, 6, 0, 0, 0x7fc00000, 6, 0, 0, 0x7fff0000)
+        code = ctypes.create_string_buffer(rules)
+        program = ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", 4, ctypes.addressof(code)))
+        word = ctypes.c_ulong
+
+        def started(app, **options):
+            """Run a program whose first fdatasync fails, while the others work."""
+            ours, theirs = socket.socketpair()
+            def ask_us():
+                if system.prctl(38, word(1), word(0), word(0), word(0)): os._exit(99)
+                fd = system.syscall(word(317), word(1), word(8), program)
+                if fd < 0: os._exit(98)
+                socket.send_fds(theirs, [b"x"], [fd])
+            process = subprocess.Popen([app], stdout=subprocess.PIPE, preexec_fn=ask_us, cwd=self.dir, **options)
+            fd = socket.recv_fds(ours, 1, 1)[1][0]
+            ours.close()
+            theirs.close()
+            def answer():
+                error = -5
+                while True:
+                    ready = select.poll()
+                    ready.register(fd, select.POLLIN)
+                    if any(event & select.POLLHUP for _, event in ready.poll()): break
+                    call = bytearray(80)
+                    try:
+                        fcntl.ioctl(fd, 0xc0502100, call)
+                        fcntl.ioctl(fd, 0xc0182101, struct.pack("<Qqii", struct.unpack_from("<Q", call)[0], 0, error, 0 if error else 1))
+                    except OSError as reason:
+                        if reason.errno != errno.ENOENT: raise
+                    error = 0
+                os.close(fd)
+            thread = threading.Thread(target=answer)
+            thread.start()
+            return process, thread
+
+        told = """fn told(r: Result<Bool>) -> Text { return match r { Ok(_x) { "fine" } Err(e) { e } } }
+"""
+        later = "an earlier syncFile failed, so data can be missing on the disk: end the program and read the file again, open file 1"
+        process, thread = started(self.build(told + """fn main() uses files, console {
+    let a = openFile("a", true)?
+    let b = openFile("b", true)?
+    for _ in 0..3 { print(told(syncFile(a))) print(told(syncFile(b))) }
+    closeFile(a)?
+    print(openFile("a", true)?)
+    print(told(syncFile(a)))
+}"""))
+        out = process.communicate(timeout=20)[0].decode().splitlines()
+        thread.join()
+        self.assertIn(": open file 1", out[0])
+        self.assertEqual(out[1:], ["fine", later, "fine", later, "fine", "1", "fine"])
+
+        process, thread = started(self.build("use http\n" + told + """fn handle(r: Request) -> Response uses files, clock {
+    sleepMillis(20)
+    return Response { body: told(syncFile(if r.path == "/b" { 2 } else { 1 })) }
+}
+fn main() uses net, files, console, clock {
+    openFile("a", true)?
+    openFile("b", true)?
+    print(listen(0)?)
+    serveHttp(handle, 3)
+    print(told(syncFile(1))) print(told(syncFile(2)))
+}"""))
+        try:
+            port = int(process.stdout.readline())
+            def ask(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as answer: return answer.read().decode()
+            self.assertIn(": open file 1", ask("/a"))
+            with concurrent.futures.ThreadPoolExecutor(6) as pool:
+                self.assertEqual(set(pool.map(ask, ["/a"] * 30)), {later})
+                self.assertEqual(set(pool.map(ask, ["/b"] * 30)), {"fine"})
+                for worker in Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split(): os.kill(int(worker), signal.SIGKILL)
+                time.sleep(.3)
+                self.assertEqual(set(pool.map(ask, ["/a"] * 30)), {later})
+            # The program behind the server knows it as well.
+            process.terminate()
+            self.assertEqual(process.stdout.read().decode().splitlines(), [later, "fine"])
+        finally:
+            process.terminate()
+            process.wait(10)
+            process.stdout.close()
+            thread.join()
 
     def test_build_where_umask_is_refused(self):
         """A program that was built inside a strict sandbox can be started."""

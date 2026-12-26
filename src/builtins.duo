@@ -1,3 +1,71 @@
+// Whether a name means print or eprint of the language.
+fn printsHere(id: Int) -> Bool uses workspace { return (named(id, "print") || named(id, "eprint")) && called(id) == 0 && !internal() }
+
+// print and eprint with the values on the stack. Several of them make one line, which
+// goes out in one write. A Decimal is a Text already, see callWith.
+fn printed(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    effect(1)
+    var kinds = 0
+    for i in 0..count {
+        let t = workGet(args + i)
+        if t == 4 || t > 5 { unprintable(i, t, count) }
+        kinds = 10 * kinds + t
+    }
+    if count == 0 {
+        finishData(beginData())
+        pushValue()
+        kinds = 3
+    }
+    if count > 1 {
+        waitingWords(count)
+        pushValue()
+        immediate(count)
+        pushValue()
+        immediate(kinds)
+        pushValue()
+    }
+    if named(id, "print") { emit("6a 01") } else { emit("6a 02") }
+    if count > 1 {
+        runtime("__printAll")
+        emit("48 81 c4")
+        bits(8 * count, 4)
+    } else if kinds == 1 {
+        runtime("__printInt")
+    } else if kinds == 2 {
+        runtime("__printBool")
+    } else if kinds == 5 {
+        runtime("__printFloat")
+    } else { runtime("__printText") }
+    return 0
+}
+
+// print cannot show argument i. The message has the code that does.
+fn unprintable(i: Int, t: Int, count: Int) uses workspace, console {
+    let callee = workGet(81)
+    let call = spelling(token(callee))
+    let at = argumentAt(callee, i)
+    if count > 1 { workSet(2, at) }
+    if t == 4 { stop("E206 " + call + " cannot show Bytes" + conversion(3, t)) }
+    if kind(t) == 2 { stop("E206 " + call + " cannot show " + oneOf(t) + argumentWay(callee, i, t)) }
+    let shown = argumentText(callee, i)
+    let value = if shown == "" { "value" } else { shown }
+    let path = if pathHere(at, at + 1) == value { value } else { "value" }
+    if kind(t) == 5 {
+        let inner = workGet(t + 1)
+        let other = if inner == 1 || isExact(inner) { "0" } else if inner == 2 { "false" } else if inner == 3 { "\"\"" } else if inner == 5 { "0.0" } else { "value" }
+        stop("E206 " + call + " cannot show " + oneOf(t) + ", write " + shownCall(call, path + ".getOr(" + other + ")", count) + ", or take the Option apart with match")
+    }
+    if enumOf(t) != 0 { stop("E206 " + call + " cannot show a value of the enum " + describeType(t) + ", write " + shownCall(call, path + ".name", count) + " for its variant" + if managed(t) && shows(t) { " or " + shownCall(call, "toJson(" + value + ")", count) + " for all of it" } else { "" }) }
+    stop("E206 " + call + " requires Int, Bool, Float, Decimal or Text, got " + describeType(t) + if shows(t) { ", write " + shownCall(call, "toJson(" + value + ")", count) } else { "" })
+}
+
+fn argumentWay(callee: Int, i: Int, t: Int) -> Text uses workspace {
+    workSet(2, callee)
+    return argumentConversion(i, workGet(t + 1), t)
+}
+
+fn shownCall(call: Text, value: Text, count: Int) -> Text { return if count == 1 { call + "(" + value + ")" } else { value } }
+
 fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, console {
     if internal() {
         return primitive(id, sig)
@@ -46,26 +114,6 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     if named(id, "swapBytes") && sig == 1 {
         emit("58 48 0f c8")
         return 1
-    }
-    if (named(id, "print") || named(id, "eprint")) && count == 1 {
-        effect(1)
-        if named(id, "print") { emit("6a 01") } else { emit("6a 02") }
-        if sig == 1 {
-            runtime("__printInt")
-        } else if sig == 2 {
-            runtime("__printBool")
-        } else if sig == 5 {
-            runtime("__printFloat")
-        } else if sig == 3 {
-            runtime("__printText")
-        } else {
-            let t = workGet(args)
-            if kind(t) == 2 || kind(t) == 5 { stop("E206 print cannot show " + oneOf(t) + conversion(workGet(t + 1), t)) }
-            if enumOf(workGet(args)) != 0 { stop("E206 print cannot show a value of the enum " + describeType(workGet(args)) + ", value.name is its variant as a Text") }
-            if t == 4 { stop("E206 print cannot show Bytes" + conversion(3, t)) }
-            stop("E206 print requires Int, Bool, Float or Text, got " + describeType(t))
-        }
-        return 0
     }
     if named(id, "bytes") && (sig == 1 || sig == 11) {
         effect(64)
@@ -774,7 +822,7 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
     }
     if named(id, "setSharedInt") && sig == 11 {
         effect(16)
-        runtime("__setSharedInt")
+        inlineSharedWrite()
         return 0
     }
     if named(id, "sharedNumber") && sig == 11 {

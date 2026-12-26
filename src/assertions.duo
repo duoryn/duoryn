@@ -1,6 +1,7 @@
 // assert(condition) and assert(condition, reason). A failed comparison shows
 // both of its values, such as 11 == 12. A condition that holds costs no more
-// than the comparison itself.
+// than the comparison itself. In a standard module it checks what the program has
+// given, so the reason alone tells the mistake, at the line of the program.
 
 // The operator of a condition that is one comparison, as its token, or 0.
 fn comparisonAhead() -> Int uses workspace {
@@ -22,9 +23,12 @@ fn comparisonAhead() -> Int uses workspace {
     return 0
 }
 
+// Whether the cursor stands in a module that comes with the compiler.
+fn inModule() -> Bool uses workspace { return standardFile(fileAt(begin(cursor()))) }
+
 fn assertion() uses workspace, console {
     let at = comparisonAhead()
-    if at == 0 || internal() {
+    if at == 0 || internal() || inModule() {
         typedValue(2)
         let fine = branch(true)
         unmet()
@@ -34,6 +38,8 @@ fn assertion() uses workspace, console {
     let op = token(at)
     let floor = locals()
     let held = workGet(53)
+    let first = cursor()
+    if workGet(EXACT) != 0 && behindNumbers(cursor(), 5) == at { readRight(at, 5) }
     var t = expression(5)
     if t == 0 { givesNothing() }
     // Something in front of the operator is wrong, and the caller says what.
@@ -42,7 +48,7 @@ fn assertion() uses workspace, console {
         let left = declare(0, 1, false)
         save(left)
         advance()
-        typed(5, 1)
+        if workGet(EXACT) != 0 { typedBeside(5, 1, first) } else { typed(5, 1) }
         let right = declare(0, 1, false)
         save(right)
         loadInto(1, left)
@@ -61,18 +67,19 @@ fn assertion() uses workspace, console {
     }
     let left = kept(t)
     advance()
-    if precedence(op) == 4 && t != 3 && t != 5 { combine(op, t) }
-    expect(t)
+    if precedence(op) == 4 && t != 3 && t != 5 && !isExact(t) { combine(op, t) }
+    expectRight(t)
     if precedence(op) == 3 {
         // Whether a Text equals Bytes can be asked in both orders.
         let start = cursor()
         let got = expression(5)
         if got == 0 { givesNothing() }
+        noExactBeside(got, t, first, at)
         if suits(t, got) { t = got } else if !suits(got, t) {
             workSet(2, start)
             checkType(got, t)
         }
-    } else { typed(5, t) }
+    } else if t == 5 && workGet(EXACT) != 0 { typedBeside(5, t, first) } else { typed(5, t) }
     let right = kept(t)
     compareKept(op, t, left, right)
     let fine = branch(true)
@@ -105,7 +112,7 @@ fn unmet() uses workspace, console {
         typedValue(3)
         closeBlock()
         pushValue()
-        runtime("__assertText")
+        runtime(if inModule() { "__refused" } else { "__assertText" })
     } else { runtime("__assertFailed") }
 }
 
@@ -147,7 +154,7 @@ fn kept(t: Int) -> Int uses workspace, console {
 // Compare two kept values, with the answer in RAX.
 fn compareKept(op: Int, t: Int, left: Int, right: Int) uses workspace, console {
     load(left)
-    if t == 3 && precedence(op) == 4 {
+    if (t == 3 || isExact(t)) && precedence(op) == 4 {
         pushValue()
         runtime("__dup")
         pushValue()
@@ -188,6 +195,11 @@ fn showKept(p: Int, t: Int) uses workspace, console {
     if managed(t) {
         pushValue()
         runtime("__dup")
+    }
+    if isExact(t) {
+        callExact("decimalText")
+        pushValue()
+        return
     }
     pushValue()
     if kind(t) == 2 || kind(t) == 5 { jsonSchema(workGet(t + 1)) } else { jsonSchema(t) }

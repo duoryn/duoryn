@@ -82,7 +82,8 @@ fn __badWrite(i: Int, b: Int, n: Int) -> Int {
 
 fn __badSlice(lo: Int, hi: Int, whole: Int, n: Int, unit: Int) -> Int {
     let what = __badCut(lo, hi)
-    if hi < lo { return __join(what, " ends before it starts") }
+    // The end is the size when only the start was given.
+    if hi < lo && (hi != n || lo <= n) { return __join(what, " ends before it starts") }
     return __outside(what, whole, n, unit)
 }
 
@@ -148,8 +149,9 @@ fn __send(fd: Int, p: Int, n: Int) {
 // the line of the program. A small function that stands in the place of its call
 // has several entries for one address, from the inside to the outside. A
 // recursion shows each line once in a row. One write sends everything, so
-// messages of several workers do not mix.
-fn __printFailure(msg: Int) {
+// messages of several workers do not mix. With `outside` the message starts at the
+// first line that is not in the innermost file.
+fn __printFailure(msg: Int, outside: Bool) {
     let start = 268439552
     var at = start
     var first = start
@@ -161,6 +163,8 @@ fn __printFailure(msg: Int) {
     var last = 0
     var place = 0
     var size = 0
+    var file = 0
+    var name = 0
     for depth in 0..4096 {
         if frame <= 0 || frame > top - 16 || shown > 12 { break }
         let address = __word(frame + 8) - base
@@ -171,7 +175,13 @@ fn __printFailure(msg: Int) {
         }
         while site < end && __word(site) % 4294967296 == address {
             let n = __word(site) / 4294967296
-            if shown == 0 {
+            if outside && file == 0 {
+                file = site + 8
+                name = __find(file, file + n, 58) - file + 1
+            }
+            if outside && shown == 0 && n >= name && __differ(file, site + 8, name) == name {
+                // A line of the module itself
+            } else if shown == 0 {
                 at = __note(__note(at, site + 8, n), __start(msg), __word(msg))
                 first = at
                 shown = 1
@@ -189,6 +199,11 @@ fn __printFailure(msg: Int) {
         frame = caller
     }
     if shown == 0 {
+        // The program can have the name of the module.
+        if file != 0 {
+            __printFailure(msg, false)
+            return
+        }
         at = __note(at, __start(msg), __word(msg))
         first = at
     }
@@ -241,6 +256,55 @@ fn __printText(v: Int, fd: Int) {
     }
 }
 
+// Several values on one line with a blank between them. They wait on the stack in front of
+// `end`, the first one right there, and `kinds` has a digit for the type of each, the first
+// one in front. One write sends everything, as for a single value.
+fn __printAll(end: Int, count: Int, kinds: Int, fd: Int) {
+    let start = 268439552
+    var size = count
+    var rest = kinds
+    var unit = 1
+    for i in 0..count {
+        size += if rest % 10 == 3 { __word(__word(end - 8 * count + 8 * i)) } else { 40 }
+        rest /= 10
+        if i > 0 { unit *= 10 }
+    }
+    var at = start
+    var long = 0
+    for i in 0..count {
+        let value = __word(end - 8 - 8 * i)
+        let kind = kinds / unit % 10
+        unit /= 10
+        if size > 4096 {
+            let part = __shownText(value, kind)
+            long = if i == 0 { part } else { __join(__join(long, " "), part) }
+        } else {
+            if i > 0 {
+                __writeByte(at, 32)
+                at += 1
+            }
+            if kind == 1 { at = __writeInt(value, at) } else if kind == 5 { at = __writeFloat(value, at) } else {
+                let part = __shownText(value, kind)
+                __flatten(at, part)
+                at += __word(part)
+                __drop(part)
+            }
+        }
+    }
+    if size > 4096 { __printText(long, fd) } else {
+        __writeByte(at, 10)
+        __send(fd, start, at + 1 - start)
+    }
+}
+
+// The text of an Int, a Bool, a Text or a Float
+fn __shownText(value: Int, kind: Int) -> Int {
+    if kind == 1 { return __intText(value) }
+    if kind == 5 { return __floatText(value) }
+    if kind == 3 { return value }
+    return if value == 0 { "false" } else { "true" }
+}
+
 // Add a piece to a failure message of up to 4,096 bytes.
 fn __note(at: Int, p: Int, n: Int) -> Int {
     let size = __min(n, 268443648 - at)
@@ -263,7 +327,13 @@ fn __calm(from: Int, end: Int) {
 }
 
 fn __fail(msg: Int) {
-    __printFailure(msg)
+    __printFailure(msg, false)
+    __quit(1)
+}
+
+// A standard module does not take what the program has given to it.
+fn __refused(reason: Int) {
+    __printFailure(__join(reason, "\n"), true)
     __quit(1)
 }
 
@@ -2106,6 +2176,7 @@ fn __openDisk(path: Int, write: Bool) -> Int {
         return __error(__join("expected a file with places that can be read, not a pipe or a folder: ", path))
     }
     __store(268500656 + 8 * file, fd + 1)
+    __store(268500944, __and(__word(268500944), -1 - __shiftLeft(1, file)))
     if write { return __diskCreated(path, file) }
     __drop(path)
     return __success(file + 1, 0)
@@ -2173,14 +2244,29 @@ fn __diskWrite(file: Int, start: Int, data: Int) -> Int {
     return __success(1, 0)
 }
 
-// After a failure the system may have forgotten what it could not write, so a
-// second call would say yes to lost data. The file is of no use any more.
+// After a failure the system may have forgotten what it could not write. It tells that
+// only once, and only one of the processes that share the file, so its next answer would
+// be yes to lost data. The word at 268500944 has a bit for each file that failed in this
+// process or in the one that started it, and the word at +104 of the shared region the
+// same for all workers. It counts from then on, whatever the system says.
 fn __diskSync(file: Int) -> Int {
     let fd = __diskOf(file)
     if fd < 0 { return __diskError(file, -9) }
     var code = __sys(75, fd, 0, 0, 0, 0, 0)
     while code == -4 { code = __sys(75, fd, 0, 0, 0, 0, 0) }
-    if code != 0 { return __diskError(file, code) }
+    let bit = __shiftLeft(1, file - 1)
+    if code != 0 {
+        __store(268500944, __or(__word(268500944), bit))
+        if __word(268438912) != 0 {
+            let all = __word(268438912) + 104
+            var old = __word(all)
+            while !__cas(all, old, __or(old, bit)) { old = __word(all) }
+        }
+        return __diskError(file, code)
+    }
+    var failed = __word(268500944)
+    if __word(268438912) != 0 { failed = __or(failed, __word(__word(268438912) + 104)) }
+    if __and(failed, bit) != 0 { return __error(__join("an earlier syncFile failed, so data can be missing on the disk: end the program and read the file again, open file ", __intText(file))) }
     return __success(1, 0)
 }
 
@@ -2636,7 +2722,9 @@ fn __cell(i: Int) -> Int {
 fn __cellFailure(i: Int) { __end(__outside(__join("workspace index ", __intText(i)), "the workspace has ", __word(268500400), " cell")) }
 
 // Whole pages of slots that this process and all it starts from now on have in
-// common, such as the workers of serveHttp. They start with zeros.
+// common, such as the workers of serveHttp. They start with zeros. The word at 268500952
+// has the address of a page that all of them share from the first call on. It counts who
+// waits for a cell, in the word with the number of the cell modulo 512.
 fn __shareWork(from: Int, count: Int) {
     if from < 0 || from % 512 != 0 { __tooSmallOrLarge("expected a multiple of 512 as the first cell", from) }
     if count < 512 || count % 512 != 0 { __tooSmallOrLarge("expected a multiple of 512 as the number of cells", count) }
@@ -2644,6 +2732,10 @@ fn __shareWork(from: Int, count: Int) {
     let at = 553648128 + from * 8
     let got = __sys(9, at, count * 8, 3, 49, -1, 0)
     if got != at { __end(__join("cannot share cells of the workspace: ", __reason(got))) }
+    if __word(268500952) == 0 {
+        let page = __sys(9, 0, 4096, 3, 33, -1, 0)
+        if page > 0 { __store(268500952, page) }
+    }
 }
 
 // Steps on shared cells that no other process can divide.
@@ -2664,7 +2756,16 @@ fn __workSwap(i: Int, old: Int, new: Int) -> Bool { return __cas(__cell(i), old,
 fn __workWait(i: Int, value: Int, millis: Int) -> Bool {
     let p = __cell(i)
     if millis < 0 || millis > 86400000 { __tooSmallOrLarge("expected 0 to 86400000 milliseconds to wait", millis) }
+    if __word(p) != value { return true }
     let end = __nanos() + millis * 1000000
+    let waits = __word(268500952)
+    if waits != 0 { __atomicAdd(waits + i % 512 * 8, 1) }
+    let changed = __workSleep(p, value, end)
+    if waits != 0 { __atomicAdd(waits + i % 512 * 8, -1) }
+    return changed
+}
+
+fn __workSleep(p: Int, value: Int, end: Int) -> Bool {
     while __word(p) == value {
         let now = __nanos()
         if now >= end { return false }
@@ -2676,7 +2777,16 @@ fn __workWait(i: Int, value: Int, millis: Int) -> Bool {
     return true
 }
 
-fn __workWake(i: Int) { __sys(202, __cell(i), 1, 2147483647, 0, 0, 0) }
+
+// The exchange also puts what this process has written before in front of the look at the
+// counter. So the one who waits is counted here, or sees the new value and does not sleep.
+// Somebody killed while waiting stays counted, which only costs the system call.
+fn __workWake(i: Int) {
+    let p = __cell(i)
+    let waits = __word(268500952)
+    if waits != 0 && __cas(waits + i % 512 * 8, 0, 0) { return }
+    __sys(202, p, 1, 2147483647, 0, 0, 0)
+}
 
 // Eight bytes stand in each cell.
 fn __workRange(from: Int, count: Int) -> Int {
@@ -2922,8 +3032,8 @@ fn __launch(v: Int, skip: Int) {
 // number of their owners, their kind, and one more. A list whose items have owners has
 // the kind -5 and one of plain numbers -2. Their fourth word tells for how many words
 // they have room, and the items follow. Nobody owns the empty ones. Records with nothing
-// but a few plain fields stand in their list as rows of so many words, see rowFields in
-// the compiler. Rows of one word are a list of numbers, and for more the kind is -2 less
+// but a few plain fields, and enums with nothing but such values, stand in their list as
+// rows of so many words, see src/rows.duo. Rows of one word are a list of numbers, and for more the kind is -2 less
 // 2^32 for each word. The room of such a list is a multiple of its rows. A record has the kind
 // -1. The number of a variant, an Option or a Result is its first field. Its fields stand
 // in groups of up to 64, and the word in front of each group has a bit for every field
@@ -5742,7 +5852,7 @@ fn __httpForget() {
 
 // Tell whoever looks after the server what it did on its own. The place is the
 // call of serveHttp, and the request follows.
-fn __httpNotice(problem: Int) { __printFailure(__join(problem, "\n")) }
+fn __httpNotice(problem: Int) { __printFailure(__join(problem, "\n"), false) }
 
 // Messages about a full server would fill the log as well, so there is one
 // every five seconds. The shared word keeps the tick of the last one.
@@ -5927,7 +6037,8 @@ fn __endStream(response: Int) -> Bool {
 //
 // Shared region: stopping, tick at +16, bytes that the supervisor has stored,
 // highest descriptor, capacity, clock running, supervisor, index of the current
-// date and the owner of the lock that counts outgoing connections.
+// date and the owner of the lock that counts outgoing connections. The word at +104
+// has a bit for each open file that could not be synced.
 // Two dates start at +128. From +192 on, the pool counts its own answers with
 // the statuses from 400 to 504, then at +1040 clients that took too little and
 // at +1048 those that it cut off because too many bytes waited, and at +1072 those
@@ -7373,6 +7484,18 @@ fn __httpScrap(fd: Int, process: Int) {
     if __hasEdge(__span(path + last, n - last), __join(__join(".duoryn-", __intText(process)), "-"), 0) { __sys(87, path, 0, 0, 0, 0, 0) }
 }
 
+// Whether a descriptor belongs to a living process that no other worker has started.
+fn __httpStarts(slot: Int, fd: Int) -> Bool {
+    // A signal of the number 0 only asks for the process. Other descriptors give an error.
+    if __sys(424, fd, 0, 0, 0, 0, 0) != 0 { return false }
+    for i in 0..__word(__word(268438912) + 80) + __word(268499984) {
+        let other = __httpSlot(i)
+        let ends = __programEnds(other)
+        if other != slot && __word(ends + 32) != 0 && __number32(ends + 24) == fd { return false }
+    }
+    return true
+}
+
 // Release what a dead worker held in the shared descriptor table. The client gets
 // 504 when the supervisor has ended the worker and 500 otherwise. The queue
 // reports each event once, and the dead worker may have taken it for a waiting
@@ -7385,15 +7508,16 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     __httpHeldOn(slot)
     __cas(__word(268438912) + 72, tag, 0)
     // The process of a program writes its pid as the first thing it does. That can be
-    // a moment after the end of the worker that has started it.
+    // a moment after the end of the worker that has started it, and a longer one when
+    // the machine is busy.
     let ends = __programEnds(slot)
+    let until = __nanos() + 1000000000
     var looks = 0
-    while __word(ends + 32) != 0 && __number32(ends + 28) == 4294967295 && __number32(ends + 24) != 4294967295 && looks < 20 {
+    while __word(ends + 32) != 0 && __number32(ends + 28) == 4294967295 && __number32(ends + 24) != 4294967295 && (looks < 20 || __nanos() < until && __httpStarts(slot, __number32(ends + 24))) {
         __pause(250000)
         looks += 1
     }
     __endProgram(ends)
-    __store(__word(268438912) + 104, 0)
     for i in 0..6 {
         let fd = __word(__openFile(slot, i)) - 1
         if fd >= 0 && i > 2 { __httpScrap(fd, __word(slot)) }
@@ -7443,14 +7567,16 @@ fn __httpAskLate(late: Int) -> Bool {
     return again
 }
 
-// Before a job gets a new process. One that has failed waits a second. If it
+// Before a job gets a new process. One that has failed runs again at most once a
+// second, so after a long run it starts at once. If it
 // was waiting for a name, its next run does not wait for the end of the pause:
 // it may have left work behind, and somebody may have called it in vain.
 fn __httpAgain(number: Int) {
     let shared = __word(268438912) + 2048 + 16 * number
     let state = __word(shared + 8)
+    let began = __word(shared) - __word(268500000 + 24 * number)
     if state != 0 && __word(__word(268438912) + 2304 + 64 * number + 8) != 0 { __store(shared, __nanos()) }
-    if state == 1 { __store(shared, __httpLater(__word(shared), __nanos() + 1000000000)) }
+    if state == 1 { __store(shared, __httpLater(__word(shared), began + 1000000000)) }
     __store(shared + 8, 0)
 }
 
@@ -7560,7 +7686,8 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
             stopped = __word(pool + 16)
             deadline = __nanos() + 10000000000
             __store(pool, 1)
-            // A job that waits ends now, a run may come to its end.
+            // A job that waits ends now, a run may come to its end and sleeps no longer.
+            __sys(202, pool, 1, 2147483647, 0, 0, 0)
             for i in workers..all {
                 if __cas(pool + 2056 + 16 * (i - workers), 0, 2) && __word(__httpSlot(i)) > 0 { __sys(62, __word(__httpSlot(i)), 9, 0, 0, 0, 0) }
             }
@@ -7631,11 +7758,14 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     __sys(3, queue, 0, 0, 0, 0, 0)
     __store(268435520, 0)
     __sys(14, 2, mask + 128, 0, 8, 0, 0)
+    let failed = __word(pool + 104)
     __sys(11, pool, size, 0, 0, 0, 0)
     __sys(11, seen, 17 * capacity + 4096, 0, 0, 0, 0)
     __sys(11, buffers, 86016, 0, 0, 0, 0)
     if __word(268500592) != 0 { __sys(11, __word(268500592), 143360, 0, 0, 0, 0) }
     __store(268500592, 0)
+    // The program goes on without the pool and still knows which files have failed.
+    __store(268500944, __or(__word(268500944), failed))
     __store(268438912, 0)
 }
 // Named totals that every worker shares: the number of entries, 8 times 4,096
@@ -8099,7 +8229,7 @@ fn __socketEnd(fd: Int, e: Int, code: Int) {
 fn __closeSocket(id: Int, code: Int) -> Bool {
     let pool = __word(268438912)
     let fd = id % 4294967296
-    if code != 1000 && (code < 3000 || code > 4999) { __tooSmallOrLarge("expected 1000 or a code from 3000 to 4999 for the end of a WebSocket", code) }
+    if !__socketCode(code) { __tooSmallOrLarge("expected a code from 1000 to 1003, 1007 to 1014 or 3000 to 4999 for the end of a WebSocket", code) }
     if pool == 0 || id <= 0 || fd >= __word(pool + 40) { return false }
     let e = __httpEntry(fd)
     if !__socketLock(fd, e, id / 4294967296) { return false }
@@ -9071,7 +9201,9 @@ fn __appDir() -> Int {
     return __utf8(__span(p + 4096, i))
 }
 
+// The system keeps only the lowest eight bits, so 256 would look like a success.
 fn __status(code: Int) {
+    if code < 0 || code > 255 { __tooSmallOrLarge("expected a status from 0 to 255", code) }
     __quit(code)
 }
 
@@ -9094,6 +9226,25 @@ fn __discardCreated(path: Int) {
 fn __intText(n: Int) -> Int {
     let base = 268436992
     return __span(base, __writeInt(n, base) - base)
+}
+
+// The same behind a text. With room for the longest number, its digits go there at once.
+fn __joinNumber(a: Int, n: Int) -> Int {
+    let place = __word(a + 16)
+    if __word(a + 8) == 1 && __word(a + 24) == 0 && place > 0 {
+        let old = __word(a)
+        var room = 0
+        if place == a + 32 { room = __min(__word(__word(__areaOf(a) + 40) + 8) - 32, 2016) } else { room = __min(__word(a + 32), 1073741824) }
+        if old + 24 <= room {
+            let size = __writeInt(n, place + old) - place
+            __store(a, size)
+            __copiedMore(size - old)
+            __account(size - old)
+            __store(268437568, __word(268437568) + old)
+            return a
+        }
+    }
+    return __join(a, __intText(n))
 }
 
 fn __stat(label: Int, n: Int) {
@@ -9189,6 +9340,19 @@ fn __unixMillis() -> Int {
 fn __sleepMillis(delay: Int) {
     if delay < 0 || delay > 86400000 { __tooSmallOrLarge("expected a pause of 0 to 86400000 ms", delay) }
     let t = 268438032
+    if __word(268500448) != 0 && !__stopping() {
+        // In a job the end of the server ends this pause as well. One that begins later
+        // is a whole one, or a loop that never asks whether to stop would run hot.
+        let end = __nanos() + 1000000 * delay
+        var left = 1000000 * delay
+        while left > 0 && !__stopping() {
+            __store(t, left / 1000000000)
+            __store(t + 8, left % 1000000000)
+            __sys(202, __word(268438912), 0, 0, t, 0, 0)
+            left = end - __nanos()
+        }
+        return
+    }
     __store(t, delay / 1000)
     __store(t + 8, delay % 1000 * 1000000)
     var status = __sys(35, t, t, 0, 0, 0, 0)
@@ -9652,6 +9816,7 @@ fn __randomJson(node: Int, to: Int, depth: Int) -> Int {
     }
     if shape == 3 { return __randomText(at, depth, -1) }
     if shape == 5 { return __randomFloat(at) }
+    if shape == 4 { return __randomDecimal(at) }
     if shape == 7 {
         if depth > 8 || __drawBelow(4) == 0 { return __putText("null", at) }
         return __randomJson(node + __word(node + 8), at, depth + 1)
@@ -9837,6 +10002,25 @@ fn __randomFloat(to: Int) -> Int {
     let power = __drawBelow(560)
     if __and(power, 1) == 1 { return __writeInt(-power / 2, at + 1) }
     return __writeInt(power / 2, at + 1)
+}
+
+// An amount with cents is as frequent as a whole number, a rate or up to 30 digits.
+fn __randomDecimal(to: Int) -> Int {
+    let whole = __drawInt()
+    var at = to
+    if whole == 0 && __drawBelow(2) == 1 {
+        __writeByte(at, 45)
+        at += 1
+    }
+    at = __writeInt(whole, at)
+    let form = __drawBelow(4)
+    if form == 0 { return at }
+    __writeByte(at, 46)
+    at += 1
+    var digits = form + 1
+    if form == 3 { digits = 1 + __drawBelow(30) }
+    for i in 0..digits { __writeByte(at + i, 48 + __drawBelow(10)) }
+    return at + digits
 }
 
 // A new empty folder for the running test. All of them stand in one folder,
@@ -10793,7 +10977,7 @@ fn __tryTextPart(v: Int, lo: Int, hi: Int) -> Int {
 // made of parts, but no enum without values.
 fn __jsonOwned(node: Int) -> Bool {
     let shape = __word(node)
-    return shape == 3 || shape > 5 && shape != 11
+    return shape == 3 || shape == 4 || shape > 5 && shape != 11
 }
 
 fn __toJson(value: Int, schema: Int) -> Int {
@@ -10892,7 +11076,108 @@ fn __writeJson(node: Int, value: Int, to: Int, depth: Int) -> Int {
         return __jsonSpace(__writeFloat(value, at), 64)
     }
     if shape > 10 { return __writeVariant(node, value, at, depth) }
+    if shape == 4 { return __writeDecimal(value, at) }
     return __writeMap(node, value, at, depth)
+}
+
+// A Decimal is the list in its only field, which std/decimal.duo describes: a head, and
+// groups of nine digits with the lowest first.
+fn __writeDecimal(parts: Int, to: Int) -> Int {
+    let count = __word(parts) - 1
+    if count < 1 {
+        __writeByte(to, 48)
+        return __jsonSpace(to + 1, 64)
+    }
+    let head = __word(parts + 32)
+    let behind = head / 2
+    var i = __max(count, behind)
+    var at = __jsonSpace(to, 9 * i + 128)
+    if head % 2 == 1 {
+        __writeByte(at, 45)
+        at += 1
+    }
+    if count <= behind {
+        __writeByte(at, 48)
+        at += 1
+    }
+    while i > 0 {
+        if i == behind {
+            __writeByte(at, 46)
+            at += 1
+        }
+        var group = 0
+        if i <= count { group = __word(parts + 32 + 8 * i) }
+        if i == count && i > behind { at = __writeInt(group, at) } else {
+            for k in 0..9 {
+                __writeByte(at + 8 - k, 48 + group % 10)
+                group /= 10
+            }
+            at += 9
+        }
+        i -= 1
+    }
+    if behind > 0 { while __byte(at - 1) == 48 { at -= 1 } }
+    return __jsonSpace(at, 64)
+}
+
+// The Decimal of a number whose form is right, or 0 when it has more than 10,000 digits
+// on one side of the point.
+fn __readDecimal(start: Int, end: Int) -> Int {
+    var from = start
+    var sign = 0
+    if __byte(from) == 45 {
+        sign = 1
+        from += 1
+    }
+    let point = __digits(from, end)
+    var last = point
+    if last < end && __byte(last) == 46 { last = __digits(last + 1, end) }
+    var scale = __max(last - point - 1, 0)
+    if last < end {
+        var at = last + 1
+        let down = __byte(at) == 45
+        if down || __byte(at) == 43 { at += 1 }
+        var power = 0
+        while at < end {
+            power = __min(10 * power + __byte(at) - 48, 1000000000)
+            at += 1
+        }
+        if down { scale += power } else { scale -= power }
+    }
+    // Zeros in front do not count.
+    while from < last && (__byte(from) == 48 || __byte(from) == 46) { from += 1 }
+    if from == last { return __packed(0) }
+    var digits = last - from
+    if from < point && last > point { digits -= 1 }
+    if scale > 10000 || digits - scale > 10000 { return 0 }
+    // Neither do those at the end, and the last digit then stands in the lowest group.
+    while __byte(last - 1) == 48 || __byte(last - 1) == 46 {
+        last -= 1
+        if last != point {
+            digits -= 1
+            scale -= 1
+        }
+    }
+    let behind = (__max(scale, 0) + 8) / 9
+    var place = 9 * behind - scale + 9
+    let size = (place + digits + 8) / 9
+    let parts = __packed(size)
+    __store(parts, size)
+    __fill(parts + 32, 0, 8 * size)
+    __store(parts + 32, 2 * behind + sign)
+    var unit = 1
+    for i in 0..place % 9 { unit *= 10 }
+    while last > from {
+        last -= 1
+        if last != point {
+            let group = parts + 32 + 8 * (place / 9)
+            __store(group, __word(group) + unit * (__byte(last) - 48))
+            place += 1
+            unit *= 10
+            if place % 9 == 0 { unit = 1 }
+        }
+    }
+    return parts
 }
 
 // The fields of a record from its sign {, or the values of a variant behind the
@@ -11171,7 +11456,35 @@ fn __readJson(node: Int, start: Int, end: Int, depth: Int) -> Int {
         __store(cell, bits)
         return stop
     }
+    if shape == 4 {
+        if c == 34 {
+            // Programs that would round a number send it as a text.
+            let stop = __stringEnd(start, end)
+            if stop == 0 { return 0 }
+            let text = __solid(__stringValue(start, stop))
+            let from = __start(text)
+            let to = from + __word(text)
+            var parts = -1
+            if to > from && __byte(from) < 58 && __jsonPlain(from, to) == to { parts = __readDecimal(from, to) }
+            __drop(text)
+            return __decimalRead(parts, stop)
+        }
+        if c != 45 && (c < 48 || c > 57) { return __jsonOther(start, end, depth, "expected Decimal") }
+        let stop = __jsonPlain(start, end)
+        if stop == 0 { return 0 }
+        return __decimalRead(__readDecimal(start, stop), stop)
+    }
     return __readMap(node, start, end, depth)
+}
+
+fn __decimalRead(parts: Int, stop: Int) -> Int {
+    if parts == 0 { return __jsonProblem("Decimal with more than 10000 digits on one side of the point") }
+    if parts < 0 {
+        __store(268500520, ", found another text")
+        return __jsonProblem("expected Decimal")
+    }
+    __store(268499832, parts)
+    return stop
 }
 
 // The sign behind an item: the place of the next item after a comma, the
@@ -11288,9 +11601,16 @@ fn __readRecord(node: Int, start: Int, end: Int, depth: Int, choice: Int, v: Int
     if __byte(start) != 123 { return __jsonOther(start, end, depth, "expected an object") }
     let count = __word(node + 8)
     var first = 0
-    if choice != 0 { first = 1 }
-    let object = __group(first + count)
-    if choice != 0 { __store(object + 32, v) }
+    var size = count
+    if choice != 0 {
+        first = 1
+        size = __word(choice + 24 + 32 * v)
+    }
+    let object = __group(size)
+    if choice != 0 {
+        __store(object + 32, v)
+        for i in 1 + count..size { __store(object + 32 + 8 * i, 0) }
+    }
     let p = __readFields(object, first, node, start, end, depth, choice)
     // Until now its bits said which fields have a value. From here on they say which
     // values it owns.
@@ -12009,7 +12329,10 @@ fn __listRemove(list: Int, i: Int) -> Int {
     return p
 }
 
-fn __dropLast(list: Int) -> Int { return __listRemove(list, __word(list) - 1) }
+fn __dropLast(list: Int) -> Int {
+    if __word(list) == 0 { __fail("dropLast needs a list with an item, this one is empty\n") }
+    return __listRemove(list, __word(list) - 1)
+}
 
 // An empty list with room for as many items as this one has.
 fn __roomLike(list: Int, managed: Int) -> Int {
@@ -12159,6 +12482,20 @@ fn __alikePart(x: Int, y: Int, place: Int) -> Bool {
     return x == y
 }
 
+// The same for two rows, which have only plain parts, with the place of their description.
+fn __alikeRow(x: Int, y: Int, shape: Int, place: Int) -> Bool {
+    var node = place
+    var skip = 0
+    if __word(node) == 12 {
+        // The values of a variant stand behind its number.
+        if __word(x) != __word(y) { return false }
+        node = shape + __word(node + 16 + 8 * __word(x))
+        skip = 8
+    }
+    for k in 0..__word(node + 16) { if !__alikePart(__word(x + skip + 8 * k), __word(y + skip + 8 * k), __word(node + 24 + 8 * k)) { return false } }
+    return true
+}
+
 // Whether two values are equal, along the description of their type that
 // src/equality.duo explains. Both stay with their owners. No function calls
 // itself here, so values may be nested to any depth: pairs with parts that
@@ -12208,13 +12545,13 @@ fn __alike(first: Int, second: Int, shape: Int, place: Int) -> Bool {
                 if x != y || __word(shape + items + 8) != 0 { down = items }
             }
         } else if kind == 7 {
-            // Rows of plain fields. Without a Float they are equal when all bytes are.
+            // Rows of plain words. Without a Float they are equal when all bytes are.
             n = __word(a)
             same = n == __word(b)
-            let words = __word(shape + items + 16)
-            if __word(node + 8) == 0 { same = same && __differ(a + 32, b + 32, 8 * words * n) == 8 * words * n } else {
-                while same && i < n * words {
-                    same = __alikePart(__word(a + 32 + 8 * i), __word(b + 32 + 8 * i), __word(shape + items + 24 + 8 * (i % words)))
+            let size = 8 * __itemWords(a)
+            if __word(node + 8) == 0 { same = same && __differ(a + 32, b + 32, size * n) == size * n } else {
+                while same && i < n {
+                    same = __alikeRow(a + 32 + size * i, b + 32 + size * i, shape, shape + items)
                     i += 1
                 }
             }
@@ -12365,6 +12702,21 @@ fn __activateSlot(root: Int, slot: Int) -> Int {
         __drop(root)
         return __error(__join("expected a name of up to 64 bytes without a slash and without a dot at its start, found ", __quote(__excerpt(slot, 0))))
     }
+    // The link itself is no version, and one that leads nowhere would end the installation.
+    let folder = __join(__join(__dup(root), "/"), __dup(slot))
+    var found = -22
+    if __pathAt(path, folder) { found = __sys(2, path, 2162688, 0, 0, 0, 0) }
+    if found >= 0 { __close(found) }
+    if found < 0 || __isText(slot, "current") {
+        __drop(slot)
+        __drop(root)
+        if found >= 0 {
+            __drop(folder)
+            return __error("current is the link itself, expected the name of a version")
+        }
+        return __pathError(folder, found)
+    }
+    __drop(folder)
     __drop(slot)
     let link = __join(__dup(root), "/current")
     let next = __join(root, "/.duoryn-new")

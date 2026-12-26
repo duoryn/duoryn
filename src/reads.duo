@@ -59,7 +59,7 @@ fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
             want(93)
             out(89)
             workSet(16, -1)
-            let words = if t == 4 { 0 } else { rowFields(workGet(t + 1)) }
+            let words = if t == 4 { 0 } else { rowWords(workGet(t + 1)) }
             if words > 0 {
                 if !proven {
                     emit("48 3b 01 0f 83")
@@ -111,7 +111,13 @@ fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
 // The row with the index in RAX of the list in RCX, or the field of it that the path
 // goes on to. The path starts at a token.
 fn rowPart(t: Int, words: Int, start: Int) -> Int uses workspace, console {
-    if current() == 46 && token(cursor() + 2) != 40 {
+    if kind(t) == 8 && current() == 46 && named(token(cursor() + 1), "name") && token(cursor() + 2) != 40 {
+        advance()
+        advance()
+        rowField(words, 0)
+        return nameOfNumber(t)
+    }
+    if kind(t) == 3 && current() == 46 && token(cursor() + 2) != 40 {
         for j in 0..words {
             if token(cursor() + 1) == workGet(workGet(t + 3) + 2 * j) {
                 advance()
@@ -121,7 +127,7 @@ fn rowPart(t: Int, words: Int, start: Int) -> Int uses workspace, console {
             }
         }
     }
-    namesRow(start)
+    namesRow(t, start)
     rowRead(words)
     return t
 }

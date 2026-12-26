@@ -87,8 +87,12 @@ fn passFailure(t: Int) -> Int uses workspace, console {
 }
 
 fn cannotPass(t: Int, result: Int, ends: Bool) -> Text uses workspace {
+    if unnamed(active()) && (kind(t) == 2 || kind(t) == 5) {
+        let gives = if result == 0 { "gives nothing" } else { "gives " + oneOf(result) }
+        return "? ends only the function behind this =>, which " + gives + ", so take the value apart with match, or give the parameter a type with " + if kind(t) == 2 { "a Result" } else { "an Option" }
+    }
     if t == 2 { return "? stands behind a Result or an Option, a choice between two values is written if ready { a } else { b }" }
-    if kind(t) != 2 && kind(t) != 5 { return "? stands behind a Result or an Option, got " + describeType(t) }
+    if kind(t) != 2 && kind(t) != 5 { return "? stands behind a Result or an Option, got " + describeType(t) + ", a choice between two values is written if n == 1 { a } else { b }" }
     if kind(t) == 5 {
         if ends || kind(result) != 2 { return "? behind an Option needs a function that returns an Option, write getOr(value) for a missing one or take it apart with match" }
         return "? behind an Option needs a function that returns an Option, give the reason with match value { Some(x) { x } None { return Err(\"...\") } }"
@@ -109,7 +113,10 @@ fn openLoop() uses workspace {
 // break and continue, with the cursor on the word.
 fn leaveLoop() uses workspace, console {
     let word = current()
-    if workGet(60) == 0 { stop("E205 " + spelling(word) + " stands only in a loop") }
+    if workGet(60) == 0 {
+        if unnamed(active()) { stop("E205 " + spelling(word) + " cannot leave a loop around the =>, for what stands behind it is a function of its own") }
+        stop("E205 " + spelling(word) + " stands only in a loop")
+    }
     let slot = 100 + 3 * (workGet(60) - 1)
     var target = workGet(slot + 1)
     if named(word, "continue") { target = workGet(slot + 2) } else { workSet(85, 1) }

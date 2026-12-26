@@ -15,8 +15,9 @@ fn observeRequest(method: Text, route: Text, status: Int, started: Int) uses clo
 }
 
 /// Put the time since `started` into a histogram. The labels are empty or have
-/// the form query="list",table="notes".
+/// the form query="list",table="notes", for example from metricLabel.
 fn observe(name: Text, labels: Text, started: Int) uses clock, net {
+    assert(labels == "" || labels.endsWith("\""), "expected labels such as table=\"tea\", found " + labels)
     let nanos = max(0, monotonicNanos() - started)
     // 0.5, 1, 2.5 and 5 milliseconds, and so on up to 10 seconds.
     var bound = 500000
@@ -82,12 +83,18 @@ fn metricsText() -> Text uses net {
     return out
 }
 
-// The name ends before the labels or the total. Prometheus would refuse the
-// whole page for one other character in a name, so that becomes a _.
+// The name ends before the labels, or without any before the last space, which
+// stands in front of the total. Prometheus would refuse the whole page for one
+// other character in a name, so that becomes a _.
 private fn metricName(line: Text) -> Text {
     var data = line.asBytes()
+    var end = min(data.indexOf(126, 0), data.indexOf(123, 0))
+    if end == data.len {
+        end -= 1
+        while end > 0 && data[end] != 32 { end -= 1 }
+    }
     var i = 0
-    while data[i] != 126 && data[i] != 123 && data[i] != 32 {
+    while i < end {
         let c = data[i]
         if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 58 || c >= 48 && c <= 57 && i > 0) { data[i] = 95 }
         i += 1

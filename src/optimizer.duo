@@ -12,8 +12,9 @@ fn optimize(first: Int, calls: Int, all: Bool) uses workspace, console {
     workSet(41, workGet(1020))
     // A function has here the range of its calls, whether its address is a value,
     // what callers know about it, where its simple code stands, the next call to
-    // look at, the function whose code comes next, and how much code its objects take.
-    for i in first..workGet(6) { for j in 1..9 { workSet(irTable(func(i)) + j, 0) } }
+    // look at, the function whose code comes next, how much code its objects take, and how
+    // many calls it has.
+    for i in first..workGet(6) { for j in 1..10 { workSet(irTable(func(i)) + j, 0) } }
     if all { noteTraits() }
     workSet(DROP, workGet(symbol("__drop") + 4))
     workSet(OWNER, workGet(symbol("__own") + 4))
@@ -21,10 +22,15 @@ fn optimize(first: Int, calls: Int, all: Bool) uses workspace, console {
     workSet(RECORD, workGet(symbol("__record") + 4))
     workSet(TRIMMER, workGet(symbol("__trimFields") + 4))
     workSet(ADDER, workGet(symbol("__dup") + 4))
+    workSet(JOINER, workGet(symbol("__join") + 4))
+    workSet(NUMBER_TEXT, workGet(symbol("__intText") + 4))
+    workSet(NUMBER_JOINER, workGet(symbol("__joinNumber") + 4))
     for i in calls..end {
         let caller = irTable(workGet(callCells(i)))
         if workGet(caller + 2) == 0 { workSet(caller + 1, i) }
         workSet(caller + 2, i + 1)
+        let count = callCount(workGet(callCells(i) + 1))
+        workSet(count, workGet(count) + 1)
         // LEA in front of the address of a function
         let place = workGet(1016) + workGet(callCells(i) + 2)
         if workGet(place - 1) == 5 && workGet(place - 2) == 141 {

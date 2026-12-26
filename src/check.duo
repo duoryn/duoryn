@@ -281,7 +281,7 @@ fn checkBodies(first: Int) uses workspace, console, executable, input {
 fn checkBody(f: Int) uses workspace, console {
     if workGet(f + 50) != 0 || workGet(f + 10) == 2 { return }
     startBody()
-    compileFunction(f)
+    compileFunction(bodyOf(f))
 }
 
 fn startBody() uses workspace {

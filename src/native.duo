@@ -265,11 +265,12 @@ fn backLess(to: Int) uses workspace, console {
 // and its source token, then the jumps that lead there. READS a byte, STORES
 // one in a variable, PUSHES the value in RAX onto the list in RCX and stores the new
 // list in a variable, or PUSHES_AT the address in the variable. For a list of rows, the
-// fields of a row times 4 come on top, see rows.duo.
+// fields of a row times 8 come on top, see rows.duo. WRITES writes a shared number.
 const READS = 0
 const STORES = 1
 const PUSHES = 2
 const PUSHES_AT = 3
+const WRITES = 4
 
 fn later(sites: List<Int>, p: Int, what: Int) uses workspace, console {
     let rare = irSpace(6 + sites.len)
@@ -292,8 +293,8 @@ fn rareCases() uses workspace, console {
     while rare != 0 {
         for i in 0..workGet(rare + 3) { bind(workGet(rare + 6 + i)) }
         workSet(2, workGet(rare + 2))
-        let what = workGet(rare + 4) % 4
-        let fields = workGet(rare + 4) / 4
+        let what = workGet(rare + 4) % 8
+        let fields = workGet(rare + 4) / 8
         let p = workGet(rare + 5)
         if what == READS {
             emit("51 50")
@@ -302,6 +303,9 @@ fn rareCases() uses workspace, console {
             emit("52 51 50")
             runtime("__put")
             save(p)
+        } else if what == WRITES {
+            emit("50 51")
+            runtime("__setSharedInt")
         } else if fields > 0 { roomForRow(p, what == PUSHES_AT, fields) } else {
             emit("51 50")
             runtime("__listPush")
@@ -400,14 +404,14 @@ fn stringLiteral() uses workspace, console {
             } else if b == 102 {
                 b = 12
             } else if b == 117 {
-                let hi = escapeCode(p + 1)
+                let hi = escapeCode(p + 1, last)
                 p += 4
                 var scalar = hi
                 if hi >= 55296 && hi <= 56319 {
                     if source(p + 1) != 92 || source(p + 2) != 117 {
                         escapeProblem(p - 5, "is the first half of a character, write its second half behind it or the character itself")
                     }
-                    let lo = escapeCode(p + 3)
+                    let lo = escapeCode(p + 3, last)
                     if lo < 56320 || lo > 57343 { escapeProblem(p + 1, "is no second half of a character, write the character itself") }
                     scalar = 65536 + (hi - 55296) * 1024 + lo - 56320
                     p += 6
@@ -497,6 +501,25 @@ fn inlineWorkspace(write: Bool) uses workspace, console {
     failsAt("__cellFailure")
     if write { emit("48 89 0c c5") } else { emit("48 8b 04 c5") }
     bits(553648128, 4)
+}
+
+// Write the number on the stack to the place of the shared memory below it. A process that has
+// sealed a part, and a place outside, are for the runtime.
+fn inlineSharedWrite() uses workspace, console {
+    emit("59 58 48 85 c0 0f 88")
+    let below = reserve()
+    emit("48 8d 50 07 48 3b 14 25")
+    bits(268500912, 4)
+    emit("0f 83")
+    let behind = reserve()
+    emit("48 83 3c 25")
+    bits(268500920, 4)
+    emit("00 0f 85")
+    let sealed = reserve()
+    emit("48 ba")
+    bits(17592186044416, 8)
+    emit("48 89 0c 10")
+    later([below, behind, sealed], 0, WRITES)
 }
 
 // Read a number of 1 to 8 bytes at a place of the shared memory that waits on the stack.
@@ -765,8 +788,10 @@ fn characterEnd(start: Int) -> Int uses workspace {
     return p
 }
 
-fn escapeCode(start: Int) -> Int uses workspace, console {
-    if start + 4 > end(cursor()) - 1 { badUnicode(start) }
+// The four digits have to stand in front of the end of the text. The cursor can be
+// somewhere else, at the use of a constant.
+fn escapeCode(start: Int, last: Int) -> Int uses workspace, console {
+    if start + 4 > last { badUnicode(start) }
     var n = 0
     for i in start..start + 4 {
         let c = source(i)

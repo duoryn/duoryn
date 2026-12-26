@@ -25,6 +25,8 @@ test "three values" {
 
 The entry point is `fn main()`. A function without an arrow returns no value. Put the returned expression on the same line as `return`. Semicolons are optional. Use `//` for comments or `///` above functions, records and enums to include comments in `duoryn doc`.
 
+`print` writes one line. It takes several values and puts a blank between them, so `print("total", total(scores), true)` writes `total 20 true`. Each can be a `Text`, an `Int`, a `Float`, a `Bool` or a [Decimal](#money-and-other-exact-numbers), and `print(toJson(value))` shows any other. `print()` writes an empty line. `eprint` does the same on standard error.
+
 A small function costs no call. The compiler puts the body of `fn isOpen(order: Order) -> Bool { return order.state == 1 }` in the place of each call. This works for functions that only calculate: about 50 words and signs at most, no loop, no `var`, no `?`, and a result such as `Int`, `Float` or `Bool`. So give your calculations names. When something fails inside, the message still shows the line in the function and every line that called it.
 
 Names use ASCII letters, digits and underscores and start with a letter or underscore. A text stands between double quotes, contains UTF-8 and uses JSON escapes such as `\n`. Local types are inferred. Use `let limit: Int = 10` when an explicit type helps. A `let` binding never changes. A `var` binding can change with `=`, `+=`, `-=`, `*=`, `/=` and `%=`. See [changing values](#changing-values). A variable that no later line of its block uses is error `E501`, because its line does nothing or another line uses the wrong name. Delete the line, or start the name with an underscore when only the work matters, such as `let _started = unixMillis()`. No variable hides another one. A name belongs to one variable up to the end of its block, and a parameter counts as well. So `let name = name.trim()` needs another name on the left.
@@ -335,7 +337,7 @@ fn main() {
 
 This prints cake, 11, 3 and then `a 3`, `b 2` and `c 1`.
 
-The name in front of `=>` stands for one item, and the expression behind it can use every variable of the function. The compiler puts the expression into a loop at this place, so it costs no call. `find`, `any` and `all` stop as soon as the answer is known. The name of a function with one parameter can stand there instead, as in `orders.map(total)` or `numbers.map(intText)`. Functions are no values in Duoryn, so `=>` stands in these operations only.
+The name in front of `=>` stands for one item, and the expression behind it can use every variable of the function. The compiler puts the expression into a loop at this place, so it costs no call. `find`, `any` and `all` stop as soon as the answer is known. The name of a function with one parameter can stand there instead, as in `orders.map(total)` or `numbers.map(intText)`. Functions of your own take such expressions too, see [functions as arguments](#functions-as-arguments).
 
 Several steps behind `=>` stand in braces, and the last line gives the value: `items.map(item => { let net = item.price * 80 net / 100 })`. No `return` stands there, because it would leave the whole function. `?` does so on purpose: `texts.map(text => parseInt(text)?)` ends the function with the first failure.
 
@@ -344,6 +346,76 @@ Texts have operations such as `split`, `lines`, `trim`, `contains`, `replace` an
 A map comes from `emptyMap<Text, V>()` or `emptyMap<Int, V>()`. `m.get(key)` returns `Option<V>`, `m.getOr(key, default)` a value in any case and `m.has(key)` a Bool. `m[key]` is the value of a key that must be there. Without it the program stops and names the key, so use `get` or `getOr` for a key from outside. `m.len`, `m.keys()` and `m.values()` describe the whole map. Keys and values come in the order in which the keys were first put. `m[key] = value` or `m.put(key, value)` and `m.remove(key)` change a `var`. As expressions, `put` and `remove` are the changed copy. [Changing values](#changing-values) shows how to change a value inside a map. Every process mixes its own random number into the hash, so nobody can prepare keys that collide.
 
 A function of your own may have the name of an operation. The first value of a call decides which one is meant, see [files and names](#files-and-names).
+
+### Functions as arguments
+
+A parameter can be a function. Its type has the types of the parameters, the result, and the permissions it may use: `fn(Item, Item) -> Bool`, `fn()`, `fn(Text) uses files`. The argument is an expression with `=>` or the name of a function:
+
+```duoryn
+record Player { name: Text, points: Int }
+
+// The items in the order that a comparison gives.
+fn ordered<T>(items: List<T>, before: fn(T, T) -> Bool) -> List<T> {
+    var all = items
+    for i in 1..all.len {
+        var j = i
+        while j > 0 && before(all[j], all[j - 1]) {
+            let other = all[j]
+            all[j] = all[j - 1]
+            all[j - 1] = other
+            j -= 1
+        }
+    }
+    return all
+}
+
+fn main() {
+    let players = [Player { name: "Bo", points: 3 }, Player { name: "Ada", points: 7 }, Player { name: "Al", points: 3 }]
+    let best = players.ordered((a, b) => a.points > b.points || a.points == b.points && a.name < b.name)
+    print(best.map(player => player.name).join(", "))
+}
+```
+
+This prints `Ada, Al, Bo`. One name stands without parentheses, as in `x => x + 1`. No name is written `() => ...`. Several steps stand in braces, and the last line gives the value. The types of the names come from the parameter, and a type parameter such as `T` can come from the value behind `=>`.
+
+What stands behind `=>` reads the variables around it, and it changes those declared with `var`:
+
+```duoryn
+// Runs the body until it succeeds, at most so many times.
+fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T> {
+    var reason = "no attempt"
+    for i in 0..times {
+        match body() {
+            Ok(value) { return Ok(value) }
+            Err(problem) { reason = problem }
+        }
+    }
+    return Err("gave up: " + reason)
+}
+
+fn main() {
+    var attempts = 0
+    let answers = ["busy", "busy", "42"]
+    let number = retry(5, () => {
+        attempts += 1
+        let n = parseInt(answers[attempts - 1])?
+        Ok(n * 2)
+    })
+    print(toJson(number.getOr(0)) + " after " + intText(attempts) + " attempts")
+}
+```
+
+This prints `84 after 3 attempts`. The rules:
+
+- A function is no value that lasts. A parameter with such a type can be called and handed on to another function, but no variable, field, list or result can hold it. Keep what the function gives instead.
+- `?` behind `=>` ends only the function that stands there, so its type needs a `Result` or an `Option`. In `items.map(...)` and the other operations of a list `?` ends the function around them. `return` stands in neither, and `break` cannot leave a loop around the `=>`.
+- What the body has changed stays changed, also when it fails.
+- A function that calls its parameter declares the permissions that the type allows. Without `uses` the type allows `console`, and `uses none` nothing. An argument that needs more does not compile, so nobody can hand a permission in without a word about it.
+- A `noalloc` function may take a function. The promise then holds for each call with its argument.
+- A function can call itself with its own parameter. With a new `=>` in each step it would need code without an end, which is an error.
+- `serveHttp`, `runEvery` and `parallelMap` call their function in another process. They need the name of a function or of a parameter, and what stands behind it uses no variables around it.
+
+The compiler makes a version of the function for each argument, so nothing is looked up while the program runs. A body that is used once stands in the place of its call and costs the same as a loop written by hand. The variables that a body uses count as parameters, and a function has at most 16 of them.
 
 ### JSON
 
@@ -366,7 +438,7 @@ fn main() {
 }
 ```
 
-`toJson(value)` writes and `fromJson<T>(text)` reads an Int, Bool, Float, Text, a list, an Option, a map, an enum or a record of these, also a record that contains itself in a list. A field can have another name in JSON with `as`. Reading checks the complete text. It ignores names that the record does not have, refuses a field that occurs twice, and takes the default value for a missing one. Without one, a missing Option is `None`. An Option that is `null` is always `None`. The reason of a failure names the place: `expected Int at /items/3/price, found a text`, `missing value at /id`, `invalid JSON at byte 180 in line 7: a comma stands in front of the end`. It never shows a value, as that may be a secret. Nested values may be 128 levels deep. A Float that is not a finite number becomes `null`. Bytes have no JSON form, use a Text such as `base64(data)` from `crypto`.
+`toJson(value)` writes and `fromJson<T>(text)` reads an Int, Bool, Float, Text, a [Decimal](#money-and-other-exact-numbers), a list, an Option, a map, an enum or a record of these, also a record that contains itself in a list. A field can have another name in JSON with `as`. Reading checks the complete text. It ignores names that the record does not have, refuses a field that occurs twice, and takes the default value for a missing one. Without one, a missing Option is `None`. An Option that is `null` is always `None`. The reason of a failure names the place: `expected Int at /items/3/price, found a text`, `missing value at /id`, `invalid JSON at byte 180 in line 7: a comma stands in front of the end`. It never shows a value, as that may be a secret. Nested values may be 128 levels deep. A Float that is not a finite number becomes `null`. Bytes have no JSON form, use a Text such as `base64(data)` from `crypto`.
 
 An enum without values is a text in JSON. With values it is an object whose field `type` tells the variant. Another name can stand behind every part:
 
@@ -498,7 +570,7 @@ A program that expects such a case uses the operation with `try` in front, which
 - `retains 16B` puts an upper limit on the backing payload of returned bytes or text. For records and lists the bound counts eight bytes per logical field or element plus retained child payloads, including repetitions. The compiler refuses an unknown bound. Units are `B`, `KiB` and `MiB`. The [memory rules](memory.md) explain what counts.
 - `retains packet <= 2B` inside a function requires proof that the binding needs at most two retained payload bytes at this point. Its original length and indexes stay valid for all proven future reads. An unproven limit produces `E304`. The [worked example](../examples/future.duo) shows how to check automatic reclamation.
 - `peak 8MiB` caps tracked live runtime mappings while a function executes. Nested scopes can tighten the cap. See the [memory guide](memory.md) for exclusions.
-- `noalloc` requires a compiler proof that execution avoids managed allocations. The checker conservatively rejects I/O, managed construction, potentially copying assignments and calls that may allocate. A record with plain fields that comes out of a list counts as construction when it is needed as a whole, such as in `f(items[0])`. Reading its fields does not, whether with `items[0].price`, in a loop over the items or behind `let item = items[0]`.
+- `noalloc` requires a compiler proof that execution avoids managed allocations. The checker conservatively rejects I/O, managed construction, potentially copying assignments and calls that may allocate. A record or an enum with only plain values that comes out of a list counts as construction when it is needed as a whole, such as in `f(items[0])`. Reading its fields does not, whether with `items[0].price`, in a loop over the items or behind `let item = items[0]`. Neither does `match items[0] { ... }`, its `name` or a comparison such as `items[0] == Token.End` with a variant without values.
 - `uses none` rejects I/O. An omitted permission list allows console output for small programs. An explicit list replaces that default. The compiler checks indirect calls, including recursion.
 
 | Permission | Allows |
@@ -593,7 +665,7 @@ The compiler carries these modules. Load one with `use NAME`.
 | `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
 | `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text |
-| `decimal` | Exact decimal numbers of any size: `decimal(text)`, `plus`, `minus`, `times`, `dividedBy`, `rounded`, `decimalFixed`, `shares` and more. See [money and other exact numbers](#money-and-other-exact-numbers). |
+| `decimal` | Exact decimal numbers of any size, such as `let price: Decimal = 0.1`, with `+`, `-`, `*` and comparisons, `decimal(value)`, `dividedBy`, `rounded`, `decimalFixed`, `shares` and more. See [money and other exact numbers](#money-and-other-exact-numbers). |
 | `math` | `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` and `pi`, `clamp`, `mean`, `argmax`, `dot`, `relu`, `randomInt(low, high)`. The results are within one unit of the last digit of the exact value, those of `tan`, `asin`, `acos` and `atan2` within three. |
 
 `staticFile` serves what its folder contains and follows symbolic links in it, as nginx does. Keep the folder out of reach for programs and people that you do not trust. A file goes to the client straight from the disk and takes no memory, so a slow download of 2 GB costs as little as a small page. `fileBytes(path)` does the same for a file of your own: `Response { contentType: "video/mp4", body: fileBytes(path)? }`.
@@ -616,7 +688,7 @@ fn publish(room: Text, state: Text) uses net {
 fn main() {}
 ```
 
-`runEvery(millis, job)` before `serveHttp` starts a process beside the workers. It calls the function `job` at once and then every `millis` milliseconds, from 1 through 86,400,000. The function has no parameters and no result. Two runs of the same job never overlap: after a run that took longer than the pause the next one follows directly. A job may use whatever a handler may use apart from the request, such as the store, `addCounter`, outgoing connections and `sendSocket`. When it fails, the message on standard error names it, the workers go on, and its next run comes after a second at the earliest. On SIGTERM a waiting job ends at once, and a running one has ten seconds to finish. A pool takes up to 16 jobs.
+`runEvery(millis, job)` before `serveHttp` starts a process beside the workers. It calls the function `job` at once and then every `millis` milliseconds, from 1 through 86,400,000. The function has no parameters and no result. Two runs of the same job never overlap: after a run that took longer than the pause the next one follows directly. A job may use whatever a handler may use apart from the request, such as the store, `addCounter`, outgoing connections and `sendSocket`. When it fails, the message on standard error names it, the workers go on, and its next run begins at least a second after the failed one began, so after a long run at once. On SIGTERM a waiting job ends at once, and a running one has ten seconds to finish. A `sleepMillis` in which it is then ends early, and a later one waits as usual. A pool takes up to 16 jobs.
 
 A run that has called `wakeOn("mail")` is followed by the next one as soon as somebody calls `wake("mail")`, or after the pause at the latest. Call `wakeOn` before you look for work, and nothing falls between: a call during the run counts too. When several functions wait for the same name, one that sleeps gets the call. A run can wait for up to seven names. A long run asks `stopping()` whether the server has been asked to stop. `timeLimit(5000)` ends the process of a run that takes longer than five seconds. The supervisor says so on standard error and starts the function again.
 
@@ -759,7 +831,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.8.0.vsix
+code --install-extension duoryn-0.9.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -792,7 +864,7 @@ language-servers = ["duoryn"]
 
 `lint FILE [--json]` finds the same errors as `check`, and also private functions that nothing calls and unused variables in generic functions that no code uses yet. `doc FILE --json` lists the public functions of a file with their parameters, results, permissions and every record and enum in them, as other programs need them. Use `build FILE --symbols` to add function names for `perf` and `gdb`. Use `profile FILE --json` to execute a program and record `elapsed_ns` and memory counters on standard error. Elapsed time includes application I/O and excludes compilation.
 
-Use `check --json` and `explain --json` for structured output. On failure the error includes a stable code, file, one-based line and UTF-8 byte column, and a message. [Errors of the compiler](errors.md) explains every code, and `duoryn guide E204` prints the chapter about one. The message names the Duoryn way for many names and forms from other languages, such as `unknown function: println, Duoryn has print`, and asks `did you mean total?` for a misspelled name. On success the compiler reports each concrete function, permissions, possible allocations, retention bounds and completion events. A null bound means the analysis could not establish a finite limit. Diagnostic locations refer to the corresponding source file. The completion-event report is limited to 1,470 events per compilation.
+Use `check --json` and `explain --json` for structured output. On failure the error includes a stable code, file, one-based line and column in characters, and a message. [Errors of the compiler](errors.md) explains every code, and `duoryn guide E204` prints the chapter about one. The message names the Duoryn way for many names and forms from other languages, such as `unknown function: println, Duoryn has print`, and asks `did you mean total?` for a misspelled name. On success the compiler reports each concrete function, permissions, possible allocations, retention bounds and completion events. A null bound means the analysis could not establish a finite limit. Diagnostic locations refer to the corresponding source file. The completion-event report is limited to 1,470 events per compilation.
 
 `explain --memory --json` adds per-binding future reads, field names, retained byte counts and fallback reasons. Negative positions measure distance from the end of a buffer. `simulate --json` runs the program and sends allocation statistics to standard error. The [memory guide](memory.md) defines the fields.
 
@@ -826,46 +898,71 @@ plus metadata. Fragmented input may require a contiguous copy. Use
 
 ## Money and other exact numbers
 
-A `Float` holds most decimal fractions only nearly: `0.1 + 0.2` is not `0.3`. The module `decimal` has numbers with as many digits as they need, and every sum, difference and product is exact:
+A `Float` holds most decimal fractions only nearly: `0.1 + 0.2` is not `0.3`. The module `decimal` has the type `Decimal`, which is always exact:
 
 ```duoryn
 use decimal
 
-fn total(price: Text, count: Int, taxRate: Text) -> Result<Text> {
-    let net = decimal(price)?.times(decimalOf(count))
-    let tax = net.times(decimal(taxRate)?).rounded(2, Rounding.HalfEven)
-    return Ok(net.plus(tax).decimalFixed(2, Rounding.HalfEven))
-}
-
 fn main() {
-    print(total("19.99", 3, "0.0825")?)
-    let parts = shares(decimal("100.00")?, [1, 1, 1], 2)
-    print(parts.map(part => part.decimalFixed(2, Rounding.Down)).join(" "))
+    let a: Decimal = 0.1
+    let b: Decimal = 0.2
+    print(a + b)
 }
 ```
 
-This prints `64.92` and `33.34 33.33 33.33`.
+This prints 0.3. A number in the source is a `Decimal` wherever one is expected, with exactly the digits that stand there. `+`, `-`, `*`, `==`, `!=`, `<`, `<=`, `>` and `>=` work between two of them, and a number can stand on both sides:
+
+```duoryn
+use decimal
+
+const TAX: Decimal = 0.0825
+
+record Item { name: Text, price: Decimal, count: Int = 1 }
+
+fn total(items: List<Item>) -> Decimal {
+    let net = items.sum(item => item.price * decimalOf(item.count))
+    if net > 1000 { return net * 0.95 }
+    return net
+}
+
+fn main() {
+    let net = total([Item { name: "tea", price: 19.99, count: 3 }, Item { name: "cup", price: 5 }])
+    let gross = (net * (1 + TAX)).rounded(2, Rounding.HalfEven)
+    print("to pay:", gross)
+    let parts = shares(100, [1, 1, 1], 2)
+    print(parts[0], parts[1], parts[2])
+}
+```
+
+This prints `to pay: 70.33` and `33.34 33.33 33.33`.
+
+- **Say the type once.** `let price: Decimal = 5` is exact, `let price = 0.1` is a `Float`. A parameter, a field, a list such as `List<Decimal>` or the other side of an operator says it as well.
+- **An `Int` or a `Float` in a variable is not changed silently.** Write `price * decimalOf(count)`, and `decimalOfFloat(x)?` for a `Float`.
+- **`decimal(value)?` reads what comes from outside**: a `Text`, an `Int` or a `Float`. It always gives a `Result`.
+- **There is no `/` and no `%`**, because a quotient mostly needs rounding, and how is your decision: `total.dividedBy(3, 2, Rounding.HalfUp)`. The rest is `a.remainder(b)`.
+- **`print` shows a `Decimal`.** In a text, write `"Total: " + price.decimalText()`.
 
 | Function | Meaning |
 | --- | --- |
-| `decimal(text)` | Reads `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. |
+| `decimal(value)` | Reads a Text such as `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. An Int or a Float works too, a Float as in `decimalOfFloat`. |
 | `decimalOf(n)`, `a.decimalInt()` | From an Int and back. A fraction or a number that is too large is an error. |
+| `decimalOfFloat(x)` | From a Float, with the digits that `print` shows. `0.1` becomes exactly 0.1. Infinity is an error. Convert before you calculate, since `0.1 + 0.2` as a Float already has its error. |
 | `a.decimalText()` | All digits, without zeros at the end: `12.5` |
 | `a.decimalFixed(places, rounding)` | With exactly so many digits behind the point: `12.50` |
-| `a.plus(b)`, `a.minus(b)`, `a.times(b)`, `a.negated()`, `decimalSum(list)` | Exact |
+| `a + b`, `a - b`, `a * b`, `-a`, `list.sum(x => x)` | Exact. As functions they are `plus`, `minus`, `times`, `negated` and `decimalSum(list)`. |
 | `a.raised(n)` | The exact power for `n` from 0. It has up to `n` times as many digits, so round it. |
 | `a.dividedBy(b, places, rounding)`, `a.squareRoot(places, rounding)` | The exact result rounded once |
 | `a.remainder(b)` | What is left after the whole part of `a / b`, with the sign of `a` like `%` |
 | `a.rounded(places, rounding)` | To so many digits behind the point. With `-3` it is a multiple of 1000. |
-| `a.compared(b)` | -1, 0 or 1. `==` works too: `1.5` and `1.50` are the same number. |
+| `a < b`, `a == b`, `a.compared(b)` | By the value: `1.5` and `1.50` are the same number. `compared` gives -1, 0 or 1. |
 | `items.sortedBy(item => item.price.decimalOrder())` | In the order of the numbers |
 | `amount.shares(weights, places)` | Shares an amount by weights, so that the parts add up to it exactly |
 
 You always say how to round, because the rule often comes from a contract or a law: `HalfEven`, which banks often use, `HalfUp`, which many invoices use, `HalfDown`, `Up` away from zero, `Down` towards zero, `Ceiling` to the larger and `Floor` to the smaller number. `Decimal {}` is zero.
 
-Keep an amount as a `Text` in a record that becomes JSON, and read it with `decimal`. Many programs read a JSON number as a binary fraction and lose digits. `toJson` of a `Decimal` itself shows its inner fields, which can change with a later version. In PostgreSQL the type for amounts is `numeric`: read it as a `Text` with `select price::text`, and send `a.decimalText()`.
+In JSON a `Decimal` is a number with all its digits, such as `{"price":19.99}`. `fromJson` reads it exactly, also from a text such as `"19.99"`. Many other programs read a JSON number as a binary fraction and lose digits behind the fifteenth. Give them `a.decimalText()` in a field of the type `Text`. In PostgreSQL the type for amounts is `numeric`: read it as a `Text` with `select price::text`, and send `a.decimalText()`.
 
-A sum of two amounts takes about 80 nanoseconds and a product with rounding about 110. The time for a product or a quotient of long numbers grows with the square of their digits: 12 milliseconds for two numbers with 20,000 digits each.
+A number in the source costs nothing at run time, a sum of two amounts takes about 50 nanoseconds, a product 55, one with rounding 80, a comparison less than 10. The time for a product or a quotient of long numbers grows with the square of their digits: 12 milliseconds for two numbers with 20,000 digits each.
 
 ## Dates and time zones
 
@@ -1030,7 +1127,7 @@ prices.total({ cents: [1250, 399] }); // { net: 1649, tax: 313 }
 
 - **Which functions.** All functions of the file itself that are not `private`. The file can use modules, and `use` alone does not offer their functions. Parameters and results have a type with a [JSON form](#json). For `Bytes` use a Text such as `base64(data)`.
 - **Values.** They arrive as JSON describes them: a record is an object, a list an array, `None` is `null`, and an enum a text or an object. A field with a default value and an `Option` may be missing. TypeScript finds a wrong value while you write, and Duoryn checks each one again when the call arrives.
-- **Large numbers.** A number of JavaScript holds an Int exactly up to 2^53. A result above that is a `RangeError` instead of a rounded number. Let such values travel as Text.
+- **Large numbers.** A number of JavaScript holds an Int exactly up to 2^53 and a `Decimal` with up to 15 digits. A result that it would round is a `RangeError` instead. Let such values travel as Text. A parameter of the type `Decimal` also takes a string such as `"19.99"`.
 - **Errors.** An `Err` becomes a `DuorynError` with the reason as its message. When a function stops because of a mistake, such as an index outside of a list, the error has the file and the line, and its field `failed` is true. The next call works as usual.
 - **Time and memory.** A call blocks until its result is there. A small one takes about 10 microseconds. The memory stays with the library for the next call, about 13 MB for each `load`, unless a call needed more than 64 MB.
 - **Permissions.** The console, the clock and random numbers work, and `print` writes to `console.log`. Files, the network and other programs need Linux, and a function that uses them fails when somebody calls it.
@@ -1499,7 +1596,7 @@ fn main() uses files, console {
 }
 ```
 
-What `writeAt` writes can get lost when the power fails, until `syncFile` has returned. Several writes before one `syncFile` can arrive in any order and in parts, so a file needs checksums or a log to tell a complete change from half of one. After an error of `syncFile` nobody knows what is on the disk: end the program and read the file again.
+What `writeAt` writes can get lost when the power fails, until `syncFile` has returned. Several writes before one `syncFile` can arrive in any order and in parts, so a file needs checksums or a log to tell a complete change from half of one. After an error of `syncFile` nobody knows what is on the disk. The system tells that only once, so from then on every `syncFile` of this file fails, in all workers of a server: end the program and read the file again.
 
 ### One process writes, all others read
 

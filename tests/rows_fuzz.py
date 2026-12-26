@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Random programs with lists of rows: records with nothing but a few plain fields, which stand in their list one behind
-the other. Every operation of a list works on them, also in records, maps, Options and other lists, with copies that
+"""Random programs with lists of rows: records with nothing but a few plain fields, and enums with nothing but such
+values, which stand in their list one behind the other. Every operation of a list works on them, also in records, maps, Options and other lists, with copies that
 several names share, changes in loops and ways out in the middle. Python runs the same program with values that never
 change. A program that fails has to fail at the same place with the same words, and any other one has to give all of its
-memory back. Some records have a text or more fields than a row may have, so both kinds of lists do the same.
+memory back. Some records and enums have a text or more parts than a row may have, so both kinds of lists do the same.
 
     python3 tests/rows_fuzz.py --seed 1 --seconds 60
 
 With --before COMPILER every program also runs as another compiler builds it.
 """
-import argparse, json, math, os, pathlib, random, subprocess, tempfile, time
+import argparse, json, math, os, pathlib, random, re, subprocess, tempfile, time
 from unused import quiet
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -17,6 +17,8 @@ PLAIN = ["Int", "Int", "Int", "Bool", "Float", "Kind"]
 KINDS = ["Red", "Green", "Blue"]
 WORDS = ["", "a", "word", "a text that needs memory of its own"]
 KEYS = ["a", "b", "c"]
+# The types of the items: three records and two enums
+ITEMS = "ABCEG"
 FLOATS = [0.0, -0.0, 0.5, 1.0, -2.25, 1e300, 7.75, math.nan]
 BIG = [2 ** 63 - 1, -2 ** 63, 2 ** 31, 2 ** 32 + 1, -1, 0]
 
@@ -29,6 +31,11 @@ class Leave(Exception): """A result, a break or a continue."""
 def item(xs, i):
     if not 0 <= i < len(xs): raise Stop(f"list index {i} outside range, the list has {len(xs)} item{'' if len(xs) == 1 else 's'}")
     return xs[i]
+
+
+def shorter(xs):
+    if not xs: raise Stop("dropLast needs a list with an item, this one is empty")
+    return xs[:-1]
 
 
 def alike(a, b):
@@ -62,14 +69,62 @@ class Program:
         for name, count in [("A", r.choice([1, 2, 2, 3, 4])), ("B", r.choice([1, 2, 3, 5, 8, 15, 16])), ("C", r.choice([2, 3, 17, 18]))]:
             self.fields[name] = [(f"{name.lower()}{k}", r.choice(PLAIN) if k else "Int") for k in range(count)]
         if len(self.fields["C"]) < 9: self.fields["C"].append(("word", "Text"))
-        a, b = r.choice("AABC"), r.choice("AABBC")
+        # The variants of the enums E and G: the name, and the name and type of each value. G is no row.
+        self.variants = {}
+        for name in "EG":
+            # Without a Float the bytes of two lists tell whether they are equal.
+            all, plain = [], PLAIN if r.random() < .4 else [t for t in PLAIN if t != "Float"]
+            for v in range(r.choice([1, 2, 3, 3, 5])):
+                n = 0 if v and r.random() < .4 else r.choice([1, 1, 2, 3, 4, 15 if v < 2 else 1])
+                all.append((f"{name}{v}", [(f"{name.lower()}{v}x{k}", r.choice(plain)) for k in range(n)]))
+            if name == "G":
+                if r.random() < .5: all[-1][1].append(("word", "Text"))
+                else: all[-1] = (all[-1][0], [(f"g{k}", r.choice(plain)) for k in range(r.choice([16, 17]))])
+            r.shuffle(all)
+            self.variants[name] = all
+        a, b = self.any_item(), self.any_item()
         self.fields["Box"] = [("rows", f"List<{a}>"), ("best", a), ("name", "Text"), ("others", f"List<{b}>")]
-        if r.random() < .3: self.fields["Pack"] = [("only", f"List<{r.choice('AB')}>")]
-        else: self.fields["Pack"] = [("only", f"List<{r.choice('AB')}>"), ("n", "Int")]
-        lists = [f"List<{x}>" for x in "ABC"]
-        self.types = ["Int", "Int", "Bool", "A", "B", "C", "Box", "Pack"] + 3 * lists + ["List<Int>"]
-        self.types += [r.choice([f"List<{x}>", f"Map<Text, {x}>", f"Option<{x}>"]) for x in lists] + [f"Map<Text, {x}>" for x in "AB"] + ["List<Box>", "Option<A>", "Option<B>"]
+        only = r.choice("ABEE")
+        self.fields["Pack"] = [("only", f"List<{only}>")] + ([] if r.random() < .3 else [("n", "Int")])
+        lists = [f"List<{x}>" for x in ITEMS]
+        self.types = ["Int", "Int", "Bool", *ITEMS, "Box", "Pack"] + 3 * lists + ["List<E>", "List<Int>"]
+        self.types += [r.choice([f"List<{x}>", f"Map<Text, {x}>", f"Option<{x}>"]) for x in lists] + [f"Map<Text, {x}>" for x in "ABE"] + ["List<Box>", "Option<A>", "Option<B>", "Option<E>"]
         self.result = None
+
+    def any_item(self): return self.r.choice("AABBCEEEG")
+
+    def values_of(self, x, v):
+        """The names and types of the values of a variant, whose model starts with its name."""
+        return dict(self.variants[x])[v[0]]
+
+    def number_at(self, values): return next((k for k, (_, t) in enumerate(values) if t == "Int"), None)
+
+    def arms(self, x, body, other):
+        """An arm for each variant. It names the first Int, or all values when body wants them."""
+        out = []
+        for n, (name, values) in enumerate(self.variants[x]):
+            k = self.number_at(values)
+            whole = body("u", name, values, k) if k is not None else other(n, name, values)
+            names = [f"u{j}" if re.search(rf"\bu{j}\b", whole) else "_" for j in range(len(values))]
+            out.append(name + (f"({', '.join(names)})" if values else "") + f" {{ {whole} }}")
+        return " ".join(out)
+
+    def lead(self, x, code):
+        """The first number of an item: the code and what it gives for a value."""
+        if x in self.fields: return f"{code}.{self.fields[x][0][0]}", lambda v: v[0]
+        inline = f"(match {code} {{ {self.arms(x, lambda p, name, values, k: p + str(k), lambda n, name, values: str(11 * n))} }})"
+        return self.r.choice([inline, f"lead{x}({code})"]), lambda v: self.number(x, v)
+
+    def number(self, x, v):
+        if x in self.fields: return v[0]
+        k = self.number_at(self.values_of(x, v))
+        return 11 * [name for name, _ in self.variants[x]].index(v[0]) if k is None else v[1 + k]
+
+    def numbered(self, x, v, n):
+        """The value with another first number, when it has one."""
+        if x in self.fields: return (n,) + v[1:]
+        k = self.number_at(self.values_of(x, v))
+        return v if k is None else v[:1 + k] + (n,) + v[2 + k:]
 
     def fresh(self, start="v"):
         self.n += 1
@@ -87,6 +142,7 @@ class Program:
         if t == "Bool": return "true" if v else "false"
         if t == "Float": return "nan" if v != v else "big" if v > 1e6 else f"{v + 0.0:.2f}"
         if t == "Kind" or t == "Text": return v
+        if t in self.variants: return v[0] + "(" + ",".join(self.shown(vt, x) for (_, vt), x in zip(self.values_of(t, v), v[1:])) + ")"
         if t in self.fields: return "{" + ",".join(self.shown(ft, x) for (_, ft), x in zip(self.fields[t], v)) + "}"
         if t.startswith("List"): return "[" + ";".join(self.shown(of(t), x) for x in v) + "]"
         if t.startswith("Map"): return "<" + ";".join(k + "=" + self.shown(of(t), x) for k, x in v) + ">"
@@ -108,7 +164,10 @@ class Program:
         for t in sorted(set(self.types) | {x for name in ("Box", "Pack") for _, x in self.fields[name] if "<" in x} | {of(t) for t in self.types if "<" in t}):
             head = f"fn text{self.word(t)}(v: {t}) -> Text {{ "
             if t in ("Int", "Bool"): continue
-            if t in self.fields: out.append(head + 'return "{" + ' + ' + "," + '.join(self.text(ft, f"v.{f}") for f, ft in self.fields[t]) + ' + "}" }')
+            if t in self.variants:
+                arms = " ".join(name + (f"({', '.join(n for n, _ in values)})" if values else "") + " { " + ' + "," + '.join([self.text(vt, n) for n, vt in values] or ['""']) + " }" for name, values in self.variants[t])
+                out.append(head + f'return v.name + "(" + (match v {{ {arms} }}) + ")" }}')
+            elif t in self.fields: out.append(head + 'return "{" + ' + ' + "," + '.join(self.text(ft, f"v.{f}") for f, ft in self.fields[t]) + ' + "}" }')
             elif t.startswith("List"): out.append(head + f'return "[" + v.map(x => {self.text(of(t), "x")}).join(";") + "]" }}')
             elif t.startswith("Map"): out.append(head + f'return "<" + v.keys().map(k => k + "=" + {self.text(of(t), "v[k]")}).join(";") + ">" }}')
             else: out.append(head + f'return match v {{ Some(x) {{ "some " + {self.text(of(t), "x")} }} None {{ "none" }} }} }}')
@@ -136,6 +195,7 @@ class Program:
             return "(0.0 / 0.0)" if x != x else "1e300" if x > 1e6 else "(0.0 * (0.0 - 1.0))" if math.copysign(1, x) < 0 and x == 0 else f"(0.0 - {-x})" if x < 0 else str(x), lambda env: x
         if t == "Kind": k = r.choice(KINDS); return f"Kind.{k}", lambda env: k
         if t == "Text": w = r.choice(WORDS); return f'"{w}"', lambda env: w
+        if t in self.variants: return self.variant(t, scope, 0)
         if t in self.fields:
             parts = [(f, self.value(ft, scope, 0)) for f, ft in self.fields[t]]
             order = r.sample(range(len(parts)), len(parts))
@@ -151,6 +211,11 @@ class Program:
         if r.random() < .3: return f"None<{of(t)}>()", lambda env: None
         c, f = self.value(of(t), scope, 0)
         return f"Some({c})", lambda env: (f(env),)
+
+    def variant(self, t, scope, d):
+        name, values = self.r.choice(self.variants[t])
+        parts = [(f"{n}: " if self.r.random() < .2 else "", *self.value(vt, scope, d)) for n, vt in values]
+        return f"{t}.{name}" + (f"({', '.join(n + c for n, c, _ in parts)})" if parts else ""), lambda env: (name, *[f(env) for _, _, f in parts])
 
     def front(self, t, scope, d):
         """A value that can stand in front of a dot or a bracket."""
@@ -199,11 +264,20 @@ class Program:
         return self.value("Bool", {**scope, name: (t, False)}, d) if self.r.random() < .5 else self.about(t, name)
 
     def about(self, t, name):
-        f, _ = self.fields[t][0]
+        bare = [v for v, values in self.variants.get(t, []) if not values]
+        if bare and self.r.random() < .4:
+            v, same = self.r.choice(bare), self.r.random() < .5
+            code = f"late{t}({name}, 1)" if self.r.random() < .3 else name
+            return f"{code} {'==' if same else '!='} {t}.{v}", lambda env: (env[name][0] == v) == same
+        c, f = self.lead(t, name)
         n, op = self.r.randint(0, 9), self.r.choice(["<", ">", "==", "!="])
-        return f"{name}.{f} {op} {n}", lambda env: {"<": env[name][0] < n, ">": env[name][0] > n, "==": env[name][0] == n, "!=": env[name][0] != n}[op]
+        return f"{c} {op} {n}", lambda env: (lambda x: {"<": x < n, ">": x > n, "==": x == n, "!=": x != n}[op])(f(env[name]))
 
     def order(self, t, name):
+        if t in self.variants:
+            if self.r.random() < .3: return f"{name}.name", lambda env: env[name][0].encode()
+            c, f = self.lead(t, name)
+            return c, lambda env: f(env[name])
         k = self.r.randrange(len(self.fields[t]))
         f, ft = self.fields[t][k]
         if ft == "Float": return f"if {name}.{f} != {name}.{f} {{ 0.0 }} else {{ {name}.{f} }}", lambda env: 0.0 if env[name][k] != env[name][k] else env[name][k]
@@ -233,7 +307,7 @@ class Program:
                 h, k = r.choice(holders)
                 c, x = self.front(h, scope, d)
                 return f"{c}.{self.fields[h][k][0]}", lambda env: x(env)[k]
-        return getattr(self, "make" + (t if t in ("Int", "Bool") else "Record" if t in self.fields else t[:t.index("<")] if "<" in t else "Plain"))(t, scope, d)
+        return getattr(self, "make" + (t if t in ("Int", "Bool") else "Record" if t in self.fields or t in self.variants else t[:t.index("<")] if "<" in t else "Plain"))(t, scope, d)
 
     def makePlain(self, t, scope, d):
         where = [(x, k) for x in "ABC" for k, (_, ft) in enumerate(self.fields[x]) if ft == t]
@@ -250,15 +324,20 @@ class Program:
         return f"{c}.{f}", lambda env: run(env)[k]
 
     def makeInt(self, t, scope, d):
-        r, x = self.r, self.r.choice("AABBC")
-        k = r.randrange(10)
+        r, x = self.r, self.any_item()
+        k = r.randrange(11)
         if k < 3: return self.makePlain(t, scope, d)
+        if k == 10:
+            x = r.choice("EEG")
+            a, xs, i, y = self.of_list(x, scope, d)
+            c, f = self.lead(x, f"{a}[{i}]")
+            return self.safe(a, xs, c, lambda env: (lambda v, n: f(item(v, n)))(xs(env), y(env)), self.value(t, scope, 0))
         if k == 3: c, run = self.front(r.choice([f"List<{x}>", "List<Int>"]), scope, d); return f"{c}.len", lambda env: len(run(env))
         a, xs = self.front(f"List<{x}>", scope, d)
         name = self.fresh("x")
         if k == 4:
-            f = self.fields[x][0][0]
-            return f"{a}.sum({name} => {name}.{f} % 100)", lambda env: sum(rem(v[0], 100) for v in xs(env))
+            c, f = self.lead(x, name)
+            return f"{a}.sum({name} => {c} % 100)", lambda env: sum(rem(f(v), 100) for v in xs(env))
         if k == 5: q, p = self.test(x, name, scope, d - 1); return f"{a}.count({name} => {q})", lambda env: sum([p({**env, name: v}) for v in self.step(xs(env))])
         if k == 6: (b, y) = self.value(x, scope, d); return f"{a}.indexOf({b})", lambda env: (lambda v, w: next((n for n, u in enumerate(v) if alike(u, w)), len(v)))(xs(env), y(env))
         (b, y), (c, z) = self.value("Int", scope, d), self.value("Int", scope, d)
@@ -270,8 +349,16 @@ class Program:
         return a + b if op == "+" else a - b if op == "-" else a * b
 
     def makeBool(self, t, scope, d):
-        r, x = self.r, self.r.choice("AABBC")
-        k = r.randrange(9)
+        r, x = self.r, self.any_item()
+        k = r.randrange(13)
+        if k > 9: return self.again(scope, d)
+        if k == 9:
+            x = r.choice("EEG")
+            bare = [v for v, values in self.variants[x] if not values]
+            a, xs, i, y = self.of_list(x, scope, d)
+            v, same = r.choice(bare or ["none"]), r.random() < .5
+            code, right = (f"{a}[{i}] {'==' if same else '!='} {x}.{v}" if bare else f'{a}[{i}].name {"==" if same else "!="} "{v}"'), self.value(t, scope, 0)
+            return self.safe(a, xs, f"({code})", lambda env: (lambda u, n: (item(u, n)[0] == v) == same)(xs(env), y(env)), right)
         if k == 0: return self.makePlain(t, scope, d)
         if k == 1: (a, y), (b, z) = self.value("Int", scope, d), self.value("Int", scope, d); return f"({a}) < ({b})", lambda env: y(env) < z(env)
         if k < 4:
@@ -286,9 +373,26 @@ class Program:
         same = r.random() < .6
         return f"(({a}) {'==' if same else '!='} ({b}))", lambda env: alike(*(y(env), z(env))) == same
 
+    def again(self, scope, d):
+        """Compare a list with one that has the same items or almost the same, but got them in another way."""
+        r = self.r
+        lists = [(n, of(t)) for n, (t, _) in scope.items() if t.startswith("List") and of(t) in ITEMS]
+        if not lists: return self.literal("Bool", scope)
+        name, x = r.choice(lists)
+        same, k = r.random() < .5, r.randrange(4)
+        if k == 0 and self.exact(x): code, run = f"again{x}({name})", lambda env: env[name]
+        elif k == 1: code, run = f"{name}.filter(u => u == u)", lambda env: tuple(v for v in env[name] if alike(v, v))
+        elif k == 2:
+            (i, y), (b, z) = self.index(scope, d, (name, lambda env: env[name])), self.value(x, scope, d)
+            code, run = f"(if {name}.len > 0 {{ {name}.withItem({i}, {b}) }} else {{ {name} }})", lambda env: self.replaced(env[name], y(env), z(env)) if env[name] else ()
+        else: code, run = f"remade{x}({name})", lambda env: env[name]
+        sides = r.sample([name, code], 2)
+        return f"({sides[0]} {'==' if same else '!='} {sides[1]})", lambda env: alike(env[name], run(env)) == same
+
     def makeRecord(self, t, scope, d):
         r = self.r
-        if t not in "ABC" or r.random() < .3:
+        if t in self.variants and r.random() < .3: return self.variant(t, scope, d)
+        if t not in ITEMS or r.random() < .3 and t in self.fields:
             parts = [(f, self.value(ft, scope, d)) for f, ft in self.fields[t]]
             return f"({t} {{ " + ", ".join(f"{f}: {c}" for f, (c, _) in parts) + " })", lambda env: tuple([f(env) for _, (_, f) in parts])
         k = r.randrange(6)
@@ -300,20 +404,20 @@ class Program:
             name = self.fresh("x")
             q, p = self.test(t, name, scope, d - 1)
             return f"{a}.find({name} => {q}).getOr({b})", lambda env: (lambda found: z(env) if found is None else found[0])(next(((v,) for v in self.step(xs(env)) if p({**env, name: v})), None))
-        if k == 4: return f"moved{t}({b})", lambda env: self.moved(z(env))
+        if k == 4: return f"moved{t}({b})", lambda env: self.moved(t, z(env))
         return f"former({b}, {a})", lambda env: (z(env), xs(env))[0]
 
-    def moved(self, v): return (self.small("+", v[0], 1),) + v[1:]
+    def moved(self, x, v, by=1): return self.numbered(x, v, self.small("+", self.number(x, v), by))
 
     def makeList(self, t, scope, d):
         r, x = self.r, of(t)
         if x == "Int":
-            y, name = r.choice("ABC"), self.fresh("x")
+            y, name = r.choice(ITEMS), self.fresh("x")
             a, xs = self.front(f"List<{y}>", scope, d)
-            f = self.fields[y][0][0]
-            return f"{a}.map({name} => {name}.{f})", lambda env: tuple(v[0] for v in xs(env))
+            c, f = self.lead(y, name)
+            return f"{a}.map({name} => {c})", lambda env: tuple(f(v) for v in xs(env))
         a, xs = self.front(t, scope, d)
-        k = r.randrange(24 if x in "ABC" else 12)
+        k = r.randrange(24 if x in ITEMS else 12)
         if k == 0: (b, y) = self.value(x, scope, d); return f"{a}.push({b})", lambda env: xs(env) + (y(env),)
         if k == 1: (b, y) = self.value(t, scope, d); return f"({a} + {self.closed(b)})", lambda env: xs(env) + y(env)
         if k == 2: return f"{a}.reversed()", lambda env: xs(env)[::-1]
@@ -346,18 +450,18 @@ class Program:
             return f"{a}.trySlice({n}, {m}).getOr({c})", lambda env: (lambda v: v[n:m] if 0 <= n <= m <= len(v) else w(env))(xs(env))
         name = self.fresh("x")
         if k == 11 or k < 14:
-            other = r.choice("ABC")
+            other = r.choice(ITEMS)
             c, w = self.front(f"List<{other}>", scope, d)
             e, f = self.value(x, {**scope, name: (other, False)}, d)
             return f"{c}.map({name} => {e})", lambda env: tuple([f({**env, name: v}) for v in self.step(w(env))])
         if k < 17: q, p = self.test(x, name, scope, d - 1); return f"{a}.filter({name} => {q})", lambda env: tuple([v for v in self.step(xs(env)) if p({**env, name: v})])
         if k < 19: q, p = self.order(x, name); return f"{a}.sortedBy({name} => {q})", lambda env: tuple(sorted(xs(env), key=lambda v: p({name: v})))
-        if k == 19: return f"{a}.map(moved{x})", lambda env: tuple([self.moved(v) for v in xs(env)])
+        if k == 19: return f"{a}.map(moved{x})", lambda env: tuple([self.moved(x, v) for v in xs(env)])
         if k == 20 and f"Map<Text, {x}>" in self.types: m, w = self.front(f"Map<Text, {x}>", scope, d); return f"{m}.values()", lambda env: tuple(v for _, v in w(env))
-        if k == 21 and not any(ft == "Float" for _, ft in self.fields[x]): return f"again{x}({a})", xs
+        if k == 21 and self.exact(x): return f"again{x}({a})", xs
         if k == 22: return f"grown({a}, {b})", lambda env: (lambda v, new: v + (new,) + v[:1])(xs(env), z(env))
         c, w = self.value("Int", scope, d)
-        return f"counted{x}({a}, {c})", lambda env: (lambda v, n: tuple([(self.small("+", u[0], n),) + u[1:] for u in v]))(xs(env), w(env))
+        return f"counted{x}({a}, {c})", lambda env: (lambda v, n: tuple([self.moved(x, u, n) for u in v]))(xs(env), w(env))
 
     def known(self, code): return code.replace("_", "").isalnum()
 
@@ -374,7 +478,7 @@ class Program:
 
     def makeOption(self, t, scope, d):
         x = of(t)
-        if x in "ABC" and self.r.random() < .5:
+        if x in ITEMS and self.r.random() < .5:
             a, xs, name = *self.front(f"List<{x}>", scope, d), self.fresh("x")
             q, p = self.test(x, name, scope, d - 1)
             return f"{a}.find({name} => {q})", lambda env: next(((v,) for v in self.step(xs(env)) if p({**env, name: v})), None)
@@ -456,7 +560,7 @@ class Program:
                 extra = [y]
                 if form == 5: line, new = f"{code}.insert({i}, {b})", lambda v, i, w: (item(v, i) if i != len(v) else 0, v[:i] + (w,) + v[i:])[1]
                 elif form == 6: line, z, new = f"{code}.remove({i})", None, lambda v, i, w: (item(v, i), v[:i] + v[i + 1:])[1]
-                else: line, z, extra, new = f"{code}.dropLast()", None, [], lambda v, i, w: (item(v, len(v) - 1), v[:-1])[1]
+                else: line, z, extra, new = f"{code}.dropLast()", None, [], lambda v, i, w: shorter(v)
         elif t == "Int" and r.random() < .6 and steps:
             b, z = self.value("Int", scope, r.choice([0, 1, 2]))
             n = r.randint(1, 9)
@@ -495,23 +599,26 @@ class Program:
 
     def written(self, t, v):
         """What toJson makes of a value without Floats."""
+        if t in self.variants: return json.dumps({"type": v[0]}, separators=(",", ":"))[:-1] + "".join(f',"{f}":' + self.written(ft, x) for (f, ft), x in zip(self.values_of(t, v), v[1:])) + "}"
         if t in self.fields: return "{" + ",".join(f'"{f}":' + self.written(ft, x) for (f, ft), x in zip(self.fields[t], v)) + "}"
         if t.startswith("List"): return "[" + ",".join(self.written(of(t), x) for x in v) + "]"
         return json.dumps(v)
 
     def exact(self, t):
         """Whether a value of this type has no Floats."""
+        if t in self.variants: return all(self.exact(vt) for _, values in self.variants[t] for _, vt in values)
         return all(self.exact(ft) for _, ft in self.fields[t]) if t in self.fields else self.exact(of(t)) if t.startswith("List") else t in ("Int", "Bool", "Text", "Kind")
 
     def watched(self, scope):
         """Reads of the same places in front of a change of their list and behind it."""
-        lists = [(n, x) for n, (t, w) in scope.items() for x in "ABC" if w and t == f"List<{x}>"]
+        lists = [(n, x) for n, (t, w) in scope.items() for x in ITEMS if w and t == f"List<{x}>"]
         if not lists: return None
         (name, x), r = self.r.choice(lists), self.r
-        f, i = self.fields[x][0][0], r.randint(0, 2)
+        i = r.randint(0, 2)
+        c, f = self.lead(x, f"{name}[{i}]")
         self.add(f"if {name}.len > {i} {{")
         self.indent += 1
-        look, seen = f"{name}.len * 1000 + {name}[{i}].{f} % 100", self.fresh()
+        look, seen = f"{name}.len * 1000 + {c} % 100", self.fresh()
         self.add(f"var {seen} = {look}")
         change = self.update({name: scope[name], **{n: s for n, s in scope.items() if not s[1]}})
         self.indent -= 1
@@ -519,7 +626,7 @@ class Program:
         at = self.add(f"    if {name}.len > {i} {{ {seen} = {seen} * 10 + {look} }}")
         self.add(f"    print({seen})")
         self.add("}")
-        read = lambda env: len(env[name]) * 1000 + rem(env[name][i][0], 100)
+        read = lambda env: len(env[name]) * 1000 + rem(f(env[name][i]), 100)
         def run(env):
             if len(env[name]) <= i: return
             seen = read(env)
@@ -529,23 +636,25 @@ class Program:
 
     def long(self, scope):
         """A list that grows over many pages, of which every 700th item comes back."""
-        x, r = self.r.choice("AAB"), self.r
+        x, r = self.r.choice("AABEE"), self.r
         (b, y), n, v = self.value(x, scope, 0), r.randint(1, 9000), self.fresh()
         at = self.add(f"var {v} = long{x}({b}, {n})")
         scope[v] = (f"List<{x}>", True)
         def run(env):
             first = y(env)
-            env[v] = tuple((i,) + first[1:] for i in range(0, n + 1, 700)) + ((n,) + first[1:],)
+            env[v] = tuple(self.numbered(x, first, i) for i in range(0, n + 1, 700)) + (self.numbered(x, first, n),)
         return self.at(at, run)
+
+    def size(self, x): return len(self.fields[x] if x in self.fields else self.variants[x])
 
     def elsewhere(self, scope):
         """Work on every item in other processes."""
-        names = [(n, x) for n, (t, _) in scope.items() for x in "ABC" if t == f"List<{x}>"]
+        names = [(n, x) for n, (t, _) in scope.items() for x in ITEMS if t == f"List<{x}>"]
         if not names: return None
         (name, x), v = self.r.choice(names), self.fresh()
         at = self.add(f"let {v} = {name}.parallelMap(seen{x}).getOr([-1])")
         scope[v] = ("List<Int>", False)
-        def spread(env): env[v] = tuple(rem(i[0], 1000) + len(self.fields[x]) for i in env[name])
+        def spread(env): env[v] = tuple(rem(self.number(x, i), 1000) + self.size(x) for i in env[name])
         return self.at(at, spread)
 
     def printed(self, scope):
@@ -562,6 +671,21 @@ class Program:
             if len(text) > 20000: raise Skip
             self.out.append(text)
         return self.at(at, show)
+
+    def facts(self, scope, name):
+        """What has to be true for a variable: a list is the same when it is made in another way, and an enum has one variant."""
+        t = scope[name][0]
+        if t.startswith("List") and of(t) in ITEMS:
+            x = of(t)
+            other = f"again{x}({name})" if self.exact(x) else f"remade{x}({name})"
+            at = self.add(f"print(({other} == {name}) == (remade{x}({name}) == {name}) && {name} == {name})")
+            return [self.at(at, lambda env: self.out.append("true" if alike(env[name], env[name]) else "false"))]
+        if t not in self.variants: return []
+        bare = [v for v, values in self.variants[t] if not values]
+        if not bare: return []
+        v = self.r.choice(bare)
+        at = self.add(f'print(if {name} == {t}.{v} {{ "it is" }} else {{ {name}.name }})')
+        return [self.at(at, lambda env: self.out.append("it is" if env[name][0] == v else env[name][0]))]
 
     def body(self, scope, count, loop):
         """Some statements with a scope of their own."""
@@ -613,7 +737,7 @@ class Program:
         if k < .72: return self.printed(scope)
         if self.indent > 3: return self.update(scope)
         if k < .82:
-            x, name = r.choice("AABBC"), self.fresh("a")
+            x, name = self.any_item(), self.fresh("a")
             c, xs = self.value(f"List<{x}>", scope, r.choice([0, 0, 1, 2]))
             at = self.add(f"for {name} in {c} {{")
             run = self.body({**scope, name: (x, False)}, r.randint(1, 3), True)
@@ -636,7 +760,8 @@ class Program:
                     env[name] = i
                     if self.round(run, env): break
             return count
-        if k < .95:
+        if k < .93: return self.matching(scope, loop)
+        if k < .96:
             c, p = self.value("Bool", scope, r.choice([1, 2]))
             at = self.add(f"if {c} {{")
             yes = self.body(scope, r.randint(1, 2), loop)
@@ -645,7 +770,7 @@ class Program:
             self.add("}")
             test = self.at(at, p)
             return lambda env: yes(env) if test(env) else no(env)
-        x, name = r.choice("AABBC"), self.fresh("m")
+        x, name = self.any_item(), self.fresh("m")
         a, xs, i, y = self.of_list(x, scope, 1)
         if self.result and r.random() < .4:
             at = self.add(f"let {name} = {a}.tryGet({i})?")
@@ -673,6 +798,39 @@ class Program:
         head = self.at(at, lambda env: (xs(env), y(env)))
         return arms
 
+    def matching(self, scope, loop):
+        """A match of an item or of another enum, whose arms name the values."""
+        r, x = self.r, self.r.choice("EEG")
+        if r.random() < .6:
+            a, xs, i, y = self.of_list(x, scope, 1)
+            c, run = self.safe(a, xs, f"{a}[{i}]", lambda env: (lambda v, n: item(v, n))(xs(env), y(env)), self.value(x, scope, 0))
+        else: c, run = self.value(x, scope, r.choice([0, 0, 1]))
+        at = self.add(f"match {c} {{")
+        self.indent += 1
+        arms = {}
+        shown = r.sample(self.variants[x], len(self.variants[x]))
+        rest = r.randint(1, len(shown))
+        if r.random() < .7: rest = len(shown)
+        for name, values in shown[:rest]:
+            names = [self.fresh("e") if r.random() < .7 else "_" for _ in values]
+            self.add(name + (f"({', '.join(names)})" if values else "") + " {")
+            body = self.body({**scope, **{n: (vt, False) for n, (_, vt) in zip(names, values) if n != "_"}}, r.randint(0, 2), loop)
+            self.add("}")
+            arms[name] = names, body
+        if rest < len(shown):
+            self.add("else {")
+            arms[None] = [], self.body(scope, r.randint(0, 2), loop)
+            self.add("}")
+        self.indent -= 1
+        self.add("}")
+        head = self.at(at, run)
+        def go(env):
+            v = head(env)
+            names, body = arms[v[0] if v[0] in arms else None]
+            env.update({n: u for n, u in zip(names, v[1:]) if n != "_"})
+            body(env)
+        return go
+
     def function(self, k, last):
         r = self.r
         name = "work" if last else f"f{k}"
@@ -698,10 +856,12 @@ class Program:
             if last and r.random() < .3: calls()
             s = self.statement(scope, None)
             if s: parts.append(s)
+        for n in [] if last else params: parts += self.facts(scope, n)
         for n in [n for n in scope if n not in self.constants] if last else []:
             t = scope[n][0]
             at = self.add(f"print({self.text(t, n)})")
             parts.append(self.at(at, lambda env, t=t, n=n: self.out.append(self.shown(t, env[n]))))
+            parts += self.facts(scope, n)
         if self.result:
             code, end = self.value(self.result, scope, 2)
             at = self.add(f"return Ok({code})")
@@ -725,9 +885,26 @@ class Program:
                        "fn filled<T>(xs: List<T>, x: T) -> List<T> { return if xs.len > 0 { xs } else { [x] } }",
                        "fn partOf<T>(xs: List<T>, from: Int, n: Int) -> List<T> { return xs.slice(min(from, xs.len), min(from + n, xs.len)) }",
                        "fn grown<T>(xs: List<T>, x: T) -> List<T> {", "    let first = xs.slice(0, min(1, xs.len))", "    return xs.push(x) + first", "}"]
+        for x, variants in self.variants.items():
+            build = lambda new: lambda p, name, values, k: f"{x}.{name}({', '.join(new if j == k else f'u{j}' for j in range(len(values)))})"
+            same = lambda n, name, values: f"{x}.{name}" + (f"({', '.join(f'u{j}' for j in range(len(values)))})" if values else "")
+            changed = lambda new: self.arms(x, lambda p, name, values, k: build(new.replace("u#", f"u{k}"))(p, name, values, k), same)
+            self.lines += [f"enum {x} {{ " + " ".join(name + (f"({', '.join(f'{n}: {t}' for n, t in values)})" if values else "") for name, values in variants) + " }",
+                           f"fn lead{x}(v: {x}) -> Int {{ return match v {{ {self.arms(x, lambda p, name, values, k: p + str(k), lambda n, name, values: str(11 * n))} }} }}",
+                           f"fn moved{x}(v: {x}) -> {x} {{ return match v {{ {changed('u# % 1000 + 1')} }} }}",
+                           f"fn late{x}(v: {x}, n: Int) -> {x} {{ return if n > 0 {{ late{x}(v, n - 1) }} else {{ moved{x}(v) }} }}",
+                           f"fn remade{x}(v: List<{x}>) -> List<{x}> {{ return v.map(u => match u {{ {self.arms(x, lambda p, name, values, k: same(0, name, values), same)} }}) }}",
+                           f"fn numbered{x}(v: {x}, n: Int) -> {x} {{ assert(n >= 0) return match v {{ {changed('n')} }} }}",
+                           f"fn seen{x}(v: {x}) -> Int {{ return lead{x}(v) % 1000 + {len(variants)} }}",
+                           f"fn long{x}(v: {x}, n: Int) -> List<{x}> {{", f"    var all = emptyList<{x}>()", f"    for i in 0..n {{ all.push(numbered{x}(v, i)) }}",
+                           f"    let other = all.push(numbered{x}(v, n))", "    let twice = all + other", f"    assert(twice.len == 2 * n + 1 && lead{x}(twice[twice.len - 1]) == lead{x}(numbered{x}(v, n)) && all.len == n)",
+                           f"    var some = emptyList<{x}>()", "    for i in 0..n / 700 + 1 { some.push(other[i * 700]) }", "    return some.push(twice[2 * n])", "}",
+                           f"fn again{x}(v: List<{x}>) -> List<{x}> {{ return fromJson<List<{x}>>(toJson(v)).getOr(emptyList<{x}>()) }}",
+                           f"fn counted{x}(v: List<{x}>, n: Int) -> List<{x}> {{", "    var w = v", f"    for i in 0..w.len {{ match w[i] {{ {self.arms(x, lambda p, name, values, k: 'w[i] = ' + build(f'u{k} % 1000 + n % 1000')(p, name, values, k), lambda n, name, values: 'assert(n == n)')} }} }}", "    return w", "}"]
         for x in "ABC":
             f = self.fields[x][0][0]
             self.lines += [f"fn moved{x}(v: {x}) -> {x} {{", "    var w = v", f"    w.{f} = w.{f} % 1000 + 1", "    return w", "}",
+                           f"fn remade{x}(v: List<{x}>) -> List<{x}> {{ return v.map(u => {x} {{ {', '.join(f'{g}: u.{g}' for g, _ in self.fields[x])} }}) }}",
                            f"fn seen{x}(v: {x}) -> Int {{ return v.{f} % 1000 + {len(self.fields[x])} }}",
                            f"fn long{x}(v: {x}, n: Int) -> List<{x}> {{", f"    var all = emptyList<{x}>()", "    var w = v",
                            f"    for i in 0..n {{", f"        w.{f} = i", "        all.push(w)", "    }", f"    w.{f} = n", "    let other = all.push(w)",
@@ -737,7 +914,7 @@ class Program:
                            f"fn counted{x}(v: List<{x}>, n: Int) -> List<{x}> {{", "    var w = v", f"    for i in 0..w.len {{ w[i].{f} = w[i].{f} % 1000 + n % 1000 }}", "    return w", "}"]
         self.lines += self.helpers()
         self.constants = {}
-        for x in "AB":
+        for x in "ABE":
             if self.r.random() < .15:
                 code, run = self.literal(f"List<{x}>", {})
                 self.lines.append(f"const LIST_{x}: List<{x}> = {code}")

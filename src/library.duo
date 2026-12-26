@@ -16,7 +16,7 @@ use names
 
 // A function of the file itself that is not private.
 fn offered(f: Int) -> Bool uses workspace {
-    return workGet(f + 48) == 0 && workGet(f + 59) == 0 && (exported(f) || generic(f)) && fileAt(begin(workGet(f + 15))) == workGet(1012) && !privateEntry(workGet(f)) && spelling(workGet(f)) != "main"
+    return workGet(f + 48) == 0 && workGet(f + 59) == 0 && (exported(f) || template(f)) && fileAt(begin(workGet(f + 15))) == workGet(1012) && !privateEntry(workGet(f)) && spelling(workGet(f)) != "main"
 }
 
 fn offeredFunctions() -> List<Int> uses workspace {
@@ -54,6 +54,7 @@ fn answeringSource() -> Text uses workspace, console {
         let name = spelling(workGet(f))
         workSet(2, workGet(f + 15) + 1)
         if workGet(f + 50) != 0 { stop("E206 " + name + " has a type parameter, so nobody can call it from outside, write private before fn") }
+        if takesFunctions(f) { stop("E206 " + name + " takes a function, so nobody can call it from outside, write private before fn") }
         needed = bitOr(needed, workGet(f + 6))
         var given = emptyList<Text>()
         for i in 0..workGet(f + 3) {

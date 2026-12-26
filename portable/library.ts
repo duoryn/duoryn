@@ -14,12 +14,17 @@ export class DuorynError extends Error {
 // An instance that has needed more memory than this gives it back.
 const kept = 64 * 1024 * 1024;
 
-// JavaScript would round an Int from 2^53 on without a word.
+const digits = (text: string) => text.replace(/e.*/i, "").replace(/\D/g, "").replace(/^0+|0+$/g, "");
+
+// JavaScript would round an Int from 2^53 on without a word, and a Decimal with more
+// than about 16 digits. A Float always arrives as it is.
 function exact(text: string) {
-	if (!/\d{16}/.test(text)) return;
+	if (!/\d[\d.]{15}/.test(text)) return;
 	for (const [found] of text.matchAll(/"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*/g))
 		if (/^-?\d{16,}$/.test(found) && BigInt(Number(found)) !== BigInt(found))
 			throw new RangeError("the Int " + found + " does not fit into a number of JavaScript, let the function return it as a Text");
+		else if (/^-?\d+\.\d+$/.test(found) && digits(found).length > 15 && digits(String(Number(found))) !== digits(found))
+			throw new RangeError("the Decimal " + found + " does not fit into a number of JavaScript, let the function return its decimalText()");
 }
 
 // lines is the length of the source. What the compiler has added stands behind it.

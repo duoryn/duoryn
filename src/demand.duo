@@ -176,7 +176,7 @@ fn exclusive(node: Int, at: Int) -> Bool uses workspace {
     var u = workGet(node + 3)
     while u != 0 && workGet(u + 1) < at {
         let op = workGet(u + 2)
-        if op == 7 || op == 8 || op == 3 { return false }
+        if op == 7 || op == 8 || op == 3 || op == WHOLE || op == HANDED { return false }
         // Earlier arguments stay alive until the enclosing call returns.
         if op == 5 && (workGet(u + 4) / 16 > at || managed(workGet(workGet(u + 3) + 4))) { return false }
         u = workGet(u)
@@ -259,7 +259,7 @@ fn collect(node: Int, from: Int, skipLo: Int, skipHi: Int, depth: Int) -> Int us
                 let reason = collect(workGet(irTable(a) + 1 + b % 16), 0, 0, 0, depth + 1)
                 if reason != 0 { return reason }
             } else if op == 6 { return 1 }
-            else if op == 7 { return 2 }
+            else if op == 7 || op == WHOLE || op == HANDED { return 2 }
             else if op == 8 { return 4 }
         }
         u = workGet(u)
@@ -403,7 +403,7 @@ fn consider(first: Int, before: Int, armEnd: Int, after: Int) uses workspace, co
             while !useful && u != 0 && workGet(u + 1) < cursor() {
                 if workGet(u + 1) >= before {
                     let op = workGet(u + 2)
-                    if op == 4 || op == 5 || op == 6 || op == 7 { useful = true }
+                    if op == 4 || op == 5 || op == 6 || op == 7 || op == WHOLE { useful = true }
                 }
                 u = workGet(u)
             }
@@ -433,6 +433,7 @@ fn checkpoint() uses workspace, console {
     let at = cursor()
     let p = lookup(identifier())
     if p == 0 || workGet(p + 1) != 4 { stop("E304 retains needs a variable with Bytes in front of <=") }
+    if givenOf(active()) != 0 && (p - 3700000) / 4 >= openParameters(active()) && p < local(workGet(active() + 3)) { stop("E304 " + spelling(workGet(p)) + " belongs to the function around this =>, write retains there") }
     changesHere(p, at)
     want(60 * 256 + 61)
     let limit = byteLimit()
@@ -483,17 +484,27 @@ fn compileUser(first: Int) uses workspace, console {
         var i = first
         while i < workGet(6) {
             let f = func(i)
-            if (workGet(f + 50) == 0 || workGet(f + 59) != 0) && workGet(f + 13) == 0 && !unneeded(f) {
+            if !template(f) && workGet(f + 13) == 0 && !unneeded(f) {
                 compileFunction(f)
                 workSet(irTable(f) + 18, workGet(f + 62))
                 more = true
             }
             i += 1
         }
+        if !more {
+            // What no call has given a function still gets a check of its body.
+            for j in first..workGet(6) {
+                let f = func(j)
+                if template(f) && workGet(f + 50) == 0 && workGet(f + 60) == 0 && !unneeded(f) {
+                    let _ = standIn(f)
+                    more = true
+                }
+            }
+        }
     }
     for j in first..workGet(6) {
         let f = func(j)
-        if (workGet(f + 50) == 0 || workGet(f + 59) != 0) && !unneeded(f) { planMoves(f) }
+        if !template(f) && !unneeded(f) { planMoves(f) }
     }
     placeLiterals()
     workSet(9, start)
@@ -501,7 +512,7 @@ fn compileUser(first: Int) uses workspace, console {
     workSet(40, 2)
     for j in first..workGet(6) {
         let f = func(j)
-        if (workGet(f + 50) == 0 || workGet(f + 59) != 0) && !unneeded(f) {
+        if !template(f) && !unneeded(f) {
             if workGet(47) == 1 { describeParams(f) }
             compileFunction(f)
         }

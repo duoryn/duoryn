@@ -1,0 +1,432 @@
+// Functions as arguments, in all places where their variables could go wrong.
+// The program is a test: duoryn test tests/functions.duo
+record Counter { items: List<Int> name: Text n: Int }
+
+fn run<T>(body: fn() -> T) -> T { return body() }
+fn both(first: fn(Int), second: fn(Int) -> Int) -> Int {
+    first(1)
+    let a = second(2)
+    first(3)
+    return a + second(4)
+}
+fn step(body: fn(Int) -> Result<Int>) -> Result<Int> {
+    let a = body(1)?
+    let b = body(2)?
+    return Ok(a + b)
+}
+fn walk(n: Int, body: fn(Int)) {
+    if n == 0 { return }
+    body(n)
+    walk(n - 1, body)
+}
+fn build(parts: List<Text>, join: fn(Text, Text) -> Text) -> Text {
+    var out = ""
+    for part in parts { out = join(out, part) }
+    return out
+}
+fn nest(n: Int, f: fn(Int) -> Int) -> Int { return run(() => f(n) + run(() => f(n + 1))) }
+
+test "changes" {
+    var state = Counter { items: [], name: "x", n: 0 }
+    var log: List<Text> = []
+    let r = both(k => {
+        state.items.push(k)
+        state.n += k
+        log.push(state.name)
+    }, k => {
+        log.push(intText(k))
+        state.n + k
+    })
+    assert(state.items == [1, 3])
+    assert(state.n == 4)
+    assert(log == ["x", "2", "x", "4"])
+    assert(r == 1 + 2 + 4 + 4)
+}
+
+test "failures keep the changes" {
+    var seen: List<Int> = []
+    let got = step(k => {
+        seen.push(k)
+        if k == 2 { Err("two") } else { Ok(k) }
+    })
+    assert(seen == [1, 2])
+    assert(got == Err<Int>("two"))
+    var count = 0
+    let other = step(k => {
+        count += 1
+        let n = parseInt(if k == 2 { "x" } else { "5" })?
+        count += 10
+        Ok(n)
+    })
+    assert(!other.isOk())
+    assert(count == 12)
+}
+
+test "recursion" {
+    var sum = 0
+    var all = ""
+    walk(5, n => {
+        sum += n
+        all += intText(n)
+    })
+    assert(sum == 15)
+    assert(all == "54321")
+}
+
+test "texts" {
+    let sign = "-"
+    assert(build(["a", "b", "c"], (a, b) => a + sign + b) == "-a-b-c")
+    var last = "none"
+    let t = build(["a", "b"], (a, b) => {
+        last = a
+        b
+    })
+    assert(t == "b")
+    assert(last == "a")
+}
+
+test "nested" {
+    let k = 10
+    assert(nest(1, n => n * k) == 30)
+    var calls = 0
+    let total = run(() => {
+        calls += 1
+        run(() => {
+            calls += 1
+            calls * k
+        })
+    })
+    assert(total == 20 && calls == 2)
+    let xs = ["q", "r"]
+    let made = run(() => xs.map(x => x + run(() => sameOf(x))))
+    assert(made == ["qq", "rr"])
+}
+fn sameOf(x: Text) -> Text { return x }
+
+fn apply(items: List<Int>, f: fn(Int) -> Int) -> List<Int> { return items.map(f) }
+test "builtin lists" {
+    var seen = 0
+    let k = 2
+    assert(apply([1, 2, 3], x => {
+        seen += x
+        x * k
+    }) == [2, 4, 6])
+    assert(seen == 6)
+    assert(apply([1, -2], abs) == [1, 2])
+}
+
+test "in expressions" {
+    var a = [1, 2]
+    let before = a
+    let n = a.len * 100 + run(() => {
+        a.push(3)
+        a.len
+    }) * 10 + a.len
+    assert(n == 233)
+    assert(before == [1, 2])
+    var t = "x"
+    let j = t + run(() => {
+        t += "y"
+        t
+    }) + t
+    assert(j == "xxyxy")
+    var i = 0
+    var list = [10, 20, 30]
+    list[run(() => {
+        list.push(40)
+        i += 1
+        i
+    })] = 99
+    assert(list == [10, 99, 30, 40])
+}
+test "loops" {
+    var rows: List<List<Int>> = [[1], [2, 3]]
+    var out: List<Int> = []
+    for row in rows {
+        for x in row {
+            run(() => {
+                out.push(x)
+                rows = []
+                0
+            })
+        }
+    }
+    assert(out == [1, 2, 3] && rows.len == 0)
+    var b = bytes(3)
+    walk(3, i => { b[i - 1] = i })
+    assert(b[0] == 1 && b[2] == 3)
+}
+
+enum State { Empty Full(name: Text, items: List<Text>) }
+record Box { state: State, more: Option<Text>, rows: List<List<Text>> }
+fn act(body: fn()) { body() }
+fn long(n: Int) -> Text { return "a longer text with number " + intText(n) }
+test "arms" {
+    var state = State.Full(long(1), [long(2)])
+    match state {
+        Full(name, items) {
+            act(() => { state = State.Empty })
+            assert(name == long(1) && items == [long(2)])
+            state = State.Full("x", [])
+            assert(name == long(1))
+        }
+        Empty { assert(false) }
+    }
+    var box = Box { state: State.Full(long(3), []), more: Some(long(4)), rows: [[long(5)], [long(6)]] }
+    match box.more {
+        Some(text) {
+            act(() => {
+                box.more = None()
+                box.rows = []
+            })
+            assert(text == long(4) && box.rows.len == 0)
+        }
+        None { assert(false) }
+    }
+    match box.state {
+        Full(name, items) {
+            let size = run(() => {
+                box.state = State.Empty
+                name.len + items.len
+            })
+            assert(size == long(3).len && name == long(3))
+        }
+        Empty { assert(false) }
+    }
+}
+test "loops over what changes" {
+    var box = Box { state: State.Empty, more: None(), rows: [[long(5)], [long(6), long(7)]] }
+    var seen: List<Text> = []
+    for row in box.rows {
+        for text in row {
+            act(() => {
+                seen.push(text)
+                box.rows = box.rows + [[long(9)]]
+                if row.len > 1 { box.rows = [] }
+            })
+        }
+    }
+    assert(seen == [long(5), long(6), long(7)] && box.rows.len == 0)
+}
+test "elements" {
+    var rows = [[long(1)], [long(2)]]
+    let one = rows[0]
+    rows[1] = run(() => {
+        rows[0].push(long(3))
+        one + rows[0]
+    })
+    assert(one == [long(1)] && rows == [[long(1), long(3)], [long(1), long(1), long(3)]])
+    assert(rows[1][0] + run(() => {
+        rows = []
+        "x"
+    }) == long(1) + "x" && rows.len == 0)
+    var text = long(1)
+    let part = text.slice(0, 20)
+    act(() => { text += part })
+    assert(text == long(1) + part && part.len == 20)
+    var data = bytes(100000)
+    let head = data.take(50000)
+    act(() => { data[1] = 7 })
+    assert(head[1] == 0 && data[1] == 7)
+}
+test "conditions" {
+    var n = 0
+    let next = 5
+    if n == 0 && run(() => {
+        n += 1
+        n < next
+    }) || run(() => {
+        n += 100
+        true
+    }) { assert(n == 1) }
+    while run(() => {
+        n += 1
+        n < 10
+    }) { n += 1 }
+    assert(n == 10)
+    let got = if n > 5 { run(() => {
+        n = 0
+        split(long(n), "|")
+    }) } else { [] }
+    assert(got == [long(0)] && n == 0)
+}
+fn visit(items: List<Text>, first: fn(Text), last: fn() -> Int) -> List<Text> {
+    for item in items { first(item) }
+    if last() > 1 { return items + ["more"] }
+    return items
+}
+test "the same variable as an argument" {
+    var items = [long(1), long(2)]
+    let got = visit(items, item => { items.push(item) }, () => items.len)
+    assert(items.len == 4 && got.len == 3 && got[2] == "more")
+    items = visit(items, item => { items = [item] }, () => 5)
+    assert(items.len == 5)
+}
+
+fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T> {
+    var last = "never"
+    for _ in 0..times {
+        match body() {
+            Ok(value) { return Ok(value) }
+            Err(reason) { last = reason }
+        }
+    }
+    return Err("after " + intText(times) + " times: " + last)
+}
+
+fn ordered<T>(items: List<T>, before: fn(T, T) -> Bool) -> List<T> {
+    var all = items
+    for i in 1..all.len {
+        var j = i
+        while j > 0 && before(all[j], all[j - 1]) {
+            let other = all[j]
+            all[j] = all[j - 1]
+            all[j - 1] = other
+            j -= 1
+        }
+    }
+    return all
+}
+
+fn twice(body: fn(Int) -> Int, n: Int) -> Int { return body(body(n)) }
+
+fn outer(body: fn(Int) -> Int, n: Int) -> Int { return twice(body, n) + twice(x => body(x) + 1, n) }
+
+fn double(n: Int) -> Int uses none { return n * 2 }
+
+fn same<T>(value: T) -> T { return value }
+
+fn hot(f: fn(Int) -> Int uses none, n: Int) -> Int uses none noalloc { return f(n) + 1 }
+
+const SIX: Int = twice(x => x + 2, 2)
+
+record Sized { size: Int = twice(double, 1) }
+
+test "types come from the parameter and from the value" {
+    let limit = 3
+    var tries = 0
+    let got = retry(3, () => {
+        tries += 1
+        if tries < limit { Err("no " + intText(tries)) } else { Ok(tries * 10) }
+    })
+    assert(got == Ok(30))
+    assert(retry<Int>(2, () => Err("busy")) == Err<Int>("after 2 times: busy"))
+    let words = ["pear", "fig", "apple"]
+    assert(ordered(words, (a, b) => a.len < b.len) == ["fig", "pear", "apple"])
+    assert(words.ordered((a, b) => a > b) == ["pear", "fig", "apple"])
+    assert(outer(x => x * limit, 2) == 18 + 22)
+    assert(twice(double, 3) == 12 && twice(same, 3) == 3 && twice(abs, -4) == 4)
+    assert(hot(n => n + limit, 2) == 6 && SIX == 6 && Sized {}.size == 4)
+}
+
+test "a new value for the variable that a line changes" {
+    var n = 1
+    n += run(() => {
+        n += 10
+        100
+    })
+    assert(n == 111)
+    var words = ["a"]
+    words.push(run(() => {
+        words.push("b")
+        "c"
+    }))
+    assert(words == ["a", "b", "c"])
+    words = words.push(run(() => {
+        words.push("lost")
+        "d"
+    }))
+    assert(words == ["a", "b", "c", "d"])
+    assert(words[run(() => {
+        words = ["new"]
+        0
+    })] == "a" && words == ["new"])
+}
+
+fn each<T>(items: List<T>, body: fn(T)) { for item in items { body(item) } }
+
+record Label { text: Text, n: Int }
+
+fn openRun<T>(body: fn() -> T) -> T { return body() }
+
+fn two<T, U>(a: fn() -> T, b: fn(T) -> U) -> U { return b(a()) }
+
+fn back<T, U>(last: fn(T) -> U, first: fn() -> T) -> U { return last(first()) }
+
+fn attempt<T>(body: fn() -> Result<T>) -> Result<T> { return body() }
+
+fn fold<A, B>(items: List<A>, start: B, step: fn(B, A) -> B) -> B {
+    var all = start
+    for item in items { all = step(all, item) }
+    return all
+}
+
+fn gathered<T, U>(items: List<T>, body: fn(T) -> U) -> List<U> {
+    var all: List<U> = []
+    each(items, item => { all.push(openRun(() => body(item))) })
+    return all
+}
+
+fn title(b: Label) -> Text { return b.text + intText(b.n) }
+
+fn pack(n: Int) -> Label { return Label { text: "b", n: n } }
+
+fn through<T>(x: T, f: fn(T) -> T) -> T { return f(x) }
+
+fn generic<T>(x: T) -> Text { let a: Text = back(intText, () => 9) return a + openRun(() => back(intText, () => 8)) }
+
+test "functions behind an arrow whose type is open" {
+    assert(openRun(() => if 1 < 2 { back(intText, () => 1) } else { "x" }) == "1")
+    assert(openRun(() => { let n = 5 back(intText, () => n) }) == "5")
+    assert([1, 2].map(x => openRun(() => back(intText, () => x))).join(",") == "1,2")
+    assert(back(title, () => pack(3)) == "b3")
+    assert(openRun(() => back(title, () => pack(4))) == "b4")
+    assert(openRun(() => two(() => 5, pack)).n == 5)
+    assert(openRun(() => two(() => two(() => 6, pack), title)) == "b6")
+    assert(attempt(() => Ok(back(intText, () => 2))) == Ok("2"))
+    assert(attempt(() => { let n = parseInt("7")? Ok(back(intText, () => n)) }) == Ok("7"))
+    assert(openRun(() => attempt(() => Ok(back(pack, () => 2)))).getOr(pack(0)).n == 2)
+    assert(openRun(() => match parseInt("x") { Ok(n) { back(intText, () => n) } Err(_) { back(intText, () => 0) } }) == "0")
+    assert(openRun(() => [back(intText, () => 2)]) == ["2"])
+    assert(openRun(() => Label { text: back(intText, () => 2), n: back(pack, () => 3).n }) == Label { text: "2", n: 3 })
+    assert(fold([1, 2, 3], openRun(() => ""), (all, n) => all + openRun(() => back(intText, () => n))) == "123")
+    assert(generic(1) + generic("x") == "9898")
+    assert(through("a", x => x + back(intText, () => 1)) == "a1")
+    let made = openRun(() => openRun(() => openRun(() => back(intText, () => 11)) + "!") + "?")
+    assert(made == "11!?")
+}
+
+test "functions behind an arrow in a generic function" {
+    let limit = 2
+    assert(gathered([1, 2, 3], n => n > limit) == [false, false, true])
+    assert(gathered(["a", "bc"], word => word.len) == [1, 2])
+    assert(gathered([[1], [2, 3]], list => gathered(list, n => intText(n + limit))) == [["3"], ["4", "5"]])
+}
+
+fn kept<T>(x: T) -> Result<T> { return Ok(x) }
+fn chosen<T, U>(x: T, make: fn(T) -> Result<U>) -> Result<U> { return make(x) }
+fn later<T>(change: fn(T) -> T, size: Int, value: T) -> Result<T> { return if size == 3 { Ok(change(value)) } else { Err("size") } }
+
+test "a failure behind an arrow whose type is open" {
+    // The first part says nothing about the type, so later calls must not get another question
+    // when the compiler comes back with the answer.
+    let small = 1 < 2
+    assert(attempt(() => if !small { Err("no") } else { chosen(5, kept) }) == Ok(5))
+    assert(attempt(() => if !small { Err("no") } else { later(n => n + 1, same([1, 2, 3]).len, 41) }) == Ok(42))
+    assert(attempt(() => if !small { Err("a") } else if !small { Err("b") } else { later(word => word + "!", same([1, 2, 3]).len, "z") }) == Ok("z!"))
+    assert(attempt(() => match parseInt("x") { Err(_) { Err("no") } Ok(n) { later(m => m + n, [1].len, 3) } }) == Err<Int>("no"))
+    assert(attempt(() => {
+        let why = Err("why")
+        if small { why } else { Ok("text") }
+    }) == Err<Text>("why"))
+}
+
+fn before(a: Int, b: Int) -> Bool { return a > b }
+fn asked(before: fn(Int, Int) -> Bool) -> List<Bool> { let n = 3 return [before(n, 4), n.before(4), run(() => before(n, 4)), run(() => n.before(4)), run(() => run(() => n.before(4)))] }
+fn loud(word: Text, upper: fn(Text) -> Text) -> Text { return word.upper() + run(() => word.upper()) }
+
+test "a parameter behind a dot" {
+    // Behind an arrow it means the same function as in front of it, and none of the program or the language.
+    assert(asked((a, b) => a < b) == [true, true, true, true, true])
+    assert(loud("a", word => word + "!") == "a!a!")
+}

@@ -3,12 +3,12 @@ fn dot(a: List<Float>, b: List<Float>) -> Float noalloc uses none {
     return packedDot(a, b)
 }
 
-/// The number itself, or zero for a negative one.
+/// The number itself, or zero for a negative one. A NaN stays a NaN.
 fn relu(x: Float) -> Float noalloc uses none {
-    if x > 0.0 {
-        return x
+    if x <= 0.0 {
+        return 0.0
     }
-    return 0.0
+    return x
 }
 
 /// Restrict x to the closed interval from low to high.
@@ -31,11 +31,14 @@ fn mean(values: List<Float>) -> Float noalloc uses none {
     return total / count
 }
 
-/// First index of the largest element of a nonempty vector.
+/// First index of the largest element of a nonempty vector. A NaN is never the
+/// largest one, and a vector of nothing else gives 0.
 fn argmax(values: List<Float>) -> Int noalloc uses none {
     assert(values.len > 0, "argmax needs a value")
     var best = 0
-    for i in 1..values.len {
+    while best < values.len && values[best] != values[best] { best += 1 }
+    if best == values.len { return 0 }
+    for i in best + 1..values.len {
         if values[i] > values[best] { best = i }
     }
     return best
@@ -449,7 +452,17 @@ fn acos(x: Float) -> Float noalloc uses none { return atan2(((1.0 - x) * (1.0 + 
 /// A random whole number from low to high, both included.
 fn randomInt(low: Int, high: Int) -> Int uses random {
     assert(low <= high, "randomInt takes the lower limit first")
-    let span = high - low + 1
+    let span = wrapAdd(wrapSub(high, low), 1)
+    // At least every second number lies in a range that is so wide.
+    while span < 1 {
+        match randomBytes(8) {
+            Ok(data) {
+                let n = data.intAt(0)
+                if n >= low && n <= high { return n }
+            }
+            Err(reason) { assert(false, reason) }
+        }
+    }
     // Take away the numbers that would make some results more likely.
     let most = 9223372036854775807 - 9223372036854775807 % span
     var n = most

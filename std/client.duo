@@ -903,8 +903,10 @@ private fn clientAddress(ip: Bytes, port: Int) -> Bytes {
     return out
 }
 
-/// The socket address of a numeric IPv4 or IPv6 address, or empty bytes.
+/// The socket address of a numeric IPv4 or IPv6 address and a port from 0 to 65535,
+/// or empty bytes.
 fn numericAddress(host: Text, port: Int) -> Bytes {
+    if port < 0 || port > 65535 { return bytes(0) }
     let parts = split(host, ".")
     if parts.len == 4 && host.asBytes().indexOf(58, 0) == host.len {
         var ip = bytes(4)
@@ -1050,6 +1052,7 @@ private fn lookupStarts(host: Text, port: Int, end: Int) -> Result<Lookup> uses 
         l.found = [local]
         return Ok(l)
     }
+    if port < 0 || port > 65535 { return Err("expected a port from 0 to 65535, found " + intText(port)) }
     var literal = data
     if data.len > 1 && data[0] == 91 && data[data.len - 1] == 93 { literal = data.slice(1, data.len - 1) }
     let numeric = numericAddress(literal.asText(), port)

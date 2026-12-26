@@ -35,10 +35,10 @@ Every push to `main` that changes the compiler, the portable edition or the pack
 
 Every file of a release has a [GitHub attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations). It proves which workflow built the file from which revision. The job that signs cannot write releases. It checks its own signatures before another job may create the draft. Both only accept the packages that the first job has built.
 
-A checksum shows that a download is complete. To check who built it, use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) in version 2.68 or newer. Some distributions have an older one without these options. `EXPECTED_COMMIT` is the commit of the tag, which `git ls-remote https://github.com/duoryn/duoryn 'refs/tags/v0.8.0*'` prints, in the line with `^{}` if there is one:
+A checksum shows that a download is complete. To check who built it, use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) in version 2.68 or newer. Some distributions have an older one without these options. `EXPECTED_COMMIT` is the commit of the tag, which `git ls-remote https://github.com/duoryn/duoryn 'refs/tags/v0.9.0*'` prints, in the line with `^{}` if there is one:
 
 ```sh
-gh attestation verify duoryn-0.8.0-linux-x86_64.tar.gz --repo duoryn/duoryn \
+gh attestation verify duoryn-0.9.0-linux-x86_64.tar.gz --repo duoryn/duoryn \
   --signer-workflow duoryn/duoryn/.github/workflows/release.yml \
   --source-ref refs/heads/main --source-digest "$EXPECTED_COMMIT" \
   --deny-self-hosted-runners
@@ -53,9 +53,9 @@ The same revision gives the same packages, byte for byte. You need Linux x86-64,
 ```sh
 git clone https://github.com/duoryn/duoryn.git
 cd duoryn
-git checkout v0.8.0
-python3 -B scripts/release.py v0.8.0 ../packages
-curl -fsSL https://github.com/duoryn/duoryn/releases/download/v0.8.0/SHA256SUMS | diff - ../packages/SHA256SUMS
+git checkout v0.9.0
+python3 -B scripts/release.py v0.9.0 ../packages
+curl -fsSL https://github.com/duoryn/duoryn/releases/download/v0.9.0/SHA256SUMS | diff - ../packages/SHA256SUMS
 ```
 
 `diff` prints nothing when all of them are the same. Another version of zlib or gzip can pack the same files into other bytes. Then compare the contents.

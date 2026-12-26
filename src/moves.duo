@@ -41,11 +41,16 @@ const BY_CONTINUE = 3
 // All ways through the last statement leave, or it never ends.
 const NOT_AT_ALL = 4
 
+// A read of the whole value for a function that takes it as a variable of its caller, and
+// the end of such a function, which gives a changed one back, see given.duo.
+const WHOLE = 10
+const HANDED = 11
+
 // Three uses that only a walk looks at: a new value for the variable, a change of
 // it, and an arm that asks whether anybody needs the value again.
-const NEW_VALUE = 10
-const CHANGED = 11
-const ASKED = 12
+const NEW_VALUE = 12
+const CHANGED = 13
+const ASKED = 14
 
 // The place of a value without contents and without owner: 32 bytes that are
 // always 0. A variable or a part of one that has given its value away holds it.
@@ -120,9 +125,14 @@ fn blockLeaves(how: Int, at: Int) uses workspace, console {
 // variable must not lend its value to this expression. The note has the variable,
 // the start of the statement with the outermost part that the variable comes
 // from outside of, and the last such token in it.
-fn changesHere(p: Int, at: Int) uses workspace, console {
+fn changesHere(p: Int, at: Int) uses workspace, console { changesFrom(p, at, 0) }
+
+// The same for a call in any expression that changes a variable.
+fn changesDuring(p: Int, at: Int) uses workspace, console { changesFrom(p, at, workGet(STATEMENT)) }
+
+fn changesFrom(p: Int, at: Int, statement: Int) uses workspace, console {
     if workGet(40) != 1 { return }
-    var start = 0
+    var start = statement
     var block = workGet(OPEN_BLOCK)
     while block != 0 && p < workGet(block + 2) {
         if workGet(block + 3) != 0 { start = workGet(block + 3) }
@@ -260,6 +270,7 @@ fn effectOf(u: Int, part: Int) -> Int uses workspace, console {
     // The start of an assignment or an update. Its end is a use of its own.
     if op == 8 || op == 7 && workGet(u + 3) == 1 { return 0 }
     if op == NEW_VALUE { return 3 }
+    if op == HANDED || op == WHOLE && part != 0 { return 1 }
     if part == 0 {
         if op == ASKED { return if pathKind(u) == 0 { 4 } else { 0 } }
         return if op == CHANGED { 1 } else { 2 }

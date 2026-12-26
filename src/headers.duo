@@ -1,6 +1,8 @@
 // Primitive signatures encode one digit per parameter. Unit, Int, Bool,
 // Text, Bytes and Float use codes 0..5. Compound types use interned slots.
 fn parseType() -> Int uses workspace, console {
+    let direct = workGet(OF_PARAMETER)
+    workSet(OF_PARAMETER, 0)
     if keyword("Int") {
         return 1
     }
@@ -35,8 +37,14 @@ fn parseType() -> Int uses workspace, console {
         advance()
         return mapType()
     }
-    if named(current(), "fn") { stop("E104 a function is no value that others can hold, so it has no type") }
-    if current() == 40 { stop("E104 expected a type, found (, several values together are a record with a name for each") }
+    if named(current(), "fn") {
+        if direct == 0 { stop("E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives") }
+        return functionType()
+    }
+    if current() == 40 {
+        let next = closing(cursor(), 40, 41)
+        stop("E104 expected a type, found (, " + if arrow(next) || token(next) == 45 * 256 + 62 { "a parameter that is a function has a type such as fn(Int) -> Bool" } else { "several values together are a record with a name for each" })
+    }
     if current() < 1120000 { expected("E104 expected a type such as Int or List<Text>") }
     let id = trueName(identifier())
     let f = active()
@@ -172,6 +180,8 @@ fn inStandard(position: Int) -> Bool uses workspace {
 // the name of a newer built-in. Its own code then means them, and the standard
 // modules never do.
 fn called(id: Int) -> Int uses workspace {
+    let given = givenNamed(active(), id)
+    if given != 0 { return workGet(given + 1) }
     let f = workGet(id + 4)
     if f != 0 && workGet(active() + 10) == 2 && workGet(f + 10) != 2 { return 0 }
     return f
@@ -234,7 +244,7 @@ fn headers() uses workspace, console {
             workSet(2, workGet(workGet(workGet(t + 1) + 4) + 15) + 1)
             stop("E211 " + spelling(workGet(t + 1)) + " is the name of a record and of a function")
         }
-        if kind(t) > 7 && workGet(workGet(t + 1) + 4) != 0 {
+        if (kind(t) == 8 || kind(t) == 9) && workGet(workGet(t + 1) + 4) != 0 {
             workSet(2, workGet(workGet(workGet(t + 1) + 4) + 15) + 1)
             stop("E211 " + spelling(workGet(t + 1)) + " is the name of an enum and of a function")
         }
@@ -244,6 +254,7 @@ fn headers() uses workspace, console {
         }
     }
     findEndless()
+    findExact()
 }
 
 // A record that always holds another one like itself can have no value. A type
@@ -329,7 +340,9 @@ fn parameters(f: Int) -> Int uses workspace, console {
             }
             workSet(f + 16 + count * 2, identifier())
             want(58)
+            if workGet(f + 48) == 0 { workSet(OF_PARAMETER, 1) }
             let t = parseType()
+            if kind(t) == 10 { workSet(f + 49, TAKES_FUNCTIONS) }
             workSet(f + 17 + count * 2, t)
             count += 1
             more = eat(44)
@@ -405,6 +418,7 @@ fn functionHeader() uses workspace, console {
                 expected("E105 expected { or one of uses, noalloc, retains and peak")
             }
         }
+        if takesFunctions(f) { checkGiven(f) }
         // The program starts in its entry file. Other files keep theirs to themselves.
         if named(name, "main") && fileAt(begin(workGet(f + 15))) == workGet(1012) {
             if workGet(f + 3) != 0 || workGet(f + 4) != 0 {
