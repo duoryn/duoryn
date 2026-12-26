@@ -625,7 +625,7 @@ fn armHere(at: Int) -> Bool uses workspace {
 }
 
 // Whether a token names a new variable: a parameter, one of let, var or for,
-// the one in front of =>, or a part of an arm.
+// those in front of =>, or a part of an arm.
 fn bindsHere(at: Int, open: Bool) -> Bool uses workspace {
     let before = token(at - 1)
     let after = token(at + 1)
@@ -634,7 +634,7 @@ fn bindsHere(at: Int, open: Bool) -> Bool uses workspace {
     if before != 40 && before != 44 || after != 41 && after != 44 { return false }
     var i = at
     while token(i) >= 1120000 || token(i) == 44 { i -= 1 }
-    return token(i) == 40 && token(i - 1) >= 1120000 && armHere(i - 1)
+    return token(i) == 40 && (arrowHere(i) || token(i - 1) >= 1120000 && armHere(i - 1))
 }
 
 // A variable hides the module of its name in the whole function.

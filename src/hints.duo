@@ -5,7 +5,10 @@
 fn otherWord(name: Text) -> Text {
     return adviceFor(name, [
         "append add push_back: push",
-        "println printf echo puts log: print",
+        "println printf echo puts: print",
+        "log: print, and ln, log2 and log10 in the module math",
+        "write: print and writeBytes",
+        "assertEqual assertEquals assert_eq assertEq expectEqual: assert(a == b)",
         "length size count: len",
         "repr inspect quote quoteText: quoted",
         "str toString string itoa to_string String toText asString: intText",
@@ -34,10 +37,10 @@ fn otherWord(name: Text) -> Text {
         "open readFileSync read_file read_to_string ReadFile readTextFile readLines read_lines loadFile: readText",
         "writeFileSync write_file WriteFile writeText writeTextFile fwrite saveFile: writeFile",
         "appendFileSync append_file appendText: appendFile",
-        "mkdir mkdirs makedirs createFolder createDirectory create_dir_all MkdirAll: createDir",
+        "mkdir mkdirs makedirs makeDir makeFolder createFolder createDirectory create_dir_all MkdirAll: createDir",
         "rename moveFile move_file mv: renameFile",
         "unlink removeFile remove_file unlinkSync rm: deleteFile",
-        "rmdir removeDir rmtree: deleteDir",
+        "rmdir removeDir rmtree deleteFolder removeFolder: deleteDir",
         "readdir readDir listFiles list_dir scandir ReadDir: listDir",
         "exists fileExists file_exists isFile isDir stat: fileInfo",
         "input raw_input readln getLine gets: readLine",
@@ -220,8 +223,9 @@ fn arrowAdvice(at: Int) -> Text uses workspace {
     if token(p) >= 1120000 && token(p - 1) == 46 {
         let method = methodAdvice(spelling(token(p)))
         if method != "" { return "unknown function: " + spelling(token(p)) + ", " + method }
+        if called(token(p)) == 0 && eachKind(token(p)) == 0 && formsOf(spelling(token(p))) == "" { return "unknown function: " + spelling(token(p)) + ", a list has map, filter, find, any, all, count, sum and sortedBy" }
     }
-    return "=> stands only in map, filter, find, any, all, count, sum and sortedBy of a list"
+    return "=> stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int"
 }
 
 fn adviceHere(message: Text) -> Text uses workspace {
@@ -253,6 +257,10 @@ fn adviceHere(message: Text) -> Text uses workspace {
         if c == 39 || c == 96 { return "a text needs double quotes" }
         if c == 35 || c == 47 && next == 42 { return "a comment starts with //" }
         if c == 123 { return "a record is written Name { field: value } and a map starts with emptyMap<Text, Int>()" }
+        if c == 40 && named(before, "for") { return "a loop is written for i in 0..n { }" }
+        if c == 62 && before == 60 { return "values that differ are compared with !=" }
+        if c == 42 && before == 42 { return "pow(x, y) of the module math raises a Float to a power" }
+        if token(p) == 46 * 256 + 46 { return "a range stands only behind in, such as for i in 0..n { }" }
         if c == 61 && before == 46 * 256 + 46 { return "a range excludes its end, so write 0..n + 1" }
         if c == 61 && (before == 61 * 256 + 61 || before == 33 * 256 + 61) { return "compare with == and !=" }
         if c == 43 && before == 43 { return "write i += 1" }
@@ -262,7 +270,7 @@ fn adviceHere(message: Text) -> Text uses workspace {
         if c == 46 { return "a decimal starts with a digit, such as 0.5" }
         if message.contains("choose another") { return "" }
         return adviceFor(name, [
-            "fn: a function stands outside of all others, and a small expression is written items.map(item => item.name)",
+            if message.contains("function type") { "" } else { "fn: a function stands outside of all others, and a small one in an argument is written item => item.name" },
             "let var: a loop is written for i in 0..n { } or while condition { }",
             "else: it stands only right behind the last brace of an if"
         ])
@@ -275,26 +283,29 @@ fn adviceHere(message: Text) -> Text uses workspace {
         if c == 61 && next == 62 { return "an arm is written Ok(value) { } without an arrow" }
         if workGet(684) == 123 {
             if name == "and" || name == "or" { return "conditions use &&, || and !" }
+            if name == "step" || name == "by" { return "a loop with other steps is written while i < n { }" }
+            if token(p) == 46 * 256 + 46 { return "match compares with single values, use if for a range" }
             if c == 61 { return "a comparison is written ==" }
             return "a body stands in braces { }"
         }
+        if name == "and" || name == "or" { return "conditions use &&, || and !" }
         if workGet(684) == 129 && named(before, "test") { return "the name of a test is a text, such as test \"adds numbers\" { }" }
         if c == 63 { return "a value that can be missing has a type such as Option<Text>" }
         if c == 124 { return "several cases are separated by commas" }
         if c == 61 { return "a parameter has no default value" }
         if c == 44 && (nameAt(p - 2) == "let" || nameAt(p - 2) == "var") { return "declare one name at a time" }
         if c == 44 { return "there are no tuples, use a record" }
-        if c == 46 && next == 46 { return "a part of Bytes is data.slice(from, to)" }
+        if c == 46 && next == 46 { return "a part is written items.slice(from, to)" }
         if c == 46 { return "functions stand on their own and a.f(b) calls f(a, b)" }
         if c == 41 && before >= 1120000 && (token(p - 2) == 40 || token(p - 2) == 44) { return "a parameter needs a type, such as x: Int" }
-        if nameAt(p - 2) == "let" || nameAt(p - 2) == "var" { return "a variable needs its first value, such as var x = 0" }
+        if nameAt(p - 1) == "mut" { return "a variable that changes is written var x = 0" }
+        if nameAt(p - 2) == "let" || nameAt(p - 2) == "var" || token(p - 2) == 58 && (nameAt(p - 4) == "let" || nameAt(p - 4) == "var") { return "a variable needs its first value, such as var x = 0" }
         if name == "" || before < 1120000 { return "" }
         if workGet(0) == 0 || !named(token(workGet(0)), "fn") { return "a field is written name: Type" }
         if token(p - 2) == 40 || token(p - 2) == 44 { return "a parameter is written name: Type" }
         return ""
     }
     if code == "E105" && c == 58 { return "the type of the result follows ->" }
-    if startsAt(message.asBytes(), 0, "E206 print requires ") { return "join several values with + and intText(n), toJson(value) shows any other value" }
     if message == "E206 match requires a Result, an Option, an enum, an Int or a Text" { return "compare other values with if" }
     if startsAt(message.asBytes(), 0, "E210 unknown type") {
         return adviceFor(name, [
@@ -304,7 +315,8 @@ fn adviceHere(message: Text) -> Text uses workspace {
             "string str String char: the type is Text",
             "array Array vec Vec slice list Slice: the type is List<Int>",
             "map Map dict Dict HashMap: the type is Map<Text, V> or Map<Int, V>",
-            "buffer Buffer bytes ByteArray: the type is Bytes"
+            "buffer Buffer bytes ByteArray: the type is Bytes",
+            "Function Fn FnMut FnOnce Func Callable Action: a parameter that is a function has a type such as fn(Int) -> Text"
         ])
     }
     let unknown = startsAt(message.asBytes(), 0, "E205 unknown ")
@@ -314,15 +326,24 @@ fn adviceHere(message: Text) -> Text uses workspace {
     }
     if unknown || startsAt(message.asBytes(), 0, "E210 unknown record: ") {
         let after = token(p + 1)
-        if arrow(p + 1) || after == 41 && arrow(p + 2) || after == 44 && token(p + 3) == 41 && arrow(p + 4) { return arrowAdvice(p) }
+        if named(before, "match") && !unknown { return "an arm is written 6 { } without a colon" }
+        if after == 61 && !named(before, "if") && !named(before, "while") && before != 40 && before != 38 * 257 && before != 124 * 257 { return "a new variable is written let " + name + " = ..., or var for one that changes" }
+        if after >= 1120000 && token(p + 2) == 61 && adviceFor(name, ["int integer Int i32 i64 long float double Float bool boolean Bool string String Text char auto val: yes"]) != "" { return "a new variable is written let " + nameAt(p + 1) + " = ..., or var for one that changes" }
+        if after == 58 && (before == 40 || before == 44) { return "arguments have no names, write only the value" }
+        if arrow(p + 1) || after == 41 && arrow(p + 2) || after == 44 && token(p + 3) == 41 && arrow(p + 4) {
+            // The message can be this advice itself.
+            let advice = arrowAdvice(p)
+            return if message.contains(advice) { "" } else { advice }
+        }
         if name == "f" && token(p + 1) == 129 { return "join texts with + and intText(n)" }
-        if before == 128 && end(p - 1) == begin(p) { return "numbers are written in decimal" }
+        if before == 128 && end(p - 1) == begin(p) { return "numbers are written in base 10, or in base 16 as 0xff" }
         if before == 46 && unknown {
             let method = methodAdvice(name)
             if method != "" { return method }
         }
         return adviceFor(name, [
             "elif elsif elseif: write else if",
+            "import include require from use: a module is loaded with use name at the start of the file",
             "console System: write print(text)",
             "and or not: conditions use &&, || and !",
             "switch case when: match does this, such as match state { Open { 1 } else { 2 } }",
@@ -363,8 +384,95 @@ fn oneOf(t: Int) -> Text uses workspace {
 
 // How to get at the value inside of a Result or an Option.
 fn howToOpen(t: Int) -> Text uses workspace {
+    // The variable stands here, in front of a sign or in front of .name, [index] and an operator.
+    let at = cursor()
+    var named = heldBy(at, t)
+    if named == "" && current() < 1120000 && current() != 128 && current() != 129 { named = heldBy(at - 1, t) }
+    if named == "" && (token(at - 1) == 46 || token(at - 1) == 91 || precedence(token(at - 1)) > 0) { named = heldBy(at - 2, t) }
+    if named != "" { return named }
+    if kind(t) == 2 && kind(workGet(t + 1)) == 5 { return ", write ?.getOr(value) behind the call, the ? passes its failure on and getOr replaces a missing value" }
     if kind(t) == 2 { return ", a ? behind the call passes its failure on, getOr(value) replaces it and match handles it" }
     return ", take the Option apart with match or getOr(value)"
+}
+
+// The same for a value that stands in a variable: the repair belongs to the line that
+// declares it. Empty when no variable with this type stands at the token.
+fn heldBy(at: Int, t: Int) -> Text uses workspace {
+    if at < 1 || token(at) < 1120000 || token(at - 1) == 46 || token(at + 1) == 40 { return "" }
+    let p = lookup(token(at))
+    if p == 0 || workGet(p + 1) != t { return "" }
+    let name = spelling(token(at))
+    let place = declaredAt(token(at))
+    let result = kind(t) == 2
+    let inner = result && kind(workGet(t + 1)) == 5
+    let f = active()
+    let passes = result && (kind(workGet(f + 4)) == 2 || f == workGet(8) || workGet(f + 48) == 1)
+    let sign = if passes && inner { "?.getOr(value)" } else if passes { "?" } else { ".getOr(value)" }
+    let what = if result { " is a Result" } else { " is an Option" }
+    let rest = ", or take it apart with match"
+    if !named(token(place - 1), "let") && !named(token(place - 1), "var") { return ", " + name + what + ", write " + name + sign + rest }
+    // The call at the end of the line that declares it
+    let last = behindStatement(place - 1) - 1
+    var open = last
+    if token(last) == 41 {
+        var depth = 1
+        while depth > 0 && open > place {
+            open -= 1
+            if token(open) == 41 { depth += 1 }
+            if token(open) == 40 { depth -= 1 }
+        }
+    }
+    let value = if open < last && nameAt(open - 1) != "" { nameAt(open - 1) + "(...)" } else { "its value" }
+    return ", " + name + " in line " + intText(line(place)) + what + ", write " + sign + " behind " + value + " there" + rest
+}
+
+// The conversion for argument i of the call whose name stands at the cursor.
+fn argumentConversion(i: Int, expected: Int, got: Int) -> Text uses workspace {
+    let callee = cursor()
+    workSet(2, argumentAt(callee, i))
+    let way = conversion(expected, got)
+    workSet(2, callee)
+    return way
+}
+
+// The variable or the field of one that is the whole value at a token, as it stands there,
+// or an empty text. `next` is the token behind it when an operator may follow.
+fn pathHere(at: Int, next: Int) -> Text uses workspace {
+    if token(at) < 1120000 && literalName(at) == 0 || reservedWord(token(at)) { return "" }
+    let last = pathEnd(at)
+    let c = token(last)
+    if last != next && (precedence(c) > 0 || c == 40 || c == 46 || c == 63 || c == 123 && lookup(token(at)) == 0) || line(at) != line(last - 1) { return "" }
+    return spanText(begin(at), end(last - 1))
+}
+
+// Argument i of the call at a token as it stands there, when it is short, or an empty text.
+fn argumentText(callee: Int, i: Int) -> Text uses workspace {
+    if token(callee - 1) == 46 && i == 0 { return if token(callee - 3) == 46 || token(callee - 2) < 1120000 { "" } else { nameAt(callee - 2) } }
+    if token(callee + 1) != 40 { return "" }
+    let at = argumentAt(callee, i)
+    let last = argumentAt(callee, i + 1) - 1
+    return if last > at && line(at) == line(last - 1) && end(last - 1) - begin(at) <= 40 { spanText(begin(at), end(last - 1)) } else { "" }
+}
+
+// The first token of argument i of a call, or the token in front of the dot.
+fn argumentAt(callee: Int, i: Int) -> Int uses workspace {
+    var left = i
+    if token(callee - 1) == 46 {
+        if i == 0 { return callee - 2 }
+        left -= 1
+    }
+    var at = callee
+    while token(at) != 40 && token(at) != 0 { at += 1 }
+    at += 1
+    var depth = 0
+    while left > 0 && token(at) != 0 && depth >= 0 {
+        let c = token(at)
+        if c == 40 || c == 91 || c == 123 { depth += 1 }
+        if c == 41 || c == 93 || c == 125 { depth -= 1 }
+        if c == 44 && depth == 0 { left -= 1 }
+        at += 1
+    }
+    return at
 }
 
 // The same when the value inside has items, otherwise an empty text.
@@ -376,25 +484,51 @@ fn openForItems(t: Int) -> Text uses workspace {
 
 // How to turn a value of one type into the expected one.
 fn conversion(expected: Int, got: Int) -> Text uses workspace {
+    if suits(got, expected) { return "" }
+    if isExact(expected) {
+        let name = pathHere(cursor(), 0)
+        let source = exactSource(cursor())
+        if got == 1 { return if name == "" { ", decimalOf(n) makes a Decimal" } else { ", write decimalOf(" + name + ")" + source } }
+        if got == 5 { return if name == "" { ", decimalOfFloat(x)? makes a Decimal of a Float, and a number itself such as 0.1 is exact here" } else { ", write decimalOfFloat(" + name + ")?" + source } }
+        if got == 3 { return if name == "" { ", decimal(text)? reads a Decimal" } else { ", write decimal(" + name + ")?" } }
+    }
+    if isExact(got) && expected == 1 { return ", a.decimalInt()? makes an Int of a Decimal without a fraction" }
+    if isExact(got) && expected == 5 { return ", parseFloat(a.decimalText())? makes a Float" }
+    if isExact(got) && expected == 3 { return ", a.decimalText() makes a Text" }
     if expected == 3 && got == 1 { return ", intText(n) makes a Text" }
     if expected == 3 && got == 5 { return ", floatText(x) makes a Text" }
-    if expected == 3 && got == 4 { return ", tryText(data) makes a Text, readText(path) reads a file as one" }
+    if expected == 3 && got == 4 { return ", tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text" }
+    if expected == 3 && got != 0 && kind(got) != 2 && kind(got) != 5 && shows(got) { return ", toJson(value) makes a Text" }
+    if kind(got) == 1 && workGet(got + 1) == expected { return ", items += part adds a whole List" }
     if expected == 5 && got == 1 { return ", toFloat(n) makes a Float" }
-    if expected == 1 && got == 5 { return ", x.toInt() makes an Int without the decimals, toFloat(n) a Float" }
+    if expected == 1 && got == 5 { return ", toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float" }
     if expected == 1 && got == 3 { return ", parseInt(text) reads a number" }
-    if expected == 2 && got == 1 { return ", a condition compares, such as n != 0" }
+    if expected == 2 && got == 1 {
+        let before = token(cursor() - 1)
+        if before == 38 * 257 || before == 124 * 257 { return ", both sides compare, such as n == 1 || n == 2" }
+        if before == 60 || before == 62 || before == 60 * 256 + 61 || before == 62 * 256 + 61 { return ", compare one after the other, such as 0 < n && n < 5" }
+        if before == 33 && precedence(token(cursor() + 1)) == 3 { return ", write != or put the comparison in parentheses" }
+        return ", a condition compares, such as n != 0"
+    }
     if expected == 2 && got == 3 { return ", a condition compares, such as text != \"\"" }
     if expected == 2 && (kind(got) == 1 || isMap(got)) { return ", a condition compares, such as items.len > 0" }
     if kind(got) == 2 || kind(got) == 5 {
-        let more = conversion(expected, workGet(got + 1))
-        if more != "" || suits(workGet(got + 1), expected) { return howToOpen(got) + more }
+        var inner = workGet(got + 1)
+        if kind(got) == 2 && kind(inner) == 5 && !suits(inner, expected) { inner = workGet(inner + 1) }
+        let more = conversion(expected, inner)
+        if more != "" || suits(inner, expected) { return howToOpen(got) + more }
     }
-    if kind(expected) == 2 && workGet(expected + 1) == got { return ", wrap the value in Ok(...)" }
+    if kind(expected) == 2 && workGet(expected + 1) == got {
+        // The value of a variable compared with what is inside of it
+        let before = token(cursor() - 1)
+        let held = if before == 61 * 257 || before == 33 * 256 + 61 { heldBy(cursor() - 2, expected) } else { "" }
+        return if held != "" { held } else { ", wrap the value in Ok(...)" }
+    }
     if kind(expected) == 5 && workGet(expected + 1) == got { return ", wrap the value in Some(...)" }
     return ""
 }
 
 fn noItems(t: Int) uses workspace, console {
-    if t == 3 { stop("E206 a Text has no items, use text.asBytes()[i]") }
+    if t == 3 { stop("E206 a Text has no items, text.slice(from, to) is a part, text.chars()[i] a character and text.asBytes()[i] a byte") }
     stop("E206 only List, Map and Bytes have items, got " + describeType(t) + openForItems(t))
 }

@@ -305,7 +305,7 @@ fn leaveToCallers() uses workspace, console {
     }
     let all = shiftLeft(1, min(MOST_LENT, workGet(f + 3))) - 1
     var lent = bitAnd(released, bitXor(kept, all))
-    if hasTrait(f, AGREED) || workGet(irTable(f) + 3) == 1 || workGet(f + 48) != 0 { lent = 0 }
+    if hasTrait(f, AGREED) || workGet(irTable(f) + 3) == 1 || workGet(f + 48) != 0 && !unnamed(f) { lent = 0 }
     if lent != 0 { lent = lentOnAllWays(lent) }
     if lent != 0 {
         for i in 0..workGet(ORDERED) {

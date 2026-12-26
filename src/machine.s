@@ -1319,6 +1319,7 @@
 9:
 
 # __writeInt: value, to -> where its decimal digits end. Needs 24 bytes of room.
+# Up to eight digits are worked out in one register and stored at once.
         pop     rdi
         pop     rax
         test    rax, rax
@@ -1326,47 +1327,88 @@
         mov     byte ptr [rdi], 45
         inc     rdi
         neg     rax
-1:      cmp     rax, 10
+1:      cmp     rax, 100
+        jae     3f
+        cmp     eax, 10
         jae     2f
         add     eax, 48
         mov     [rdi], al
         lea     rax, [rdi+1]
         jmp     9f
-2:      sub     rsp, 24
-        lea     rsi, [rsp+24]
-        mov     r8, 0x28f5c28f5c28f5c3
-3:      mov     r9, rax
-        shr     rax, 2
-        mul     r8
-        shr     rdx, 2
-        imul    rcx, rdx, 100
-        sub     r9, rcx
-        imul    ecx, r9d, 103
+2:      imul    ecx, eax, 103
         shr     ecx, 10
-        imul    r10d, ecx, 10
-        sub     r9d, r10d
-        shl     r9d, 8
-        lea     ecx, [rcx+r9+0x3030]
-        sub     rsi, 2
-        mov     [rsi], cx
+        imul    edx, ecx, 10
+        sub     eax, edx
+        shl     eax, 8
+        lea     eax, [rax+rcx+0x3030]
+        mov     [rdi], ax
+        lea     rax, [rdi+2]
+        jmp     9f
+# Eight digits each: the first ones stay in RAX, the ones behind them wait in R10 and
+# R9, and ESI counts those. R11 lets only the first ones lose their zeros.
+# R9 and R10 begin at 0 because the portable edition follows every path to their use.
+3:      xor     esi, esi
+        xor     r9d, r9d
+        xor     r10d, r10d
+        mov     r11d, 56
+        cmp     rax, 100000000
+        jb      4f
+        mov     r8, 0xabcc77118461cefd
+        mov     r9, rax
+        mul     r8
+        shr     rdx, 26
+        imul    rcx, rdx, 100000000
+        sub     r9, rcx
         mov     rax, rdx
-        cmp     rax, 10
-        jae     3b
-        test    eax, eax
-        je      4f
-        dec     rsi
-        add     eax, 48
-        mov     [rsi], al
-4:      lea     rcx, [rsp+24]
-        sub     rcx, rsi
-        mov     rax, [rsi]
+        inc     esi
+        cmp     rax, 100000000
+        jb      4f
+        mov     r10, rax
+        mul     r8
+        shr     rdx, 26
+        imul    rcx, rdx, 100000000
+        sub     r10, rcx
+        mov     rax, rdx
+        inc     esi
+# Two numbers of four digits, then four of two, then eight of one. The first digit
+# stands in the lowest byte.
+4:      imul    rdx, rax, 109951163
+        shr     rdx, 40
+        imul    rcx, rdx, 10000
+        sub     rax, rcx
+        shl     rax, 32
+        or      rax, rdx
+        imul    rdx, rax, 10486
+        shr     rdx, 20
+        mov     rcx, 0x7f0000007f
+        and     rdx, rcx
+        imul    rdx, rdx, 6553599
+        shl     rax, 16
+        sub     rax, rdx
+        imul    rdx, rax, 103
+        shr     rdx, 10
+        mov     rcx, 0xf000f000f000f
+        and     rdx, rcx
+        imul    rdx, rdx, 2559
+        shl     rax, 8
+        sub     rax, rdx
+        bsf     rcx, rax
+        and     ecx, r11d
+        mov     rdx, 0x3030303030303030
+        add     rax, rdx
+        shr     rax, cl
         mov     [rdi], rax
-        mov     rax, [rsi+8]
-        mov     [rdi+8], rax
-        mov     eax, [rsi+16]
-        mov     [rdi+16], eax
-        lea     rax, [rdi+rcx]
-        add     rsp, 24
+        shr     ecx, 3
+        sub     rdi, rcx
+        add     rdi, 8
+        xor     r11d, r11d
+        dec     esi
+        js      5f
+        mov     rax, r9
+        je      4b
+        mov     rax, r10
+        jmp     4b
+5:      mov     rax, rdi
 9:
 
 # __copyPlain: from, end, to -> how many bytes came before a quote, backslash, control byte or the end
@@ -1783,8 +1825,8 @@
         mov     eax, edx
 
 # __dropQuick: value -> 0 done, 1 dispose of a group, 2 another kind, 3 its area needs attention
-# A record without owned fields and a list of plain numbers go at once when they
-# have a small block of memory.
+# A record without owned fields and a list of plain numbers or rows go at once when
+# they have a small block of memory. The kinds of such lists end with the same 32 bits.
         pop     rdi
         mov     rax, [rdi+8]
         test    rax, rax
@@ -1831,8 +1873,10 @@
         jmp     1b
 3:      cmp     rax, -5
         je      4f
-        cmp     rax, -2
+        cmp     eax, -2
         jne     5f
+        test    rax, rax
+        jns     5f
         mov     rax, [rdi+24]
         cmp     rax, 1908
         ja      4f
@@ -1901,8 +1945,10 @@
         je      4f
         cmp     rax, -5
         je      4f
-        cmp     rax, -2
-        je      7f
+        cmp     eax, -2
+        jne     0f
+        test    rax, rax
+        js      7f
 0:      mov     qword ptr [rdi+8], 1
         mov     qword ptr [r8], 2
         mov     [r8+8], rdi
@@ -1978,10 +2024,11 @@
         mov     r9, [rdi]
         lea     r10, [r9+rcx]
         lea     rdx, [rdi+32]
-        mov     r11, [rdi+32]
         cmp     r8, rdx
-        jne     1f
-        mov     r11, rdi
+        je      6f
+        mov     r11, [rdx]
+        jmp     1f
+6:      mov     r11, rdi
         mov     rdx, rdi
         and     r11, -65536
         shr     rdx, 10

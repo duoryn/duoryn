@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.9.0
+
+Not released yet.
+
+- **Functions as arguments.** A parameter can be a function, such as `before: fn(Item, Item) -> Bool`, and the call gives it `(a, b) => a.price < b.price` or the name of a function. What stands behind `=>` reads the variables around it and changes those declared with `var`. So own functions can sort with a comparison, try something again, or run a body inside of a transaction. The type names the permissions that the function may use. A body that is used once costs the same as a loop written by hand. [Functions as arguments](docs/language.md#functions-as-arguments) has two examples and the rules.
+- **Lists of enum values without objects.** An enum whose variants have at most 15 values each, all of them numbers, `Bool` values or enums without values, now stands in its list itself, as records with plain fields do. Collecting the tokens of a formula takes 1.3 instead of 3.8 milliseconds for 200,000 of them, and `map` and changes in place take less than a third of the time. `match` on an item reads the list directly. Every value of such an enum has room for its largest variant. In a `noalloc` function a `match` on an item, its name and a comparison with a variant without values are still allowed, but passing a whole item on now counts as taking memory.
+- **Jobs of a server start again sooner.** A run of `runEvery` that fails after more than a second is followed by the next one at once. It waited a second before. When the server is asked to stop, a `sleepMillis` in a job ends early, so the server does not wait ten seconds for it.
+- **Numbers become texts faster.** `intText` takes about half the time for small numbers, because it works out eight digits at once. `text += intText(n)` makes no text for the number any more and takes 6 instead of 45 nanoseconds.
+- **`setSharedInt` needs no call** and takes 1.0 instead of 2.6 nanoseconds, as long as the process has not sealed a part of the shared memory.
+- **A failed `syncFile` stays failed.** Linux tells only once that data did not reach the disk, and only one of the processes that share the file. The next `syncFile` could say that all is well. Now every later one for this file fails, in all workers.
+- **No lost handle when a worker is killed while it starts a program.** On a busy machine the supervisor stopped waiting for the new process after 5 milliseconds, and its handle stayed open until the server ended. Now it waits as long as the system knows that process, at most a second.
+- **`workWake` asks the system only when somebody waits.** Without a sleeper it takes 4 instead of 850 nanoseconds.
+- **Constants with an escape such as `\u00e9`** can be used above the line in which they stand. The compiler refused that.
+- **Adding to an empty text could end the program.** `text += part` read a word behind the block of the text before it knew that the word belongs to it. When the block was the last one in front of memory that does not exist, the program ended with signal 11. All earlier versions had this fault, and it needed large blocks right behind small ones. Nothing was written to a wrong place.
+- **Exact numbers without a detour.** With `use decimal`, `let price: Decimal = 0.1` is exactly 0.1. A number in the source is exact wherever a `Decimal` is expected, and the compiler checks it. `+`, `-`, `*`, `+=` and all comparisons work, as in `price * 0.19` or `0 < total`, and `print(price)` shows the number. `/` is an error that names `dividedBy`, because a quotient has to be rounded. A sum, a product and a quotient take a little more than half of the time, and a number in the source takes none. [Money and other exact numbers](docs/language.md#money-and-other-exact-numbers) begins with the simple form.
+- **A `Decimal` in JSON is a number** such as `{"price":19.99}`, with all its digits. `fromJson` also takes a text such as `"19.99"`. Before, `toJson` wrote the inner fields, and a program could end when it read wrong ones from outside. Data written by an earlier version has the old form.
+- **`decimal(value)` takes a Text, an Int or a Float** and always gives a `Result`. `decimalOfFloat(0.1)` is exactly 0.1.
+- **`print` takes several values.** `print("total", 3, true)` writes them on one line with a blank between them, in one write. `print()` writes an empty line, and `eprint` does the same on standard error.
+- **Messages name your variable and the line to repair.** When `a` holds a `Result`, the message at its use says `a in line 4 is a Result, write ? behind decimal(...) there`. `print` of a list says `write print(toJson(items))`, and `floatText(1)` says `write floatText(1.0) or intText(1)`.
+- **A test with a parameter of the type `Decimal`** got values that are no numbers. Now it gets amounts, rates and long numbers.
+- **Clearer messages for first programs.** `readLine().getOr("")`, `"x" * 3`, a Float in a calculation with an Int, an unknown function with `=>`, `from` of an enum with values and `dropLast` of an empty list now say what to write. A number such as `1e400` is an error in place of infinity, and `duoryn lint` reports a loop such as `3..0`, which has no round.
+- **Mistakes with a module are told at your line.** `price.dividedBy(0, 2, Rounding.HalfUp)` said `decimal.duo:469: assertion failed: division by zero (0 > 0)` and says `app.duo:2: division by zero` now.
+- **Hints for 25 more habits of other languages,** such as `total = 5` without `let`, `int price = 250`, `a ? b : c`, `1 < n < 5`, `n == 1 || 2`, `for n in 5`, `2 ** 3`, `<>`, `"hello"[0]`, `[1, 2].join(", ")`, `list.push([3, 4])` and a name in front of an argument.
+- **The type of a value in a generic function** has its own name in messages and in the editor, such as `n: T`. It could have the name of another function, and in a function that was still being written the language server could read a wrong place and hang.
+- **The column of an error counts characters** as editors do. It counted bytes, so it was too large behind an `ä` in the same line.
+- **Wrong values that were taken without a word.** `signToken` with an empty key, `pbkdf2Sha256` with 0 rounds and `compress` with an unknown format now end the program with the reason. With an empty key everybody could have signed such a token.
+- **Jobs of one `addJobs` start in their order.** Jobs of the same millisecond came out of the queue in a random one.
+- **Mistakes told in the right place.** A port such as 70000 is an error of `dial` and `addresses`, where it stopped the program inside of the module. `scheduleJob` refuses a wrong schedule before it asks the database. `closeSocket` takes the same codes as `endSocket`, for example 1008. `headerHas(name, "")` is no longer true for a header that is missing.
+- **Faults that the edge cases of the new function reference have shown.** `rsaStrong` took a short RSA key with zeros in front for a strong one. `publicJson` made a key out of the secret of HS256 in place of an error. `randomInt` stopped for a range of more than half of all numbers. `argmax` gave the place of a NaN, and `relu` made 0 out of one. `exitProgram(256)` ended with 0, which means success, and stops with a message now. `activateSlot` switched to a version that does not exist. The name of a counter can have a blank, and `observe` refuses labels without quotes, because both made `metricsText` unreadable.
+- **The portable edition looks at a file and writes it in one step.** `build -o` replaces only a program of an earlier build. Another program could exchange the file between the look and the write.
+
+## 0.8.0
+
+Released on 26 December 2026.
+
+- **Files that stay open.** `openFile` keeps a file open, and `readAt`, `writeAt`, `syncFile` and `resizeFile` work on any part of it, for programs that keep their own data in large files. All workers of a server can use a file that was opened before `serveHttp`.
+- **Servers with their own protocol.** `openListener` and `acceptConnection` let a program answer in any protocol, on a port or a local socket, with one process for all its connections.
+- **Shared memory.** `shareMemory` gives all processes of a program up to 1 TiB in common, which they read in place, a number in about 1 nanosecond. `dropShared` gives pages back to the system, and `largePages` makes reads at random places of a large part almost twice as fast. `sealMemory` takes the right to write to some parts from a process, so that one process writes and the others only read.
+- **For programs that keep their own files:** `tryLockFile` says that a file is in use in place of waiting, `reserveFile` takes room on the disk before it is needed, and `swapBytes` reads and writes numbers with the highest byte first in one step. `clearShared` sets a part of the shared memory to 0, and `sharedCrc32c` works out its checksum in place.
+- **`crc32c`**, the checksum for files and messages, with the instruction of the processor: 16 KiB in 3 microseconds.
+- **Numbers inside of `Bytes`.** `intAt`, `numberAt`, `putInt`, `putNumber` and `put` read and write numbers and whole parts at any position, in place, for files and messages with a fixed layout. `<` and the other comparisons order `Bytes` byte by byte.
+- **Numbers of several words.** `mulHigh` gives the upper half of a product, `wrapAdd`, `wrapSub` and `wrapMul` calculate without a check for overflow, and `shiftRightSigned` keeps the sign. Numbers can be written in base 16, such as `0xff`.
+- **Lists of records without objects.** A record with up to 16 fields that are all numbers, `Bool` values or enums without values now stands in its list itself. Adding one to a list takes 12 instead of 39 nanoseconds, a sum over a field and a change in place a third of the time, and a record of two numbers needs 16 instead of 56 bytes. A `noalloc` function can still read the fields of such items, but passing a whole item on now counts as taking memory.
+- **Loops with few calls and decimal numbers.** A counter that began at 0 could end up in a register for decimal numbers and was moved back and forth in every round. Changing the records of a list in place takes a third less time because of the repair, and the simulation of planets a tenth less.
+- **`duoryn profile` names the functions** that take the time, with their share and their line, over all processes of a program. `--json` has the same for other programs.
+- **`duoryn test FILE PART`** runs only the tests with this text in their name.
+- **Steps that no other process can divide.** `workAdd` and `workSwap` change a shared number, and `workWait` sleeps until it changes.
+- **Every read of a shared cell counts.** After `shareWork`, two reads of a cell could become one, and a read could move behind the next one. So who looked at a number before and after the data did not always notice a change by another process. Now each read happens where it stands.
+- **Items far behind in a long list.** In a list of more than 69 million items, a loop could use an item as it was before the line above changed it.
+
 ## 0.7.0
 
 Released on 25 December 2026.
@@ -17,6 +67,8 @@ Released on 25 December 2026.
 - **A greeting of TLS on a port for plain HTTP gets a clear answer.** It says that this port speaks plain HTTP. Before, it was a bad request like any other.
 - **Signatures with P-256 take a third of the time**, 0.11 instead of 0.33 milliseconds. The first one in a program takes 0.9 milliseconds, because it prepares a table.
 - **The server no longer says that a file became shorter when its client has left.**
+- **A server starts again at once after a crash.** The workers of a killed server can live a few milliseconds longer than it, and in about 5 of 100 cases the next one found the port in use. Now it tries again for a second.
+- **A program built inside a strict sandbox can be started.** Where the sandbox refuses the system call `umask`, 0.6.0 built a file without any permission and reported success.
 
 ## 0.6.0
 

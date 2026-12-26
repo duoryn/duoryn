@@ -11,8 +11,11 @@ record Compression {
     data: Bytes
 }
 
-/// Start a "gzip" or "br" stream. Any other name leaves the data unchanged.
+/// Start a "gzip" or "br" stream. An empty name, as encodingFor() gives it for
+/// a client that takes no compression, leaves the data unchanged. Any other name
+/// ends the program.
 fn compressStart(encoding: Text) -> Compression {
+    assert(encoding == "gzip" || encoding == "br" || encoding == "", "expected gzip, br or an empty text, found " + encoding)
     var head = bytes(0)
     if encoding == "gzip" {
         head = bytes(10)
@@ -61,7 +64,7 @@ fn compressEnd(c: Compression) -> Compression {
     return Compression { encoding: c.encoding, checksum: 0, size: 0, data: tail }
 }
 
-/// Compress a complete value as "gzip" or "br".
+/// Compress a complete value as "gzip" or "br". An empty name leaves it as it is.
 fn compress(encoding: Text, data: Bytes) -> Bytes {
     let start = compressStart(encoding)
     let part = compressPart(start, data)

@@ -40,7 +40,8 @@ const WAYS_CHANGED = 3700072
 
 // Kinds of memory: how many owners an object has, its length, where the bytes
 // of a buffer stand and in which parts, the items of lists, the cells of the
-// workspace, and words that stay once they have been read. Fields of records
+// workspace, words that stay once they have been read, and those in which a function
+// hands variables back, see given.duo. Fields of records
 // have eight kinds by their places.
 const OWNERS_KIND = 0
 const LENGTH_KIND = 1
@@ -49,6 +50,7 @@ const PARTS_KIND = 3
 const ITEM_KIND = 4
 const CELL_KIND = 5
 const FIXED_KIND = 6
+const HANDED_KIND = 7
 const FIELD_KIND = 8
 const KINDS = 16
 
@@ -56,7 +58,7 @@ const KINDS = 16
 // function of the program can change for its caller, what STEADY and QUIET ones of
 // the runtime change, and everything except words that stay.
 const BODY_KINDS = 65296
-const CALL_KINDS = 41
+const CALL_KINDS = 169
 const STEADY_KINDS = 9
 const QUIET_KINDS = 1
 const ALL_KINDS = 65471
@@ -128,7 +130,10 @@ fn startsObject(n: Int) -> Bool uses workspace {
     if op == CALL { return !givesPlace(n) }
     if op == CHOOSE { return startsObject(workGet(n + 3)) && startsObject(workGet(n + 4)) }
     if op == ADD { return isNameOfVariant(n) }
-    return op == SECOND || op == PARAMETER || op == LITERAL || op == CONSTANT || op == CALL_VALUE || op == UNKNOWN
+    // The few objects at a known place stand in front of this address. What is behind it
+    // are cells and memory that processes share, with nothing but numbers of the program.
+    if op == CONSTANT { return workGet(n + 5) < 268500992 }
+    return op == SECOND || op == PARAMETER || op == LITERAL || op == CALL_VALUE || op == UNKNOWN
 }
 
 // The names of the variants of an enum stand in the program one behind the other, each
@@ -163,7 +168,9 @@ fn findStarts() uses workspace {
 
 // The kind of memory behind an address, or -1 when nobody knows.
 fn kindAt(base: Int, index: Int, factor: Int, offset: Int) -> Int uses workspace {
-    if offset >= 553648128 { return CELL_KIND }
+    // An item far behind in a list has such an offset as well, but also the list as its base.
+    if base == 0 && offset >= 553648128 { return CELL_KIND }
+    if base == 0 && index == 0 && offset >= HANDED_WORDS && offset < HANDED_WORDS + 128 { return HANDED_KIND }
     if base == 0 { return if index == 0 && (offset == 268500400 || offset >= 268500992) { FIXED_KIND } else { -1 } }
     if !startsObject(base) || offset % 8 != 0 { return -1 }
     // list[i + 1] and list[i - 1] have the 8 bytes in the offset.
@@ -513,7 +520,7 @@ fn joined(b: Int, values: Int, ways: Int) -> Int uses workspace, console {
 // values are.
 fn fixedWord(base: Int, index: Int, offset: Int) -> Int uses workspace, console {
     if base == 0 || index != 0 { return 0 }
-    if offset == 32 && isFixed(base) { return tagOf(base) }
+    if offset >= 32 && offset % 8 == 0 && isFixed(base) { return wordOfFixed(base, (offset - 32) / 8) }
     if offset < 0 || offset > 16 || offset % 8 != 0 { return 0 }
     if workGet(base) == LITERAL { return known(longAt(workGet(base + 5) - workGet(RAW) + offset)) }
     if isConstant(base) && offset == 8 && workGet(base + 5) >= 268435456 && workGet(base + 5) < 268500992 { return known(0) }
@@ -527,7 +534,7 @@ fn lookAtLoad(n: Int, b: Int) uses workspace, console {
         return
     }
     let kind = kindOf(n)
-    if kind < 0 { return }
+    if kind < 0 || kind == CELL_KIND && workGet(SHARES) == 1 { return }
     let offset = workGet(n + 5)
     let state = if kind == FIXED_KIND { 0 } else { stateNow(kind) }
     workSet(n + 15, state)
@@ -932,6 +939,13 @@ fn computed(op: Int, a: Int, b: Int) -> Result<Int> {
     return Err("only the program knows it")
 }
 
+// The bytes of a word in the opposite order
+fn turned(k: Int) -> Int {
+    var result = 0
+    for i in 0..8 { result = bitOr(result, shiftLeft(bitAnd(shiftRight(k, 8 * i), 255), 56 - 8 * i)) }
+    return result
+}
+
 // Another value that is the same as this one but simpler, or 0. The node itself
 // can also change.
 fn simplified(n: Int, b: Int) -> Int uses workspace, console {
@@ -954,6 +968,10 @@ fn simplified(n: Int, b: Int) -> Int uses workspace, console {
         return 0
     }
     if op == NEG { return if isConstant(left) && workGet(left + 5) > -FAR { known(-workGet(left + 5)) } else { 0 } }
+    if op == TURNED {
+        if workGet(left) == TURNED { return workGet(left + 1) }
+        return if isConstant(left) { known(turned(workGet(left + 5))) } else { 0 }
+    }
     if op > REM || op == HIGH { return 0 }
     if left == right {
         if op == SUB || op == XOR { return known(0) }

@@ -125,7 +125,7 @@ fn answerIn(at: Int) uses workspace, console, executable {
                 workSet(9, start)
                 workSet(10, calls)
                 startBody()
-                compileFunction(bodies[i])
+                compileFunction(bodyOf(bodies[i]))
             }
             exitProgram(0)
         }
@@ -156,7 +156,7 @@ fn compileUntil(f: Int, wanted: Int) uses workspace, console, executable {
         if forkWait() == 0 {
             workSet(54, wanted)
             startBody()
-            compileFunction(f)
+            compileFunction(bodyOf(f))
             exitProgram(0)
         }
         if noted(FAILED) == 0 || wanted > 0 && noted(ANSWERED) == 1 || !leaveOutAround(noted(FAILED) - 1) { return }
@@ -424,7 +424,7 @@ fn callAt(at: Int) -> Bool uses workspace { return token(at + 1) == 40 || token(
 
 // The function that value.name(...) calls, or 0 for an operation of the language.
 fn functionOf(t: Int, id: Int, at: Int) -> Int uses workspace {
-    if kind(t) == 1 && eachKind(id) != 0 && arrow(at + 3) { return 0 }
+    if kind(t) == 1 && eachKind(id) != 0 && arrow(at + 3) && !takesFunctions(callee(id, t)) { return 0 }
     return callee(id, t)
 }
 
@@ -447,6 +447,7 @@ fn meantBy(what: Int, t: Int, id: Int, at: Int) -> Int uses workspace {
             return functionPlace(functionOf(t, id, at))
         }
         else {
+            if givenNamed(active(), id) != 0 { return variableBefore(id, at) }
             if callAt(at) { return functionPlace(called(id)) }
             if lookup(id) != 0 { return variableBefore(id, at) }
             if called(id) != 0 { return functionPlace(called(id)) }
@@ -552,10 +553,13 @@ fn headerRole(first: Int, at: Int) -> Int uses workspace {
         if i < at {
             if c == 40 { depth += 1 }
             if c == 41 { depth -= 1 }
-            if c == 45 * 256 + 62 { result = true }
+            if c == 45 * 256 + 62 && depth == 0 { result = true }
         }
     }
-    if depth > 0 {
+    if depth > 1 { return if behindUses(first, at) { IN_PERMISSION } else { IN_TYPE } }
+    if depth == 1 {
+        // The type fn(Int) uses files, clock of a parameter
+        if token(at + 1) != 58 && behindUses(first, at) { return IN_PERMISSION }
         if token(at + 1) == 58 || token(at - 1) == 40 || token(at - 1) == 44 && !inTypes(at) { return IN_LABEL }
         return IN_TYPE
     }
@@ -672,6 +676,15 @@ fn variantEnd(place: Int) -> Int uses workspace {
 // The token behind a type.
 fn typeEnd(start: Int) -> Int uses workspace {
     if token(start) == 0 { return start }
+    if named(token(start), "fn") && token(start + 1) == 40 {
+        var at = closing(start + 1, 40, 41)
+        if token(at) == 45 * 256 + 62 { at = typeEnd(at + 1) }
+        if named(token(at), "uses") {
+            at += 2
+            while token(at) == 44 && token(at + 1) >= 1120000 && token(at + 2) != 58 { at += 2 }
+        }
+        return at
+    }
     if token(start + 1) == 60 { return closing(start + 1, 60, 62) }
     return start + 1
 }
@@ -727,6 +740,14 @@ fn aboutOperation(name: Text, family: Text) -> Text {
     return asCode(lines.map(line => partOfLine(line, 2)).join("\n")) + "\n\n" + notes.join("\n\n")
 }
 
+// Whether the comma at a place belongs to a type such as fn(Int) uses files, clock.
+fn goesOnWithPermissions(data: Bytes, from: Int, at: Int) -> Bool {
+    if !data.slice(from, at).asText().contains(" uses ") { return false }
+    var i = at + 2
+    while i < data.len && inName(data[i]) { i += 1 }
+    return i < data.len && data[i] != 58
+}
+
 // The parameters in a form such as fn total(order: Order, count: Int) -> Int.
 fn parametersOf(form: Text) -> List<Text> {
     let data = form.asBytes()
@@ -740,7 +761,7 @@ fn parametersOf(form: Text) -> List<Text> {
         let head = c == 62 && (data[i - 1] == 61 || data[i - 1] == 45)
         if c == 40 || c == 60 { depth += 1 }
         if c == 41 || c == 62 && !head { depth -= 1 }
-        if depth == 0 || depth == 1 && c == 44 {
+        if depth == 0 || depth == 1 && c == 44 && !goesOnWithPermissions(data, from, i) {
             let part = data.slice(from, max(from, i)).asText().trim()
             if part != "" { parts.push(part) }
             from = i + 1
@@ -777,8 +798,8 @@ fn tellForms(place: Int, behindDot: Bool, family: Text, id: Int) uses workspace 
     if place >= 0 {
         let file = fileAt(begin(place))
         let first = declarationStart(file, place)
+        if roleAt(first, place) == IN_LABEL { forms = [signatureOf(spanText(begin(place), end(labelEnd(place))), "")] } else if declares(token(first)) == 1 { forms = [signatureOf(declarationText(first, lastToken(file)), commentText(first).trim())] }
         if roleAt(first, place) == IN_VARIANT { forms = [signatureOf(nameAt(first + 1) + "." + spanText(begin(place), end(variantEnd(place))), "")] }
-        if declares(token(first)) == 1 { forms = [signatureOf(declarationText(first, lastToken(file)), commentText(first).trim())] }
         if behindDot && declares(token(first)) == 1 { active += 1 }
     } else {
         let name = spelling(id)
@@ -836,11 +857,32 @@ fn offerAt(what: Int, t: Int, at: Int) uses workspace, console {
             if typeHere(at, true) { offerTypes(at) } else {
                 for i in 0..locals() {
                     let id = workGet(local(i))
-                    if id != 0 { offer(spelling(id), 6, variableText(variableBefore(id, at), workGet(local(i) + 1)), 0, "") }
+                    if id != 0 && !isHidden(id) { offer(spelling(id), 6, variableText(variableBefore(id, at), workGet(local(i) + 1)), 0, "") }
                 }
+                offerAround(at)
                 offerNames(at)
             }
         }
+    }
+}
+
+// What a function behind => can use besides its own variables, and the functions that are
+// parameters.
+fn offerAround(at: Int) uses workspace {
+    let given = givenOf(active())
+    if given != 0 {
+        for i in 0..workGet(given + 2) {
+            let entry = workGet(given + 3) + 4 * i
+            offer(spelling(workGet(entry)), 3, spelling(workGet(entry)) + ": " + functionTypeText(workGet(entry + 3)), 0, "")
+        }
+    }
+    var around = workGet(VARIABLES_AROUND)
+    while around != 0 {
+        for i in 0..workGet(around + 1) {
+            let id = workGet(around + 2 + 2 * i)
+            if lookup(id) == 0 { offer(spelling(id), 6, variableText(variableBefore(id, at), workGet(around + 3 + 2 * i)), 0, "") }
+        }
+        around = workGet(around)
     }
 }
 

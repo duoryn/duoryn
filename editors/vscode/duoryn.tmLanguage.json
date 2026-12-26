@@ -47,6 +47,7 @@
           "match": "\\b([0-9]+)(B|KiB|MiB)\\b",
           "captures": { "1": { "name": "constant.numeric.duoryn" }, "2": { "name": "keyword.other.unit.duoryn" } }
         },
+        { "name": "constant.numeric.duoryn", "match": "\\b0x[0-9A-Fa-f_]+\\b" },
         { "name": "constant.numeric.duoryn", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?\\b" }
       ]
     },

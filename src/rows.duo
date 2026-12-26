@@ -1,0 +1,200 @@
+// Lists of rows. A record with 1 to 16 fields that are all plain is a row, and the list
+// holds the fields of its items one behind the other instead of a record for each. So is
+// an enum whose variants have only plain values: the number of the variant comes first,
+// and behind it there is room for the values of the largest one. The words that a variant
+// does not use are 0. A value of such an enum has the same words wherever it stands. The
+// type alone tells whether it is a row. Word j of item i stands at 32 + 8 * (i * words + j),
+// and src/core.duo explains the first words of such a list.
+//
+// Whoever needs an item as a whole makes a record of the fields. The optimizer opens a
+// record that never leaves its function and drops the reads that nobody uses, so the
+// most common loops make none.
+
+// A record of more fields is not opened, see objects.duo.
+const MOST_FIELDS = 16
+
+// The token of a row that the statement let or var gives a name, see namesRow.
+const NAMED_ROW = 970
+
+// The number of words of a row, or 0 for any other type.
+fn rowWords(t: Int) -> Int uses workspace {
+    if kind(t) == 8 { return variantWords(t) }
+    if kind(t) != 3 || workGet(t + 2) > MOST_FIELDS { return 0 }
+    for i in 0..workGet(t + 2) { if managed(workGet(workGet(t + 3) + 2 * i + 1)) { return 0 } }
+    return workGet(t + 2)
+}
+
+// The same for an enum with values: its number and the values of the largest variant.
+fn variantWords(e: Int) -> Int uses workspace {
+    var words = 0
+    for v in 0..workGet(e + 2) {
+        let n = workGet(variantValues(e, v))
+        if n >= MOST_FIELDS { return 0 }
+        for i in 0..n { if managed(valueType(e, v, i)) { return 0 } }
+        words = max(words, 1 + n)
+    }
+    return words
+}
+
+// How many words the record of a variant has.
+fn wordsOfVariant(e: Int, v: Int) -> Int uses workspace { return max(1 + workGet(variantValues(e, v)), variantWords(e)) }
+
+// Whether a list of this type holds items with owners of their own.
+fn ownsItems(item: Int) -> Bool uses workspace { return managed(item) && rowWords(item) == 0 }
+
+// Turn the index in RAX, RCX or RDX, by the number of the register, into the place of
+// its row among the words of the list.
+fn rowPlace(register: Int, fields: Int) uses workspace, console {
+    if fields > 1 {
+        emit("48 6b")
+        out(192 + 9 * register)
+        out(fields)
+    }
+}
+
+// One field of the row with the index in RAX of the list in RCX
+fn rowField(fields: Int, field: Int) uses workspace, console {
+    rowPlace(0, fields)
+    emit("48 8b 84 c1")
+    bits(32 + 8 * field, 4)
+}
+
+// The whole row as a record that belongs to the expression. RCX keeps the list.
+fn rowRead(fields: Int) uses workspace, console {
+    rowPlace(0, fields)
+    var slots = emptyList<Int>()
+    for j in 0..fields {
+        // MOV RDX, field, PUSH RDX
+        emit("48 8b 94 c1")
+        bits(32 + 8 * j, 4)
+        emit("52")
+        slots.push(j)
+        slots.push(0)
+    }
+    makeRecord(fields, slots)
+}
+
+// Copy the fields of the record in RAX to the list in RCX, whose words from RDX on they
+// become. Then the record goes, if it belongs to the expression.
+fn rowWrite(fields: Int, owned: Bool) uses workspace, console {
+    for j in 0..fields {
+        // MOV RSI, field, and from there into the list
+        emit("48 8b b0")
+        bits(fieldPlace(j), 4)
+        emit("48 89 b4 d1")
+        bits(32 + 8 * j, 4)
+    }
+    if owned { dropValue() }
+}
+
+// Prepare the list in RCX with a function of the runtime for a new row at the index in
+// RDX, and write the record in RAX there. The list ends in RAX.
+fn rowChange(name: Text, fields: Int, owned: Bool) uses workspace, console {
+    emit("50 52 51 52")
+    if name == "__rowGap" {
+        emit("6a")
+        out(fields)
+    }
+    runtime(name)
+    emit("48 89 c1 5a 58")
+    rowPlace(2, fields)
+    rowWrite(fields, owned)
+    emit("48 89 c8")
+}
+
+// Add the record in RAX to the list in RCX, which gets into the variable, or with
+// through to the address in the variable. As in pushItem, the usual case needs no call.
+fn pushRow(p: Int, through: Bool, fields: Int, owned: Bool) uses workspace, console {
+    emit("48 83 79 08 01 0f 85")
+    let shared = reserve()
+    emit("48 8b 11")
+    rowPlace(2, fields)
+    emit("48 3b 51 18 0f 8d")
+    let full = reserve()
+    later([shared, full], p, 8 * fields + if through { PUSHES_AT } else { PUSHES })
+    rowWrite(fields, owned)
+    emit("48 ff 01")
+}
+
+// The rare case: another owner has the list as well, or it is full.
+fn roomForRow(p: Int, through: Bool, fields: Int) uses workspace, console {
+    emit("50 51 6a")
+    out(fields)
+    runtime("__rowRoom")
+    if through {
+        loadInto(1, p)
+        emit("48 89 01")
+    } else { save(p) }
+    emit("48 89 c1 48 8b 11")
+    rowPlace(2, fields)
+    emit("58")
+}
+
+// list.push(row) as a value, with both on the stack
+fn addRow(fields: Int) uses workspace, console {
+    emit("58 59 50 51 6a")
+    out(fields)
+    runtime("__rowRoom")
+    emit("48 89 c1 48 8b 11")
+    rowPlace(2, fields)
+    emit("58")
+    rowWrite(fields, true)
+    emit("48 ff 01 48 89 c8")
+}
+
+// list.tryGet(index), with both on the stack
+fn tryRow(fields: Int) uses workspace, console {
+    emit("58 59 48 3b 01 0f 83")
+    let missing = reserve()
+    emit("51")
+    rowRead(fields)
+    pushValue()
+    makeChoice(1, true)
+    emit("59 50 48 89 c8")
+    dropValue()
+    emit("58")
+    let done = jump()
+    bind(missing)
+    // It only says what is wrong with the index.
+    emit("51 50")
+    runtime("__listGet")
+    bind(done)
+}
+
+// The item with the index in RAX of the list on the stack, which nobody else needs
+fn rowOfValue(fields: Int) uses workspace, console {
+    emit("59 48 3b 01 0f 83")
+    failsAt("__indexFailure")
+    emit("51")
+    rowRead(fields)
+    emit("59 50 48 89 c8")
+    dropValue()
+    emit("58")
+}
+
+// A row that let or var gives a name needs no memory of its own as long as the lines
+// behind it only look at it. Anything else that takes a whole row counts as an
+// allocation, for the record can leave the function. The path to the row starts at a token
+// and ends at the cursor.
+fn namesRow(t: Int, at: Int) uses workspace, console {
+    if onlyLooked(t, at) { return }
+    var i = workGet(STATEMENT)
+    let names = named(token(i), "let") || named(token(i), "var")
+    while names && i < at && token(i) != 61 { i += 1 }
+    let next = current()
+    if names && i == at - 1 && next != 46 && next != 91 && next != 63 && precedence(next) == 0 { workSet(NAMED_ROW, at) } else { effect(64) }
+}
+
+// Whether the path from a token to the cursor gives a row that only gets looked at: its
+// field or name follows, a match takes it apart, or it is compared with a variant without
+// values.
+fn onlyLooked(t: Int, at: Int) -> Bool uses workspace {
+    if current() == 123 { return named(token(at - 1), "match") }
+    if precedence(current()) == 3 { return bareVariant(t, cursor() + 1) >= 0 }
+    return readsOn(t) || kind(t) == 8 && current() == 46 && named(token(cursor() + 1), "name") && token(cursor() + 2) != 40
+}
+
+// Whether a variable has got its record from a list of rows
+fn holdsRow(p: Int) -> Bool uses workspace { return workGet(3761024 + (p - 3700000) / 4) == 1 }
+
+fn noteRow(p: Int) uses workspace { workSet(3761024 + (p - 3700000) / 4, 1) }

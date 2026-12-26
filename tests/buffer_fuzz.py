@@ -72,6 +72,10 @@ fn run(steps: List<Step>) -> Result<Bool> uses console, files {
             "part" { all[s.i] = fileBytes(FILE, s.a, s.b)? }
             "range" { all[s.i] = readRange(FILE, s.a, s.b)? }
             "into" { all[s.i] = readRangeInto(FILE, s.a, all[s.j])? }
+            "part in" { all[s.i].put(s.a, all[s.j].slice(s.b, s.c)) }
+            "number in" { if s.k == 8 { all[s.i].putInt(s.a, s.b) } else { all[s.i].putNumber(s.a, s.k, s.b) } }
+            "number" { print(if s.k == 8 { all[s.i].intAt(s.a) } else { all[s.i].numberAt(s.a, s.k) }) }
+            "order" { print(all[s.i] < all[s.j]) print(all[s.i].slice(s.a) > all[s.i].slice(s.b)) }
             "one" { print(all[s.i][s.a]) }
             "find" { print(all[s.i].indexOf(all[s.j].slice(s.a, s.b), s.c)) }
             "same" { print(all[s.i] == all[s.j]) }
@@ -99,7 +103,7 @@ SIZES = [0, 1, 7, 8, 9, 23, 24, 25, 2015, 2016, 2017, 4095, 4096, 4097, 8192, 12
 MOST = 1500000
 RANDOM = random.Random(1).randbytes(2 * MOST)
 STEPS = {"new": 1, "random": 2, "copy": 2, "slice": 3, "take": 1, "join": 2, "add": 1, "grow": 2, "put": 3, "puts": 2, "changed": 1, "both": 1, "turned": 1, "tryPut": 1, "write": 1,
-         "append": 1, "read": 1, "view": 1, "part": 1, "range": 1, "into": 1, "one": 1, "find": 1, "same": 1}
+         "append": 1, "read": 1, "view": 1, "part": 1, "range": 1, "into": 1, "one": 1, "find": 1, "same": 1, "part in": 2, "number in": 3, "number": 3, "order": 1}
 ALL = {"what": "all"}
 
 
@@ -113,6 +117,8 @@ class Model:
         x, y, new = self.all[i], self.all[j], None
         # A shorter run can have steps that are not possible any more.
         if what in ("slice", "find", "turned") and max(a, b) > len(y) or what == "find" and c > len(x): raise IndexError
+        if what in ("number", "number in") and a + k > len(x) or what == "order" and max(a, b) > len(x): raise IndexError
+        if what == "part in" and (c > len(y) or a + c - b > len(x)): raise IndexError
         if what in ("append", "read", "view", "part", "range", "into") and (self.file is None or a > len(self.file)): raise IndexError
         if what == "new": new = bytes([b]) * a
         elif what == "random": new = RANDOM[a:a + b]
@@ -141,6 +147,10 @@ class Model:
         elif what in ("read", "view"): new = self.file
         elif what in ("part", "range"): new = self.file[a:a + b]
         elif what == "into": new = self.file[a:a + len(y)]
+        elif what == "part in": new = x[:a] + y[b:c] + x[a + c - b:]
+        elif what == "number in": new = x[:a] + b.to_bytes(k, "little", signed=k == 8) + x[a + k:]
+        elif what == "number": self.out.append(str(int.from_bytes(x[a:a + k], "little", signed=k == 8)))
+        elif what == "order": self.out += ["true" if x < y else "false", "true" if x[a:] > x[b:] else "false"]
         elif what == "one": self.out.append(str(x[a]))
         elif what == "find":
             at = x.find(y[a:b], c)
@@ -172,6 +182,16 @@ class Model:
         elif what in ("put", "one"):
             if not x: return
             a, b = min(near(r, len(x)), len(x) - 1), r.randrange(256)
+        elif what == "part in":
+            b, c = sorted((near(r, len(y)), near(r, len(y))))
+            c = min(c, b + r.choice([0, 1, 8, 100, 4096, 70000]), b + len(x))
+            a = min(near(r, len(x)), len(x) - (c - b))
+        elif what in ("number in", "number"):
+            s["k"] = size = r.choice([1, 2, 3, 4, 5, 6, 7, 8, 8, 8])
+            if len(x) < size: return
+            a = min(max(0, near(r, len(x)) - r.randrange(size)), len(x) - size)
+            if what == "number in": b = r.choice([r.getrandbits(8 * size - 1), -1 - r.getrandbits(63) if size == 8 else 2 ** (8 * size) - 1])
+        elif what == "order": a, b = near(r, len(x)), near(r, len(x))
         elif what in ("puts", "changed", "both"):
             if not (y if what == "changed" else x): return
             a, b, c, s["k"] = r.randrange(1 << 20), r.choice([1, 4095, 4096, 4097, 8192, 65537]), r.randrange(1, 200), r.randrange(1, 200)

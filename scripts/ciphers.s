@@ -1533,3 +1533,24 @@
     pop rbp
     pop rbx
 # END
+
+# PRIMITIVE __crcNew 111 1
+# CRC-32C with the instruction of SSE 4.2. __crcNew(state, from, n) returns the next state.
+    pop rcx
+    pop rsi
+    pop rax
+    mov rdx, rcx
+    shr rdx, 3
+    jz 2f
+1:  crc32 rax, qword ptr [rsi]
+    add rsi, 8
+    dec rdx
+    jnz 1b
+2:  and ecx, 7
+    jz 4f
+3:  crc32 eax, byte ptr [rsi]
+    inc rsi
+    dec ecx
+    jnz 3b
+4:
+# END

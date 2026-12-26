@@ -119,10 +119,11 @@ fn headerList(name: Text) -> Text uses net {
     return values.join(", ")
 }
 
-/// Whether a comma-separated header contains this word in any letter case.
+/// Whether a comma-separated header contains this word in any letter case. No
+/// header contains an empty word.
 fn headerHas(name: Text, word: Text) -> Bool uses net {
     let wanted = word.lower()
-    return headerList(name).lower().split(",").any(item => item.trim() == wanted)
+    return wanted != "" && headerList(name).lower().split(",").any(item => item.trim() == wanted)
 }
 
 /// Whether the request comes from a page of this host, from the address line of

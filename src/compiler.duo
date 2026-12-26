@@ -24,7 +24,9 @@ use ciphers
 use locals
 use arithmetic
 use equality
+use exact
 use reads
+use rows
 use inline
 use demand
 use moves
@@ -32,6 +34,7 @@ use places
 use unused
 use hints
 use parser
+use given
 use linker
 use aggregates
 use modules
@@ -60,7 +63,7 @@ use lending
 use ways
 use library
 
-fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, console, executable { compileWith(path, core, executable, "") }
+fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, console, executable { compileWith(path, core, executable, "", "") }
 
 // Read the functions of a library first, and then the same file with the part
 // that answers calls.
@@ -73,14 +76,15 @@ fn compileLibrary(path: Text) uses files, workspace, console, executable {
     let more = answeringSource()
     resetCompiler()
     workSet(23, symbols)
-    compileWith(path, standardCore(), true, more)
+    compileWith(path, standardCore(), true, more, "")
 }
 
-fn compileWith(path: Text, core: Bytes, executable: Bool, more: Text) uses files, workspace, console, executable {
+fn compileWith(path: Text, core: Bytes, executable: Bool, more: Text, tests: Text) uses files, workspace, console, executable {
     feed(core)
     workSet(4, workGet(1))
     loadProgram(path, more)
     headers()
+    if tests != "" { chooseTests(path, tests) }
     if executable && workGet(17) == 0 && workGet(8) == 0 {
         reportAt(path, 1, 0, 0, "E113 fn main() is missing in this file, every program starts there")
     }
@@ -89,6 +93,19 @@ fn compileWith(path: Text, core: Bytes, executable: Bool, more: Text) uses files
     compileUser(user)
     analyze()
     if executable { optimize(user, workGet(35), false) }
+}
+
+// Leave out the tests whose name does not contain this text.
+fn chooseTests(path: Text, part: Text) uses workspace, console {
+    for i in 0..workGet(6) {
+        let f = func(i)
+        let name = workGet(f + 15) + 1
+        if workGet(f + 48) == 1 && !spanText(begin(name) + 1, end(name) - 1).contains(part) {
+            workSet(f + 52, 1)
+            workSet(18, workGet(18) - 1)
+        }
+    }
+    if workGet(18) == 0 { failure("no test in " + path + " has " + jsonQuote(part) + " in its name") }
 }
 
 fn pathToSource(file: Text) -> Text uses files {
@@ -201,7 +218,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
             verify = true
         } else if first == "" && value.len > 0 && value.asBytes()[0] != 45 {
             first = value
-        } else if second == "" && (diff || boot) {
+        } else if second == "" && value != "" && (diff || boot || testing) {
             second = value
         } else {
             stop("E601 unexpected argument " + value + ", write duoryn " + commandForm(formsOfCommand(action)[0]))
@@ -226,7 +243,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
         compile(path, contentsOf(second), true)
     } else {
         if workGet(83) == 1 { checkAll(path, standardCore()) }
-        if library { compileLibrary(path) } else { compile(path, standardCore(), !inspect) }
+        if library { compileLibrary(path) } else { compileWith(path, standardCore(), !inspect, "", if testing { second } else { "" }) }
     }
     if testing && workGet(18) == 0 && !allowEmpty { failure("No tests found in " + path) }
     if action == "tree" { printModules(workGet(21) == 1) return }

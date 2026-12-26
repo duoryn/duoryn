@@ -3,7 +3,7 @@
 // values with a description of their type. The compiler writes it as constant
 // data next to the comparison, a row of words:
 //   the place of the whole value
-//   list 6, map 10, record 8 or values of a variant 9: this number, floats,
+//   list 6, list of rows 7, map 10, record 8 or values of a variant 9: this number, floats,
 //           the number of parts and the place of each. A list has its items
 //           as the only part and a map its values.
 //   choice: 12, floats and the place of the values of each variant. An Option
@@ -125,7 +125,7 @@ fn describeShape(root: Int) -> Bool uses workspace, console {
             for v in 0..rounds { describeParts(9, floats[k], partsOf(t, v), types, places) }
         } else {
             var code = 8
-            if kind(t) == 1 { code = 6 }
+            if kind(t) == 1 { code = if rowWords(workGet(t + 1)) > 0 { 7 } else { 6 } }
             if isMap(t) { code = 10 }
             describeParts(code, floats[k], partsOf(t, 0), types, places)
         }
@@ -152,10 +152,29 @@ fn emptyOperand(t: Int) -> Int uses workspace, console {
     return -1
 }
 
+// The number of the variant without values that stands at a token as the whole operand
+// of a comparison, or -1. The number alone decides then. A variable can have the name of the
+// enum.
+fn bareVariant(t: Int, at: Int) -> Int uses workspace {
+    if kind(t) != 8 || token(at) < 1120000 || lookup(token(at)) != 0 || trueName(token(at)) != workGet(t + 1) || token(at + 1) != 46 { return -1 }
+    let after = token(at + 3)
+    if after == 46 || after == 91 || after == 40 || precedence(after) > 3 { return -1 }
+    for v in 0..workGet(t + 2) { if variantName(t, v) == plainName(token(at + 2)) { return if workGet(variantValues(t, v)) == 0 { v } else { -1 } } }
+    return -1
+}
+
 // Compare the value in RAX with the one behind the operator. Like a text, a
 // value that belongs to a variable is not counted for that.
 fn sameValue(op: Int, t: Int) uses workspace, console {
     let left = lent()
+    let bare = bareVariant(t, cursor())
+    if bare >= 0 {
+        let _ = variantHere(t)
+        if left { fieldLoad(fieldPlace(0)) } else { onlyPart(fieldPlace(0), false) }
+        compareWith(bare)
+        compared(op)
+        return
+    }
     let empty = emptyOperand(t)
     if empty >= 0 {
         if left {
@@ -171,7 +190,7 @@ fn sameValue(op: Int, t: Int) uses workspace, console {
     } else {
         waits(!left)
         if left { workSet(53, workGet(53) + 1) }
-        expect(t)
+        expectRight(t)
         let at = cursor()
         let got = expression(4)
         if got == 0 { givesNothing() }

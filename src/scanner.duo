@@ -154,7 +154,10 @@ fn shown(text: Text) -> Text {
 }
 
 fn showAt(path: Text, row: Int, start: Int, where: Int, message: Text) uses workspace, console {
-    let col = intText(where - start + 1)
+    // An editor counts characters, and only the first byte of one is not 128 to 191.
+    var column = 1
+    for i in start..where { if source(i) / 64 != 2 { column += 1 } }
+    let col = intText(column)
     let code = errorCode(message)
     let detail = shown(message.asBytes().slice(5).asText())
     if workGet(48) != 0 && !noticed(path, row, start, where, code, detail) { return }
@@ -165,6 +168,13 @@ fn showAt(path: Text, row: Int, start: Int, where: Int, message: Text) uses work
             eprint(shown(path).replace("\n", "?") + ":" + intText(row) + ":" + col + "  " + code + "  " + detail)
         }
     }
+}
+
+// The value of a digit in base 16, or -1.
+fn hexDigit(c: Int) -> Int {
+    if digit(c) { return c - 48 }
+    let small = bitOr(c, 32)
+    return if small >= 97 && small <= 102 { small - 87 } else { -1 }
 }
 
 fn digit(c: Int) -> Bool {
@@ -401,6 +411,12 @@ fn scan(start: Int) uses workspace, console {
                     p += 1
                 }
                 code = intern(lo, p)
+            } else if c == 48 && source(p) == 120 {
+                p += 1
+                let first = p
+                while hexDigit(source(p)) >= 0 || source(p) == 95 { p += 1 }
+                if p == first || source(first) == 95 { badToken("E107 a number in base 16 needs digits, such as 0xff", lo, p, row) }
+                code = 128
             } else if digit(c) {
                 while digit(source(p)) || source(p) == 95 {
                     p += 1
@@ -551,6 +567,18 @@ fn number() -> Int uses workspace, console {
         at = workGet(named + 1)
     }
     var n = 0
+    if source(begin(at) + 1) == 120 && end(at) > begin(at) + 2 {
+        for i in begin(at) + 2..end(at) {
+            if source(i) != 95 {
+                if n > 576460752303423487 {
+                    workSet(2, cursor() - 1)
+                    stop("E108 " + spanText(begin(at), end(at)) + " is outside of Int, which ends at 0x7fffffffffffffff")
+                }
+                n = n * 16 + hexDigit(source(i))
+            }
+        }
+        return n
+    }
     for i in begin(at)..end(at) {
         let c = source(i)
         if c != 95 {

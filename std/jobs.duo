@@ -53,14 +53,25 @@ fn addJob(queue: JobQueue, job: Job) -> Result<Text> uses database, clock, rando
 }
 
 /// Keep many jobs with one commit. Those with a key follow one by one. The
-/// result has the ids in the same order.
+/// result has the ids in the same order, and jobs of one time start in it.
 fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses database, clock, random {
     var ids = emptyList<Text>()
     var keys = emptyList<Text>()
     var texts = emptyList<Text>()
     var alone = emptyList<Int>()
+    var made = emptyList<Job>()
+    for job in jobs { made.push(newJob(queue.name, job)?) }
+    // Behind the time an id is random, so those of one millisecond need sorting.
+    var fresh = emptyList<Text>()
+    for i in 0..jobs.len { if jobs[i].id == "" { fresh.push(made[i].id) } }
+    fresh = fresh.sorted()
+    var used = 0
     for i in 0..jobs.len {
-        let ready = newJob(queue.name, jobs[i])?
+        var ready = made[i]
+        if jobs[i].id == "" {
+            ready.id = fresh[used]
+            used += 1
+        }
         ids.push(ready.id)
         if ready.key == "" {
             keys.push(waitingPlace(ready))
@@ -173,7 +184,8 @@ fn failJob(queue: JobQueue, job: Job, reason: Text) -> Result<Bool> uses databas
 }
 
 /// The attempt has failed, and the program itself chooses the time of the next
-/// one in Unix milliseconds.
+/// one in Unix milliseconds. The attempts of the queue do not limit it, so
+/// compare job.attempt yourself and call dropJob after the last one.
 fn retryJob(queue: JobQueue, job: Job, reason: Text, runAt: Int) -> Result<Bool> uses database, clock {
     return settle(queue, job, Ending.Again(max(0, min(runAt, JOB_LAST)), jobReason(reason)))
 }

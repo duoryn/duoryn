@@ -3,6 +3,7 @@
 // type inside T, then the names of the fields. All places are relative to
 // their node, so a record may contain itself.
 //   Int, Bool, Text, Float: 1, 2, 3 or 5
+//   Decimal of the module decimal: 4, a number with all its digits
 //   List, Option, Map: 6, 7, 9 (Text keys) or 10 (Int keys), item node, managed item
 //   record: 8, number of fields, and for each field its node, 2 for an Option
 //           + 4 when the record is stored as this only field + 8 for a default
@@ -10,11 +11,12 @@
 //           length. Then the words that such a record has in front of its fields,
 //           with a bit for each one that it owns
 //   enum: 11 without values or 12 with values, number of variants, and for
-//         each of them the node of its values, 0, the place of ,"name": and its
-//         length. Behind them, with values, the place of {"type": and its length
+//         each of them the node of its values, the number of words of its record or 0,
+//         the place of ,"name": and its length. Behind them, with values, the place of {"type": and its length
 //         and then a node like that of a record for each variant.
 fn jsonShape(t: Int) -> Int uses workspace {
     if t == 1 || t == 2 || t == 3 || t == 5 { return t }
+    if isExact(t) { return 4 }
     let k = kind(t)
     if k == 1 { return 6 }
     if k == 5 { return 7 }
@@ -137,7 +139,7 @@ fn typesWithin(root: Int) -> List<Int> uses workspace {
 fn makersOf(types: List<Int>) -> List<Int> uses workspace {
     var makers = emptyList<Int>()
     for t in types {
-        if kind(t) == 3 { for i in 0..workGet(t + 2) { if defaultOf(t, i) != 0 { makers = makers.push(defaultOf(t, i)) } } }
+        if jsonShape(t) == 8 { for i in 0..workGet(t + 2) { if defaultOf(t, i) != 0 { makers = makers.push(defaultOf(t, i)) } } }
     }
     return makers
 }
@@ -187,7 +189,7 @@ fn describeVariants(t: Int, node: Int, size: Int, known: Text, places: Map<Int, 
         if seen.has(own) { stop("E206 two variants of " + describeType(t) + " have the JSON name " + own) }
         seen[own] = true
         bits(inside, 8)
-        bits(0, 8)
+        bits(if managed(t) { wordsOfVariant(e, v) } else { 0 }, 8)
         bits(size + names.len - node, 8)
         bits(own.len + 4, 8)
         names += ",\"" + own + "\":"
@@ -245,10 +247,9 @@ fn jsonSchema(root: Int) -> List<Int> uses workspace, console {
             bits(shape, 8)
             if shape > 5 {
                 let item = workGet(t + 1)
-                var owned = 0
-                if managed(item) { owned = 1 }
                 bits(places[item] - places[t], 8)
-                bits(owned, 8)
+                // 1 for items with owners, and for rows their fields come on top.
+                bits(if kind(t) == 1 && rowWords(item) > 0 { 1 + rowWords(item) } else if managed(item) { 1 } else { 0 }, 8)
             }
         }
     }

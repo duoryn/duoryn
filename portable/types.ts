@@ -42,6 +42,7 @@ export function declarations(api: Api) {
 	for (const t of api.types) nameOf(t.name, false);
 
 	function typeText(type: string, given: boolean): string {
+		if (type === "Decimal" && !known.has(type)) return given ? "number | string" : "number";
 		if (plain[type]) return plain[type];
 		const [, outer, inner] = /^(List|Option|Result|Map<Text|Map<Int)[<,] ?(.*)>$/.exec(type) ?? [];
 		if (!outer || !inner) return nameOf(type, given);

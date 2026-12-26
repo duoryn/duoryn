@@ -1,0 +1,919 @@
+// Functions as arguments: fn keep(items: List<Int>, test: fn(Int) -> Bool) -> List<Int>
+// takes keep(items, n => n > limit) and keep(items, even).
+//
+// Nothing holds a function while a program runs. A function with such a parameter is
+// compiled once for each function that a call gives it, as one with type parameters is
+// for each type. So the version of keep calls the code behind => like any other function,
+// and the optimizer can put it in the place of the call.
+//
+// What stands behind => becomes a function of its own without a name. It gets the variables
+// around it that it reads as further parameters. The version of keep gets them as well,
+// and it hands them on wherever it calls its parameter. So the variables always live
+// longer than the function that reads them.
+//
+// A variable that the function changes goes in and comes back: the caller gives its value
+// away, and each end of the function puts the last value into a word of memory with a fixed
+// place, from where the caller takes it before anything else happens. The value has one
+// owner all the time, so an update in the function needs no copy.
+//
+// The first pass compiles what stands behind => as soon as it meets it, in the middle of
+// the function around it. Only then the type of its result is known, which can be a type
+// parameter of the called function.
+//
+// Cell +49 of a function has TAKES_FUNCTIONS when it has such a parameter and so exists only
+// in its versions. In a version, and in a function behind =>, it leads to these cells:
+//   0 the function around the =>, or 0
+//   1 how many parameters come from the call itself, in front of the variables
+//   2 how many functions it can call by the name of a parameter
+//   3 four cells for each of them: the name, the function, the names of the variables here
+//     that it takes, see variableList, and the type of the parameter
+//   4 a cell for each variable that it gets: 1 when it can change
+//   5 the type of the parameter that a function behind => is for
+//   6 what stands there in place of code: 0 nothing, a function of the program by its name,
+//     OPERATION for one of the language, or STAND_IN
+//   7 the next function that a name has made
+//   8 1 when parallelMap calls it
+// Its word +48 is 5 when it stands behind => or in the place of a name.
+const TAKES_FUNCTIONS = 2
+const GIVEN_CELLS = 9
+const OPERATION = 1
+const STAND_IN = 2
+
+// 1 when the next type is the one of a parameter, the last type of a function, and the
+// last function that a name has made.
+const OF_PARAMETER = 972
+const FUNCTION_TYPES = 973
+const FROM_NAMES = 974
+
+// The last note about a function that stands in a call by its name: the note before it, the
+// function around the call, and the function.
+const HANDED_OVER = 975
+
+// For the completion behind a =>: the variables of the function around it, which are the
+// cells of the next one around it, their number, and the name and the type of each.
+const VARIABLES_AROUND = 976
+
+// Where the variables come back, 8 bytes for each.
+const HANDED_WORDS = 268502016
+
+fn takesFunctions(f: Int) -> Bool uses workspace { return workGet(f + 49) == TAKES_FUNCTIONS }
+
+// Whether a function has code only in its versions.
+fn template(f: Int) -> Bool uses workspace { return workGet(f + 59) == 0 && workGet(f + 48) == 0 && (workGet(f + 50) != 0 || takesFunctions(f)) }
+
+// What is known about a version or a function behind =>, or 0.
+fn givenOf(f: Int) -> Int uses workspace { return if f != 0 && workGet(f + 49) > TAKES_FUNCTIONS { workGet(f + 49) } else { 0 } }
+
+// Whether a function stands behind => or in the place of a name.
+fn unnamed(f: Int) -> Bool uses workspace { return workGet(f + 48) == 5 }
+
+// The function that a function can call by the name of its own parameter, or 0.
+fn givenNamed(f: Int, id: Int) -> Int uses workspace {
+    let given = givenOf(f)
+    if given == 0 { return 0 }
+    for i in 0..workGet(given + 2) { if workGet(workGet(given + 3) + 4 * i) == id { return workGet(given + 3) + 4 * i } }
+    return 0
+}
+
+// How many parameters a call has to fill.
+fn openParameters(f: Int) -> Int uses workspace { return if givenOf(f) != 0 { workGet(givenOf(f) + 1) } else { workGet(f + 3) } }
+
+// Whether a parameter is a variable of the caller that can change.
+fn comesBack(f: Int, i: Int) -> Bool uses workspace {
+    let given = givenOf(f)
+    return given != 0 && i >= workGet(given + 1) && workGet(workGet(given + 4) + i - workGet(given + 1)) == 1
+}
+
+// Cells that stay until the end of the compiler.
+fn keepCells(n: Int) -> Int uses workspace, console {
+    let p = workGet(1010) + workGet(68)
+    if p + n > workGet(1011) { tooLarge("E410", "fields, variants and functions as arguments", 1010, 3) }
+    workSet(68, workGet(68) + n)
+    return p
+}
+
+// The type fn(Int, Text) -> Bool has kind 10 and a place with the type before it, the
+// result, the permissions, the number of parameters and their types.
+fn functionTypeOf(parts: List<Int>, result: Int, mask: Int) -> Int uses workspace, console {
+    var t = workGet(FUNCTION_TYPES)
+    while t != 0 {
+        let place = workGet(t + 1)
+        var same = workGet(place + 1) == result && workGet(place + 2) == mask && workGet(place + 3) == parts.len
+        for i in 0..parts.len { if same && workGet(place + 4 + i) != parts[i] { same = false } }
+        if same { return t }
+        t = workGet(place)
+    }
+    let place = keepCells(4 + parts.len)
+    workSet(place, workGet(FUNCTION_TYPES))
+    workSet(place + 1, result)
+    workSet(place + 2, mask)
+    workSet(place + 3, parts.len)
+    for i in 0..parts.len { workSet(place + 4 + i, parts[i]) }
+    t = typeOf(10, place)
+    workSet(FUNCTION_TYPES, t)
+    return t
+}
+
+fn resultOf(t: Int) -> Int uses workspace { return workGet(workGet(t + 1) + 1) }
+fn allowedBy(t: Int) -> Int uses workspace { return workGet(workGet(t + 1) + 2) }
+fn partCount(t: Int) -> Int uses workspace { return workGet(workGet(t + 1) + 3) }
+fn partType(t: Int, i: Int) -> Int uses workspace { return workGet(workGet(t + 1) + 4 + i) }
+
+// The function of the program that people know a function by: the one around a =>, and the
+// declaration for a version with other functions.
+fn shownAs(f: Int) -> Int uses workspace {
+    var g = f
+    while unnamed(g) && workGet(givenOf(g)) != 0 { g = workGet(givenOf(g)) }
+    if !unnamed(g) && workGet(g + 59) != 0 && takesFunctions(workGet(g + 59)) { return workGet(g + 59) }
+    return g
+}
+
+// Whether something in the program calls a version of a function.
+fn hasCallers(f: Int) -> Bool uses workspace {
+    var version = workGet(f + 60)
+    while version != 0 {
+        if workGet(version + 11) != 0 { return true }
+        version = workGet(version + 60)
+    }
+    return false
+}
+
+// The name of a function in messages, tables and profiles.
+fn functionName(f: Int) -> Text uses workspace {
+    if !unnamed(f) { return fullName(workGet(f)) }
+    if workGet(givenOf(f)) == 0 { return spelling(workGet(f)) }
+    let around = shownAs(f)
+    return "=> in " + if workGet(around + 48) == 1 { "a test" } else { fullName(workGet(around)) }
+}
+
+// Whether a function calls another one only by the name of a parameter.
+fn callsGiven(f: Int, callee: Int) -> Bool uses workspace {
+    let given = givenOf(f)
+    if given == 0 { return false }
+    for i in 0..workGet(given + 2) {
+        if workGet(workGet(given + 3) + 4 * i + 1) == callee {
+            if unnamed(callee) { return true }
+            for at in workGet(f + 1)..workGet(f + 2) { if token(at) >= 1120000 && workGet(token(at) + 4) == callee { return false } }
+            return true
+        }
+    }
+    return false
+}
+
+// The function for an operation that calls it from another process. No variable of the
+// functions here can go there.
+fn calledAlone(operation: Int, id: Int) -> Int uses workspace, console {
+    let given = givenNamed(active(), id)
+    if given != 0 && workGet(given + 2) != 0 {
+        workSet(2, cursor() - 1)
+        stop("E206 " + spelling(operation) + " calls " + spelling(id) + " in another process, so what stands behind => in line " + intText(line(workGet(workGet(given + 1) + 15))) + " cannot use the variable " + spelling(workGet(workGet(given + 2) + 1)))
+    }
+    return called(id)
+}
+
+// The type of a function, with the cursor on its fn.
+fn functionType() -> Int uses workspace, console {
+    advance()
+    want(40)
+    var parts = emptyList<Int>()
+    while current() != 41 {
+        if current() >= 1120000 && token(cursor() + 1) == 58 { stop("E104 the type of a function names only types, such as fn(Int, Text) -> Bool") }
+        if parts.len == 16 { stop("E105 a function has at most 16 parameters, put several values into a record") }
+        parts.push(parseType())
+        if !eat(44) && current() != 41 { expected("E100 expected a comma or ) in the type of a function") }
+    }
+    advance()
+    var result = 0
+    if eat(45 * 256 + 62) { result = parseType() }
+    var mask = 1
+    if keyword("uses") {
+        if keyword("none") { mask = 0 } else {
+            mask = permission()
+            // The comma can lead to the next parameter as well.
+            while current() == 44 && token(cursor() + 2) != 58 {
+                advance()
+                mask = merge(mask, permission())
+            }
+        }
+    }
+    return functionTypeOf(parts, result, mask)
+}
+
+fn functionTypeText(t: Int) -> Text uses workspace {
+    var parts = emptyList<Text>()
+    for i in 0..partCount(t) { parts.push(describeType(partType(t, i))) }
+    var text = "fn(" + parts.join(", ") + ")"
+    if resultOf(t) != 0 { text += " -> " + describeType(resultOf(t)) }
+    if allowedBy(t) == 1 { return text }
+    return text + " uses " + if allowedBy(t) == 0 { "none" } else { permissionNames(allowedBy(t), 0) }
+}
+
+// A function that can call its parameter needs the permissions that the type of the
+// parameter allows.
+fn checkGiven(f: Int) uses workspace, console {
+    for i in 0..workGet(f + 3) {
+        let t = workGet(f + 17 + 2 * i)
+        if kind(t) == 10 && merge(workGet(f + 6), allowedBy(t)) != workGet(f + 6) {
+            let name = workGet(f + 16 + 2 * i)
+            workSet(2, fieldToken(name, workGet(f + 15)))
+            stop("E303 " + spelling(name) + " can use " + permissionNames(allowedBy(t), 0) + ", so " + spelling(workGet(f)) + ", which calls it, needs uses " + permissionNames(merge(workGet(f + 6), allowedBy(t)), 0) + " as well, or write less behind the type, such as uses none")
+        }
+    }
+}
+
+// An entry in the table of functions for code without a name of its own.
+fn newFunction() -> Int uses workspace, console {
+    // The second pass writes only the code of the functions that the first one has met.
+    assert(workGet(40) != 2)
+    let f = func(workGet(6))
+    if f + 64 > workGet(1007) { tooLarge("E404", "functions and versions of generic ones", 1006, 64) }
+    workSet(6, workGet(6) + 1)
+    return f
+}
+
+// A name with this spelling that no token has.
+fn hiddenName(id: Int) -> Int uses workspace, console {
+    let item = workGet(1002) + 10 * workGet(5)
+    if item + 10 > workGet(1003) { tooLarge("E405", "names", 1002, 10) }
+    workSet(5, workGet(5) + 1)
+    workSet(item, workGet(id))
+    workSet(item + 1, workGet(id + 1))
+    workSet(item + 2, -1)
+    return item
+}
+
+fn isHidden(id: Int) -> Bool uses workspace { return id != 0 && workGet(id + 2) == -1 }
+
+// The number of some names, and behind it the names. No list at all has none.
+fn variableList(names: List<Int>) -> Int uses workspace, console {
+    if names.len == 0 { return 0 }
+    let place = keepCells(names.len + 1)
+    workSet(place, names.len)
+    for i in 0..names.len { workSet(place + 1 + i, names[i]) }
+    return place
+}
+
+fn listLength(place: Int) -> Int uses workspace { return if place == 0 { 0 } else { workGet(place) } }
+
+// The variables that some functions take: the name of each here, and 1 when one of them
+// can change it. Each function stands with its number, itself and its list of variables.
+fn variablesOf(given: List<Int>) -> List<Int> uses workspace {
+    var all = emptyList<Int>()
+    for i in 0..given.len / 3 {
+        let list = given[3 * i + 2]
+        for j in 0..listLength(list) {
+            let id = workGet(list + 1 + j)
+            let changes = workGet(workGet(givenOf(given[3 * i + 1]) + 4) + j)
+            var at = 0
+            while at < all.len && all[at] != id { at += 2 }
+            if at == all.len { all += [id, changes] } else { all[at + 1] = max(all[at + 1], changes) }
+        }
+    }
+    return all
+}
+
+// Whether the statement that starts at a token changes the variable of its name.
+fn changesAt(at: Int) -> Bool uses workspace { return (startsLine(at) || arrow(at - 1)) && changesName(at) }
+
+// What a function behind => needs from the function around it: its variables in pairs of a
+// name and 1 when it changes, and the functions that it can call.
+record Needs {
+    variables: List<Int>
+    functions: List<Int>
+}
+
+fn needsBetween(names: List<Int>, first: Int, end: Int) -> Needs uses workspace {
+    var variables = emptyList<Int>()
+    var functions = emptyList<Int>()
+    for i in first..end {
+        let id = token(i)
+        let label = token(i + 1) == 58 && !named(token(i - 1), "let") && !named(token(i - 1), "var")
+        // Behind a dot stands a field, or a function that is called with the value in front.
+        let dot = token(i - 1) == 46
+        if id >= 1120000 && (!dot || token(i + 1) == 40) && !label && position(names, id) < 0 {
+            let given = givenNamed(active(), id)
+            if given != 0 {
+                if position(functions, given) < 0 { functions.push(given) }
+            } else if token(i + 1) != 40 {
+                let p = lookup(id)
+                if p != 0 { variables = withVariable(variables, id, if workGet(p + 2) == 1 && changesAt(i) { 1 } else { 0 }) }
+            }
+        }
+    }
+    for given in functions {
+        let list = variablesOf([0, workGet(given + 1), workGet(given + 2)])
+        for j in 0..list.len / 2 { variables = withVariable(variables, list[2 * j], list[2 * j + 1]) }
+    }
+    return Needs { variables: variables, functions: functions }
+}
+
+fn withVariable(list: List<Int>, id: Int, changes: Int) -> List<Int> {
+    var all = list
+    var at = 0
+    while at < all.len && all[at] != id { at += 2 }
+    if at == all.len { all += [id, changes] } else { all[at + 1] = max(all[at + 1], changes) }
+    return all
+}
+
+// The function behind the => of a call, with the names in front of it. Its type can have
+// type parameters that only its body settles.
+fn functionBehind(start: Int, t: Int, names: List<Int>, first: Int) -> Int uses workspace, console {
+    let around = active()
+    let end = behindFunction(first - 1)
+    let needs = needsBetween(names, first, end)
+    let count = needs.variables.len / 2
+    let f = newFunction()
+    for cell in [0, 10, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60] { if cell < 51 || cell > 58 || workGet(around + 50) != 0 { workSet(f + cell, workGet(around + cell)) } }
+    fillFunction(f, t, start)
+    workSet(f + 1, first)
+    workSet(f + 2, end)
+    if names.len + count > 16 {
+        workSet(2, start)
+        stop("E105 a function has at most 16 parameters, and the variables that it reads behind => count as well. Here are " + intText(names.len + count) + ", so put several values into a record")
+    }
+    for i in 0..names.len { workSet(f + 16 + 2 * i, names[i]) }
+    let given = keepCells(GIVEN_CELLS)
+    for i in 0..GIVEN_CELLS { workSet(given + i, 0) }
+    workSet(f + 49, given)
+    workSet(given, around)
+    workSet(given + 1, names.len)
+    workSet(given + 5, t)
+    takeVariables(f, needs.variables, needs.variables)
+    workSet(given + 2, needs.functions.len)
+    workSet(given + 3, keepCells(4 * needs.functions.len))
+    for i in 0..needs.functions.len { for j in 0..4 { workSet(workGet(given + 3) + 4 * i + j, workGet(needs.functions[i] + j)) } }
+    return f
+}
+
+// What all functions without a name have in common: the types of their own parameters,
+// the result, and the permissions that their type allows.
+fn fillFunction(f: Int, t: Int, start: Int) uses workspace {
+    workSet(f + 3, partCount(t))
+    workSet(f + 4, resultOf(t))
+    workSet(f + 6, allowedBy(t))
+    workSet(f + 9, -1)
+    workSet(f + 11, 1)
+    workSet(f + 15, start)
+    workSet(f + 48, 5)
+    for i in 0..partCount(t) { workSet(f + 17 + 2 * i, partType(t, i)) }
+}
+
+// The variables of the function around it become further parameters, under these names.
+fn takeVariables(f: Int, variables: List<Int>, names: List<Int>) uses workspace, console {
+    let given = givenOf(f)
+    let first = workGet(given + 1)
+    let count = variables.len / 2
+    let changes = keepCells(count)
+    for i in 0..count {
+        workSet(f + 16 + 2 * (first + i), names[2 * i])
+        workSet(f + 17 + 2 * (first + i), workGet(lookup(variables[2 * i]) + 1))
+        workSet(changes + i, variables[2 * i + 1])
+    }
+    workSet(f + 3, first + count)
+    workSet(given + 4, changes)
+}
+
+// The names under which a function knows the variables that it gets.
+fn ownVariables(f: Int) -> Int uses workspace, console {
+    var names = emptyList<Int>()
+    for i in openParameters(f)..workGet(f + 3) { names.push(workGet(f + 16 + 2 * i)) }
+    return variableList(names)
+}
+
+// The cells of the function that is being compiled. Another one in its middle uses them.
+fn cellsAround(f: Int) -> List<Int> uses workspace {
+    var cells = [2, 7, 13, 14, 16, 28, 43, 52, 53, 56, 60, 78, 79, 80, 81, 84, 85, 92, 94, 95, 484, 485]
+    for i in 603..693 { cells.push(i) }
+    for i in 950..971 { cells.push(i) }
+    for i in 0..locals() {
+        for j in 0..4 { cells.push(local(i) + j) }
+        for table in [3750000, 3754000, 3760000, 3761024, 3762000] { cells.push(table + i) }
+    }
+    for i in 0..workGet(605) { cells.push(3774000 + i) }
+    for i in 0..workGet(60) { cells += [100 + 3 * i, 101 + 3 * i, 102 + 3 * i, 3773501 + i] }
+    for i in 0..workGet(f + 3) { cells.push(workGet(f + 16 + 2 * i) + 3) }
+    for i in workGet(f + 1)..workGet(f + 2) { if token(i) >= 1120000 { cells.push(token(i) + 3) } }
+    return cells
+}
+
+// First pass: compile a function in the middle of another one.
+fn compileInside(f: Int) uses workspace, console {
+    let cells = cellsAround(f)
+    let values = cells.map(cell => workGet(cell))
+    let around = workGet(VARIABLES_AROUND)
+    if workGet(54) > 0 { noteAround() }
+    for cell in [52, 56, 60, 78, 84, 85, 92, 94, 95, 484, 485, 607, 608, 682, IN_PART] { workSet(cell, 0) }
+    compileFunction(f)
+    workSet(irTable(f) + 18, workGet(f + 62))
+    for i in 0..cells.len { workSet(cells[i], values[i]) }
+    workSet(VARIABLES_AROUND, around)
+}
+
+fn noteAround() uses workspace, console {
+    let place = keepCells(2 + 2 * locals())
+    var count = 0
+    for i in 0..locals() {
+        let id = workGet(local(i))
+        if id != 0 && !isHidden(id) {
+            workSet(place + 2 + 2 * count, id)
+            workSet(place + 3 + 2 * count, workGet(local(i) + 1))
+            count += 1
+        }
+    }
+    workSet(place, workGet(VARIABLES_AROUND))
+    workSet(place + 1, count)
+    workSet(VARIABLES_AROUND, place)
+}
+
+// Whether a type has a type parameter in it that nothing has settled yet.
+fn isUnsettled(t: Int) -> Bool uses workspace {
+    var inner = t
+    while kind(inner) == 1 || kind(inner) == 2 || kind(inner) > 4 && kind(inner) < 8 { inner = workGet(inner + 1) }
+    return kind(inner) == 4
+}
+
+// The body of a function without a name, with the cursor at its start.
+fn unnamedBody(f: Int) uses workspace, console {
+    if workGet(givenOf(f) + 6) != 0 {
+        bodyOfName(f)
+        return
+    }
+    workSet(BEHIND_ARROW, 1)
+    let wanted = workGet(f + 4)
+    let at = cursor()
+    if wanted == 0 {
+        let leaves = if current() == 123 { block(0) } else { statement(0) }
+        if !leaves { finishFunction(0) }
+    } else {
+        let open = isUnsettled(resultAsked(f))
+        var t = 0
+        if current() == 123 { t = part(locals(), if open { 0 } else { wanted }, false) } else {
+            expect(if open { 0 } else { wanted })
+            t = expression(1)
+            if t == 0 { givesNothing() }
+        }
+        if !open && !suits(t, wanted) {
+            workSet(2, at)
+            stop("E206 " + oneOf(wanted) + " is needed behind =>, got " + describeType(t) + conversion(wanted, t))
+        }
+        settleResult(f, t)
+    }
+    if workGet(40) == 1 { workSet(f + 2, cursor()) }
+}
+
+// The type that the body of a function is asked for. Behind => it can be open until the body
+// has settled it. The second pass knows it then, and asks in the same way as the first one all
+// the same: another question can choose other functions, or read the arguments of a call in
+// another order.
+fn resultAsked(f: Int) -> Int uses workspace {
+    if !unnamed(f) || !isUnsettled(resultOf(workGet(givenOf(f) + 5))) { return workGet(f + 4) }
+    return resultOf(workGet(givenOf(f) + 5))
+}
+
+// The value in RAX is the result. It settles the type of the function when that is open.
+fn settleResult(f: Int, t: Int) uses workspace, console {
+    if isUnsettled(workGet(f + 4)) { workSet(f + 4, t) }
+    workSet(f + 62, max(workGet(16), -1))
+    finishFunction(workGet(f + 4))
+}
+
+// A parameter in RAX that belongs to somebody else from now on.
+fn passOn(p: Int) uses workspace, console {
+    if workGet(40) == 1 && managed(workGet(p + 1)) { useIR(p, cursor(), WHOLE, 0, 0) }
+    load(p)
+    workSet(p + 3, 0)
+}
+
+// The body of a function that a name stands for: a call with the same values.
+fn bodyOfName(f: Int) uses workspace, console {
+    let what = workGet(givenOf(f) + 6)
+    let at = cursor()
+    let count = workGet(f + 3)
+    if what == STAND_IN {
+        // Nothing calls this code. It only has to be right for every type of result.
+        back(label())
+        return
+    }
+    var t = 0
+    enter()
+    if what == OPERATION {
+        passOn(local(0))
+        workSet(52, at)
+        advance()
+        t = callArgs(token(at), workGet(f + 17), 0)
+    } else {
+        let args = 3770000 + workGet(15) * 24
+        for i in 0..8 { workSet(args + 16 + i, 0) }
+        for i in 0..count {
+            workSet(args + i, workGet(f + 17 + 2 * i))
+            passOn(local(i))
+            pushValue()
+        }
+        workSet(81, at)
+        advance()
+        let target = specialize(what, args, count, if isUnsettled(workGet(f + 4)) { 0 } else { workGet(f + 4) }, [])
+        invoke(target)
+        workSet(16, workGet(target + 9))
+        t = workGet(target + 4)
+    }
+    exitLevel()
+    let wanted = workGet(f + 4)
+    if if wanted == 0 { t != 0 } else { t == 0 || !isUnsettled(wanted) && !suits(t, wanted) } {
+        workSet(2, at)
+        stop("E206 a function of the type " + functionTypeText(workGet(givenOf(f) + 5)) + " is needed here, but " + spelling(token(at)) + if t == 0 { " gives no value" } else { " gives " + oneOf(t) + if wanted == 0 { "" } else { conversion(wanted, t) } })
+    }
+    settleResult(f, t)
+}
+
+// Whether names and => start at a token: item =>, (a, b) => or () =>.
+fn arrowHere(at: Int) -> Bool uses workspace {
+    if token(at) >= 1120000 { return arrow(at + 1) }
+    if token(at) != 40 { return false }
+    var i = at + 1
+    while token(i) >= 1120000 || token(i) == 44 { i += 1 }
+    return token(i) == 41 && arrow(i + 1)
+}
+
+// The names in front of =>. The cursor goes behind the sign.
+fn namesHere() -> List<Int> uses workspace, console {
+    var names = emptyList<Int>()
+    let several = eat(40)
+    while current() != 41 && !arrow(cursor()) {
+        let at = cursor()
+        let id = identifier()
+        if lookup(id) != 0 || givenNamed(active(), id) != 0 || position(names, id) >= 0 && !named(id, "_") {
+            workSet(2, at)
+            stop("E205 " + spelling(id) + " is the name of another variable of this function, choose a new one")
+        }
+        names.push(id)
+        if several { eat(44) }
+    }
+    if several { want(41) }
+    if several && names.len == 1 {
+        workSet(2, cursor() - 2)
+        stop("E100 one name in front of => stands without parentheses, such as x => x + 1")
+    }
+    advance()
+    return names
+}
+
+// How a function for a type is written, for a message.
+fn exampleOf(t: Int) -> Text uses workspace {
+    let names = ["a", "b", "c", "d"]
+    let count = partCount(t)
+    if count == 1 { return "x => ..." }
+    return "(" + names.slice(0, min(count, 4)).join(", ") + if count > 4 { ", ..." } else { "" } + ") => ..."
+}
+
+// A call has another function than its parameter needs, or none at all.
+fn notThisFunction(f: Int, i: Int, got: Text) uses workspace, console {
+    let t = workGet(f + 17 + 2 * i)
+    workSet(NAMING, f)
+    stop("E206 " + spelling(workGet(f + 16 + 2 * i)) + " of " + fullName(workGet(f)) + " needs " + functionTypeText(t) + ", such as " + exampleOf(t) + " or the name of a function" + got)
+}
+
+// The types of the parameters of a function, as far as the call settles them, or an empty
+// list when one is still open.
+fn settledParts(f: Int, t: Int, args: Int, wanted: Int) -> List<Int> uses workspace, console {
+    var parts = emptyList<Int>()
+    for i in 0..partCount(t) {
+        let part = settledType(partType(t, i), args + 16, workGet(f + 4), wanted)
+        if part == 0 { return [] }
+        parts.push(part)
+    }
+    return parts
+}
+
+// Read the function for parameter i of a function, with the cursor at its start. The answer
+// has its type, the function, and the names of the variables here that it takes. It is
+// empty when only later arguments settle the types, unless this is the last try.
+fn functionArgument(f: Int, i: Int, args: Int, wanted: Int, last: Bool) -> List<Int> uses workspace, console {
+    let t = workGet(f + 17 + 2 * i)
+    let at = cursor()
+    for j in 0..workGet(f + 3) { if workGet(args + j) != 0 && !infer(workGet(f + 17 + 2 * j), workGet(args + j), args + 16) { wrongArguments(f, args, workGet(f + 3)) } }
+    let parts = settledParts(f, t, args, wanted)
+    let known = parts.len == partCount(t)
+    var result = resultOf(t)
+    if result != 0 {
+        let settled = settledType(result, args + 16, workGet(f + 4), wanted)
+        if settled != 0 { result = settled }
+    }
+    if arrowHere(at) {
+        if !known {
+            if !last { return [] }
+            stop("E212 nothing tells the types in front of this =>, write " + spelling(workGet(f)) + "<Type>(...)")
+        }
+        let names = namesHere()
+        if names.len != parts.len {
+            workSet(2, at)
+            notThisFunction(f, i, ", got " + if names.len == 1 { "1 name" } else { intText(names.len) + " names" } + " in front of =>")
+        }
+        let note = noteIR()
+        if workGet(40) == 1 {
+            let own = functionBehind(at, functionTypeOf(parts, result, allowedBy(t)), names, cursor())
+            compileInside(own)
+            workSet(note, own)
+        }
+        let own = workGet(note)
+        if isUnsettled(workGet(own + 4)) && workGet(54) == 0 {
+            workSet(2, at)
+            stop("E212 nothing tells the type of the value behind this =>, write " + spelling(workGet(f)) + "<Type>(...)")
+        }
+        workSet(2, workGet(own + 2))
+        return [functionTypeOf(parts, workGet(own + 4), allowedBy(t)), own, ownVariables(own)]
+    }
+    let id = current()
+    if id < 1120000 || reservedWord(id) || token(at + 1) != 44 && token(at + 1) != 41 { notThisFunction(f, i, "") }
+    if workGet(54) != 0 { probed(2, 0, id) }
+    let given = givenNamed(active(), id)
+    if given != 0 {
+        // The own parameter goes on as it is.
+        let own = workGet(given + 3)
+        if merge(allowedBy(t), allowedBy(own)) != allowedBy(t) { stop("E303 " + spelling(id) + " can use " + permissionNames(allowedBy(own), 0) + ", but the type of " + spelling(workGet(f + 16 + 2 * i)) + " in " + fullName(workGet(f)) + " allows " + if allowedBy(t) == 0 { "nothing" } else { "only " + permissionNames(allowedBy(t), 0) }) }
+        advance()
+        var types = emptyList<Int>()
+        for j in 0..partCount(own) { types.push(partType(own, j)) }
+        return [functionTypeOf(types, resultOf(own), allowedBy(t)), workGet(given + 1), workGet(given + 2)]
+    }
+    let target = called(id)
+    if target == 0 && !builtin(id) {
+        if lookup(id) != 0 { notThisFunction(f, i, ", " + spelling(id) + " is a variable of the type " + describeType(workGet(lookup(id) + 1))) }
+        unknownName("E205 unknown function", id)
+    }
+    if target != 0 && (workGet(target + 48) != 0 || takesFunctions(target) || workGet(target + 3) != partCount(t)) || target == 0 && partCount(t) != 1 { notThisFunction(f, i, ", " + if target == 0 || workGet(target + 48) != 0 { spelling(id) + " is none with these parameters" } else { "got " + signatureText(target) }) }
+    let plain = target != 0 && workGet(target + 50) == 0
+    if !known && !plain {
+        if !last { return [] }
+        stop("E212 nothing tells the types for " + spelling(id) + ", write " + spelling(workGet(f)) + "<Type>(...)")
+    }
+    var types = parts
+    if !known {
+        types = []
+        for j in 0..workGet(target + 3) { types.push(workGet(target + 17 + 2 * j)) }
+    }
+    if plain && isUnsettled(result) && workGet(target + 4) != 0 { result = workGet(target + 4) }
+    advance()
+    if plain && result == workGet(target + 4) && merge(allowedBy(t), workGet(target + 6)) == allowedBy(t) {
+        var same = true
+        for j in 0..types.len { if types[j] != workGet(target + 17 + 2 * j) { same = false } }
+        if same {
+            if workGet(40) == 1 {
+                let note = keepCells(3)
+                workSet(note, workGet(HANDED_OVER))
+                workSet(note + 1, active())
+                workSet(note + 2, target)
+                workSet(HANDED_OVER, note)
+            }
+            return [functionTypeOf(types, result, allowedBy(t)), target, 0]
+        }
+    }
+    let own = functionOfName(at, if target == 0 { OPERATION } else { target }, functionTypeOf(types, result, allowedBy(t)))
+    return [functionTypeOf(types, workGet(own + 4), allowedBy(t)), own, 0]
+}
+
+// The function that a name stands for as an argument of this type. The type allows other
+// permissions or takes other types than the function itself, or it is an operation of
+// the language.
+fn functionOfName(at: Int, target: Int, t: Int) -> Int uses workspace, console {
+    var f = workGet(FROM_NAMES)
+    while f != 0 {
+        let given = givenOf(f)
+        if workGet(given + 5) == t && workGet(given + 6) == target && fileAt(begin(workGet(f + 15))) == fileAt(begin(at)) && (target > OPERATION || workGet(f) == token(at)) { return f }
+        f = workGet(given + 7)
+    }
+    f = newFunction()
+    workSet(f, token(at))
+    workSet(f + 10, workGet(active() + 10))
+    fillFunction(f, t, at)
+    workSet(f + 1, at)
+    workSet(f + 2, at + if target == STAND_IN { 0 } else { 1 })
+    for i in 0..workGet(f + 3) { workSet(f + 16 + 2 * i, hiddenName(token(at))) }
+    let given = keepCells(GIVEN_CELLS)
+    for i in 0..GIVEN_CELLS { workSet(given + i, 0) }
+    workSet(given + 1, workGet(f + 3))
+    workSet(given + 5, t)
+    workSet(given + 6, target)
+    workSet(given + 7, workGet(FROM_NAMES))
+    workSet(f + 49, given)
+    workSet(FROM_NAMES, f)
+    compileInside(f)
+    return f
+}
+
+// Whether one of the functions around a function behind =>, or around those that such a
+// function can call, is a version of a function of the program.
+fn standsInVersion(start: Int, source: Int) -> Bool uses workspace {
+    var all = [start]
+    var i = 0
+    while i < all.len {
+        let f = all[i]
+        i += 1
+        if workGet(f + 59) == source && !unnamed(f) { return true }
+        let given = givenOf(f)
+        if given != 0 {
+            if workGet(given) != 0 && position(all, workGet(given)) < 0 { all.push(workGet(given)) }
+            for j in 0..workGet(given + 2) {
+                let other = workGet(workGet(given + 3) + 4 * j + 1)
+                if position(all, other) < 0 { all.push(other) }
+            }
+        }
+    }
+    return false
+}
+
+// Whether a version has these functions. Each of them always takes the same variables
+// along, and two of them share the same ones wherever they go together.
+fn hasGiven(version: Int, given: List<Int>) -> Bool uses workspace {
+    let entries = workGet(givenOf(version) + 3)
+    for i in 0..given.len / 3 { if workGet(entries + 4 * i + 1) != given[3 * i + 1] { return false } }
+    return true
+}
+
+// The version of a function for the functions that a call gives it. The types of the type
+// parameters are settled.
+fn versionWith(f: Int, bindings: Int, given: List<Int>) -> Int uses workspace, console {
+    let variables = variablesOf(given)
+    var version = workGet(f + 60)
+    var versions = 0
+    while version != 0 {
+        var same = hasGiven(version, given)
+        if same { versions += 1 }
+        for i in 0..workGet(f + 50) { if workGet(version + 51 + i) != workGet(bindings + i) { same = false } }
+        if same { return version }
+        version = workGet(version + 60)
+    }
+    for i in 0..workGet(f + 50) { if versions == MOST_VERSIONS || typeDepth(workGet(bindings + i)) > 40 { endlessTypes(f) } }
+    for i in 0..given.len / 3 {
+        if standsInVersion(given[3 * i + 1], f) {
+            workSet(2, workGet(81))
+            stop("E216 " + fullName(workGet(f)) + " gets a new function from itself each time, so its versions never end, hand its own parameter on as it is, or write a loop")
+        }
+    }
+    let p = newFunction()
+    for i in 0..64 { workSet(p + i, workGet(f + i)) }
+    workSet(f + 60, p)
+    workSet(p + 59, f)
+    workSet(p + 4, substitute(workGet(f + 4), bindings))
+    for i in 0..workGet(f + 50) { workSet(p + 51 + i, workGet(bindings + i)) }
+    let notes = keepCells(GIVEN_CELLS)
+    for i in 0..GIVEN_CELLS { workSet(notes + i, 0) }
+    workSet(p + 49, notes)
+    workSet(notes + 2, given.len / 3)
+    workSet(notes + 3, keepCells(given.len / 3 * 4))
+    var own = 0
+    var functions = 0
+    for i in 0..workGet(f + 3) {
+        let t = workGet(f + 17 + 2 * i)
+        let name = workGet(f + 16 + 2 * i)
+        if kind(t) == 10 {
+            let entry = workGet(notes + 3) + 4 * functions
+            workSet(entry, name)
+            workSet(entry + 1, given[3 * functions + 1])
+            workSet(entry + 3, substitute(t, bindings))
+            functions += 1
+        } else {
+            workSet(p + 16 + 2 * own, name)
+            workSet(p + 17 + 2 * own, substitute(t, bindings))
+            own += 1
+        }
+    }
+    workSet(notes + 1, own)
+    if own + variables.len / 2 > 16 {
+        workSet(2, workGet(81))
+        stop("E105 a function has at most 16 parameters, and the variables that are read behind => count as well. Here are " + intText(own + variables.len / 2) + ", so put several values into a record")
+    }
+    var names = emptyList<Int>()
+    for i in 0..variables.len / 2 { names += [hiddenName(variables[2 * i]), 0] }
+    takeVariables(p, variables, names)
+    for i in 0..given.len / 3 {
+        let list = given[3 * i + 2]
+        var here = emptyList<Int>()
+        for j in 0..listLength(list) {
+            var at = 0
+            while variables[at] != workGet(list + 1 + j) { at += 2 }
+            here.push(names[at])
+        }
+        workSet(workGet(notes + 3) + 4 * i + 2, variableList(here))
+    }
+    return p
+}
+
+// The functions for a call in the order of the parameters. An argument that had to wait
+// for others came later.
+fn inOrder(f: Int, given: List<Int>) -> List<Int> uses workspace {
+    var all = emptyList<Int>()
+    for i in 0..workGet(f + 3) { for j in 0..given.len / 3 { if given[3 * j] == i { all += [i, given[3 * j + 1], given[3 * j + 2]] } } }
+    return all
+}
+
+// The token behind a function that starts at a token.
+fn behindFunction(start: Int) -> Int uses workspace {
+    var at = start
+    while !arrow(at) { at += 1 }
+    return if token(at + 1) == 123 { closing(at + 1, 123, 125) } else { behindStatement(at + 1) }
+}
+
+// The origins of the arguments, without the places of the functions among them.
+fn onlyValues(f: Int, origins: Int) uses workspace {
+    var own = 0
+    for i in 0..workGet(f + 3) {
+        if kind(workGet(f + 17 + 2 * i)) != 10 {
+            workSet(origins + own, workGet(origins + i))
+            own += 1
+        }
+    }
+}
+
+// A name at a token means a function that takes variables: they live up to there at least.
+fn lastPlacesOf(f: Int, id: Int, at: Int) uses workspace {
+    let given = givenNamed(f, id)
+    if given == 0 { return }
+    let list = workGet(given + 2)
+    for i in 0..listLength(list) { workSet(workGet(list + 1 + i) + 3, at) }
+}
+
+// The variables that go into a call behind its own arguments. The caller keeps those that
+// only get read, and gives the value of the others away.
+fn giveVariables(variables: List<Int>) uses workspace, console {
+    let at = cursor() - 1
+    for i in 0..variables.len / 2 {
+        let p = lookup(variables[2 * i])
+        let t = workGet(p + 1)
+        if variables[2 * i + 1] == 1 {
+            if workGet(40) == 1 && managed(t) { useIR(p, at, HANDED, 0, 0) }
+            load(p)
+            if managed(t) { workSet(p + 3, 0) }
+        } else {
+            if workGet(40) == 1 && managed(t) { useIR(p, at, WHOLE, 0, 0) }
+            if holdsRow(p) { effect(64) }
+            load(p)
+            if managed(t) {
+                let use = readsAt(p, at, false)
+                if lastRead(use) != 0 { giveAway(p, lastRead(use)) } else { keepValue() }
+            }
+        }
+        pushValue()
+    }
+}
+
+// The new values of the variables that a call has changed. Its result stays in RAX.
+fn takeVariablesBack(variables: List<Int>, result: Bool) uses workspace, console {
+    let at = cursor() - 1
+    var place = HANDED_WORDS
+    for i in 0..variables.len / 2 {
+        if variables[2 * i + 1] == 1 {
+            let p = lookup(variables[2 * i])
+            if place == HANDED_WORDS && result { pushValue() }
+            changesDuring(p, at)
+            emit("48 8b 04 25")
+            bits(place, 4)
+            workSet(p + 3, 1)
+            save(p)
+            if workGet(40) == 1 && managed(workGet(p + 1)) { useIR(p, at, NEW_VALUE, 0, 0) }
+            place += 8
+        }
+    }
+    if place > HANDED_WORDS && result { emit("58") }
+}
+
+// The other side of it, at each end of the function: the variables of the caller leave with
+// their last value.
+fn handBack(f: Int, result: Bool) uses workspace, console {
+    var place = HANDED_WORDS
+    for i in openParameters(f)..workGet(f + 3) {
+        if comesBack(f, i) {
+            let p = local(i)
+            if place == HANDED_WORDS && result { pushValue() }
+            if workGet(40) == 1 && managed(workGet(p + 1)) { useIR(p, cursor() - 1, HANDED, 0, 0) }
+            load(p)
+            emit("48 89 04 25")
+            bits(place, 4)
+            place += 8
+        }
+    }
+    if place > HANDED_WORDS && result { emit("58") }
+}
+
+// A version of a function for nobody, so that its body is checked although no call gives
+// it a function.
+fn standIn(f: Int) -> Int uses workspace, console {
+    let bindings = 3770000 + workGet(15) * 24 + 16
+    for i in 0..workGet(f + 50) { workSet(bindings + i, typeOf(4, i)) }
+    let around = active()
+    workSet(7, f)
+    var given = emptyList<Int>()
+    for i in 0..workGet(f + 3) {
+        let t = workGet(f + 17 + 2 * i)
+        if kind(t) == 10 {
+            let own = functionOfName(fieldToken(workGet(f + 16 + 2 * i), workGet(f + 15)), STAND_IN, t)
+            if workGet(f + 8) == 0 { workSet(own + 7, allowedBy(t)) }
+            given += [i, own, 0]
+        }
+    }
+    let version = versionWith(f, bindings, given)
+    workSet(7, around)
+    return version
+}
+
+// What to compile for a look at the body of a function alone.
+fn bodyOf(f: Int) -> Int uses workspace, console { return if takesFunctions(f) { standIn(f) } else { f } }

@@ -10,7 +10,7 @@
 //   0..1000                  cursors and limits, among them
 //       100..484, 500..600   open loops, the uses of one variable
 //       610..682, 699..950   steps of an update in place, open brackets
-//       950..970             the cells with names below
+//       950..983             the cells with names below and in given.duo
 //   1000..1024               first cell and end of each table below
 //   1050000..1116542         first name for each hash, first type for each hash
 //   3700000..3780000         locals, releases and nested calls of one function
@@ -64,6 +64,10 @@ const PATIENCE = 967
 // and the last one. Each knows the next one, see optimizer.duo.
 const CODE_FIRST = 968
 const CODE_LAST = 969
+
+// 1 when the program has shareWork or shareMemory in it. Other processes can then change
+// what it reads at any moment, so it reads as often and in the order as it says.
+const SHARES = 971
 
 // Put every table where this compiler has room for it.
 fn placeTables() uses workspace {

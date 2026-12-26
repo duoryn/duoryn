@@ -510,6 +510,13 @@ fn cipherPrimitive(id: Int, signature: Int) -> Int uses workspace, console {
         emit("5f415e415d415c5d5b")
         return 0
     }
+    // CRC-32C with the instruction of SSE 4.2. __crcNew(state, from, n) returns the next state.
+    if named(id, "__crcNew") {
+        checkType(signature, 111)
+        emit("0f1f84002c001503595e584889ca48c1ea03740ff2480f38f1064883c60848ffca75f183e107740cf20f38f00648ffc6")
+        emit("ffc975f4")
+        return 1
+    }
     // Generated code ends here.
     return -1
 }

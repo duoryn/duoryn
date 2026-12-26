@@ -55,5 +55,5 @@ The executables have to be the same byte for byte, and so has everything that
 they print. The random testers can run with the portable edition as well. Write
 a program `duoryn` that starts `node duoryn.mjs` with its arguments, and name it
 in the variable `DUORYN`. The tests on GitHub do this with `flow_fuzz.py`,
-`arithmetic_fuzz.py`, `enum_fuzz.py`, `data_fuzz.py`, `parts_fuzz.py` and
-`json_fuzz.py`.
+`arithmetic_fuzz.py`, `enum_fuzz.py`, `data_fuzz.py`, `parts_fuzz.py`,
+`json_fuzz.py` and `function_fuzz.py`.

@@ -39,14 +39,16 @@ fn choice(wanted: Int, settled: Bool) -> Int uses workspace, console {
         workSet(2, start)
         stop("E206 an if that gives a value needs an else")
     }
+    // An Err behind => can say nothing yet about the type of the value.
+    let clear = yes != 0 && !isUnsettled(yes)
     var t = wanted
-    if yes != 0 { t = yes }
+    if clear { t = yes }
     openBlock(ARM_BLOCK, ways, true)
     if keyword("if") {
-        t = choice(t, settled || yes != 0)
+        t = choice(t, settled || clear)
         if t == 0 { blockLeaves(NOT_AT_ALL, 0) }
     } else {
-        t = part(locals(), t, settled || yes != 0)
+        t = part(locals(), t, settled || clear)
     }
     closeBlock()
     closeChoice(ways, false)
@@ -69,7 +71,8 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
     let steps = if cursor() < at { keepSteps() } else { [] }
     while cursor() < at {
         workSet(84, 0)
-        if statement(own) || workGet(84) == 1 { stop("E204 unreachable statement") }
+        let wrong = (workGet(54) != 0 || lenient()) && leftOut(cursor())
+        if !wrong && (statement(own) || workGet(84) == 1) { stop("E204 unreachable statement") }
         eat(59)
         retire(own, false)
     }
@@ -98,6 +101,7 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
     if suits(t, wanted) { t = wanted }
     if settled && t != wanted {
         workSet(2, at)
+        exactTooLate(t, wanted)
         checkType(t, wanted)
     }
     advance()
@@ -205,7 +209,7 @@ fn lentHead() -> Int uses workspace, console {
     if p == 0 || !managed(workGet(p + 1)) || workGet(p + 3) != 1 { return 0 }
     let t = placeType(at, end)
     if !managed(t) || enumOf(t) == 0 && t != 3 && kind(t) != 2 && kind(t) != 5 { return 0 }
-    let use = readAt(p, at, false)
+    let use = readsAt(p, at, false)
     if lastRead(use) != 0 || freePart(use) == 1 { return 0 }
     advance()
     if workGet(40) == 1 { readIR(p, workGet(p + 1)) }
@@ -270,7 +274,7 @@ fn resultArms(t: Int, value: Int, lent: Int, head: Int, ways: Int, wanted: Int) 
     var done = 0
     if one != 0 { done = jump() }
     bind(other)
-    let two = resultArm(t, failureFirst, value, lent, head, ways, if wanted >= 0 && one != 0 { one } else { wanted }, one != 0)
+    let two = resultArm(t, failureFirst, value, lent, head, ways, if wanted >= 0 && one != 0 && !isUnsettled(one) { one } else { wanted }, one != 0 && !isUnsettled(one))
     if done != 0 { bind(done) }
     want(125)
     return if two == 0 { one } else { two }
@@ -345,7 +349,7 @@ fn takeHead(value: Int, lent: Int, head: Int, at: Int) uses workspace, console {
         if end > head + 1 { workSet(workGet(binding(lent) + 4) + 6, 4 + 64 * end) }
         return
     }
-    let use = readAt(lent, at, true)
+    let use = readsAt(lent, at, true)
     if lastRead(use) == 0 && freePart(use) == 0 { return }
     load(lent)
     if end == head + 1 { giveAway(lent, 2) } else {

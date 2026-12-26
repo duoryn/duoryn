@@ -38,6 +38,15 @@ def quotient(a, b):
     return math.nan if a == 0 or a != a else math.copysign(math.inf, a) * math.copysign(1, b)
 
 
+def word(n):
+    """The lower 64 bits as a number with a sign."""
+    return (n + BIG) % 2 ** 64 - BIG
+
+
+# Operations on the bits of words, which never fail
+WORDS = {"bitAnd": lambda a, b: a & b, "bitOr": lambda a, b: a | b, "bitXor": lambda a, b: a ^ b, "wrapAdd": lambda a, b: word(a + b), "wrapSub": lambda a, b: word(a - b),
+         "wrapMul": lambda a, b: word(a * b), "mulHigh": lambda a, b: a * b >> 64, "shiftLeft": lambda a, n: word(a << n) if 0 <= n < 64 else 0,
+         "shiftRight": lambda a, n: word(a % 2 ** 64 >> n) if 0 <= n < 64 else 0, "shiftRightSigned": lambda a, n: a >> (n if 0 <= n < 64 else 63)}
 INT = {"+": lambda a, b: whole(a + b), "-": lambda a, b: whole(a - b), "*": lambda a, b: whole(a * b), "/": divide, "%": rest}
 FLOAT = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b, "/": quotient}
 COMPARE = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
@@ -170,6 +179,16 @@ class Program:
             if k < .4:
                 a = self.expression(t, depth - 1)
                 return f"abs({a[0]})", lambda env: whole(abs(a[1](env))), 9
+            if k < .5:
+                a, f = self.expression(t, depth - 1), r.choice([*WORDS, "swapBytes"])
+                if f == "swapBytes": return f"swapBytes({a[0]})", lambda env: int.from_bytes(a[1](env).to_bytes(8, "little", signed=True), "big", signed=True), 9
+                n = r.randrange(-1, 66)
+                b = (self.text(t, n), lambda env: n, 9) if f.startswith("shift") and r.random() < .7 else self.expression(t, depth - 1)
+                def run(env):
+                    self.step()
+                    x = a[1](env)
+                    return WORDS[f](x, b[1](env))
+                return f"{f}({a[0]}, {b[0]})", run, 9
             return self.binary(r.choice("++--**/%"), t, INT, depth)
         if t == "Float":
             if k < .3: return self.folded(t, depth)

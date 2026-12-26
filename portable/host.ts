@@ -96,7 +96,7 @@ class Pages {
 // What a program asks the system for that only Linux can do.
 function missing(op: number) {
 	let what = "This operation";
-	if ([2, 5, 8, 17, 72, 73, 74, 76, 77, 80, 82, 83, 84, 87, 217, 257].includes(op)) what = "Work with files";
+	if ([2, 5, 8, 17, 18, 72, 73, 74, 75, 76, 77, 80, 82, 83, 84, 87, 217, 257].includes(op)) what = "Work with files";
 	if ((op > 40 && op < 56) || [232, 233, 281, 288, 291].includes(op)) what = "A network connection";
 	if ([9, 56, 57, 59, 61, 62, 204, 293].includes(op)) what = "Work with other processes";
 	if (op === 36 || op === 38) what = "timeLimit";

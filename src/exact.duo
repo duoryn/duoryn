@@ -1,0 +1,265 @@
+// Exact numbers: what the compiler knows about the record Decimal of the module
+// decimal. A number in the source is one where its place wants a Decimal, and +, -, *
+// and the comparisons are calls of plus, minus, times and compared. A record of the
+// program with this name gets nothing of this, and without the module all of it rests.
+//
+// In 0.19 * price only the right side tells what the number is. So the first pass reads
+// the right side of an operator behind plain numbers first and keeps the answer in a
+// note for the second pass, which goes from left to right as always.
+
+// The type Decimal, or 0 for a program without the module, and the file of the module.
+const EXACT = 977
+const EXACT_FILE = 978
+
+// The token where a right side starts that has been read already, or 0. Behind it stand
+// its type, the token behind it and its bound.
+const READ_AHEAD = 979
+
+// The token where a right side starts whose left one is a plain number. No type is
+// wanted there, because the first pass has read it without one.
+const UNASKED = 983
+
+const EXACT_PLACES = 10000
+
+fn findExact() uses workspace {
+    var file = workGet(1012)
+    while file < workGet(22) {
+        if standardFile(file) && pathOf(file) == "std/decimal.duo" {
+            workSet(EXACT_FILE, file)
+            workSet(EXACT, knownType(3, workGet(declaredIn(file, symbol("Decimal")) + 1)))
+        }
+        file = nextFile(file)
+    }
+}
+
+fn isExact(t: Int) -> Bool uses workspace { return t != 0 && t == workGet(EXACT) }
+
+// Call a function of the module. Its last argument is in RAX, and the others wait.
+fn callExact(name: Text) uses workspace, console {
+    pushValue()
+    invoke(exactFunction(name))
+    workSet(16, -1)
+}
+
+// Whether a function is decimal(text) of the module. Its call takes an Int and a Float too,
+// and numbers in the source, which are exact.
+fn readsExact(f: Int) -> Bool uses workspace { return f != 0 && workGet(EXACT) != 0 && f == exactFunction("decimal") }
+
+// The result of decimal for the only argument on the stack, when that is an Int or a Decimal.
+fn readDecimal(t: Int) -> Int uses workspace, console {
+    if t == 1 {
+        invoke(exactFunction("decimalOf"))
+        pushValue()
+    }
+    effect(64)
+    makeChoice(1, true)
+    return typeOf(2, workGet(EXACT))
+}
+
+fn exactFunction(name: Text) -> Int uses workspace { return workGet(workGet(declaredIn(workGet(EXACT_FILE), symbol(name)) + 1) + 4) }
+
+// Whether a number stands at a token itself, and not the name of a constant.
+fn numberAt(at: Int) -> Bool uses workspace { return (token(at) == 128 || token(at) == 130) && literalName(at) == 0 }
+
+// Whether the number at the cursor is a Decimal, for the value that starts at a token.
+fn exactHere(at: Int) -> Bool uses workspace {
+    if workGet(EXACT) == 0 || workGet(95) != at || workGet(94) != workGet(EXACT) || !numberAt(cursor()) { return false }
+    let next = token(cursor() + 1)
+    return next != 46 && next != 91 && next != 63
+}
+
+// The number at the cursor as constant data: the list that is the only field of the
+// record. Nobody owns it, so it takes no memory and no time.
+fn exactLiteral(negative: Bool) -> Int uses workspace, console {
+    var parts = exactParts(cursor())
+    // Another version of a generic function can want something else here.
+    workSet(95, 0)
+    advance()
+    workSet(16, 8 + 8 * parts.len)
+    if parts.len == 0 { immediate(NO_NUMBERS) } else {
+        if negative { parts[0] += 1 }
+        let header = jump()
+        for word in [parts.len, 0, -2, parts.len] { bits(word, 8) }
+        for part in parts { bits(part, 8) }
+        bind(header)
+        emit("48 8d 05")
+        bits(header - pc(), 4)
+    }
+    return workGet(EXACT)
+}
+
+// The field parts for the digits of a number, see std/decimal.duo.
+fn exactParts(at: Int) -> List<Int> uses workspace, console {
+    if token(at) == 128 && end(at) > begin(at) + 2 && source(begin(at) + 1) == 120 {
+        var rest = literalAt(at)
+        var parts = [0]
+        while rest > 0 {
+            parts.push(rest % 1000000000)
+            rest /= 1000000000
+        }
+        return if parts.len == 1 { [] } else { parts }
+    }
+    var digits = emptyList<Int>()
+    var places = 0
+    var fraction = false
+    var p = begin(at)
+    while p < end(at) && source(p) != 101 && source(p) != 69 {
+        let c = source(p)
+        if c == 46 { fraction = true } else if c != 95 {
+            // Zeros in front do not count.
+            if digits.len > 0 || c != 48 { digits.push(c - 48) }
+            if fraction { places += 1 }
+        }
+        p += 1
+    }
+    if digits.len == 0 { return [] }
+    if p < end(at) {
+        let down = source(p + 1) == 45
+        var power = 0
+        for i in p + 1..end(at) { if digit(source(i)) { power = min(10 * power + source(i) - 48, 1000000000) } }
+        if down { places += power } else { places -= power }
+    }
+    if places > EXACT_PLACES || digits.len - places > EXACT_PLACES {
+        workSet(2, at)
+        stop("E108 a Decimal has up to 10000 digits on each side of the point")
+    }
+    while digits.len > 1 && places > 0 && digits[digits.len - 1] == 0 {
+        digits.dropLast()
+        places -= 1
+    }
+    let behind = (max(places, 0) + 8) / 9
+    // The last digit belongs to this power of ten, counted from the head.
+    let place = 9 * behind - places + 9
+    var parts = filledList((place + digits.len + 8) / 9, 0)
+    for i in 0..digits.len {
+        let part = (place + digits.len - 1 - i) / 9
+        parts[part] = 10 * parts[part] + digits[i]
+    }
+    // A place that is not the first one of its group leaves zeros behind the last digit.
+    for i in 0..place % 9 { parts[place / 9] *= 10 }
+    parts[0] = 2 * behind
+    return parts
+}
+
+// The token behind the numbers that start here and are calculated only with each other,
+// as far as they are the left side of what follows. 0 when something else stands there.
+fn behindNumbers(start: Int, minimum: Int) -> Int uses workspace {
+    var at = start
+    while token(at) == 45 || token(at) == SIGN { at += 1 }
+    if token(at) == 40 {
+        at = behindNumbers(at + 1, 1)
+        if at == 0 || token(at) != 41 { return 0 }
+    } else if !numberAt(at) { return 0 }
+    at += 1
+    if token(at) == 46 || token(at) == 91 || token(at) == 63 { return 0 }
+    while precedence(token(at)) >= max(minimum, 5) {
+        let rank = precedence(token(at))
+        let next = behindNumbers(at + 1, rank + 1)
+        if next == 0 || precedence(token(next)) > rank { return at }
+        at = next
+    }
+    return at
+}
+
+// Numbers at the start of an expression, which the right side of the operator behind them
+// can make exact.
+fn numbersFirst(minimum: Int) uses workspace, console {
+    if internal() || token(cursor()) >= 1120000 { return }
+    let sign = behindNumbers(cursor(), minimum)
+    let rank = precedence(token(sign))
+    if sign != 0 && rank > 2 && rank >= minimum { readRight(sign, rank + 1) }
+}
+
+// Learn from the right side of the operator at a token what the numbers at the cursor are.
+fn readRight(sign: Int, minimum: Int) uses workspace, console {
+    let note = noteIR()
+    if workGet(40) == 1 {
+        let first = cursor()
+        let wanted = workGet(94)
+        let place = workGet(95)
+        workSet(2, sign + 1)
+        expect(0)
+        let right = expression(minimum)
+        if isExact(right) { workSet(note, 1) }
+        workSet(READ_AHEAD, sign + 1)
+        workSet(READ_AHEAD + 1, right)
+        workSet(READ_AHEAD + 2, cursor())
+        workSet(READ_AHEAD + 3, workGet(16))
+        workSet(2, first)
+        workSet(94, wanted)
+        workSet(95, place)
+    }
+    workSet(UNASKED, sign + 1)
+    if workGet(note) == 1 { expect(workGet(EXACT)) }
+}
+
+// The right side that readRight has read, when it stands here. The answer is its type or -1.
+fn knownRight() -> Int uses workspace {
+    if workGet(READ_AHEAD) != cursor() { return -1 }
+    workSet(READ_AHEAD, 0)
+    workSet(2, workGet(READ_AHEAD + 2))
+    workSet(16, workGet(READ_AHEAD + 3))
+    return workGet(READ_AHEAD + 1)
+}
+
+// The type that a right side should have. Both passes have to ask in the same way.
+fn expectRight(t: Int) uses workspace { expect(if workGet(UNASKED) == cursor() { 0 } else { t }) }
+
+// An operator between two Decimals, of which the left one waits on the stack.
+fn combineExact(op: Int) -> Int uses workspace, console {
+    if op == 47 { stop("E206 a Decimal has no /, because a quotient has to be rounded, write a.dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round") }
+    if op == 37 { stop("E206 a Decimal has no %, write a.remainder(b)") }
+    if op == 43 { callExact("plus") } else if op == 45 { callExact("minus") } else if op == 42 { callExact("times") } else {
+        callExact("compared")
+        compareWith(0)
+        compared(op)
+        return 2
+    }
+    return workGet(EXACT)
+}
+
+// The right side of an operator behind an Int or a Float.
+fn typedBeside(minimum: Int, t: Int, first: Int) uses workspace, console {
+    let at = cursor()
+    let got = expression(minimum)
+    noExactBeside(got, t, first, at - 1)
+    if !suits(got, t) {
+        if got == 0 { givesNothing() }
+        workSet(2, at)
+        checkType(got, t)
+    }
+}
+
+// The other repair for a name whose value is a number in the source: its type.
+fn exactSource(at: Int) -> Text uses workspace {
+    if token(at + 1) == 40 || token(at + 1) == 46 || token(at + 1) == 91 { return "" }
+    var constant = literalName(at)
+    if constant == 0 && token(at) < 1120000 { return "" }
+    if constant == 0 && lookup(token(at)) == 0 { constant = constantNamed(token(at)) }
+    let value = if constant != 0 { workGet(constant + 1) } else { declaredAt(token(at)) + 2 }
+    let digits = if token(value) == 45 || token(value) == SIGN { value + 1 } else { value }
+    let next = token(digits + 1)
+    if token(value - 1) != 61 || !numberAt(digits) || next == 46 || precedence(next) > 0 { return "" }
+    return ", or write " + spanText(begin(value - 2), end(value - 2)) + ": Decimal = " + spanText(begin(value), end(digits)) + " in line " + intText(line(value))
+}
+
+// Stop when a Decimal follows an Int or a Float that starts at the token `first`. The
+// operator stands at `next`.
+fn noExactBeside(got: Int, t: Int, first: Int, next: Int) uses workspace, console {
+    if !isExact(got) || t != 1 && t != 5 { return }
+    let name = pathHere(first, next)
+    workSet(2, first)
+    stop("E206 " + if t == 1 { "an Int" } else { "a Float" } + " and a Decimal do not go together, " + if name == "" { if t == 1 { "decimalOf(n) makes a Decimal of the Int" } else { "decimalOfFloat(x)? makes a Decimal of the Float" } } else { "write " + if t == 1 { "decimalOf(" + name + ")" } else { "decimalOfFloat(" + name + ")?" } } + exactSource(first))
+}
+
+// A Decimal behind numbers that were read without knowing that one is meant.
+fn exactTooLate(got: Int, before: Int) uses workspace, console {
+    if isExact(got) && (before == 1 || before == 5) { stop("E206 this is a Decimal, but the value in front of it is " + oneOf(before) + ", so say first what is meant, such as let price: Decimal = ... or let prices: List<Decimal> = [...]") }
+}
+
+// Whether the value of a constant is one number, with or without a sign.
+fn exactConstant(f: Int) -> Bool uses workspace {
+    var at = workGet(f + 1)
+    if token(at) == 45 { at += 1 }
+    return numberAt(at) && workGet(f + 2) == at + 1
+}

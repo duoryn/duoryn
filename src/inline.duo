@@ -21,9 +21,11 @@
 //   4 how many bodies stand around these blocks
 //   5 1 for a quick start
 
-// The bytes of code of a body and of all bodies in one function, how many of them
+// The bytes of code of a body, of one that belongs to a function as an argument and has
+// only one call, so that it makes no code longer, and of all bodies in one function, how many of them
 // stand in each other, and how often a function stands in itself
 const MOST_BODY = 100
+const MOST_ONLY_BODY = 1000
 const MOST_BODIES = 3000
 const MOST_DEPTH = 6
 const MOST_TURNS = 2
@@ -33,6 +35,9 @@ fn isOfRuntime(f: Int) -> Bool uses workspace { return workGet(f + 10) == 1 }
 // Where the simple code of a function stands, for as long as other functions may
 // take it in: its start and its size in one word, or 0.
 fn bodyCell(f: Int) -> Int uses workspace { return irTable(f) + 5 }
+
+// How many calls the simple code has of a function
+fn callCount(f: Int) -> Int uses workspace { return irTable(f) + 9 }
 
 // How much code a body takes, without what falls away when the objects among its
 // arguments and its result open in the caller. The function at work has no code yet.
@@ -62,7 +67,7 @@ fn releasesArgument(n: Int) -> Bool uses workspace {
 // hands out places of its own frame or talks to the system, and the makers of
 // constants run only once.
 fn canMove(f: Int) -> Bool uses workspace {
-    if workGet(f + 48) != 0 { return false }
+    if workGet(f + 48) != 0 && !unnamed(f) { return false }
     for i in 0..workGet(ORDERED) {
         var n = workGet(workGet(workGet(ORDER) + i) + 2)
         while n != 0 {
@@ -107,7 +112,8 @@ fn takesIn(call: Int, b: Int, room: Int) -> Int uses workspace {
         if workGet(around + 2) == f { turns += 1 }
         around = workGet(around + 3)
     }
-    let fits = bodySize(f) <= min(room, MOST_BODY) && (workGet(b + 19) == 0 || workGet(workGet(b + 19) + 4) < MOST_DEPTH)
+    let most = if givenOf(f) != 0 && workGet(callCount(f)) == 1 { MOST_ONLY_BODY } else { MOST_BODY }
+    let fits = bodySize(f) <= min(room, most) && (workGet(b + 19) == 0 || workGet(workGet(b + 19) + 4) < MOST_DEPTH)
     return if fits && turns < if own { MOST_TURNS } else { 1 } { 1 } else { quick }
 }
 
@@ -190,12 +196,38 @@ fn takeCall(call: Int, b: Int, quick: Bool) uses workspace, console {
         }
         x = workGet(x)
     }
+    takeHanded(f, rest, ways)
     if quick {
         workSet(workGet(rest + 6) + ways, again)
         workSet(again + 4, rest)
         if phi != 0 { workSet(workGet(phi + 1) + ways, workGet(again + 2)) }
     }
 }
+
+// The variables of the caller that a body has changed go straight to the code behind it,
+// without the words of given.duo. Each end of the body stores them right before it
+// returns, and the caller reads them at once.
+fn takeHanded(f: Int, rest: Int, ways: Int) uses workspace, console {
+    var place = HANDED_WORDS
+    for i in openParameters(f)..workGet(f + 3) {
+        if comesBack(f, i) {
+            var load = workGet(rest + 2)
+            while workGet(load) != LOAD || !isHandedWord(load, place) { load = workGet(load + 7) }
+            let phi = if ways > 1 { makePhi(rest, 0) } else { 0 }
+            for j in 0..ways {
+                var store = workGet(workGet(workGet(rest + 6) + j) + 3)
+                while workGet(store) != STORE || !isHandedWord(store, place) { store = workGet(store + 8) }
+                if phi != 0 { workSet(workGet(phi + 1) + j, workGet(store + 3)) } else { workSet(load + 11, workGet(store + 3)) }
+                takeOut(store)
+            }
+            if phi != 0 { workSet(load + 11, phi) }
+            takeOut(load)
+            place += 8
+        }
+    }
+}
+
+fn isHandedWord(n: Int, place: Int) -> Bool uses workspace { return workGet(n + 1) == 0 && workGet(n + 2) == 0 && workGet(n + 5) == place }
 
 // Only the question of the first block and its quick end remain of a body. The other
 // way leads to a new block with the call.

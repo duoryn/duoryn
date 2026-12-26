@@ -121,7 +121,8 @@ fn signatures() {
     // The first minute has no code before it, and a secret can be missing.
     assert(loginCodeStep(app, "000000", 0, 0) == None && loginCodeStep(bytes(0), loginCode(bytes(0), 1000), 1000, 0) == None)
     // Everybody could sign with an empty key.
-    match tokenPayload(signToken("{}", bytes(0)), bytes(0), 1000) {
+    let head = base64Url("{\"alg\":\"HS256\"}") + "." + base64Url("{}")
+    match tokenPayload(head + "." + base64Url(hmacSha256(bytes(0), head)), bytes(0), 1000) {
         Ok(_payload) { assert(false) }
         Err(reason) { assert(reason == "the key for the tokens is empty") }
     }

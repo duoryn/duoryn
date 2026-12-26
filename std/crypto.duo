@@ -2,9 +2,9 @@
 fn sha256(data: Bytes) -> Bytes { return digest(256, data) }
 
 /// Derive 32 bytes from a password. Each guess costs an attacker as many
-/// rounds. Store the salt and the number of rounds beside the result.
+/// rounds, 1 or more. Store the salt and the number of rounds beside the result.
 fn pbkdf2Sha256(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
-    return stretchedKey(password, salt, max(1, rounds))
+    return stretchedKey(password, salt, rounds)
 }
 
 /// A text to store instead of a password. It holds a random salt and the
@@ -268,8 +268,10 @@ fn timeUuid() -> Text uses random, clock {
 }
 
 /// Sign a payload such as {"sub":"7","exp":1798761600} as a JSON web token
-/// with HS256. Use a random key of 32 bytes or more.
+/// with HS256. Use a random key of 32 bytes or more. An empty key ends the
+/// program, because everybody could sign with it.
 fn signToken(payload: Text, key: Bytes) -> Text {
+    assert(key.len > 0, "the key for the tokens is empty")
     let head = base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") + "." + base64Url(payload)
     return head + "." + base64Url(hmacSha256(key, head))
 }
@@ -395,8 +397,14 @@ private fn rsaBlock(size: Int, hash: Bytes) -> Bytes {
     return block
 }
 
-/// Whether the modulus of an RSA key has 2048 bits or more.
-fn rsaStrong(modulus: Bytes) -> Bool { return modulus.len > 256 || modulus.len == 256 && modulus[0] > 127 }
+/// Whether the modulus of an RSA key has 2048 bits or more. Zeros in front do not
+/// count.
+fn rsaStrong(modulus: Bytes) -> Bool {
+    var from = 0
+    while from < modulus.len && modulus[from] == 0 { from += 1 }
+    let size = modulus.len - from
+    return size > 256 || size == 256 && modulus[from] > 127
+}
 
 // What stands before the digest, with the values for SHA-256.
 private const RSA_DIGEST: List<Int> = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
@@ -628,9 +636,12 @@ fn signWith(key: PrivateKey, message: Bytes) -> Result<Bytes> {
     return Ok(seal)
 }
 
-/// The public half as a JSON web key, for the list of keys that others read.
+/// The public half as a JSON web key, for the list of keys that others read. An
+/// empty `kid` leaves the name of the key out.
 fn publicJson(key: PrivateKey, kid: Text) -> Result<Text> {
-    let start = "{\"kid\":" + jsonQuote(kid) + ",\"use\":\"sig\",\"alg\":\"" + key.algorithm + "\",\"kty\":"
+    if !["RS256", "ES256", "EdDSA"].contains(key.algorithm) { return Err("expected the algorithm RS256, ES256 or EdDSA, found " + quoted(key.algorithm)) }
+    let name = if kid == "" { "" } else { "\"kid\":" + jsonQuote(kid) + "," }
+    let start = "{" + name + "\"use\":\"sig\",\"alg\":\"" + key.algorithm + "\",\"kty\":"
     if key.algorithm == "EdDSA" { return Ok(start + "\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + base64Url(ed25519Key(key.secret)?) + "\"}") }
     if key.algorithm == "RS256" { return Ok(start + "\"RSA\",\"n\":\"" + base64Url(key.modulus) + "\",\"e\":\"" + base64Url(key.exponent) + "\"}") }
     let point = p256Key(key.secret)?

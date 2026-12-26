@@ -53,10 +53,11 @@ A sign or a word of the language stands where a name or a value has to be.
 | `a & b`, `a << 2` | `bitAnd(a, b)`, `shiftLeft(a, 2)` |
 | `let match = 4` | another name, `match` is a word of the language |
 | `{"a": 1}` | `emptyMap<Text, Int>()` and `m["a"] = 1` |
+| `record Job { run: fn() }`, `List<fn(Int)>` | a function type only for a parameter, as in `fn repeat(times: Int, body: fn())` |
 
 ## E105 The head of a function or a test is not complete
 
-Behind the parameters stand `-> TYPE` for a result, then `uses` with the permissions and the promises `noalloc`, `retains 2B` and `peak 8MiB`, then the body in braces. A function has at most 16 parameters.
+Behind the parameters stand `-> TYPE` for a result, then `uses` with the permissions and the promises `noalloc`, `retains 2B` and `peak 8MiB`, then the body in braces. A function has at most 16 parameters. The variables that stand behind the `=>` of an argument count as well.
 
 ```duoryn
 fn size(path: Text) -> Result<Int> uses files {
@@ -76,7 +77,7 @@ Some signs can stand nowhere, not even in a comment, because an editor or a term
 
 ## E108 A number is too large
 
-An Int goes from -9223372036854775808 to 9223372036854775807. Larger values need a Float such as `1e20`.
+An Int goes from -9223372036854775808 to 9223372036854775807. Larger values need a Float such as `1e20`, or a [Decimal](language.md#money-and-other-exact-numbers), which has up to 10,000 digits on each side of the point.
 
 ## E109 The file is not UTF-8
 
@@ -122,9 +123,17 @@ The message names the type that is expected and the one that stands there. No va
 | `Int` | `Float` | `n.toFloat()` |
 | `Float` | `Int` | `x.toInt()` |
 | `Text` | `Int` | `parseInt(text)?` |
+| `Int` | `Decimal` | `decimalOf(n)` |
+| `Float` | `Decimal` | `decimalOfFloat(x)?`, or say the type where the number stands: `let x: Decimal = 0.1` |
+| `Text` | `Decimal` | `decimal(text)?` |
+| `Decimal` | `Text` | `a.decimalText()` |
 | `Result<T>` | `T` | `value?`, `value.getOr(other)` or `match` |
 | `Option<T>` | `T` | `value.getOr(other)` or `match` |
 | any | `Text` for `print` | `toJson(value)` |
+
+A variable that holds a `Result` or an `Option` is best repaired where it gets its value. The message names that line, such as `a in line 4 is a Result, write ? behind decimal(...) there`.
+
+A `Decimal` has `+`, `-` and `*`, but no `/` and no `%`, because you have to say how a quotient is rounded: `a.dividedBy(b, 2, Rounding.HalfUp)`. The compiler learns from the first value of a list or of an `if` what the others are, so `[0.5, price]` needs a type: `let prices: List<Decimal> = [0.5, price]`.
 
 `NAME gives no value` means that a function without a result stands where a value is needed. An empty list, an empty map and `None` get their type from the place where they stand, or from a form such as `emptyList<Int>()`.
 
@@ -156,7 +165,7 @@ A program cannot have two declarations with one name, and none with the name of 
 
 ## E212 The type of a generic function is not clear
 
-The arguments decide what a type parameter stands for, and all of them have to agree. When no argument tells it, write it down, such as `first<Int>(...)`.
+The arguments decide what a type parameter stands for, and all of them have to agree. When no argument tells it, write it down, such as `first<Int>(...)`. The types of the names in front of `=>` come from the other arguments.
 
 ## E213 This line does nothing
 
@@ -184,13 +193,15 @@ A record contains itself without a way to end. Put the inner one into an `Option
 
 Nothing in front of the call can end the function, so it would call itself until the stack is full. When the function has the name of an operation, such as `upper`, the call inside means the function and not the operation. Give it another name.
 
+A function that takes a function gets a version for each argument. One that calls itself with a new `=>` each time would need versions without an end. Hand its own parameter on as it is, or write a loop.
+
 ## E301 The result keeps more than promised
 
 `retains 2B` promises that the result keeps at most two bytes of a larger value alive, and the compiler cannot prove it for this `return`. See the [memory guide](memory.md).
 
 ## E302 A noalloc function takes memory
 
-`noalloc` promises that a function takes no memory and has no effects. The message names what it uses.
+`noalloc` promises that a function takes no memory and has no effects. The message names what it uses. An item of a list of records or enum values needs memory when it goes on as a whole, so pass its fields or take it apart with `match` instead.
 
 ## E303 A permission is missing
 
@@ -201,6 +212,8 @@ fn load(path: Text) -> Result<Text> uses files {
     return readText(path)
 }
 ```
+
+A parameter such as `body: fn(Text) uses files` names what its function may use, and the function that has this parameter declares it as well.
 
 ## E304 A part of a buffer cannot go
 
@@ -248,6 +261,18 @@ A `Result` stands on a line of its own, so nobody would notice a failure. Write 
 ## E503 Braces in a text stay as they are
 
 A text has no places for values. Join its parts, such as `"Hello " + name`. Only `duoryn lint` reports this.
+
+## E504 A loop has no numbers
+
+`for i in 3..0` has no round, because a range counts only up. Count up and turn the number around:
+
+```duoryn
+fn main() {
+    for i in 0..3 { print(2 - i) }
+}
+```
+
+This prints 2, 1 and 0.
 
 ## E601 A command has a word too many
 

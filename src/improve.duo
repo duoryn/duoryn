@@ -387,8 +387,8 @@ fn release(n: Int) uses workspace {
 }
 
 // A value that its only user can read from memory itself: nothing between them
-// writes there. The runtime also talks to other processes over memory, so its
-// reads keep their order among each other.
+// writes there. The runtime also talks to other processes over memory, and so does a
+// program that shares some of it, so their reads keep their order among each other.
 fn mayHold(value: Int, user: Int, now: Int) -> Bool uses workspace {
     return value != 0 && (workGet(value) == LOAD) && workGet(value + 10) == 1 && workGet(value + 9) == workGet(user + 9) && workGet(value + 12) == now
 }
@@ -397,7 +397,7 @@ fn hold(value: Int) uses workspace { workSet(value + 13, 1) }
 
 // Choose the form of every instruction, from the first to the last one.
 fn foldOperands() uses workspace, console {
-    let volatile = workGet(workGet(SUBJECT) + 10) == 1
+    let volatile = workGet(workGet(SUBJECT) + 10) == 1 || workGet(SHARES) == 1
     var now = 1
     for i in 0..workGet(ORDERED) {
         let b = workGet(workGet(ORDER) + i)
@@ -522,7 +522,8 @@ fn chooseClasses() uses workspace {
             while n != 0 && workGet(n) == PHI {
                 for j in 0..workGet(n + 2) {
                     let value = workGet(workGet(n + 1) + j)
-                    if workGet(n + 14) == 0 && workGet(value + 14) == 2 {
+                    // 0 and 0.0 are the same constant, so it says nothing about a counter that begins there.
+                    if workGet(n + 14) == 0 && workGet(value + 14) == 2 && workGet(value) != CONSTANT {
                         workSet(n + 14, 2)
                         changed = true
                     }

@@ -51,6 +51,7 @@ class Case:
     def type(self, known, depth=0):
         r = self.r
         k = r.randrange(10 if depth < 3 else 4)
+        if r.random() < .1: return ("Decimal",)
         if k < 4: return [("Int",), ("Text",), ("Bool",), ("Float",)][k]
         if k < 6: return ("list", self.type(known, depth + 1))
         if k == 6: return ("option", self.type(known, depth + 1))
@@ -66,6 +67,7 @@ class Case:
         if t[0] == "Text": v = r.choice(["", "a", "ä", "quote\"", "x: 1, y"]); return json.dumps(v, ensure_ascii=False), self.plain(v)
         if t[0] == "Bool": v = r.choice(["true", "false"]); return v, v
         if t[0] == "Float": v = r.choice([0.0, 1.5, -2.25, 1e300]); return repr(v), number(v)
+        if t[0] == "Decimal": v = r.choice(["0", "5", "-12.50", "0.000000001", "123456789012345678901234567890.123"]); return f'fixed("{v}")', exact(v)
         few = range(r.choice([0, 1, 2]) if depth < 3 else 0)
         if t[0] == "list":
             parts = [self.literal(t[1], depth + 1) for _ in few if t[1][0] != "record" or t[1][1] < len(self.records)]
@@ -102,6 +104,10 @@ class Case:
         if t[0] == "Text": return r.choice(TEXTS) if r.random() < .7 else "".join(r.choice("abc \"\\é\n") for _ in range(r.randrange(40)))
         if t[0] == "Bool": return r.random() < .5
         if t[0] == "Float": return r.choice([0.0, 1.0, -2.5, 1e-7, 1e300, 5e-324, 0.1, r.random(), r.uniform(-1e6, 1e6), float(r.randrange(10 ** 6)), 3])
+        if t[0] == "Decimal":
+            v = r.choice(["0", "-0", "0.10", "19.99", "-1E-7", "1e+20", "100.000", "1e10000", "1e10001", "-1e-10000", "1e-10001", "0e99999999999999999999", "9" * 19, f"{r.randrange(-10 ** 9, 10 ** 9)}.{r.randrange(10 ** 12):012}",
+                          f"{r.randrange(10 ** 30)}e{r.randrange(-60, 60)}", "0." + "0" * r.randrange(30) + str(r.randrange(1, 10 ** 12))])
+            return v if r.random() < .3 else Plain(v)
         if t[0] == "list": return [self.value(t[1], depth + 1) for _ in range(few)]
         if t[0] == "option": return None if r.random() < .4 else self.value(t[1], depth + 1)
         if t[0] == "map": return Pairs([(str(self.value(("Int",))) if t[1] == "Int" else self.value(("Text",)), self.value(t[2], depth + 1)) for _ in range(few)]).unique()
@@ -115,6 +121,7 @@ class Case:
         gap = (lambda: r.choice(["", "", "", " ", "\n", " \t\r\n "])) if self.loose else (lambda: "")
         if isinstance(v, Pairs): return "{" + gap() + ",".join(gap() + self.string(k) + gap() + ":" + gap() + self.dump(x) + gap() for k, x in v) + "}"
         if isinstance(v, list): return "[" + gap() + ",".join(gap() + self.dump(x) + gap() for x in v) + "]"
+        if isinstance(v, Plain): return v
         if isinstance(v, str): return self.string(v)
         if isinstance(v, float) and r.random() < .3: return r.choice([repr(v), f"{v:.20e}", f"{v:E}" if float(f"{v:E}") == v else repr(v)])
         return json.dumps(v)
@@ -142,6 +149,13 @@ class Case:
             x = float(v)
             if x in (float("inf"), -float("inf")): outside("Float outside its range")
             return number(x)
+        if kind == "Decimal":
+            if type(v) not in (Whole, Decimal, str) or type(v) is str and not re.fullmatch(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?", v, re.A):
+                if type(v) is str: raise Problem(f"expected Decimal at {path or 'the top level'}, found another text")
+                wrong("expected Decimal")
+            x = exact(v)
+            if x is None: outside("Decimal with more than 10000 digits on one side of the point")
+            return x
         if kind == "option": return "null" if v is None else self.read(t[1], v, path)
         if kind == "list":
             if type(v) is not list: wrong("expected a list")
@@ -195,7 +209,7 @@ class Case:
         return value
 
     def source(self):
-        lines = []
+        lines = ["use decimal", "fn fixed(text: Text) -> Decimal { return decimal(text).getOr(Decimal {}) }"]
         for i, fields in enumerate(self.records):
             lines.append(f"record R{i} {{")
             for name, alias, t, other in fields: lines.append(f"    {name}: {self.spell(t)}" + (f" as {json.dumps(alias, ensure_ascii=False)}" if alias != name else "") + (" = " + other[0] if other else ""))
@@ -247,6 +261,20 @@ fn digit(c: Int) -> Int {{
     return c - 48
 }}
 """
+
+
+class Plain(str): """A number as it stands in JSON."""
+
+
+def exact(text):
+    """All digits of a number without an exponent, or None for too many."""
+    sign, whole, part, power = re.fullmatch(r"(-?)([0-9]+)\.?([0-9]*)(?:[eE]([-+]?[0-9]+))?", text).groups()
+    digits, scale = (whole + part).lstrip("0"), len(part) - max(min(int(power or 0), 10 ** 9), -10 ** 9)
+    if not digits: return "0"
+    if scale > 10000 or len(digits) - scale > 10000: return None
+    if scale <= 0: return sign + digits + "0" * -scale
+    digits = digits.rjust(scale + 1, "0")
+    return sign + (digits[:-scale] + "." + digits[-scale:]).rstrip("0").rstrip(".")
 
 
 class Whole(str): pass

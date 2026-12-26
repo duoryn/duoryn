@@ -17,14 +17,6 @@ fn out(b: Int) uses workspace, console {
     workSet(9, i + 1)
 }
 
-fn hexDigit(c: Int) -> Int {
-    if digit(c) {
-        return c - 48
-    }
-    assert(c >= 97 && c <= 102)
-    return c - 87
-}
-
 // Push RAX.
 fn pushValue() uses workspace, console { out(80) }
 
@@ -272,11 +264,13 @@ fn backLess(to: Int) uses workspace, console {
 // Code for rare cases stands behind the function: the place where it goes on
 // and its source token, then the jumps that lead there. READS a byte, STORES
 // one in a variable, PUSHES the value in RAX onto the list in RCX and stores the new
-// list in a variable, or PUSHES_AT the address in the variable.
+// list in a variable, or PUSHES_AT the address in the variable. For a list of rows, the
+// fields of a row times 8 come on top, see rows.duo. WRITES writes a shared number.
 const READS = 0
 const STORES = 1
 const PUSHES = 2
 const PUSHES_AT = 3
+const WRITES = 4
 
 fn later(sites: List<Int>, p: Int, what: Int) uses workspace, console {
     let rare = irSpace(6 + sites.len)
@@ -299,7 +293,8 @@ fn rareCases() uses workspace, console {
     while rare != 0 {
         for i in 0..workGet(rare + 3) { bind(workGet(rare + 6 + i)) }
         workSet(2, workGet(rare + 2))
-        let what = workGet(rare + 4)
+        let what = workGet(rare + 4) % 8
+        let fields = workGet(rare + 4) / 8
         let p = workGet(rare + 5)
         if what == READS {
             emit("51 50")
@@ -308,7 +303,10 @@ fn rareCases() uses workspace, console {
             emit("52 51 50")
             runtime("__put")
             save(p)
-        } else {
+        } else if what == WRITES {
+            emit("50 51")
+            runtime("__setSharedInt")
+        } else if fields > 0 { roomForRow(p, what == PUSHES_AT, fields) } else {
             emit("51 50")
             runtime("__listPush")
             if what == PUSHES { save(p) } else {
@@ -406,14 +404,14 @@ fn stringLiteral() uses workspace, console {
             } else if b == 102 {
                 b = 12
             } else if b == 117 {
-                let hi = escapeCode(p + 1)
+                let hi = escapeCode(p + 1, last)
                 p += 4
                 var scalar = hi
                 if hi >= 55296 && hi <= 56319 {
                     if source(p + 1) != 92 || source(p + 2) != 117 {
                         escapeProblem(p - 5, "is the first half of a character, write its second half behind it or the character itself")
                     }
-                    let lo = escapeCode(p + 3)
+                    let lo = escapeCode(p + 3, last)
                     if lo < 56320 || lo > 57343 { escapeProblem(p + 1, "is no second half of a character, write the character itself") }
                     scalar = 65536 + (hi - 55296) * 1024 + lo - 56320
                     p += 6
@@ -486,7 +484,7 @@ fn usesWorkspace() -> Bool uses workspace {
         let f = func(i)
         // The default value of a field may use everything, so its text counts.
         if workGet(f + 48) == 4 {
-            for at in workGet(f + 1)..workGet(f + 2) { if named(token(at), "workGet") || named(token(at), "workSet") { return true } }
+            for at in workGet(f + 1)..workGet(f + 2) { if named(token(at), "workGet") || named(token(at), "workSet") || spelling(token(at)).startsWith("work") && operationNeeds(spelling(token(at)), 0) == "workspace" { return true } }
         } else if workGet(f + 10) != 1 && has(workGet(f + 6), 16) { return true }
     }
     return false
@@ -505,6 +503,50 @@ fn inlineWorkspace(write: Bool) uses workspace, console {
     bits(553648128, 4)
 }
 
+// Write the number on the stack to the place of the shared memory below it. A process that has
+// sealed a part, and a place outside, are for the runtime.
+fn inlineSharedWrite() uses workspace, console {
+    emit("59 58 48 85 c0 0f 88")
+    let below = reserve()
+    emit("48 8d 50 07 48 3b 14 25")
+    bits(268500912, 4)
+    emit("0f 83")
+    let behind = reserve()
+    emit("48 83 3c 25")
+    bits(268500920, 4)
+    emit("00 0f 85")
+    let sealed = reserve()
+    emit("48 ba")
+    bits(17592186044416, 8)
+    emit("48 89 0c 10")
+    later([below, behind, sealed], 0, WRITES)
+}
+
+// Read a number of 1 to 8 bytes at a place of the shared memory that waits on the stack.
+// There is always a page behind the end, so 8 bytes can be read at any place.
+fn inlineShared(size: Int) uses workspace, console {
+    emit("58 48 c7 c1")
+    bits(size, 4)
+    // The first and the last byte have to be inside.
+    emit("48 85 c0 0f 88")
+    failsAt("__sharedFailure")
+    emit("48 8d 50")
+    out(size - 1)
+    emit("48 3b 14 25")
+    bits(268500912, 4)
+    emit("0f 83")
+    failsAt("__sharedFailure")
+    emit("48 ba")
+    bits(17592186044416, 8)
+    if size == 1 { emit("48 0f b6 04 10") } else { emit("48 8b 04 10") }
+    if size > 1 && size < 8 {
+        emit("48 c1 e0")
+        out(64 - 8 * size)
+        emit("48 c1 e8")
+        out(64 - 8 * size)
+    }
+}
+
 // Call a function of the runtime with the value in RAX as its argument. The
 // optimizer does not see the start of a program, so it takes its way at once.
 fn enterWith(name: Text) uses workspace, console {
@@ -515,6 +557,13 @@ fn enterWith(name: Text) uses workspace, console {
 // How often a test with parameters runs, and the number that its values start from.
 const TEST_RUNS = 486
 const TEST_SEED = 487
+
+// Where the start of a profiled program names its table of functions, then the handler of
+// its timer and the way back from it.
+const PROFILE = 489
+
+// Whether a function is a test that runs. chooseTests leaves some out.
+fn chosenTest(f: Int) -> Bool uses workspace { return workGet(f + 48) == 1 && workGet(f + 52) == 0 }
 
 fn elfStart() uses workspace, console {
     // ELF64, ET_EXEC, EM_X86_64. Three program headers and no sections.
@@ -556,14 +605,20 @@ fn elfStart() uses workspace, console {
     if workspace {
         if compiles() { runtime("__openTables") } else { runtime("__openWorkspace") }
     }
-    if workGet(24) == 2 { runtime("__profileStart") }
+    if workGet(24) == 2 {
+        // The linker writes the address of the table of functions here.
+        emit("48 b8")
+        workSet(PROFILE, pc())
+        bits(0, 8)
+        enterWith("__profileStart")
+    }
     if workGet(17) == 1 {
         immediate(workGet(TEST_RUNS))
         enterWith("__planRuns")
         immediate(workGet(TEST_SEED))
         enterWith("__planSeed")
         for i in 0..workGet(6) {
-            if workGet(func(i) + 48) == 1 {
+            if chosenTest(func(i)) {
                 let saved = cursor()
                 workSet(2, workGet(func(i) + 15) + 1)
                 stringLiteral()
@@ -587,6 +642,15 @@ fn elfStart() uses workspace, console {
         enterWith("__report")
     }
     emit("31 ff b8 3c 00 00 00 0f 05 0f 0b")
+    if workGet(24) == 2 {
+        workSet(PROFILE + 1, pc())
+        // The handler of the timer: the place of the processor counts from the start of
+        // the program, and every other one is the last counter.
+        emit("48 8b 82 a8 00 00 00 48 2d 00 00 40 00 b9 00 00 00 04 48 39 c8 48 0f 43 c1")
+        emit("48 b9 00 00 00 00 ff 0f 00 00 f0 ff 04 81 c3")
+        workSet(PROFILE + 2, pc())
+        emit("b8 0f 00 00 00 0f 05")
+    }
     workSet(12, pc())
 }
 
@@ -724,8 +788,10 @@ fn characterEnd(start: Int) -> Int uses workspace {
     return p
 }
 
-fn escapeCode(start: Int) -> Int uses workspace, console {
-    if start + 4 > end(cursor()) - 1 { badUnicode(start) }
+// The four digits have to stand in front of the end of the text. The cursor can be
+// somewhere else, at the use of a constant.
+fn escapeCode(start: Int, last: Int) -> Int uses workspace, console {
+    if start + 4 > last { badUnicode(start) }
     var n = 0
     for i in start..start + 4 {
         let c = source(i)
