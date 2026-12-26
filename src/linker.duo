@@ -145,6 +145,7 @@ fn analyze() uses workspace, console {
             }
         }
     }
+    tellLost()
 }
 
 // What a function is responsible for: a package that calls its parameter does not use the

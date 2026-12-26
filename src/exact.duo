@@ -46,10 +46,17 @@ fn callExact(name: Text) uses workspace, console {
 fn readsExact(f: Int) -> Bool uses workspace { return f != 0 && workGet(EXACT) != 0 && f == exactFunction("decimal") }
 
 // The result of decimal for the only argument on the stack, when that is an Int or a Decimal.
+// Nothing can fail then, so it is the number itself. A ? behind it may stay, for code that
+// does not know which kind of value it has.
 fn readDecimal(t: Int) -> Int uses workspace, console {
+    let open = current() == 63
     if t == 1 {
         invoke(exactFunction("decimalOf"))
-        pushValue()
+        if open { pushValue() }
+    } else if !open { emit("58") }
+    if !open {
+        workSet(16, -1)
+        return workGet(EXACT)
     }
     effect(64)
     makeChoice(1, true)
@@ -66,6 +73,21 @@ fn exactHere(at: Int) -> Bool uses workspace {
     if workGet(EXACT) == 0 || workGet(95) != at || workGet(94) != workGet(EXACT) || !numberAt(cursor()) { return false }
     let next = token(cursor() + 1)
     return next != 46 && next != 91 && next != 63
+}
+
+// Whether the expression that starts at the cursor should be a Decimal.
+fn exactAsked() -> Bool uses workspace { return workGet(95) == cursor() && isExact(workGet(94)) }
+
+// A value of type t in RAX, which starts an expression that should be a Decimal. An Int
+// becomes one, because each Int fits exactly. That happens in front of the operators, so
+// all of them are exact, and a / b has to say how to round.
+fn becomesExact(t: Int, minimum: Int) -> Int uses workspace, console {
+    let rank = precedence(current())
+    if t != 1 || rank > 0 && rank < 5 && rank >= minimum { return t }
+    // Another version of a generic function can want something else here.
+    workSet(95, 0)
+    callExact("decimalOf")
+    return workGet(EXACT)
 }
 
 // The number at the cursor as constant data: the list that is the only field of the
@@ -173,12 +195,13 @@ fn numbersFirst(minimum: Int) uses workspace, console {
 // Learn from the right side of the operator at a token what the numbers at the cursor are.
 fn readRight(sign: Int, minimum: Int) uses workspace, console {
     let note = noteIR()
+    let asked = exactAsked()
     if workGet(40) == 1 {
         let first = cursor()
         let wanted = workGet(94)
         let place = workGet(95)
         workSet(2, sign + 1)
-        expect(0)
+        expect(if asked { wanted } else { 0 })
         let right = expression(minimum)
         if isExact(right) { workSet(note, 1) }
         workSet(READ_AHEAD, sign + 1)
@@ -189,7 +212,7 @@ fn readRight(sign: Int, minimum: Int) uses workspace, console {
         workSet(94, wanted)
         workSet(95, place)
     }
-    workSet(UNASKED, sign + 1)
+    workSet(UNASKED, if asked { 0 } else { sign + 1 })
     if workGet(note) == 1 { expect(workGet(EXACT)) }
 }
 
@@ -218,16 +241,45 @@ fn combineExact(op: Int) -> Int uses workspace, console {
     return workGet(EXACT)
 }
 
-// The right side of an operator behind an Int or a Float.
-fn typedBeside(minimum: Int, t: Int, first: Int) uses workspace, console {
+// An operator between an Int, which waits on the stack, and the Decimal in RAX.
+fn combineBehind(op: Int) -> Int uses workspace, console {
+    let floor = locals()
+    let right = declare(0, workGet(EXACT), false)
+    save(right)
+    emit("58")
+    callExact("decimalOf")
+    pushValue()
+    load(right)
+    workSet(13, floor)
+    return combineExact(op)
+}
+
+// The right side of an operator behind an Int or a Float. The answer is whether it is a
+// Decimal behind an Int.
+fn typedBeside(minimum: Int, t: Int, first: Int) -> Bool uses workspace, console {
     let at = cursor()
     let got = expression(minimum)
     noExactBeside(got, t, first, at - 1)
+    if t == 1 && isExact(got) { return true }
     if !suits(got, t) {
         if got == 0 { givesNothing() }
         workSet(2, at)
         checkType(got, t)
     }
+    return false
+}
+
+// The / between these tokens whose quotient is a part of the value, or 0. What stands in
+// the brackets of a call or an index has its own meaning.
+fn quotientIn(first: Int, end: Int) -> Int uses workspace {
+    var at = first
+    while at < end {
+        let c = token(at)
+        if c == 47 { return at }
+        let called = at > first && (token(at - 1) >= 1120000 || token(at - 1) == 62)
+        at = if c == 91 { closing(at, 91, 93) } else if c == 40 && called { closing(at, 40, 41) } else { at + 1 }
+    }
+    return 0
 }
 
 // The other repair for a name whose value is a number in the source: its type.
@@ -243,13 +295,44 @@ fn exactSource(at: Int) -> Text uses workspace {
     return ", or write " + spanText(begin(value - 2), end(value - 2)) + ": Decimal = " + spanText(begin(value), end(digits)) + " in line " + intText(line(value))
 }
 
-// Stop when a Decimal follows an Int or a Float that starts at the token `first`. The
-// operator stands at `next`.
+// Stop when a Decimal follows a Float that starts at the token `first`, or an Int that has
+// lost its fraction. The operator stands at `next`.
 fn noExactBeside(got: Int, t: Int, first: Int, next: Int) uses workspace, console {
     if !isExact(got) || t != 1 && t != 5 { return }
+    if t == 1 {
+        noQuotient(first, next)
+        return
+    }
     let name = pathHere(first, next)
     workSet(2, first)
-    stop("E206 " + if t == 1 { "an Int" } else { "a Float" } + " and a Decimal do not go together, " + if name == "" { if t == 1 { "decimalOf(n) makes a Decimal of the Int" } else { "decimalOfFloat(x)? makes a Decimal of the Float" } } else { "write " + if t == 1 { "decimalOf(" + name + ")" } else { "decimalOfFloat(" + name + ")?" } } + exactSource(first))
+    stop("E206 a Float and a Decimal do not go together, " + if name == "" { "decimalOfFloat(x)? makes a Decimal of the Float" } else { "write decimalOfFloat(" + name + ")?" } + exactSource(first))
+}
+
+// An Int between these tokens becomes a Decimal, so a fraction must not be lost before.
+fn noQuotient(first: Int, end: Int) uses workspace, console {
+    let quotient = quotientIn(first, end)
+    if quotient != 0 {
+        workSet(2, quotient)
+        stop("E206 this / drops the fraction before the Decimal behind it comes, so put the Decimal in front and write .dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round, or say that the fraction may go with decimalOf(a / b)")
+    }
+}
+
+// An Int in RAX in front of .name(...), whose function takes a Decimal there, becomes one.
+// It starts at the token `first`, and the answer is its type.
+fn receiverFor(id: Int, t: Int, first: Int) -> Int uses workspace, console {
+    let f = called(id)
+    if t != 1 || workGet(EXACT) == 0 || f == 0 || workGet(f + 3) == 0 || !isExact(workGet(f + 17)) { return t }
+    noQuotient(first, cursor() - 2)
+    callExact("decimalOf")
+    return workGet(EXACT)
+}
+
+// The repair for total += price, where total started as a plain number: its type.
+fn exactStart() -> Text uses workspace {
+    let at = workGet(STATEMENT)
+    if token(at) < 1120000 || token(at + 1) < 256 || !assignment(token(at + 1)) { return "" }
+    let source = exactSource(at)
+    return if source == "" { "" } else { ", write" + source.slice(10, source.len) + ", so that it is exact from the start" }
 }
 
 // A Decimal behind numbers that were read without knowing that one is meant.

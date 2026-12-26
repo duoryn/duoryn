@@ -48,7 +48,15 @@ fn assertion() uses workspace, console {
         let left = declare(0, 1, false)
         save(left)
         advance()
-        if workGet(EXACT) != 0 { typedBeside(5, 1, first) } else { typed(5, 1) }
+        if workGet(EXACT) == 0 { typed(5, 1) } else if typedBeside(5, 1, first) {
+            let right = kept(workGet(EXACT))
+            load(left)
+            callExact("decimalOf")
+            compareAndShow(op, workGet(EXACT), kept(workGet(EXACT)), right)
+            workSet(13, floor)
+            workSet(53, held)
+            return
+        }
         let right = declare(0, 1, false)
         save(right)
         loadInto(1, left)
@@ -80,7 +88,13 @@ fn assertion() uses workspace, console {
             checkType(got, t)
         }
     } else if t == 5 && workGet(EXACT) != 0 { typedBeside(5, t, first) } else { typed(5, t) }
-    let right = kept(t)
+    compareAndShow(op, t, left, kept(t))
+    workSet(13, floor)
+    workSet(53, held)
+}
+
+// The end of an assert with two kept values: the comparison, and what it says when it fails.
+fn compareAndShow(op: Int, t: Int, left: Int, right: Int) uses workspace, console {
     compareKept(op, t, left, right)
     let fine = branch(true)
     if t == 4 {
@@ -101,8 +115,6 @@ fn assertion() uses workspace, console {
         dropLocal(left)
         dropLocal(right)
     }
-    workSet(13, floor)
-    workSet(53, held)
 }
 
 // The end of an assert that shows no values, with the reason if there is one.

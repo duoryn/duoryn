@@ -482,6 +482,15 @@ fn openForItems(t: Int) -> Text uses workspace {
     return if inner == 4 || kind(inner) == 1 || isMap(inner) { howToOpen(t) } else { "" }
 }
 
+// In a program with exact numbers an Int and a number such as 0.5 go together behind a Decimal.
+fn exactFirst() -> Text uses workspace { return if workGet(EXACT) != 0 && precedence(token(cursor() - 1)) == 6 { ", or put a Decimal in front, such as price * n * 0.5" } else { "" } }
+
+// The easier way when a number behind a + is a part of what print writes.
+fn inPrint() -> Text uses workspace {
+    let word = token(workGet(STATEMENT))
+    return if token(cursor() - 1) == 43 && (named(word, "print") || named(word, "eprint")) { ", or give print several values, such as print(\"total\", n)" } else { "" }
+}
+
 // How to turn a value of one type into the expected one.
 fn conversion(expected: Int, got: Int) -> Text uses workspace {
     if suits(got, expected) { return "" }
@@ -492,16 +501,17 @@ fn conversion(expected: Int, got: Int) -> Text uses workspace {
         if got == 5 { return if name == "" { ", decimalOfFloat(x)? makes a Decimal of a Float, and a number itself such as 0.1 is exact here" } else { ", write decimalOfFloat(" + name + ")?" + source } }
         if got == 3 { return if name == "" { ", decimal(text)? reads a Decimal" } else { ", write decimal(" + name + ")?" } }
     }
+    if isExact(got) && (expected == 1 || expected == 5) && exactStart() != "" { return exactStart() }
     if isExact(got) && expected == 1 { return ", a.decimalInt()? makes an Int of a Decimal without a fraction" }
     if isExact(got) && expected == 5 { return ", parseFloat(a.decimalText())? makes a Float" }
-    if isExact(got) && expected == 3 { return ", a.decimalText() makes a Text" }
-    if expected == 3 && got == 1 { return ", intText(n) makes a Text" }
-    if expected == 3 && got == 5 { return ", floatText(x) makes a Text" }
+    if isExact(got) && expected == 3 { return ", a.decimalText() makes a Text" + inPrint() }
+    if expected == 3 && got == 1 { return ", intText(n) makes a Text" + inPrint() }
+    if expected == 3 && got == 5 { return ", floatText(x) makes a Text" + inPrint() }
     if expected == 3 && got == 4 { return ", tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text" }
     if expected == 3 && got != 0 && kind(got) != 2 && kind(got) != 5 && shows(got) { return ", toJson(value) makes a Text" }
     if kind(got) == 1 && workGet(got + 1) == expected { return ", items += part adds a whole List" }
-    if expected == 5 && got == 1 { return ", toFloat(n) makes a Float" }
-    if expected == 1 && got == 5 { return ", toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float" }
+    if expected == 5 && got == 1 { return ", toFloat(n) makes a Float" + exactFirst() }
+    if expected == 1 && got == 5 { return ", toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float" + exactFirst() }
     if expected == 1 && got == 3 { return ", parseInt(text) reads a number" }
     if expected == 2 && got == 1 {
         let before = token(cursor() - 1)

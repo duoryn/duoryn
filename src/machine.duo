@@ -296,17 +296,20 @@ fn machineCode(id: Int, signature: Int) -> Int uses workspace, console {
     // __writeInt: value, to -> where its decimal digits end. Needs 24 bytes of room.
     if named(id, "__writeInt") {
         checkType(signature, 11)
-        emit("5f 58 0f 1f 84 00 4e 01 81 80 0f 1f 84 00 c7 0f 00 00 48 85 c0 79 09 c6 07 2d 48 ff c7 48 f7 d8")
-        emit("48 83 f8 64 73 34 83 f8 0a 73 0e 83 c0 30 88 07 48 8d 47 01 e9 1f 01 00 00 6b c8 67 c1 e9 0a 6b")
-        emit("d1 0a 29 d0 c1 e0 08 8d 84 08 30 30 00 00 66 89 07 48 8d 47 02 e9 fe 00 00 00 31 f6 45 31 c9 45")
-        emit("31 d2 41 bb 38 00 00 00 48 3d 00 e1 f5 05 72 44 49 b8 fd ce 61 84 11 77 cc ab 49 89 c1 49 f7 e0")
-        emit("48 c1 ea 1a 48 69 ca 00 e1 f5 05 49 29 c9 48 89 d0 ff c6 48 3d 00 e1 f5 05 72 19 49 89 c2 49 f7")
-        emit("e0 48 c1 ea 1a 48 69 ca 00 e1 f5 05 49 29 ca 48 89 d0 ff c6 48 69 d0 bb b8 8d 06 48 c1 ea 28 48")
-        emit("69 ca 10 27 00 00 48 29 c8 48 c1 e0 20 48 09 d0 48 69 d0 f6 28 00 00 48 c1 ea 14 48 b9 7f 00 00")
-        emit("00 7f 00 00 00 48 21 ca 48 69 d2 ff ff 63 00 48 c1 e0 10 48 29 d0 48 6b d0 67 48 c1 ea 0a 48 b9")
-        emit("0f 00 0f 00 0f 00 0f 00 48 21 ca 48 69 d2 ff 09 00 00 48 c1 e0 08 48 29 d0 48 0f bc c8 44 21 d9")
-        emit("48 ba 30 30 30 30 30 30 30 30 48 01 d0 48 d3 e8 48 89 07 c1 e9 03 48 29 cf 48 83 c7 08 45 31 db")
-        emit("ff ce 78 11 4c 89 c8 0f 84 67 ff ff ff 4c 89 d0 e9 5f ff ff ff 48 89 f8")
+        emit("5f 58 0f 1f 84 00 9f 01 81 80 0f 1f 84 00 c7 0f 00 00 48 85 c0 79 09 c6 07 2d 48 ff c7 48 f7 d8")
+        emit("48 83 f8 64 73 34 83 f8 0a 73 0e 83 c0 30 88 07 48 8d 47 01 e9 70 01 00 00 6b c8 67 c1 e9 0a 6b")
+        emit("d1 0a 29 d0 c1 e0 08 8d 84 08 30 30 00 00 66 89 07 48 8d 47 02 e9 4f 01 00 00 48 3d 10 27 00 00")
+        emit("73 49 69 c8 7b 14 00 00 c1 e9 13 6b d1 64 29 d0 c1 e0 10 09 c8 6b d0 67 c1 ea 0a 81 e2 0f 00 0f")
+        emit("00 69 d2 ff 09 00 00 c1 e0 08 29 d0 48 0f bc c8 83 e1 08 05 30 30 30 30 d3 e8 89 07 c1 e9 03 48")
+        emit("8d 47 04 48 29 c8 e9 fe 00 00 00 31 f6 45 31 c9 45 31 d2 41 bb 38 00 00 00 48 3d 00 e1 f5 05 72")
+        emit("44 49 b8 fd ce 61 84 11 77 cc ab 49 89 c1 49 f7 e0 48 c1 ea 1a 48 69 ca 00 e1 f5 05 49 29 c9 48")
+        emit("89 d0 ff c6 48 3d 00 e1 f5 05 72 19 49 89 c2 49 f7 e0 48 c1 ea 1a 48 69 ca 00 e1 f5 05 49 29 ca")
+        emit("48 89 d0 ff c6 48 69 d0 bb b8 8d 06 48 c1 ea 28 48 69 ca 10 27 00 00 48 29 c8 48 c1 e0 20 48 09")
+        emit("d0 48 69 d0 f6 28 00 00 48 c1 ea 14 48 b9 7f 00 00 00 7f 00 00 00 48 21 ca 48 69 d2 ff ff 63 00")
+        emit("48 c1 e0 10 48 29 d0 48 6b d0 67 48 c1 ea 0a 48 b9 0f 00 0f 00 0f 00 0f 00 48 21 ca 48 69 d2 ff")
+        emit("09 00 00 48 c1 e0 08 48 29 d0 48 0f bc c8 44 21 d9 48 ba 30 30 30 30 30 30 30 30 48 01 d0 48 d3")
+        emit("e8 48 89 07 c1 e9 03 48 29 cf 48 83 c7 08 45 31 db ff ce 78 11 4c 89 c8 0f 84 67 ff ff ff 4c 89")
+        emit("d0 e9 5f ff ff ff 48 89 f8")
         return 1
     }
     // __copyPlain: from, end, to -> how many bytes came before a quote, backslash, control byte or the end

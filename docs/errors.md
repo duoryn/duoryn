@@ -123,7 +123,7 @@ The message names the type that is expected and the one that stands there. No va
 | `Int` | `Float` | `n.toFloat()` |
 | `Float` | `Int` | `x.toInt()` |
 | `Text` | `Int` | `parseInt(text)?` |
-| `Int` | `Decimal` | `decimalOf(n)` |
+| `Int` | `Decimal` | Nothing, it fits by itself. `decimalOf(n)` where no `Decimal` is expected |
 | `Float` | `Decimal` | `decimalOfFloat(x)?`, or say the type where the number stands: `let x: Decimal = 0.1` |
 | `Text` | `Decimal` | `decimal(text)?` |
 | `Decimal` | `Text` | `a.decimalText()` |
@@ -170,6 +170,8 @@ The arguments decide what a type parameter stands for, and all of them have to a
 ## E213 This line does nothing
 
 An expression stands on a line of its own and nobody uses its value. Often `return` is missing in front, or a changed copy has to go back into a variable. On a `var` the statement `items.push(3)` changes the list itself.
+
+This is also said about a call of your own function or one of a module, such as `price.plus(tax)`, when the function has no permission and no `assert` and so only works out its value. `price` stays as it is, so write `price += tax` or `let total = price + tax`.
 
 ## E214 A match or an enum is not complete
 

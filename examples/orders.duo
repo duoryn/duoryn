@@ -20,7 +20,7 @@ fn main() {
     let morning = orders
     orders[1].state = State.Paid(1250)
     orders[2].state = State.Sent("DU-7")
-    for order in orders { print(intText(order.id) + " " + describe(order.state)) }
+    for order in orders { print(order.id, describe(order.state)) }
     // The first list still holds what it held before the changes.
     print(morning.count(order => order.state == State.Open))
 }

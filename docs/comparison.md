@@ -150,17 +150,17 @@ What programs do all the time, written the same way in Duoryn and Rust. Median i
 
 Over all of them (geometric mean) Duoryn takes as long as Rust. It is quicker at sorting, trees, maps in their order and calls. It is slower where a text is split into many small ones, because each of them is an object of its own. Lists of records and of enum values were slower as well in the version of this table.
 
-The table is older than two improvements. Records of numbers have been part of their list since 0.8.0, and enum values of numbers since 0.9.0. On 26 December 2026 we ran 0.8.0, 0.9.0 and Rust 25 times side by side on one machine and took the least time of each, in milliseconds:
+The table is older than two improvements. Records of numbers have been part of their list since 0.8.0, and enum values of numbers since 0.9.0. On 26 December 2026 we ran 0.8.0, 0.9.0, 0.10.0 and Rust 25 times side by side on one machine and took the least time of each, in milliseconds:
 
-| Work | 0.8.0 | 0.9.0 | Rust | 0.9.0 / Rust |
-| --- | ---: | ---: | ---: | ---: |
-| Taking a formula apart and working it out | 9.3 | 3.9 | 4.0 | 0.96 |
-| A text of 900,000 parts | 10.5 | 6.0 | 7.4 | 0.82 |
-| A list of records, changed in place | 1.1 | 1.1 | 0.8 | 1.41 |
-| Shortest way with a heap of records | 2.8 | 2.8 | 2.5 | 1.14 |
-| Searching in a long text | 6.0 | 6.6 | 6.7 | 0.98 |
+| Work | 0.8.0 | 0.9.0 | 0.10.0 | Rust | 0.10.0 / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Taking a formula apart and working it out | 9.4 | 3.9 | 3.9 | 4.0 | 0.98 |
+| A text of 900,000 parts | 10.7 | 6.0 | 6.2 | 7.2 | 0.87 |
+| A list of records, changed in place | 1.1 | 1.1 | 1.1 | 0.8 | 1.41 |
+| Shortest way with a heap of records | 2.8 | 2.9 | 2.8 | 2.5 | 1.13 |
+| Searching in a long text | 6.0 | 6.5 | 6.1 | 6.6 | 0.93 |
 
-Searching takes 9 percent longer than in 0.8.0. The other rows differ from 0.8.0 by less than 7 percent.
+Most of the last row is building the text from 150,000 numbers. That was slower in 0.9.0, and 0.10.0 repairs it. Sorting records took 10 percent longer than in 0.9.0 in this run, with the same number of instructions, and in other runs it was the quicker one. All other rows differ from 0.9.0 by 5 percent or less.
 
 ## Work of a typical service
 

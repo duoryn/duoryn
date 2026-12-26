@@ -262,7 +262,8 @@ fn constantValue(f: Int) -> Int uses workspace, console {
         workSet(2, at + 1)
         return t
     }
-    if workGet(f + 17) > 0 || literalValue(f) {
+    // An Int constant as the value of a Decimal is worked out once, like a calculation.
+    if (workGet(f + 17) > 0 || literalValue(f)) && !isExact(t) {
         // The next pass finds a literal here and can choose shorter code.
         if workGet(40) == 1 && t != 2 {
             let note = irSpace(3)

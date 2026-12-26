@@ -6,8 +6,8 @@ numbers have groups of nine zeros, nines or a half, because carries, borrows and
 the estimates of a long division go wrong there first.
 
 Between them come random programs with the operators +, -, * and the comparisons, with
-numbers in the source and with print of several values. Python works out what each prints,
-also in which order the values are calculated.
+numbers in the source, with Ints where a Decimal is wanted, and with print of several values.
+Python works out what each prints, also in which order the values are calculated.
 """
 import argparse, math, os, random, subprocess, sys, tempfile, time
 from fractions import Fraction
@@ -225,6 +225,28 @@ class Program:
         if k == 4: return f"({a})", f
         return self.binary((a, f), self.number(depth - 1))
 
+    def entire(self):
+        """An Int that is no number in the source. Beside a Decimal it becomes one."""
+        r = self.r
+        n = r.choice([0, 1, -1, 2 ** 63 - 1, -2 ** 63 + 1, 10 ** 9, -10 ** 18, r.randrange(-100, 100), r.randrange(-2 ** 63 + 1, 2 ** 63)])
+        k = r.randrange(5)
+        if k == 0 or not self.whole:
+            word = f"i{r.randrange(100)}"
+            return f'told({n}, "{word}")', lambda: self.out.append(word) or Fraction(n)
+        if k == 1: n = r.randrange(5); return f'"{"x" * n}".len', lambda: Fraction(n)
+        name, x = r.choice(self.whole)
+        if k == 2: return f"-{name}", lambda: -x
+        return name, lambda: x
+
+    def mixed(self, depth):
+        """Ints and numbers in the source, for a place that wants a Decimal."""
+        r = self.r
+        if not depth or r.random() < .3: return self.entire() if r.random() < .6 else self.number(0)
+        if r.random() < .2:
+            code, f = self.mixed(depth - 1)
+            return "-" + (code if simple(code) and code[0] != "-" else f"({code})"), lambda: -f()
+        return self.binary(self.mixed(depth - 1), self.mixed(depth - 1))
+
     def binary(self, left, right):
         op = self.r.choice("+-*")
         (a, f), (b, g) = left, right
@@ -241,13 +263,13 @@ class Program:
     def exact(self, depth, wanted=True):
         """A Decimal. Where nothing says that one is wanted, not all of it can be numbers."""
         r = self.r
-        if wanted and r.random() < .25: return self.number(min(depth, 2))
+        if wanted and r.random() < .35: return self.number(min(depth, 2)) if r.random() < .5 else self.mixed(min(depth, 2))
         if not depth or r.random() < .1:
             name, x = r.choice(self.names)
             return name, lambda: x
         k = r.randrange(17)
         if k < 6:
-            sides = [self.exact(depth - 1, False), self.number(r.randrange(3)) if r.random() < .5 else self.exact(depth - 1, False)]
+            sides = [self.exact(depth - 1, False), r.choice([lambda: self.number(r.randrange(3)), self.entire, lambda: self.exact(depth - 1, False)])()]
             if r.random() < .5: sides.reverse()
             return self.binary(*sides)
         if k == 6: code, f = self.exact(depth - 1, False); return "-" + (code if simple(code) and code[0] != "-" else f"({code})"), lambda: -f()
@@ -287,7 +309,8 @@ class Program:
             elif way == 1: n = r.randrange(-10 ** r.randrange(1, 18), 10 ** 18); a, f = f'told({n}, "w")', lambda: self.out.append("w") or Fraction(n)
             elif way == 2: n = r.choice([0.1, 0.1 + 0.2, 1e-7, 1e22, 123456.789, r.random()]); a, f = f"abs({n!r})", lambda: Fraction(repr(n))
             else: word = number(r); a, f = f'"{word}"', lambda: value(word)
-            return f"decimal({a}).getOr(77)", f
+            # Only a Text and a Float can fail.
+            return f"decimal({a})" if way < 2 else f"decimal({a}).getOr(77)", f
         parts = [self.exact(depth - 1, i > 0) for i in range(r.randrange(1, 4))]
         a, x = self.literal()
         return f"[{', '.join(c for c, _ in parts)}].sum(x => {a} * x)", lambda: sum(x * y for y in [f() for _, f in parts])
@@ -306,7 +329,7 @@ class Program:
             def run(): xs = [g() for _, g in parts]; return f() in xs
             return f"[{', '.join(c for c, _ in parts)}].contains({a})", run
         # The same number again in another form is as likely as any other.
-        b, g = self.number(r.randrange(3)) if r.random() < .6 else self.exact(depth, False)
+        b, g = r.choice([lambda: self.number(r.randrange(3)), self.entire, lambda: self.exact(depth, False)])()
         if r.random() < .3:
             name, x = r.choice(self.names)
             a, f, b, g = name, lambda: x, plain(r, x), lambda: x
@@ -337,6 +360,10 @@ class Program:
     def source(self):
         r = self.r
         changing = []
+        for i in range(r.randrange(4)):
+            n = r.choice([0, 1, 3, 2 ** 63 - 1, -2 ** 63 + 1, r.randrange(-10 ** 6, 10 ** 6)])
+            self.lines.append(f"let n{i} = {n}")
+            self.whole.append((f"n{i}", Fraction(n)))
         for _ in range(r.randrange(4, 14)):
             k = r.randrange(10)
             if k < 3:
@@ -368,6 +395,9 @@ class Program:
                 self.lines.append(f"print({', '.join(a for a, _ in values)})")
                 words = [f() for _, f in values]
                 self.out.append(" ".join(words))
+        # Each name is used at least once.
+        for name, x in self.whole: self.lines.append(f"print({name})")
+        self.out += [text(x) for _, x in self.whole]
         for name, _ in self.names[2:]: self.lines.append(f"print({name})")
         self.out += [text(x) for _, x in self.names[2:]]
         return HEAD + "fn work() {\n    " + "\n    ".join(self.lines) + '\n}\nfn main() {\n    work()\n    assert(memoryLive() == 0, "memory stays")\n}\n'

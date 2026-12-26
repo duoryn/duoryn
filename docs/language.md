@@ -88,7 +88,7 @@ fn prices() -> Map<Text, Int> {
 }
 
 fn main() {
-    print(GREETING + " " + COLORS[1])
+    print(GREETING, COLORS[1])
     print(PRICES.getOr("cake", 0) + 7 * DAY)
     print(matches(MAIL, "ada@example.org"))
 }
@@ -178,7 +178,7 @@ record Limits { seconds: Int = 30, bytes: Int = 1024 * 1024 }
 
 fn main() {
     let settings = Settings { name: "shop", port: 9000 }
-    print(settings.folder + " " + intText(settings.limits.seconds))
+    print(settings.folder, settings.limits.seconds)
     match fromJson<Settings>("{\"name\":\"shop\",\"limits\":{\"seconds\":5}}") {
         Ok(read) { print(toJson(read)) }
         Err(reason) { print(reason) }
@@ -331,7 +331,7 @@ fn main() {
         None { print("no tea") }
     }
     let counts = numberOf("b a c a b a".split(" "))
-    for key in counts.keys().sortedBy(key => -counts[key]) { print(key + " " + intText(counts[key])) }
+    for key in counts.keys().sortedBy(key => -counts[key]) { print(key, counts[key]) }
 }
 ```
 
@@ -401,7 +401,7 @@ fn main() {
         let n = parseInt(answers[attempts - 1])?
         Ok(n * 2)
     })
-    print(toJson(number.getOr(0)) + " after " + intText(attempts) + " attempts")
+    print(number.getOr(0), "after", attempts, "attempts")
 }
 ```
 
@@ -532,7 +532,7 @@ fn settings(path: Text) -> Result<Settings> uses files {
 
 fn main() uses args, files, console {
     let found = settings(tryArg(0).getOr("settings.json"))?
-    print(found.folder + " " + intText(found.port))
+    print(found.folder, found.port)
 }
 ```
 
@@ -831,7 +831,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.9.0.vsix
+code --install-extension duoryn-0.10.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -910,7 +910,7 @@ fn main() {
 }
 ```
 
-This prints 0.3. A number in the source is a `Decimal` wherever one is expected, with exactly the digits that stand there. `+`, `-`, `*`, `==`, `!=`, `<`, `<=`, `>` and `>=` work between two of them, and a number can stand on both sides:
+This prints 0.3. A number in the source is a `Decimal` wherever one is expected, with exactly the digits that stand there. `+`, `-`, `*`, `==`, `!=`, `<`, `<=`, `>` and `>=` work between two of them, and a number or an `Int` can stand on both sides:
 
 ```duoryn
 use decimal
@@ -920,7 +920,7 @@ const TAX: Decimal = 0.0825
 record Item { name: Text, price: Decimal, count: Int = 1 }
 
 fn total(items: List<Item>) -> Decimal {
-    let net = items.sum(item => item.price * decimalOf(item.count))
+    let net = items.sum(item => item.price * item.count)
     if net > 1000 { return net * 0.95 }
     return net
 }
@@ -937,14 +937,15 @@ fn main() {
 This prints `to pay: 70.33` and `33.34 33.33 33.33`.
 
 - **Say the type once.** `let price: Decimal = 5` is exact, `let price = 0.1` is a `Float`. A parameter, a field, a list such as `List<Decimal>` or the other side of an operator says it as well.
-- **An `Int` or a `Float` in a variable is not changed silently.** Write `price * decimalOf(count)`, and `decimalOfFloat(x)?` for a `Float`.
-- **`decimal(value)?` reads what comes from outside**: a `Text`, an `Int` or a `Float`. It always gives a `Result`.
-- **There is no `/` and no `%`**, because a quotient mostly needs rounding, and how is your decision: `total.dividedBy(3, 2, Rounding.HalfUp)`. The rest is `a.remainder(b)`.
+- **An `Int` becomes a `Decimal` by itself** wherever one is expected, because each `Int` fits exactly: `price * count`, `let total: Decimal = count` or `half(count)`.
+- **A `Float` in a variable is not changed silently,** because it may carry an error already. Write `price * decimalOfFloat(x)?`.
+- **`decimal(value)` reads what comes from outside.** With a `Text` or a `Float` it gives a `Result`, because they may be no number, so write `decimal(text)?`. With an `Int` or a number in the source nothing can fail, and it is the `Decimal` itself.
+- **There is no `/` and no `%`**, because a quotient mostly needs rounding, and how is your decision: `total.dividedBy(3, 2, Rounding.HalfUp)`. The rest is `a.remainder(b)`. So `1 / 3 * price` with two `Int` variables is an error too, since `/` between them drops the fraction.
 - **`print` shows a `Decimal`.** In a text, write `"Total: " + price.decimalText()`.
 
 | Function | Meaning |
 | --- | --- |
-| `decimal(value)` | Reads a Text such as `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. An Int or a Float works too, a Float as in `decimalOfFloat`. |
+| `decimal(value)` | Reads a Text such as `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. An Int or a Float works too, a Float as in `decimalOfFloat`. The result is a `Result`, but for an Int or a number in the source the `Decimal` itself. |
 | `decimalOf(n)`, `a.decimalInt()` | From an Int and back. A fraction or a number that is too large is an error. |
 | `decimalOfFloat(x)` | From a Float, with the digits that `print` shows. `0.1` becomes exactly 0.1. Infinity is an error. Convert before you calculate, since `0.1 + 0.2` as a Float already has its error. |
 | `a.decimalText()` | All digits, without zeros at the end: `12.5` |
@@ -1146,7 +1147,7 @@ fn commitOf(folder: Text) -> Result<Text> uses process {
     return Ok(tryText(done.output)?.trim())
 }
 
-fn main() uses process, console { print("Linux " + outputOf("uname", ["-r"])?) }
+fn main() uses process, console { print("Linux", outputOf("uname", ["-r"])?) }
 ```
 
 No shell takes part. Every argument arrives as it is, so quotes, `$`, `;` and `*` have no meaning and a value cannot become a second command. A value from outside can still look like an option of the program. Put `"--"` in front of it when the program knows that sign.
@@ -1475,7 +1476,7 @@ fn follow(url: Text) -> Result<Text> uses connect, files, clock, random, console
 
 fn main() uses connect, files, clock, random, console {
     match follow("wss://prices.example/live") {
-        Ok(end) { print("closed: " + end) }
+        Ok(end) { print("closed:", end) }
         Err(reason) { eprint(reason) }
     }
 }
@@ -1650,10 +1651,10 @@ fn main() uses connect, files, clock, random, env, console {
     let bucket = S3Bucket { endpoint: "https://s3.example.com", region: "eu-1", name: "pictures", keyId: environment("S3_KEY_ID")?, secret: environment("S3_SECRET")? }
     print(s3Put(bucket, "cats/ada.png", readFile("ada.png")?, ["Content-Type: image/png"])?)
     match s3Get(bucket, "cats/ada.png")? {
-        Some(picture) { print(picture.contentType + " " + intText(picture.data.len)) }
+        Some(picture) { print(picture.contentType, picture.data.len) }
         None { print("no such picture") }
     }
-    for entry in s3List(bucket, "cats/", "")?.objects { print(entry.key + " " + intText(entry.size)) }
+    for entry in s3List(bucket, "cats/", "")?.objects { print(entry.key, entry.size) }
     print(s3Link(bucket, "GET", "cats/ada.png", 3600, unixMillis())?)
 }
 ```

@@ -60,7 +60,7 @@ fn deliverNext() -> Result<Bool> uses database, connect, files, clock, random, a
         Some(job) {
             let outcome = deliver(job)
             match outcome {
-                Ok(_sent) { print("delivered " + job.id) }
+                Ok(_sent) { print("delivered", job.id) }
                 Err(reason) { eprint("message " + job.id + ", attempt " + intText(job.attempt) + ": " + reason) }
             }
             return finishJob(OUTBOX, job, outcome)

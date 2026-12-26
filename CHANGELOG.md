@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0
+
+Released on 26 December 2026.
+
+- **An `Int` next to a `Decimal` needs nothing any more.** `price * count`, `count < price`, `let total: Decimal = count`, an argument, a field, an item of a list and `n.dividedBy(3, 2, Rounding.HalfUp)` take an `Int` where a `Decimal` is expected, because each `Int` fits exactly. `decimalOf(count)` was needed before. A whole calculation such as `let area: Decimal = width * height` is exact then and cannot overflow.
+- **No fraction gets lost on the way.** `part / whole * price` with two `Int` variables is an error that says what to write, because `/` between them drops the fraction.
+- **`decimal(5)` needs no `?`.** An `Int` or a number in the source cannot fail, so the result is the `Decimal` itself. `decimal(5)?` still works where `?` does. `match decimal(count) { ... }` and `decimal(count).getOr(0)` no longer do, so leave the second part out. A Text or a Float gives a `Result` as before.
+- **A result that nobody uses is told for every function.** `price.plus(tax)` or `twice(4)` on a line of its own changes nothing, and the program went on with the old value. Now this is the error E213, for functions of the program and of modules that only work out a value. A function that uses a permission or has an `assert` can still stand alone, and `let _ = twice(4)` says that the value is not needed.
+- **`intText` is faster for numbers with three or four digits.** It takes about 2 nanoseconds less for each. For these numbers 0.9.0 was slower than 0.8.0, so a text with many of them took 10 percent longer to build.
+- **Clearer messages for exact numbers.** `var total = 0` with `total += price` says `write total: Decimal = 0 in line 2`. `print("total " + n)` also names `print("total", n)`.
+
 ## 0.9.0
 
 Released on 26 December 2026.
@@ -7,7 +18,7 @@ Released on 26 December 2026.
 - **Functions as arguments.** A parameter can be a function, such as `before: fn(Item, Item) -> Bool`, and the call gives it `(a, b) => a.price < b.price` or the name of a function. What stands behind `=>` reads the variables around it and changes those declared with `var`. So own functions can sort with a comparison, try something again, or run a body inside of a transaction. The type names the permissions that the function may use. A body that is used once costs the same as a loop written by hand. [Functions as arguments](docs/language.md#functions-as-arguments) has two examples and the rules.
 - **Lists of enum values without objects.** An enum whose variants have at most 15 values each, all of them numbers, `Bool` values or enums without values, now stands in its list itself, as records with plain fields do. Collecting the tokens of a formula takes 1.3 instead of 3.8 milliseconds for 200,000 of them, and `map` and changes in place take less than a third of the time. `match` on an item reads the list directly. Every value of such an enum has room for its largest variant. In a `noalloc` function a `match` on an item, its name and a comparison with a variant without values are still allowed, but passing a whole item on now counts as taking memory.
 - **Jobs of a server start again sooner.** A run of `runEvery` that fails after more than a second is followed by the next one at once. It waited a second before. When the server is asked to stop, a `sleepMillis` in a job ends early, so the server does not wait ten seconds for it.
-- **Numbers become texts faster.** `intText` takes about half the time for small numbers, because it works out eight digits at once. `text += intText(n)` makes no text for the number any more and takes 6 instead of 45 nanoseconds.
+- **Numbers become texts faster.** `text += intText(n)` makes no text for the number any more and takes about a third of the time. `intText` works out eight digits at once, which makes it up to 15 percent faster for long numbers.
 - **`setSharedInt` needs no call** and takes 1.0 instead of 2.6 nanoseconds, as long as the process has not sealed a part of the shared memory.
 - **A failed `syncFile` stays failed.** Linux tells only once that data did not reach the disk, and only one of the processes that share the file. The next `syncFile` could say that all is well. Now every later one for this file fails, in all workers.
 - **No lost handle when a worker is killed while it starts a program.** On a busy machine the supervisor stopped waiting for the new process after 5 milliseconds, and its handle stayed open until the server ended. Now it waits as long as the system knows that process, at most a second.
