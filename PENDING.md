@@ -1,6 +1,6 @@
-# Open points after 0.11.0
+# Open points after 0.11.1
 
-Duoryn 0.11.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.11.1 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 

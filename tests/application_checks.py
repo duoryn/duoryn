@@ -12678,10 +12678,10 @@ fn main() {
         # This one removes the unfinished file of a dead worker, which has the number of this worker in its name.
         self.assertEqual(systems["__httpScrap"], {87, 89})
         systems["__httpScrap"] = set()
-        # This one asks whether the program that a dead worker has started is there. It sends the signal 0, which does nothing.
+        # This one asks whether the program behind a handle is there. It sends the signal 0, which does nothing.
         self.assertEqual(re.findall(r"__sys\(424, .*?\)", core), ["__sys(424, fd, 0, 0, 0, 0, 0)"])
-        self.assertEqual(systems["__httpStarts"], {424})
-        systems["__httpStarts"] = set()
+        self.assertEqual(systems["__askProcess"], {424})
+        systems["__askProcess"] = set()
         # This one asks which kind of thing an open descriptor is, to find files that a killed worker has left.
         self.assertEqual(systems["__httpIsFile"], {5})
         systems["__httpIsFile"] = set()

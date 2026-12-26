@@ -2611,6 +2611,7 @@ fn __fileUse(fd: Int) -> Int {
 }
 
 fn __fileBelongs(fd: Int, owner: Int) {
+    if fd >= __word(__word(268438912) + 40) { return }
     let use = __fileUse(fd)
     __store(use, (__word(use) / 4096 + 1) * 4096 + owner)
 }
@@ -7479,17 +7480,26 @@ fn __httpNumber(fd: Int) -> Int {
     return __word(place)
 }
 
-// Whether this number is an open file or a folder. Memory files are files too.
+// Whether this number is open for something that a worker can leave behind: a file, a
+// folder, one end of a pipe or the handle of a program. Memory files are files too.
 fn __httpIsFile(fd: Int) -> Bool {
     let info = 268447744
     if __sys(5, fd, info, 0, 0, 0, 0) != 0 { return false }
     let kind = __number32(info + 24) / 4096
-    return kind == 8 || kind == 4
+    if kind == 0 {
+        let answer = __askProcess(fd)
+        return answer == 0 || answer == -3
+    }
+    return kind == 8 || kind == 4 || kind == 1
 }
 
+// Send the signal 0, which only asks for the process behind a handle: 0 when it is
+// there and -3 when it has ended. Other descriptors give another error.
+fn __askProcess(fd: Int) -> Int { return __sys(424, fd, 0, 0, 0, 0, 0) }
+
 // A process that dies while it accepts or closes a client leaves a connection
-// without a record, and one that dies while it opens or closes a file leaves a file
-// that belongs to nobody. The living ones have some too, for a moment. So the first look
+// without a record, and one that dies while it opens or closes a file or a pipe leaves it
+// open, and it belongs to nobody. The living ones have some too, for a moment. So the first look
 // notes which there are, how often each descriptor was in use, and how far every
 // process is. A file has the number -1 here.
 fn __httpMissing(seen: Int, home: Int, processes: Int) {
@@ -7521,10 +7531,14 @@ fn __httpMissing(seen: Int, home: Int, processes: Int) {
         __httpKnown(seen, __word(box))
         __httpKnown(seen, __word(box + 64))
     }
+    for i in 0..processes {
+        let ends = __programEnds(__httpSlot(i))
+        for k in 0..7 { __httpKnown(seen, __number32(ends + 4 * k) + 1) }
+    }
     __httpSteps(seen, processes)
 }
 
-// A connection has this file.
+// A connection or a started program has this file.
 fn __httpKnown(seen: Int, place: Int) {
     if place < 1 || place > __word(__word(268438912) + 40) { return }
     if __word(seen + 16 * place - 16) == -1 { __store(seen + 16 * place - 16, 0) }
@@ -7589,8 +7603,7 @@ fn __httpScrap(fd: Int, process: Int) {
 
 // Whether a descriptor belongs to a living process that no other worker has started.
 fn __httpStarts(slot: Int, fd: Int) -> Bool {
-    // A signal of the number 0 only asks for the process. Other descriptors give an error.
-    if __sys(424, fd, 0, 0, 0, 0, 0) != 0 { return false }
+    if __askProcess(fd) != 0 { return false }
     for i in 0..__word(__word(268438912) + 80) + __word(268499984) {
         let other = __httpSlot(i)
         let ends = __programEnds(other)
@@ -13040,8 +13053,17 @@ fn __programFile(envp: Int, name: Int, place: Int) -> Int {
 // Forget the descriptor first. Another worker can get its number at once.
 fn __closeEnd(ends: Int, i: Int) {
     let fd = __number32(ends + 4 * i)
+    if fd == 4294967295 { return }
+    __httpMark()
     __putEnd(ends, i, 4294967295)
-    if fd != 4294967295 { __sys(3, fd, 0, 0, 0, 0, 0) }
+    if __word(268438920) != 0 { __fileBelongs(fd, 0) }
+    __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+}
+
+// The kernel has written new descriptors to these ends. See __fileUse for the count.
+fn __newEnds(ends: Int, from: Int, to: Int) {
+    if __word(268438920) != 0 { for i in from..to { __fileBelongs(__number32(ends + 4 * i), 0) } }
 }
 
 // The child. It runs in the memory and on the stack of its parent, which
@@ -13139,7 +13161,11 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
     __store(ends + 32, 1)
     for i in 0..3 {
         // The kernel writes the numbers where the supervisor finds them.
-        if __sys(293, ends + 8 * i, 524288, 0, 0, 0, 0) != 0 {
+        __httpMark()
+        let made = __sys(293, ends + 8 * i, 524288, 0, 0, 0, 0) == 0
+        if made { __newEnds(ends, 2 * i, 2 * i + 2) }
+        __httpMark()
+        if !made {
             __endProgram(ends)
             return __startFailure(24)
         }
@@ -13152,8 +13178,11 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
     // kernel also gives a descriptor that tells the end of the child. It writes
     // the pid before the child runs, because this process can be killed while
     // it waits, and then the supervisor has to end what the program has started.
+    __httpMark()
     let pid = __sys(56, 16797969, 0, ends + 24, ends + 28, 0, 0)
     if pid == 0 { __becomeProgram(room, parent, file, envp, folder) }
+    if pid > 0 && __number32(ends + 24) != 4294967295 { __newEnds(ends, 6, 7) }
+    __httpMark()
     if pid < 0 {
         __endProgram(ends)
         return __startFailure(0)
