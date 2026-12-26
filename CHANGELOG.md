@@ -2,7 +2,7 @@
 
 ## 0.9.0
 
-Not released yet.
+Released on 26 December 2026.
 
 - **Functions as arguments.** A parameter can be a function, such as `before: fn(Item, Item) -> Bool`, and the call gives it `(a, b) => a.price < b.price` or the name of a function. What stands behind `=>` reads the variables around it and changes those declared with `var`. So own functions can sort with a comparison, try something again, or run a body inside of a transaction. The type names the permissions that the function may use. A body that is used once costs the same as a loop written by hand. [Functions as arguments](docs/language.md#functions-as-arguments) has two examples and the rules.
 - **Lists of enum values without objects.** An enum whose variants have at most 15 values each, all of them numbers, `Bool` values or enums without values, now stands in its list itself, as records with plain fields do. Collecting the tokens of a formula takes 1.3 instead of 3.8 milliseconds for 200,000 of them, and `map` and changes in place take less than a third of the time. `match` on an item reads the list directly. Every value of such an enum has room for its largest variant. In a `noalloc` function a `match` on an item, its name and a comparison with a variant without values are still allowed, but passing a whole item on now counts as taking memory.
