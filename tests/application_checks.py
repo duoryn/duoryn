@@ -4896,6 +4896,8 @@ fn main() uses net, args, files, console, clock, random {
                 self.assertEqual(self.descriptors(proc), before)
                 # A server that stops lets them finish, although they are idle for it.
                 got = slowly(port, get("/?300000"), proc.terminate)
+                # A second signal behind its work would end the program in the usual way.
+                proc.wait(timeout=12)
                 if isinstance(got, str) or not got.endswith(body): lost["stop", secure] = got if isinstance(got, str) else f"{len(got)} bytes"
         self.assertFalse(lost, "\n".join(f"{name}: {what}" for name, what in lost.items()))
 
@@ -5032,6 +5034,7 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             self.assertEqual(read(fc)[1][:2], struct.pack(">H", 1007))
             proc.terminate()
             self.assertEqual(read(fa), (8, struct.pack(">H", 1001)))
+            proc.wait(timeout=12)
 
     def test_slow_sockets_hold_up_nobody(self):
         code = r'''use http
@@ -5127,8 +5130,11 @@ fn main() uses net, console { print(listen(0)?) bufferLimit(3000000) serveHttp(h
             self.assertEqual((state[2], state[11]), (3, 1))
             for _ in range(29): self.assertEqual(self.next_frame(second[1]), (2, bytes(100000)))
             errors.seek(0)
-            self.assertEqual(errors.read(), 'a WebSocket client with the tag "all" lost its connection, because more than 3000000 bytes waited for slow clients, see bufferLimit\n'
-                "app.duo:5: bufferLimit belongs in main, before serveHttp\n  called from app.duo:10\n  while answering GET /late\napp.duo:6: bodyLimit belongs in main, before serveHttp\n  called from app.duo:10\n  while answering GET /body\n")
+            # Another worker writes about the client, perhaps later.
+            lost = 'a WebSocket client with the tag "all" lost its connection, because more than 3000000 bytes waited for slow clients, see bufferLimit\n'
+            written = errors.read()
+            self.assertEqual(written.count(lost), 1, written)
+            self.assertEqual(written.replace(lost, ""), "app.duo:5: bufferLimit belongs in main, before serveHttp\n  called from app.duo:10\n  while answering GET /late\napp.duo:6: bodyLimit belongs in main, before serveHttp\n  called from app.duo:10\n  while answering GET /body\n")
 
     def test_web_files(self):
         code = '''use http
