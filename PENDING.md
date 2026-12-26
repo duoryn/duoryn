@@ -1,12 +1,12 @@
-# Open points after 0.9.0
+# Open points after 0.10.0
 
-Duoryn 0.9.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.10.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 
 | Point | State | Done when |
 | --- | --- | --- |
-| A full day under load | The test of 0.5.1 stopped after 5.5 hours, because one slow WebSocket client lost its connection without a close frame. 0.6.0 repairs this. Its test had no problem in the first 13 hours and goes on, and those of 0.7.0 and 0.8.0 run beside it. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | Both servers have run for 24 hours without a problem. |
+| A full day under load with the newest version | Both servers of 0.6.0 ran for 24 hours without a problem. The same test of 0.7.0, 0.8.0 and 0.9.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
 | A review from outside | Only the project itself has tested TLS, the cryptography and the HTTP server. | Somebody independent has reviewed `std/tls.duo`, `std/https.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
 | Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
 | Power failures and broken disks | Failed and interrupted system calls, killed processes and full disks are tested. | Stores on ext4 and XFS keep every confirmed write when the power is cut at random, and report a disk that fails. |

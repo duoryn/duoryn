@@ -831,7 +831,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.9.0.vsix
+code --install-extension duoryn-0.10.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:

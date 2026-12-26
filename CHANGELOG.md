@@ -2,7 +2,7 @@
 
 ## 0.10.0
 
-Not released yet.
+Released on 26 December 2026.
 
 - **An `Int` next to a `Decimal` needs nothing any more.** `price * count`, `count < price`, `let total: Decimal = count`, an argument, a field, an item of a list and `n.dividedBy(3, 2, Rounding.HalfUp)` take an `Int` where a `Decimal` is expected, because each `Int` fits exactly. `decimalOf(count)` was needed before. A whole calculation such as `let area: Decimal = width * height` is exact then and cannot overflow.
 - **No fraction gets lost on the way.** `part / whole * price` with two `Int` variables is an error that says what to write, because `/` between them drops the fraction.

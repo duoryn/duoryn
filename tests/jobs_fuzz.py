@@ -301,10 +301,14 @@ def check(before, after, command, answer, started):
     elif op == "count":
         mine = [j for j in before.values() if name in ("", j["name"]) and j["state"] != "slot"]
         alive = [j for j in mine if j["state"] != "failed"]
-        due = [j["time"] for j in alive if j["time"] <= end]
-        running = sum(j["state"] == "running" and j["time"] > end for j in alive)
-        want = {"waiting": len(alive) - running, "due": len(due), "running": running, "failed": len(mine) - len(alive), "oldest": min(due, default=0)}
-        need(answer["ok"] == want, f"count {answer['ok']} instead of {want}")
+        # A job can come due while the program counts, and the time of PostgreSQL can be one ahead, as above.
+        moments = {started, end + 1} | {j["time"] for j in alive if started < j["time"] <= end + 1}
+        wants = []
+        for moment in sorted(moments):
+            due = [j["time"] for j in alive if j["time"] <= moment]
+            running = sum(j["state"] == "running" and j["time"] > moment for j in alive)
+            wants.append({"waiting": len(alive) - running, "due": len(due), "running": running, "failed": len(mine) - len(alive), "oldest": min(due, default=0)})
+        need(answer["ok"] in wants, f"count {answer['ok']} instead of one of {wants}")
     elif op == "schedule":
         key, period = command["job"]["key"] or command["cron"] + " UTC", PERIODS[command["cron"]]
         mine = [next((j for j in jobs.values() if j["state"] == "slot" and (j["of"], j["cron"], j["key"]) == (name, command["cron"], key)), None) for jobs in (before, after)]
