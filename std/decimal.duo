@@ -69,8 +69,9 @@ private fn decimalTen(n: Int) -> Int {
 }
 
 /// Read a number such as 12.50, -3 or 1.5e-7, with up to 10,000 digits on each
-/// side of the point. An Int or a Float works too: decimal(3)? and decimal(x)?,
-/// where a Float gives the digits that print shows, see decimalOfFloat.
+/// side of the point. An Int or a Float works too: decimal(n), which cannot fail
+/// and needs no ?, and decimal(x)?, where a Float gives the digits that print
+/// shows, see decimalOfFloat.
 fn decimal(text: Text) -> Result<Decimal> {
     let data = text.asBytes()
     var at = 0

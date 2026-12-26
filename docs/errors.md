@@ -123,7 +123,7 @@ The message names the type that is expected and the one that stands there. No va
 | `Int` | `Float` | `n.toFloat()` |
 | `Float` | `Int` | `x.toInt()` |
 | `Text` | `Int` | `parseInt(text)?` |
-| `Int` | `Decimal` | `decimalOf(n)` |
+| `Int` | `Decimal` | Nothing, it fits by itself. `decimalOf(n)` where no `Decimal` is expected |
 | `Float` | `Decimal` | `decimalOfFloat(x)?`, or say the type where the number stands: `let x: Decimal = 0.1` |
 | `Text` | `Decimal` | `decimal(text)?` |
 | `Decimal` | `Text` | `a.decimalText()` |

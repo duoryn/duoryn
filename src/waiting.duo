@@ -92,6 +92,7 @@ fn cannotPass(t: Int, result: Int, ends: Bool) -> Text uses workspace {
         return "? ends only the function behind this =>, which " + gives + ", so take the value apart with match, or give the parameter a type with " + if kind(t) == 2 { "a Result" } else { "an Option" }
     }
     if t == 2 { return "? stands behind a Result or an Option, a choice between two values is written if ready { a } else { b }" }
+    if isExact(t) { return "? stands behind a Result or an Option, but this is a Decimal already, so leave the ? out" }
     if kind(t) != 2 && kind(t) != 5 { return "? stands behind a Result or an Option, got " + describeType(t) + ", a choice between two values is written if n == 1 { a } else { b }" }
     if kind(t) == 5 {
         if ends || kind(result) != 2 { return "? behind an Option needs a function that returns an Option, write getOr(value) for a missing one or take it apart with match" }

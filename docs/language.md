@@ -910,7 +910,7 @@ fn main() {
 }
 ```
 
-This prints 0.3. A number in the source is a `Decimal` wherever one is expected, with exactly the digits that stand there. `+`, `-`, `*`, `==`, `!=`, `<`, `<=`, `>` and `>=` work between two of them, and a number can stand on both sides:
+This prints 0.3. A number in the source is a `Decimal` wherever one is expected, with exactly the digits that stand there. `+`, `-`, `*`, `==`, `!=`, `<`, `<=`, `>` and `>=` work between two of them, and a number or an `Int` can stand on both sides:
 
 ```duoryn
 use decimal
@@ -920,7 +920,7 @@ const TAX: Decimal = 0.0825
 record Item { name: Text, price: Decimal, count: Int = 1 }
 
 fn total(items: List<Item>) -> Decimal {
-    let net = items.sum(item => item.price * decimalOf(item.count))
+    let net = items.sum(item => item.price * item.count)
     if net > 1000 { return net * 0.95 }
     return net
 }
@@ -937,14 +937,15 @@ fn main() {
 This prints `to pay: 70.33` and `33.34 33.33 33.33`.
 
 - **Say the type once.** `let price: Decimal = 5` is exact, `let price = 0.1` is a `Float`. A parameter, a field, a list such as `List<Decimal>` or the other side of an operator says it as well.
-- **An `Int` or a `Float` in a variable is not changed silently.** Write `price * decimalOf(count)`, and `decimalOfFloat(x)?` for a `Float`.
-- **`decimal(value)?` reads what comes from outside**: a `Text`, an `Int` or a `Float`. It always gives a `Result`.
-- **There is no `/` and no `%`**, because a quotient mostly needs rounding, and how is your decision: `total.dividedBy(3, 2, Rounding.HalfUp)`. The rest is `a.remainder(b)`.
+- **An `Int` becomes a `Decimal` by itself** wherever one is expected, because each `Int` fits exactly: `price * count`, `let total: Decimal = count` or `half(count)`.
+- **A `Float` in a variable is not changed silently,** because it may carry an error already. Write `price * decimalOfFloat(x)?`.
+- **`decimal(value)` reads what comes from outside.** With a `Text` or a `Float` it gives a `Result`, because they may be no number, so write `decimal(text)?`. With an `Int` or a number in the source nothing can fail, and it is the `Decimal` itself.
+- **There is no `/` and no `%`**, because a quotient mostly needs rounding, and how is your decision: `total.dividedBy(3, 2, Rounding.HalfUp)`. The rest is `a.remainder(b)`. So `1 / 3 * price` with two `Int` variables is an error too, since `/` between them drops the fraction.
 - **`print` shows a `Decimal`.** In a text, write `"Total: " + price.decimalText()`.
 
 | Function | Meaning |
 | --- | --- |
-| `decimal(value)` | Reads a Text such as `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. An Int or a Float works too, a Float as in `decimalOfFloat`. |
+| `decimal(value)` | Reads a Text such as `12.50`, `-3` or `1.5e-7`, with up to 10,000 digits on each side of the point. Anything else is an error, also `1,5`. An Int or a Float works too, a Float as in `decimalOfFloat`. The result is a `Result`, but for an Int or a number in the source the `Decimal` itself. |
 | `decimalOf(n)`, `a.decimalInt()` | From an Int and back. A fraction or a number that is too large is an error. |
 | `decimalOfFloat(x)` | From a Float, with the digits that `print` shows. `0.1` becomes exactly 0.1. Infinity is an error. Convert before you calculate, since `0.1 + 0.2` as a Float already has its error. |
 | `a.decimalText()` | All digits, without zeros at the end: `12.5` |

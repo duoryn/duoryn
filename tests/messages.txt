@@ -219,7 +219,7 @@ fn main() { let xs = [1, 2, 3] print(xs[0.5]) }
 => 1:41 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float
 
 fn main() { let x = 3 print("x is " + x) }
-=> 1:39 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+=> 1:39 E206 type mismatch: expected Text, got Int, intText(n) makes a Text, or give print several values, such as print("total", n)
 
 fn main() { let x = 5 if x { print(1) } }
 => 1:26 E206 type mismatch: expected Bool, got Int, a condition compares, such as n != 0
@@ -429,7 +429,7 @@ fn main() {
     let name = "Ada"
     print("Hello " + name + 5)
 }
-=> 3:29 E206 type mismatch: expected Text, got Int, intText(n) makes a Text
+=> 3:29 E206 type mismatch: expected Text, got Int, intText(n) makes a Text, or give print several values, such as print("total", n)
 
 fn main() { print(5 / 2.0) }
 => 1:23 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float
@@ -562,7 +562,7 @@ fn main() uses args { if parseInt(arg(0)) < 5 { print("small") } }
 => 1:26 E206 type mismatch: expected Int, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
 
 fn main() uses args { print("port " + parseInt(arg(0))) }
-=> 1:39 E206 type mismatch: expected Text, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it, intText(n) makes a Text
+=> 1:39 E206 type mismatch: expected Text, got Result<Int>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it, intText(n) makes a Text, or give print several values, such as print("total", n)
 
 fn main() uses files, console { print(readFile("a").len) }
 => 1:53 E210 unknown field len of Result<Bytes>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
@@ -904,12 +904,12 @@ fn main() { let a = decimal("1") print(a + 1) }
 => 2:40 E206 type mismatch: expected Decimal, got Result<Decimal>, a in line 2 is a Result, write ? behind decimal(...) there, or take it apart with match
 
 use decimal
-fn main() { let n = 3 let p: Decimal = 2 print(n * p) }
-=> 2:48 E206 an Int and a Decimal do not go together, write decimalOf(n), or write n: Decimal = 3 in line 2
+fn main() { let n = 3 let p: Decimal = 2 print(n / 2 * p) }
+=> 2:50 E206 this / drops the fraction before the Decimal behind it comes, so put the Decimal in front and write .dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round, or say that the fraction may go with decimalOf(a / b)
 
 use decimal
-fn main() { let n = 3 let p: Decimal = 2 print(p * n) }
-=> 2:52 E206 type mismatch: expected Decimal, got Int, write decimalOf(n), or write n: Decimal = 3 in line 2
+fn main() { let n = 3 let p: Decimal = 2 print(p * (n / 2)) }
+=> 2:55 E206 a Decimal has no /, because a quotient has to be rounded, write a.dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round
 
 use decimal
 fn main() { let x = 0.5 let p: Decimal = x print(p) }
@@ -933,7 +933,7 @@ fn main() { var p: Decimal = 2 p /= 3 print(p) }
 
 use decimal
 fn main() { let p: Decimal = 2 print("a " + p) }
-=> 2:45 E206 type mismatch: expected Text, got Decimal, a.decimalText() makes a Text
+=> 2:45 E206 type mismatch: expected Text, got Decimal, a.decimalText() makes a Text, or give print several values, such as print("total", n)
 
 use decimal
 fn main() { let p: Decimal = 2 let l = [0.5, p] print(l.len) }
@@ -1021,22 +1021,26 @@ fn main() { print(decimal("1", 2).isOk()) }
 => 2:19 E206 wrong arguments to decimal: got (Text, Int), it is declared as fn decimal(text: Text) -> Result<Decimal>, decimal takes a Text, an Int or a Float
 
 use decimal
-fn main() { for count in 0..3 { let p: Decimal = count print(p) } }
-=> 2:50 E206 type mismatch: expected Decimal, got Int, write decimalOf(count)
+fn main() { for count in 0..3 { let p: Decimal = count / 2 print(p) } }
+=> 2:56 E206 a Decimal has no /, because a quotient has to be rounded, write a.dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round
 
 use decimal
 record Item { qty: Int }
-fn main() { let item = Item { qty: 1 } let p: Decimal = 3 print(item.qty * p) }
-=> 3:65 E206 an Int and a Decimal do not go together, write decimalOf(item.qty)
+fn main() { let item = Item { qty: 1 } let p: Decimal = 3 assert((item.qty / 2) < p) }
+=> 3:76 E206 this / drops the fraction before the Decimal behind it comes, so put the Decimal in front and write .dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round, or say that the fraction may go with decimalOf(a / b)
 
 use decimal
 fn half(x: Decimal) -> Decimal { return x * 0.5 }
-fn main() { for n in 0..3 { print(half(n)) } }
-=> 3:35 E206 wrong arguments to half: got (Int), it is declared as fn half(x: Decimal) -> Decimal, write decimalOf(n)
+fn main() { for n in 0..3 { print((n / 2).half()) } }
+=> 3:38 E206 this / drops the fraction before the Decimal behind it comes, so put the Decimal in front and write .dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round, or say that the fraction may go with decimalOf(a / b)
 
 use decimal
-fn main() { for n in 0..3 { let l: List<Decimal> = [n] print(l.len) } }
-=> 2:53 E206 type mismatch: expected Decimal, got Int, write decimalOf(n)
+fn main() { var total = 0 for n in 0..3 { let p: Decimal = n total += p } print(total) }
+=> 2:71 E206 type mismatch: expected Int, got Decimal, write total: Decimal = 0 in line 2, so that it is exact from the start
+
+use decimal
+fn main() { let a = decimal(5) print(a?) }
+=> 2:39 E209 ? stands behind a Result or an Option, but this is a Decimal already, so leave the ? out
 
 use decimal
 fn main() { let x = 2.5 * 2.0 let p: Decimal = 1 if p > x { print(p) } }

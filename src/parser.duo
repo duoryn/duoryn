@@ -794,6 +794,7 @@ fn expression(minimum: Int) -> Int uses workspace, console {
     let start = pc()
     let edges = workGet(10)
     let exprStart = cursor()
+    let asked = exactAsked()
     var t = primary()
     while current() == 91 || current() == 46 || current() == 63 {
         if t == 0 { givesNothing() }
@@ -829,13 +830,16 @@ fn expression(minimum: Int) -> Int uses workspace, console {
             if workGet(54) != 0 { probed(1, t, current()) }
             let method = identifier()
             if current() == 40 || typesFollow(method) && !(kind(t) == 3 && hasField(t, method)) {
-                t = callArgs(callEntry(method, t, cursor() - 1), t, argumentIR(exprStart, t, cursor() - 2))
+                let entry = callEntry(method, t, cursor() - 1)
+                t = receiverFor(entry, t, exprStart)
+                t = callArgs(entry, t, argumentIR(exprStart, t, cursor() - 2))
             } else {
                 workSet(16, -1)
                 t = project(t, method)
             }
         }
     }
+    if asked { t = becomesExact(t, minimum) }
     while precedence(current()) >= minimum {
         if t == 0 { givesNothing() }
         let op = current()
@@ -874,20 +878,21 @@ fn expression(minimum: Int) -> Int uses workspace, console {
             let left = workGet(16)
             waits(managed(t))
             if kind(t) == 1 || isExact(t) { expectRight(t) }
-            if workGet(EXACT) != 0 && (t == 1 || t == 5) { typedBeside(rank + 1, t, exprStart) } else { typed(rank + 1, t) }
+            var behind = false
+            if workGet(EXACT) != 0 && (t == 1 || t == 5) { behind = typedBeside(rank + 1, t, exprStart) } else { typed(rank + 1, t) }
             arrived(1)
             let right = workGet(16)
             // Two numbers that are known give one, unless it would not fit.
-            let folded = if t == 1 && edges == workGet(10) { foldInt(left, op, right) } else { -1 }
+            let folded = if t == 1 && !behind && edges == workGet(10) { foldInt(left, op, right) } else { -1 }
             if folded >= 0 {
                 rewind(start)
                 immediate(folded)
                 workSet(16, folded)
             } else {
                 blame(sign)
-                t = combineKnown(op, t, if t == 1 { right } else { -1 })
+                t = if behind { combineBehind(op) } else { combineKnown(op, t, if t == 1 { right } else { -1 }) }
                 workSet(682, 0)
-                workSet(16, if t >= 3 && left >= 0 && right >= 0 && left <= 9223372036854775807 - right { left + right } else { -1 })
+                workSet(16, if t >= 3 && !behind && left >= 0 && right >= 0 && left <= 9223372036854775807 - right { left + right } else { -1 })
             }
         }
     }

@@ -8208,7 +8208,7 @@ fn main() {
         self.assertIn("assertion failed: why (0.4 < 0.3)", out.stderr.decode())
 
     def test_decimal_of_every_number(self):
-        """decimal takes a Text, an Int or a Float and always gives a Result, and whole numbers are exact like all others."""
+        """decimal takes a Text, an Int or a Float, and whole numbers are exact like all others. An Int needs no ?, but may have one."""
         lines = self.cli("run", self.source("""use decimal
 record Item { price: Decimal qty: Int }
 fn half(x: Decimal) -> Decimal { return x * 0.5 }
@@ -8223,7 +8223,7 @@ fn main() {
     let x = 0.1
     print(decimal("1.50")?, decimal(n)?, decimal(x)?, decimal(1)?, decimal(0.1)?, decimal(-2.50)?, decimal(0.1 + 0.2)?, decimal(x + 0.2)?, decimal(a)?)
     print(n.decimal()?, x.decimal()?, "3".decimal()?, decimal(-9223372036854775807 - 1)?, decimal(n * 2 - 3)?, decimal(0.12345678901234567890123)?)
-    print([1, 2].map(decimal) == [Ok(decimalOf(1)), Ok(decimalOf(2))], ["1", "x"].map(decimal)[1].isErr(), [0.5].map(decimal)[0].isOk())
+    print([1, 2].map(decimal) == [decimalOf(1), 2], ["1", "x"].map(decimal)[1].isErr(), [0.5].map(decimal)[0].isOk())
     let none = x - 0.1
     print(read(1.0 / none))
     print(read(none / none))
@@ -8232,6 +8232,66 @@ fn main() {
         self.assertEqual(lines, ["1 -1 2 2 true 0.5 0.1 1 0.2", "1 0.2 -3", "1.5 7 0.1 1 0.1 -2.5 0.3 0.30000000000000004 1",
                                  "7 0.1 3 -9223372036854775808 11 0.12345678901234567890123", "true true true",
                                  'expected a decimal number such as 12.50, found "inf"', 'expected a decimal number such as 12.50, found "NaN"'])
+
+    def test_int_beside_a_decimal(self):
+        """An Int becomes a Decimal wherever one is expected, before anything is calculated with it. decimal_fuzz.py mixes both at random."""
+        done = self.cli("run", self.source("""use decimal
+record Item { name: Text, price: Decimal, count: Int = 1 }
+fn half(x: Decimal) -> Decimal { return x * 0.5 }
+fn back(n: Int) -> Decimal { return n }
+fn same<T>(a: T, b: T) -> Bool { return a == b }
+fn pick(n: Int, there: Bool) -> Decimal { return if there { n } else { 0.5 } }
+fn using(f: fn(Int) -> Decimal) -> Decimal { return f(4) }
+fn add<T>(x: T, y: T) -> T { return x + y }
+fn read<T>(x: T) -> Result<Decimal> { return Ok(decimal(x)?) }
+const LIMIT = 2
+fn main() {
+    let price: Decimal = 19.99
+    let count = 3
+    let items = [Item { name: "a", price: 0.1, count: 2 }, Item { name: "b", price: count }]
+    print(price * count, count * price, count + price, count - price, price - count)
+    print(price > count, count > price, count == price, price != count, 3 == price, count < price)
+    let a: Decimal = count
+    let b: Decimal = count * 2 + 0.5
+    let c: Decimal = 2 * count
+    let d: Decimal = -count
+    let e: Decimal = (count + 1) * 0.25
+    let big = 9223372036854775807
+    let f: Decimal = big * big
+    print(a, b, c, d, e, f)
+    print(half(count), back(count), pick(count, true), pick(count, false), same(a, count))
+    print(items.sum(i => i.price * i.count), items.sum(i => i.count * i.price))
+    let list: List<Decimal> = [count, 0.5, count + 1]
+    print(toJson(list), list.sum(x => x))
+    var total: Decimal = 0
+    total += count
+    total *= count
+    total -= items.len
+    print(total, decimal(5), decimal(count) + 0.5, decimal(count)?, decimal(-7), decimal(0.1), decimal("2.5")? * count)
+    print((count + 1) * price, count % 2 * price, "abc".len * price, [10, 20][count / 2] * price)
+    assert(count < price)
+    assert(count == a)
+    assert(a == count)
+    let some: Option<Decimal> = Some(count)
+    print(some.getOr(count), Some(price).getOr(count))
+    var m = emptyMap<Text, Decimal>()
+    m["x"] = count
+    m["x"] += count
+    print(toJson(m), max(price.compared(count), 0))
+    var row = Item { name: "c", price: count }
+    row.price = count + 1
+    row.price += count
+    print(row.price, count.dividedBy(4, 2, Rounding.HalfUp), count.plus(price), a.times(count), using(n => n), using(n => n * 0.5))
+    print(add(a, count), add(count, count), add(1.5, 2.5), LIMIT * price, read(count)?, read(0.1)?, read("7")?)
+    assert(count > price, "stop here")
+}
+"""), status=1)
+        self.assertEqual(done.stdout.decode().splitlines(), [
+            "59.97 59.97 22.99 -16.99 16.99", "true false false true false true",
+            "3 6.5 6 -3 1 85070591730234615847396907784232501249", "1.5 3 3 0.5 true", "3.2 3.2", "[3,0.5,4] 7.5",
+            "7 5 3.5 3 -7 0.1 7.5", "79.96 19.99 59.97 399.8", "3 19.99", '{"x":6} 1',
+            "7 0.75 22.99 9 4 2", "6 6 4 39.98 3 0.1 7"])
+        self.assertIn("assertion failed: stop here (3 > 19.99)", done.stderr.decode())
 
     def test_print_of_several_values(self):
         """All values stand on one line with a blank between them, and it leaves in one write, however long it is."""
