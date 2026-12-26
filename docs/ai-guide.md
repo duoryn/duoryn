@@ -56,7 +56,7 @@ fn main() {
     } else if items.len == 1 {
         print("one item")
     } else {
-        print("total " + intText(total(items)))
+        print("total", total(items))
     }
 }
 
@@ -83,7 +83,7 @@ fn load(path: Text) -> Result<Shop> uses files {
 
 fn main() uses args, files, database, console {
     let shop = load(arg(0))?
-    print(shop.name + " on port " + intText(shop.port))
+    print(shop.name, "on port", shop.port)
     dbPut("shop.db", "name", shop.name)?
     print(dbGet("shop.db", "owner")?.getOr("nobody"))
     let _ = deleteFile("old.json")
@@ -154,8 +154,8 @@ fn book(seats: Map<Int, Text>, seat: Int, name: Text) -> Outcome {
 
 fn main() {
     match book(emptyMap<Int, Text>(), 12, "Ada") {
-        Saved(id) { print("seat " + intText(id)) }
-        Taken(by) { print("taken by " + by) }
+        Saved(id) { print("seat", id) }
+        Taken(by) { print("taken by", by) }
         Refused(reason) { print(reason) }
     }
 }
@@ -222,14 +222,14 @@ fn numberOf(text: Text) -> Map<Text, Int> {
 
 fn main() {
     let words = numberOf("To be or not to be")
-    for word in words.keys().sorted() { print(word + " " + intText(words[word])) }
+    for word in words.keys().sorted() { print(word, words[word]) }
     match words.get("that") {
         Some(n) { print(n) }
         None { print("no that") }
     }
     let players = [Player { name: "Ada", points: 7 }, Player { name: "Bo", points: 3 }]
     for p in players.sortedBy(p => -p.points) { print(p.name.padEnd(5, ".") + intText(p.points)) }
-    print(["a", "b"].join("-") + " " + "2026-12-22".slice(0, 4))
+    print(["a", "b"].join("-"), "2026-12-22".slice(0, 4))
 }
 ```
 

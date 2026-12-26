@@ -1344,6 +1344,30 @@
         mov     [rdi], ax
         lea     rax, [rdi+2]
         jmp     9f
+# Three or four digits: two numbers of two, then four of one, as below.
+3:      cmp     rax, 10000
+        jae     3f
+        imul    ecx, eax, 5243
+        shr     ecx, 19
+        imul    edx, ecx, 100
+        sub     eax, edx
+        shl     eax, 16
+        or      eax, ecx
+        imul    edx, eax, 103
+        shr     edx, 10
+        and     edx, 0xf000f
+        imul    edx, edx, 2559
+        shl     eax, 8
+        sub     eax, edx
+        bsf     rcx, rax
+        and     ecx, 8
+        add     eax, 0x30303030
+        shr     eax, cl
+        mov     [rdi], eax
+        shr     ecx, 3
+        lea     rax, [rdi+4]
+        sub     rax, rcx
+        jmp     9f
 # Eight digits each: the first ones stay in RAX, the ones behind them wait in R10 and
 # R9, and ESI counts those. R11 lets only the first ones lose their zeros.
 # R9 and R10 begin at 0 because the portable edition follows every path to their use.

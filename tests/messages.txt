@@ -1503,3 +1503,17 @@ fn main() uses console {
     let t = (1, 2)
 }
 => 4:15 E100 expected ), found a comma, there are no tuples, use a record
+
+use decimal
+fn main() { let price: Decimal = 2 let count = 3 print(count * 0.5 * price) }
+=> 2:64 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float, or put a Decimal in front, such as price * n * 0.5
+
+use decimal
+fn main() { let price: Decimal = 2 let count = 3 print(0.5 * count * price) }
+=> 2:62 E206 type mismatch: expected Float, got Int, toFloat(n) makes a Float, or put a Decimal in front, such as price * n * 0.5
+
+use decimal
+const X = 0.5
+const RATE: Decimal = X
+fn main() { print(RATE) }
+=> 3:23 E206 type mismatch: expected Decimal, got Float, write decimalOfFloat(X)?, or write X: Decimal = 0.5 in line 2

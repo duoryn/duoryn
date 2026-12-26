@@ -88,7 +88,7 @@ fn prices() -> Map<Text, Int> {
 }
 
 fn main() {
-    print(GREETING + " " + COLORS[1])
+    print(GREETING, COLORS[1])
     print(PRICES.getOr("cake", 0) + 7 * DAY)
     print(matches(MAIL, "ada@example.org"))
 }
@@ -178,7 +178,7 @@ record Limits { seconds: Int = 30, bytes: Int = 1024 * 1024 }
 
 fn main() {
     let settings = Settings { name: "shop", port: 9000 }
-    print(settings.folder + " " + intText(settings.limits.seconds))
+    print(settings.folder, settings.limits.seconds)
     match fromJson<Settings>("{\"name\":\"shop\",\"limits\":{\"seconds\":5}}") {
         Ok(read) { print(toJson(read)) }
         Err(reason) { print(reason) }
@@ -331,7 +331,7 @@ fn main() {
         None { print("no tea") }
     }
     let counts = numberOf("b a c a b a".split(" "))
-    for key in counts.keys().sortedBy(key => -counts[key]) { print(key + " " + intText(counts[key])) }
+    for key in counts.keys().sortedBy(key => -counts[key]) { print(key, counts[key]) }
 }
 ```
 
@@ -401,7 +401,7 @@ fn main() {
         let n = parseInt(answers[attempts - 1])?
         Ok(n * 2)
     })
-    print(toJson(number.getOr(0)) + " after " + intText(attempts) + " attempts")
+    print(number.getOr(0), "after", attempts, "attempts")
 }
 ```
 
@@ -532,7 +532,7 @@ fn settings(path: Text) -> Result<Settings> uses files {
 
 fn main() uses args, files, console {
     let found = settings(tryArg(0).getOr("settings.json"))?
-    print(found.folder + " " + intText(found.port))
+    print(found.folder, found.port)
 }
 ```
 
@@ -1147,7 +1147,7 @@ fn commitOf(folder: Text) -> Result<Text> uses process {
     return Ok(tryText(done.output)?.trim())
 }
 
-fn main() uses process, console { print("Linux " + outputOf("uname", ["-r"])?) }
+fn main() uses process, console { print("Linux", outputOf("uname", ["-r"])?) }
 ```
 
 No shell takes part. Every argument arrives as it is, so quotes, `$`, `;` and `*` have no meaning and a value cannot become a second command. A value from outside can still look like an option of the program. Put `"--"` in front of it when the program knows that sign.
@@ -1476,7 +1476,7 @@ fn follow(url: Text) -> Result<Text> uses connect, files, clock, random, console
 
 fn main() uses connect, files, clock, random, console {
     match follow("wss://prices.example/live") {
-        Ok(end) { print("closed: " + end) }
+        Ok(end) { print("closed:", end) }
         Err(reason) { eprint(reason) }
     }
 }
@@ -1651,10 +1651,10 @@ fn main() uses connect, files, clock, random, env, console {
     let bucket = S3Bucket { endpoint: "https://s3.example.com", region: "eu-1", name: "pictures", keyId: environment("S3_KEY_ID")?, secret: environment("S3_SECRET")? }
     print(s3Put(bucket, "cats/ada.png", readFile("ada.png")?, ["Content-Type: image/png"])?)
     match s3Get(bucket, "cats/ada.png")? {
-        Some(picture) { print(picture.contentType + " " + intText(picture.data.len)) }
+        Some(picture) { print(picture.contentType, picture.data.len) }
         None { print("no such picture") }
     }
-    for entry in s3List(bucket, "cats/", "")?.objects { print(entry.key + " " + intText(entry.size)) }
+    for entry in s3List(bucket, "cats/", "")?.objects { print(entry.key, entry.size) }
     print(s3Link(bucket, "GET", "cats/ada.png", 3600, unixMillis())?)
 }
 ```

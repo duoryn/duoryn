@@ -482,6 +482,9 @@ fn openForItems(t: Int) -> Text uses workspace {
     return if inner == 4 || kind(inner) == 1 || isMap(inner) { howToOpen(t) } else { "" }
 }
 
+// In a program with exact numbers an Int and a number such as 0.5 go together behind a Decimal.
+fn exactFirst() -> Text uses workspace { return if workGet(EXACT) != 0 && precedence(token(cursor() - 1)) == 6 { ", or put a Decimal in front, such as price * n * 0.5" } else { "" } }
+
 // The easier way when a number behind a + is a part of what print writes.
 fn inPrint() -> Text uses workspace {
     let word = token(workGet(STATEMENT))
@@ -507,8 +510,8 @@ fn conversion(expected: Int, got: Int) -> Text uses workspace {
     if expected == 3 && got == 4 { return ", tryText(data) makes a Text, hexText(data) of the module crypto shows any bytes such as a digest, readText(path) reads a file as a Text" }
     if expected == 3 && got != 0 && kind(got) != 2 && kind(got) != 5 && shows(got) { return ", toJson(value) makes a Text" }
     if kind(got) == 1 && workGet(got + 1) == expected { return ", items += part adds a whole List" }
-    if expected == 5 && got == 1 { return ", toFloat(n) makes a Float" }
-    if expected == 1 && got == 5 { return ", toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float" }
+    if expected == 5 && got == 1 { return ", toFloat(n) makes a Float" + exactFirst() }
+    if expected == 1 && got == 5 { return ", toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float" + exactFirst() }
     if expected == 1 && got == 3 { return ", parseInt(text) reads a number" }
     if expected == 2 && got == 1 {
         let before = token(cursor() - 1)

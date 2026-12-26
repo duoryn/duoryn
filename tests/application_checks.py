@@ -8269,6 +8269,8 @@ fn using(f: fn(Int) -> Decimal) -> Decimal { return f(4) }
 fn add<T>(x: T, y: T) -> T { return x + y }
 fn read<T>(x: T) -> Result<Decimal> { return Ok(decimal(x)?) }
 const LIMIT = 2
+const RATE: Decimal = LIMIT
+const HALVES: Decimal = LIMIT * 2 + 0.5
 fn main() {
     let price: Decimal = 19.99
     let count = 3
@@ -8306,7 +8308,7 @@ fn main() {
     row.price = count + 1
     row.price += count
     print(row.price, count.dividedBy(4, 2, Rounding.HalfUp), count.plus(price), a.times(count), using(n => n), using(n => n * 0.5))
-    print(add(a, count), add(count, count), add(1.5, 2.5), LIMIT * price, read(count)?, read(0.1)?, read("7")?)
+    print(add(a, count), add(count, count), add(1.5, 2.5), LIMIT * price, RATE + HALVES, read(count)?, read(0.1)?, read("7")?)
     assert(count > price, "stop here")
 }
 """), status=1)
@@ -8314,7 +8316,7 @@ fn main() {
             "59.97 59.97 22.99 -16.99 16.99", "true false false true false true",
             "3 6.5 6 -3 1 85070591730234615847396907784232501249", "1.5 3 3 0.5 true", "3.2 3.2", "[3,0.5,4] 7.5",
             "7 5 3.5 3 -7 0.1 7.5", "79.96 19.99 59.97 399.8", "3 19.99", '{"x":6} 1',
-            "7 0.75 22.99 9 4 2", "6 6 4 39.98 3 0.1 7"])
+            "7 0.75 22.99 9 4 2", "6 6 4 39.98 6.5 3 0.1 7"])
         self.assertIn("assertion failed: stop here (3 > 19.99)", done.stderr.decode())
 
     def test_print_of_several_values(self):

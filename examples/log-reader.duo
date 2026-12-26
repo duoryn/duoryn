@@ -50,5 +50,5 @@ fn main() peak 8MiB uses files, args, input, console {
     print(total)
     print("ready")
     let _wait = readLine()
-    if ids.len > 0 { print(ids[0].asText() + " " + ids[ids.len - 1].asText()) }
+    if ids.len > 0 { print(ids[0].asText(), ids[ids.len - 1].asText()) }
 }
