@@ -267,7 +267,33 @@ class Program:
         if not depth or r.random() < .1:
             name, x = r.choice(self.names)
             return name, lambda: x
-        k = r.randrange(17)
+        k = r.randrange(23)
+        if k == 20:
+            # The Decimal comes last, and the number before it learns from it that it is exact.
+            i, f = self.entire(); x = Fraction(r.randrange(1, 1000), 8); b, g = self.exact(depth - 1, False)
+            first, second = r.choice("+-*"), r.choice("+-*")
+            if not simple(b): b = f"({b})"
+
+            def run():
+                n, y = f(), g()
+                at = lambda op, a, b: a + b if op == "+" else a - b if op == "-" else a * b
+                return at(first, n, x * y) if second == "*" and first != "*" else at(second, at(first, n, x), y)
+            return f"({i} {first} {float(x)} {second} {b})", run
+        if k > 20:
+            parts = [self.exact(depth - 1, i > 0) for i in range(r.randrange(1, 5))]; at = r.randrange(len(parts)); down = r.random() < .5
+
+            def run(): return sorted([f() for _, f in parts], reverse=down)[at]
+            return f"[{', '.join(c for c, _ in parts)}].{'sortedBy(x => -x)' if down else 'sorted()'}[{at}]", run
+        if k > 17:
+            name = r.choice(["min", "max"])
+            sides = [self.exact(depth - 1, False), r.choice([lambda: self.number(r.randrange(3)), self.entire, lambda: self.exact(depth - 1, False)])()]
+            dotted = simple(sides[0][0]) and sides[0][0][0] != "-" and r.random() < .3
+            if not dotted and r.random() < .5: sides.reverse()
+            (a, f), (b, g) = sides
+
+            def run(): x = f(); y = g(); return min(x, y) if name == "min" else max(x, y)
+            return f"{a}.{name}({b})" if dotted else f"{name}({a}, {b})", run
+        if k == 17: a, f = self.exact(depth - 1, False); return f"abs({a})", lambda: abs(f())
         if k < 6:
             sides = [self.exact(depth - 1, False), r.choice([lambda: self.number(r.randrange(3)), self.entire, lambda: self.exact(depth - 1, False)])()]
             if r.random() < .5: sides.reverse()

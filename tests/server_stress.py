@@ -6,8 +6,7 @@ programs, and a job runs beside them. Every answer must be exactly the expected
 one. With --kill, workers are also killed at random moments. A client may then
 lose its request, but no client may wait for nothing, no confirmed write may be
 lost and no started program may stay. Memory must return to its start except for
-the database index. A worker killed inside open() can leave one descriptor
-behind.
+the database index, and no descriptor may stay open.
 
     python3 -B tests/server_stress.py --seconds 30 --kill
     python3 -B tests/server_stress.py --seconds 30 --kill --tls
@@ -604,8 +603,6 @@ class Run:
         self.rng, self.kill, self.count = random.Random(options.seed), options.kill, collections.Counter()
         self.problems, self.stored, self.confirmed, self.round, self.folder = [], [], 0, 0, folder
         self.mark, self.ticks, self.longest = f"9{os.getpid()}", 0, 0
-        # A process that ends between opening a file and noting it leaves the file open.
-        self.leaks = 2 if options.pauses else 30
         self.context, files = None, []
         if options.tls:
             from tls_fuzz import Issued
@@ -786,8 +783,7 @@ class Run:
         time.sleep(.5)
         descriptors, memory = self.usage()
         extra = [name for link, name in self.names().items() if self.known.get(link) != name]
-        self.count["descriptors left by killed workers"] = len(extra)
-        if len(extra) > self.count["workers killed"] // self.leaks + 2 * self.kill or any(n.startswith("socket") for n in extra):
+        if extra:
             self.problems.append(f"descriptors still open: {extra[:9]}")
         if lines := self.told():
             self.problems.append(f"the server says: {lines[:9]}")

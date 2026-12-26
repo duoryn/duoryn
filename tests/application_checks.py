@@ -1559,6 +1559,58 @@ fn main() uses net, files, process, clock, console {
         self.assertEqual(said.count("E504"), 1, said)
         self.assertIn("2:14  E504  3..0 has no numbers, to count down write for i in 0..3 and use 3 - 1 - i", said)
 
+    def test_group_names_that_a_pattern_does_not_have(self):
+        """A wrong name stops the program and shows the right ones. In a replacement it stays empty, because that text can come from outside."""
+        for groups, name, said in [("(?<word>[a-z]+)-(?<n>[0-9]+)", "wrod", 'no group "wrod", its names are word, n'), ("([a-z]+)-[0-9]+", "", 'no group "", a group with a name is written (?<year>\\d+)')]:
+            done = self.cli("run", self.source(f"""use pattern
+fn main() {{
+    let p = pattern("{groups}")
+    print(replaceMatches(p, "ab-12", "[$<word>$<none>]"))
+    match firstMatch(p, "ab-12") {{ Some(found) {{ print(namedGroup(p, found, "{name}")) }} None {{ }} }}
+}}
+"""), status=1)
+            self.assertEqual(done.stdout.decode(), "[ab]\n" if name else "[]\n")
+            self.assertIn("app.duo:5: the pattern has " + said, done.stderr.decode())
+
+    def test_lines_that_seem_to_do_something_else(self):
+        """lint tells a value that a variable has already, a condition asked twice and a fraction lost before toFloat, and nothing that is only close to them."""
+        found = self.cli("lint", self.source("""record P { x: Int, y: Int }
+fn main() {
+    var p = P { x: 1, y: 2 }
+    var n = [3, 4]
+    var other = 5
+    p.x = p.x
+    n[0] = n[0]
+    other = other
+    if other > 3 { print(1) } else if other > 4 { print(2) } else if other > 3 { print(3) }
+    print(toFloat(other / 2), toFloat(other / p.y), toFloat(n[0] / 2 + 1))
+}
+"""), status=1).stderr.decode()
+        self.assertEqual(re.findall(r":(\d+:\d+)  E505  ([^\n]*)", found), [
+            ("6:5", "p.x gets the value that it has already"), ("7:5", "n[0] gets the value that it has already"), ("8:5", "other gets the value that it has already"),
+            ("9:70", "the if in line 9 asks this already, so this part never runs"),
+            ("10:25", "this / of two Ints drops the fraction before toFloat sees it, write toFloat(other) / 2.0, or give the quotient a name when the fraction may go"),
+            ("10:45", "this / of two Ints drops the fraction before toFloat sees it, write toFloat around both sides of the /, or give the quotient a name when the fraction may go"),
+            ("10:66", "this / of two Ints drops the fraction before toFloat sees it, write toFloat around both sides of the /, or give the quotient a name when the fraction may go")])
+        fine = self.cli("lint", self.source("""use pattern
+record P { x: Int, y: Int }
+fn next(n: Int) -> Int { print(n) return n }
+fn main() {
+    var p = P { x: 1, y: 2 }
+    var x = 4
+    p.x = p.y
+    p.y = x
+    x = x + 1
+    let q = P { x: x, y: p.x }
+    if next(1) == 2 { print(1) } else if next(1) == 2 { print(2) }
+    if x > 3 { print(1) } else { if x > 3 { print(2) } }
+    if x == 3 { print("a") } else if x == 30 { print("b") }
+    let whole = x / 2
+    print(toFloat(whole), toFloat(next(x / 2)), toFloat(x) / 2.0, q.x, p.y)
+}
+"""))
+        self.assertNotIn(b"E505", fine.stderr + fine.stdout)
+
     def test_decimals_from_floats(self):
         source = """use decimal
 fn main() {
@@ -1780,7 +1832,7 @@ fn main() uses console {
         self.assertEqual(self.run_app(app), ['the name "caf\\xe9 1.txt" is not valid UTF-8, rename this file in names'])
 
     def test_workers_and_deep_data(self):
-        source = self.source("""fn spin(n:Int)->Int uses none {while true {} return n}
+        source = self.source("""fn spin(n:Int)->Int uses none {while true {}}
 fn main(){match parallelMap([1,2],spin,25){Ok(items){assert(false)} Err(e){print(e)}}}""")
         self.assertIn(b"timed out", self.cli("run", source).stdout)
         src = self.source("""record Node { v:Int, children:List<Node> }
@@ -2026,6 +2078,46 @@ fn main() uses args, database, console {
             finally:
                 proc.terminate()
                 self.assertEqual(proc.wait(timeout=5),0)
+
+    def test_a_crash_closes_every_file(self):
+        """A handler can have more files open than any fixed list has places. Its crash closes them all, also a copy and one that it writes, and none that belongs to somebody else."""
+        for name in ("a.txt", "b.txt"):
+            (self.dir / name).write_bytes(b"x" * 100000)
+        with self.serving("""use http
+fn answer(request: Request) -> Response uses files {
+    if request.path == "/fine" { return Response { contentType: "text/plain", body: fileBytes("b.txt").getOr(bytes(0)) } }
+    var parts: List<Bytes> = []
+    for i in 0..20 { parts.push(fileBytes("a.txt").getOr(bytes(0))) }
+    let half = parts[0].slice(10, 5000)
+    let _ = lockFile("lock", true)
+    assert(parts.len + half.len < 0)
+    return Response { status: 204 }
+}
+fn main() uses files, net, console {
+    let kept = openFile("b.txt", false)?
+    print(listenOn("127.0.0.1", 0)?)
+    serveHttp(answer, 2, 30)
+    print(readAt(kept, 0, 3)?.len)
+}
+""") as (port, proc):
+            def ask(path):
+                client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    client.request("GET", path)
+                    answer = client.getresponse()
+                    return answer.status, len(answer.read())
+                finally: client.close()
+            def files():
+                found = []
+                for link in Path(f"/proc/{proc.pid}/fd").iterdir():
+                    with contextlib.suppress(OSError): found.append(os.path.basename(os.readlink(link)))
+                return sorted(name for name in found if name in ("a.txt", "b.txt", "lock"))
+            self.assertEqual(ask("/fine"), (200, 100000))
+            for _ in range(20): self.assertEqual(ask("/crash")[0], 500)
+            end = time.monotonic() + 10
+            while files() != ["b.txt"] and time.monotonic() < end: time.sleep(.02)
+            self.assertEqual(files(), ["b.txt"])
+            self.assertEqual(ask("/fine"), (200, 100000))
 
     def test_server_starts_again_at_once(self):
         """The last workers of a killed server do not stand in the way of the next one, but a living server does."""
@@ -8319,6 +8411,52 @@ fn main() {
             "7 0.75 22.99 9 4 2", "6 6 4 39.98 6.5 3 0.1 7"])
         self.assertIn("assertion failed: stop here (3 > 19.99)", done.stderr.decode())
 
+    def test_smaller_and_larger_decimals(self):
+        """min, max and abs take Decimals, with an Int or a number in the source on either side. decimal_fuzz.py nests them at random."""
+        done = self.cli("run", self.source("""use decimal
+fn larger(a: Int, b: Int) -> Int { return max(a, b) }
+fn main() {
+    let price: Decimal = 19.99
+    let discount: Decimal = 25.5
+    let count = 3
+    print(max(price - discount, 0), min(price, discount), max(price, 20), max(count, price), min(count, price))
+    print(price.max(discount), price.min(0.5), count.max(price), (-price).abs(), abs(price - discount), abs(price))
+    let least: Decimal = max(0.5, 3)
+    let most: Decimal = min(count, 0.1 + 0.2)
+    print(max(0.5, price), max(-0.5, price - 20), min(0.1 + 0.2, price), max(0.5, max(0.25, 0 - price)), least, most, 0.5 + max(1.5, price))
+    print(max(5, count), max(1.5, 2.0 * 3.0), max(0.5, 2.5), larger(1, 2), abs(-7), abs(-0.5), max((7 - 1) * 2, price))
+    var best: Decimal = 0
+    for n in 0..5 { best = max(best, price * n) }
+    print(best, price, discount)
+    assert(memoryLive() <= 64)
+}
+"""))
+        self.assertEqual(done.stdout.decode().splitlines(), [
+            "0 19.99 20 19.99 3", "25.5 0.5 19.99 19.99 5.51 19.99", "19.99 -0.01 0.3 0.5 3 0.3 20.49", "5 6 2.5 2 7 0.5 19.99", "79.96 19.99 25.5"])
+
+    def test_order_of_decimals(self):
+        """sorted and sortedBy take Decimals, keep equal ones in their order and change no other list. An Int before a number with a fraction and a Decimal calculates exactly."""
+        done = self.cli("run", self.source("""use decimal
+record Item { name: Text price: Decimal }
+fn cost(item: Item) -> Decimal { return item.price * 2 }
+fn main() {
+    let prices: List<Decimal> = [10, 9.99, -3, 0.5, -30, 9.990, 0]
+    print(toJson(prices.sorted()), toJson(prices), toJson(prices.sorted().reversed()))
+    let items = [Item { name: "tea", price: 2.5 }, Item { name: "jam", price: 10 }, Item { name: "salt", price: 2.50 }, Item { name: "oil", price: -1 }]
+    print(items.sortedBy(item => item.price).map(item => item.name).join(" "), items.sortedBy(item => -item.price).map(item => item.name).join(" "), items.sortedBy(cost)[0].name)
+    print(items.sortedBy(item => { let twice = item.price * 2 twice - 1 }).map(item => item.name).join(" "), emptyList<Decimal>().sorted().len)
+    let count = 3
+    let price: Decimal = 19.99
+    print(count * 0.5 * price, count * 0.5 * 2 * price, count * -0.5 * price, count + 0.5 * price, count - 0.5 - price, count * 0.5 < price, 7 - count * 0.5 * price)
+    let half: Decimal = count * 0.5
+    print(half, count * 0.5 * (price + 1), max(count * 0.5 * price, 0))
+    assert(memoryLive() <= 64)
+}
+"""))
+        self.assertEqual(done.stdout.decode().splitlines(), [
+            "[-30,-3,0,0.5,9.99,9.99,10] [10,9.99,-3,0.5,-30,9.99,0] [10,9.99,9.99,0.5,0,-3,-30]", "oil tea salt jam jam tea salt oil oil", "oil tea salt jam 0",
+            "29.985 59.97 -29.985 12.995 -17.49 true -22.985", "1.5 31.485 29.985"])
+
     def test_print_of_several_values(self):
         """All values stand on one line with a blank between them, and it leaves in one write, however long it is."""
         path = self.source("""use decimal
@@ -9876,7 +10014,7 @@ fn main() {
     print(matches(mail, "a.b+c@mail.example.org")) print(matches(mail, "a.b@mail")) print(matches(mail, "x y@z.de"))
     let date = pattern("(?<year>\\d{4})-(\\d\\d)(?:-(\\d\\d))?")
     show(firstMatch(date, "from 2026-12-22 on")) show(firstMatch(date, "2026-12")) show(firstMatch(date, "26-12"))
-    match firstMatch(date, "2026-12-22") { Some(m) { print(namedGroup(date, m, "year") + namedGroup(date, m, "none")) } None {} }
+    match firstMatch(date, "2026-12-22") { Some(m) { print(namedGroup(date, m, "year")) } None {} }
     for m in allMatches(pattern("[a-zäöü]+"), "Über den Wölken 12 ab") { print(m.groups[0]) }
     print(replaceMatches(date, "2026-12-22, 2027-01", "$2/$<year> [$&] $$1 $9"))
     print(replaceMatches(pattern("\\s+"), "  a \n b  ", " ") + "|" + replaceMatches(pattern("x*"), "axb", "-"))
@@ -12544,6 +12682,9 @@ fn main() {
         self.assertEqual(re.findall(r"__sys\(424, .*?\)", core), ["__sys(424, fd, 0, 0, 0, 0, 0)"])
         self.assertEqual(systems["__httpStarts"], {424})
         systems["__httpStarts"] = set()
+        # This one asks which kind of thing an open descriptor is, to find files that a killed worker has left.
+        self.assertEqual(systems["__httpIsFile"], {5})
+        systems["__httpIsFile"] = set()
         # The timer of duoryn profile. Other programs never have its table of functions.
         self.assertEqual(systems["__sampleEach"], {38})
         systems["__sampleEach"] = set()
@@ -12643,7 +12784,6 @@ fn main() uses files, console {
         app = self.build("""fn count(n: Int) -> Int {
     var sum = 0
     while true { sum = bitXor(sum * 3 % 1000003, n) }
-    return sum
 }
 
 fn main() uses files, net, console {

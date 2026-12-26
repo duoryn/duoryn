@@ -66,8 +66,10 @@ fn argumentType(id: Int, args: Int, count: Int, wanted: Int) -> Int uses workspa
         return settledType(formal, args + 16, workGet(f + 4), wanted)
     }
     if count == 0 && (named(id, "Some") && kind(wanted) == 5 || named(id, "Ok") && kind(wanted) == 2) || count == 1 && named(id, "filledList") && kind(wanted) == 1 { return workGet(wanted + 1) }
+    if count == 0 && isExact(wanted) && choosesNumber(id) { return wanted }
     if count > 0 {
         let t = workGet(args)
+        if count == 1 && isExact(t) && choosesNumber(id) { return t }
         if isMap(t) && count == 2 || kind(t) == 1 && (count == 1 && (named(id, "push") || named(id, "contains") || named(id, "indexOf")) || count == 2 && (named(id, "withItem") || named(id, "insert"))) { return workGet(t + 1) }
     }
     // Only these need a type from outside.
@@ -348,6 +350,11 @@ fn lastArgument(id: Int, args: Int, count: Int) -> Int uses workspace, console {
 fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     let t = workGet(args)
     let item = workGet(t + 1)
+    if count == 1 && isExact(item) && named(id, "sorted") {
+        effect(64)
+        invoke(exactFunction("decimalsSorted"))
+        return t
+    }
     if count == 1 && named(id, "sorted") {
         if item != 1 && item != 3 && item != 5 {
             workSet(2, workGet(81))
@@ -477,7 +484,6 @@ fn callEntry(id: Int, t: Int, at: Int) -> Int uses workspace, console {
 fn eachExample(what: Int, item: Int) -> Text uses workspace {
     var part = "item"
     if kind(item) == 3 && workGet(item + 2) > 0 { part = "item." + spelling(workGet(workGet(item + 3))) }
-    if isExact(item) { part = "item.decimalOrder()" }
     if what > 1 && what < 7 { part += " == ..." }
     return "item => " + part
 }
@@ -629,6 +635,11 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         if tests { sites = [branch(leaves)] }
     }
     closeBlock()
+    if what == 8 && isExact(got) {
+        // Texts stand for the numbers, in the same order.
+        callExact("decimalOrder")
+        got = 3
+    }
     workSet(note, got)
     if made > 0 {
         let owned = !lent()
@@ -691,7 +702,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
         if got == 2 || enumOf(got) != 0 && !managed(got) { key = 1 }
         if key != 1 && key != 3 && key != 5 {
             workSet(2, at)
-            stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got) + if isExact(got) { ", write .decimalOrder() behind it" } else { "" })
+            stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got))
         }
         load(list)
         pushValue()

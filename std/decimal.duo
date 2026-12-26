@@ -188,7 +188,10 @@ fn decimalInt(a: Decimal) -> Result<Int> {
     return parseInt(decimalText(a))
 }
 
-/// A text that sorts like the number: `items.sortedBy(item => item.price.decimalOrder())`.
+/// The numbers in ascending order, for items.sorted().
+private fn decimalsSorted(items: List<Decimal>) -> List<Decimal> { return items.sortedBy(item => decimalOrder(item)) }
+
+/// A text that sorts like the number, for example as the key of a store.
 fn decimalOrder(a: Decimal) -> Text {
     let count = decimalCount(a)
     if count == 0 { return "1" }
@@ -212,6 +215,13 @@ fn negated(a: Decimal) -> Decimal {
     parts[0] = decimalHead(!decimalBelow(a), decimalBehind(a))
     return Decimal { parts: parts }
 }
+
+// min, max and abs with a Decimal come here, see src/exact.duo.
+private fn decimalLesser(a: Decimal, b: Decimal) -> Decimal { return if compared(b, a) < 0 { b } else { a } }
+
+private fn decimalLarger(a: Decimal, b: Decimal) -> Decimal { return if compared(b, a) > 0 { b } else { a } }
+
+private fn decimalAbs(a: Decimal) -> Decimal { return if decimalBelow(a) { negated(a) } else { a } }
 
 /// -1, 0 or 1 when a is smaller than b, equal to it or larger.
 fn compared(a: Decimal, b: Decimal) -> Int noalloc uses none {
@@ -531,7 +541,6 @@ private fn decimalRoot(n: List<Int>) -> List<Int> {
         if compared(decimalWhole(next), decimalWhole(x)) >= 0 { return x }
         x = next
     }
-    return x
 }
 
 /// Share an amount by weights, such as [1, 1, 1] or [50, 30, 20], without losing or

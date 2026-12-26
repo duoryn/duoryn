@@ -1308,10 +1308,21 @@ private fn patternResult(text: Text, places: List<Int>, from: Int, slots: Int) -
 /// The first match in the text.
 fn firstMatch(p: Pattern, text: Text) -> Option<PatternMatch> uses none { return matchFrom(p, text, 0) }
 
-/// The text of a group with a name, as in (?<year>\d+).
+/// The text of a group with a name, as in (?<year>\d+). It is empty when the group
+/// took no part. A name that the pattern does not have stops the program.
 fn namedGroup(p: Pattern, found: PatternMatch, name: Text) -> Text uses none {
-    for i in 1..p.names.len { if p.names[i] == name { return found.groups[i] } }
-    return ""
+    let i = patternNamed(p, name)
+    if i == 0 {
+        let known = p.names.filter(other => other != "")
+        assert(false, "the pattern has no group " + quoted(name) + if known.len == 0 { ", a group with a name is written (?<year>\\d+)" } else { ", its names are " + known.join(", ") })
+    }
+    return found.groups[i]
+}
+
+// The number of the group with a name, or 0.
+private fn patternNamed(p: Pattern, name: Text) -> Int noalloc uses none {
+    for i in 1..p.names.len { if name.len > 0 && p.names[i] == name { return i } }
+    return 0
 }
 
 // Where the search goes on. An empty match lets it move on by one character.
@@ -1375,7 +1386,8 @@ private fn patternFill(p: Pattern, found: PatternMatch, w: Bytes) -> Text uses n
             out = out + found.groups[index]
         } else if next == 60 && w.indexOf(62, i) < w.len {
             let end = w.indexOf(62, i)
-            out = out + namedGroup(p, found, w.slice(i + 1, end).asText())
+            let group = patternNamed(p, w.slice(i + 1, end).asText())
+            if group > 0 { out = out + found.groups[group] }
             i = end + 1
         } else { out = out + "$" }
     }

@@ -223,7 +223,6 @@ private fn zipCodeLengths(counts: List<Int>, limit: Int) -> List<Int> {
         // Flatter counts give a shallower tree.
         scale += 1
     }
-    return lengths
 }
 
 // Bit fields of the canonical code. Both formats store the first bit lowest.

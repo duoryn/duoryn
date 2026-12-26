@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DUO = ROOT / "duoryn"
 # The functions that share something with other processes.
-SHARED = r"fn (__(?:http|tls|client|socket|outbox|link|close|open|program|endProgram|putEnd|follow|memoryFile|atomicAdd|sendFile|saveAt|wake|counter)\w*)\("
+SHARED = r"fn (__(?:http|tls|client|socket|outbox|link|close|open|program|endProgram|putEnd|follow|memoryFile|copyFile|ownFile|leaveFile|fileBelongs|atomicAdd|sendFile|saveAt|wake|counter)\w*)\("
 SHARE = 48
 PAUSES = """
 // The last argument of the server has a 1 for each place that is slow.

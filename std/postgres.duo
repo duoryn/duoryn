@@ -682,7 +682,6 @@ private fn pgExchange(id: Int, message: Bytes, before: Int, received: Bytes, don
             Err(reason) { if reason != "timed out" || wait > 0 { return Err<PgAnswer>(reason) } }
         }
     }
-    return Err<PgAnswer>("")
 }
 
 private fn pgLead(name: Text, column: Int) -> Text {
@@ -947,7 +946,6 @@ private fn pgLogin(id: Int, db: Postgres, binding: Bytes, end: Int) -> Result<Bo
             } else { return Err(PG_METHODS) }
         }
     }
-    return Ok(true)
 }
 
 private const PG_INVALID = "invalid message from the server"
