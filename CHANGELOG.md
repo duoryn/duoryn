@@ -7,6 +7,7 @@ Not released yet.
 - **An `Int` next to a `Decimal` needs nothing any more.** `price * count`, `count < price`, `let total: Decimal = count`, an argument, a field, an item of a list and `n.dividedBy(3, 2, Rounding.HalfUp)` take an `Int` where a `Decimal` is expected, because each `Int` fits exactly. `decimalOf(count)` was needed before. A whole calculation such as `let area: Decimal = width * height` is exact then and cannot overflow.
 - **No fraction gets lost on the way.** `part / whole * price` with two `Int` variables is an error that says what to write, because `/` between them drops the fraction.
 - **`decimal(5)` needs no `?`.** An `Int` or a number in the source cannot fail, so the result is the `Decimal` itself. `decimal(5)?` still works where `?` does. `match decimal(count) { ... }` and `decimal(count).getOr(0)` no longer do, so leave the second part out. A Text or a Float gives a `Result` as before.
+- **A result that nobody uses is told for every function.** `price.plus(tax)` or `twice(4)` on a line of its own changes nothing, and the program went on with the old value. Now this is the error E213, for functions of the program and of modules that only work out a value. A function that uses a permission or has an `assert` can still stand alone, and `let _ = twice(4)` says that the value is not needed.
 - **Clearer messages for exact numbers.** `var total = 0` with `total += price` says `write total: Decimal = 0 in line 2`. `print("total " + n)` also names `print("total", n)`.
 
 ## 0.9.0

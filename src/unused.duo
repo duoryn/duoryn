@@ -1,9 +1,13 @@
 // Lines and names that nothing uses. Such a line does nothing, or another one
 // has the wrong name in it.
 
+// The last line with a call of the program whose value nothing uses, or 0. See lostValue.
+const LOST = 984
+
 // A line whose value nothing uses. push and withItem return a changed copy, so
 // such a line changes nothing. A Result would hide its failure. Any other value
-// means that the line does nothing, unless it calls a function of the program.
+// means that the line does nothing. When it calls a function of the program, the end of
+// the compilation knows whether that does something else.
 fn unusedValue(t: Int, effects: Int, edges: Int, before: Int) uses workspace, console {
     if t == 0 || internal() { return }
     var open = before
@@ -27,15 +31,97 @@ fn unusedValue(t: Int, effects: Int, edges: Int, before: Int) uses workspace, co
         return
     }
     if effects != 0 && effects != 64 { return }
+    var own = false
     for i in edges..workGet(10) {
         let target = workGet(callCells(i) + 1)
-        if target != 0 && workGet(target + 10) != 1 { return }
+        if target != 0 && workGet(target + 10) != 1 { own = true }
     }
     // The body of a small function can stand in the place of its call.
-    for j in before..cursor() - 1 {
-        if token(j) >= 1120000 && token(j + 1) == 40 && called(token(j)) != 0 && workGet(called(token(j)) + 10) != 1 { return }
+    for j in before..cursor() - 1 { if calledAt(j) != 0 { own = true } }
+    if own { lostValue(t, edges, before) } else { doesNothing(t, before) }
+}
+
+fn doesNothing(t: Int, before: Int) uses workspace, console { uselessLine(before, "E213 nothing uses the " + describeType(t) + " from this line, assign it, or write let _ = in front when only the work matters") }
+
+// The function of the program that is called at a token, or 0.
+fn calledAt(at: Int) -> Int uses workspace {
+    if token(at) < 1120000 || token(at + 1) != 40 { return 0 }
+    let f = called(token(at))
+    return if f == 0 || workGet(f + 10) == 1 { 0 } else { f }
+}
+
+// Keep a line that calls functions of the program until their effects are known. What
+// stands behind => can change a variable, and a ? passes a failure on.
+fn lostValue(t: Int, edges: Int, before: Int) uses workspace, console {
+    for j in before..cursor() { if token(j) == 63 || token(j) == 61 * 256 + 62 { return } }
+    // The second pass numbers the calls anew, so the functions stand here themselves.
+    let count = workGet(10) - edges
+    let note = irSpace(6 + count)
+    workSet(note, workGet(LOST))
+    workSet(note + 1, before)
+    workSet(note + 2, cursor())
+    workSet(note + 3, t)
+    workSet(note + 4, active())
+    workSet(note + 5, count)
+    for i in 0..count { workSet(note + 6 + i, workGet(callCells(edges + i) + 1)) }
+    workSet(LOST, note)
+}
+
+// Tell the lines whose functions only work out a value. A function that can stop the
+// program with an assert may be called for that alone.
+fn tellLost() uses workspace, console {
+    if workGet(LOST) == 0 { return }
+    let checks = checking()
+    var notes = emptyList<Int>()
+    var note = workGet(LOST)
+    while note != 0 {
+        notes.push(note)
+        note = workGet(note)
     }
-    uselessLine(before, "E213 nothing uses the " + describeType(t) + " from this line, assign it, or write let _ = in front when only the work matters")
+    for i in 0..notes.len {
+        note = notes[notes.len - 1 - i]
+        var works = false
+        for j in 0..workGet(note + 5) { if doesMore(workGet(note + 6 + j), checks) { works = true } }
+        for j in workGet(note + 1)..workGet(note + 2) - 1 { if doesMore(calledAt(j), checks) { works = true } }
+        if !works {
+            workSet(7, workGet(note + 4))
+            workSet(2, workGet(note + 2))
+            doesNothing(workGet(note + 3), workGet(note + 1))
+        }
+    }
+    workSet(7, 0)
+}
+
+// Whether a function does something besides working out its value.
+fn doesMore(f: Int, checks: List<Bool>) -> Bool uses workspace {
+    if f == 0 || workGet(f + 10) == 1 { return false }
+    // Nothing is known about a function that was left out because of an error.
+    if workGet(f + 10) == 2 && !standardFile(fileAt(begin(workGet(f + 15)))) { return true }
+    return merge(workGet(f + 7), 64) != 64 || checks[(f - func(0)) / 64]
+}
+
+// Which functions of the program can come to an assert. One of a module only refuses
+// wrong arguments, and nobody calls it for that.
+fn checking() -> List<Bool> uses workspace {
+    let asserts = ["__assertFailed", "__assertText", "__assertInts", "__assertBytes", "__assertValues"].map(name => workGet(symbol(name) + 4))
+    var checks = filledList(workGet(6), false)
+    for i in 0..workGet(6) { if asserts.contains(func(i)) { checks[i] = true } }
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..workGet(10) {
+            let caller = workGet(callCells(i))
+            let callee = workGet(callCells(i) + 1)
+            if caller != 0 && callee != 0 && workGet(caller + 10) != 1 {
+                let place = (caller - func(0)) / 64
+                if !checks[place] && checks[(callee - func(0)) / 64] && !standardFile(fileAt(begin(workGet(caller + 15)))) {
+                    checks[place] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    return checks
 }
 
 // A Result, or a list with the Results of several steps.

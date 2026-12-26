@@ -171,6 +171,8 @@ The arguments decide what a type parameter stands for, and all of them have to a
 
 An expression stands on a line of its own and nobody uses its value. Often `return` is missing in front, or a changed copy has to go back into a variable. On a `var` the statement `items.push(3)` changes the list itself.
 
+This is also said about a call of your own function or one of a module, such as `price.plus(tax)`, when the function has no permission and no `assert` and so only works out its value. `price` stays as it is, so write `price += tax` or `let total = price + tax`.
+
 ## E214 A match or an enum is not complete
 
 A `match` names every case or has an `else { }`. The message lists the missing ones, so a new variant shows every place that has to know it. An arm gives every value of its variant a name, or `_`.
