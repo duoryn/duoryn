@@ -232,6 +232,8 @@ fn unknownCall(id: Int, args: Int, count: Int) uses workspace, console {
     let name = spelling(id)
     var forms = formsOf(name)
     if builtin(id) || cipherName(id) || forms != "" && otherWord(name) == "" {
+        let exact = exactWay(name, args, count)
+        if exact != "" { stop("E205 " + exact) }
         if forms != "" { forms = ", write " + forms + wayToForm(name, args, count) }
         stop("E205 wrong arguments to " + name + ": got " + typeList(args, count) + forms)
     }

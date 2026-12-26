@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.0
+
+Released on 27 December 2026.
+
+- **A crash closes every file.** When a handler crashed while it had more than three files from `fileBytes` open, the server closed three and kept the others until its next start. A part of such a file, made with `slice`, always stayed open. A server that crashes like this again and again ran out of descriptors in the end and took no more clients. Now all files of a worker are closed when it ends, however many there are.
+- **A killed worker leaves nothing behind.** A worker that was killed at the very moment in which it opened or closed a file left it open until the next start of the server, about once in 4,000 kills. Such a file could hold up to 2 MiB of memory. The supervisor finds and closes it now.
+- `min`, `max` and `abs` take Decimals, with an Int or a number in the source on either side: `max(price - discount, 0)`.
+- `prices.sorted()` and `items.sortedBy(item => item.price)` take Decimals. `.decimalOrder()` behind the price is not needed any more.
+- `count * 0.5 * price` works with an `Int` in front, like `0.5 * count * price`. The number is exact, because a Decimal follows.
+- Code behind a loop that never ends is an error, like code behind `return`. The message names the line that keeps it from running.
+- `duoryn lint` tells three more lines that do something else than they seem to (E505): `total = total`, an `else if` with a condition that was asked already, and `toFloat(sum / count)`, which loses the fraction.
+- `namedGroup` with a name that the pattern does not have stops the program and shows the right names. Until now it gave an empty text.
+- `round`, `floor`, `ceil`, `toInt`, `fixed`, `getOr` and others on a Decimal name the operation to use instead. `6 & 3` leads to `bitAnd`, and `["a": 1]` to `emptyMap`.
+
 ## 0.10.0
 
 Released on 26 December 2026.

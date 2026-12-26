@@ -109,7 +109,6 @@ fn lastSlot(cron: Text, zone: Text, seen: Int, now: Int) -> Result<Option<Int>> 
             from = later
         }
     }
-    return Ok(slot)
 }
 
 /// The time limits that a queue accepts, or the reason against one.

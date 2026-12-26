@@ -1939,7 +1939,7 @@ fn __filePart(v: Int, from: Int, n: Int) -> Int {
     }
     var part = v
     if __word(v + 8) != 1 {
-        let fd = __sys(72, __word(v + 32) - 1, 1030, 0, 0, 0, 0)
+        let fd = __copyFile(__word(v + 32) - 1)
         if fd < 0 { __end(__join(__join(__reason(fd), ": "), __word(v + 48))) }
         part = __view(n, 24)
         __store(part + 16, -6)
@@ -2123,7 +2123,6 @@ fn __lockAs(path: Int, write: Bool, now: Int) -> Int {
         }
         __close(fd)
     }
-    return 0
 }
 
 // Whether a name still leads to an open file.
@@ -2580,39 +2579,89 @@ fn __open(path: Int, flags: Int) -> Int {
 }
 
 // Open the zero-terminated name in the path buffer.
-fn __openNamed(flags: Int) -> Int {
-    let fd = __sys(2, 268439552, flags, 384, 0, 0, 0)
-    let slot = __word(268438920)
-    if slot != 0 && fd >= 0 {
-        // Pool workers share one descriptor table. Record the file so that
-        // the supervisor can close it, and drop its lock, after a crash. A
-        // function may read many files, but it has at most three locks, so there
-        // is always a place for those.
-        var i = 0
-        if flags != 2048 { i = 3 }
-        let end = i + 3
-        while i < end && __word(__openFile(slot, i)) != 0 { i += 1 }
-        if i < end { __store(__openFile(slot, i), fd + 1) }
-    }
+fn __openNamed(flags: Int) -> Int { return __openAt(268439552, flags) }
+
+fn __openAt(name: Int, flags: Int) -> Int {
+    __httpMark()
+    let fd = __ownFile(__sys(2, name, flags, 384, 0, 0, 0), flags != 2048)
+    __httpMark()
     return fd
 }
 
-// One of the six words of a worker for its open files.
-fn __openFile(slot: Int, i: Int) -> Int {
-    if i < 3 { return slot + 40 + 8 * i }
-    return slot + 208 + 8 * i
+// Another descriptor for the same open file.
+fn __copyFile(file: Int) -> Int {
+    __httpMark()
+    let fd = __ownFile(__sys(72, file, 1030, 0, 0, 0, 0), false)
+    __httpMark()
+    return fd
+}
+
+// The workers of a pool share one descriptor table, and nothing is closed when one of
+// them dies. So behind the pages of the shared region stands a word for each number. It
+// says to whom the file belongs: 0 for nobody or a connection, 1 + i for worker i and
+// 1023 for what was open before serveHttp. 1024 more says that the worker writes it or
+// locks it. From 4096 on it counts how often this has changed. The word at +1120 of the
+// region has the highest number that a worker has had.
+//
+// Who opens, passes on or closes a file does it between two calls of __httpMark. The
+// count goes up after the file has its new place and before it is closed.
+fn __fileUse(fd: Int) -> Int {
+    let pool = __word(268438912)
+    return pool + __fileUses(__word(pool + 40)) + 8 * fd
+}
+
+fn __fileBelongs(fd: Int, owner: Int) {
+    let use = __fileUse(fd)
+    __store(use, (__word(use) / 4096 + 1) * 4096 + owner)
+}
+
+// The result of opening a file. From now on it belongs to this worker.
+fn __ownFile(fd: Int, writes: Bool) -> Int {
+    if __word(268438920) == 0 || fd < 0 { return fd }
+    let pool = __word(268438912)
+    if fd >= __word(pool + 40) {
+        __sys(3, fd, 0, 0, 0, 0, 0)
+        return -24
+    }
+    var top = __word(pool + 1120)
+    while fd > top && !__cas(pool + 1120, top, fd) { top = __word(pool + 1120) }
+    var owner = __word(268438928) / 2
+    if writes { owner += 1024 }
+    __fileBelongs(fd, owner)
+    return fd
+}
+
+// Close the file that a connection has in this place.
+fn __leaveFile(place: Int) {
+    let fd = __word(place) - 1
+    if fd < 0 { return }
+    __httpMark()
+    __store(place, 0)
+    __fileBelongs(fd, 0)
+    __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+}
+
+// Every file that is open now belongs to the program. One question to the system is
+// enough for the first 1024 numbers. When it gives no answer, they all count as open.
+// Above them, __httpMissing leaves alone what no worker has ever had.
+fn __filesBefore(capacity: Int) {
+    let list = 268439552
+    let n = __min(1024, capacity)
+    for fd in 0..n { __store(list + 8 * fd, fd) }
+    __sys(7, list, n, 0, 0, 0, 0)
+    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), 1023) } }
 }
 
 fn __close(fd: Int) -> Int {
-    let slot = __word(268438920)
-    if slot != 0 {
-        // Unlock first. Ending between the next steps must not block others.
-        __sys(73, fd, 8, 0, 0, 0, 0)
-        for i in 0..6 {
-            if __word(__openFile(slot, i)) == fd + 1 { __store(__openFile(slot, i), 0) }
-        }
-    }
-    return __sys(3, fd, 0, 0, 0, 0, 0)
+    if __word(268438920) == 0 || fd < 0 { return __sys(3, fd, 0, 0, 0, 0, 0) }
+    // Unlock first. Ending between the next steps must not block others.
+    __sys(73, fd, 8, 0, 0, 0, 0)
+    __httpMark()
+    __fileBelongs(fd, 0)
+    let code = __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+    return code
 }
 
 fn __readText(path: Int, limit: Int) -> Int {
@@ -5897,7 +5946,6 @@ fn __streamPush(fd: Int, p: Int, n: Int, flags: Int) -> Bool {
             }
         }
     }
-    return false
 }
 
 // Whether this worker gives up its client, because requests wait for a worker while
@@ -6047,10 +6095,9 @@ fn __endStream(response: Int) -> Bool {
 // words at +1056, +1064 and +1104 belong to __httpSeldom, and the one at +1112 has the
 // generation of the newest connection. Worker records of 256 bytes at +4096: process,
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
-// half, number of requests, up to three files that it reads, from +64 on the length
-// and the text of what it answers, at +184 the number that __httpMark raises, behind
-// it the words of __httpTotal, and from +232 on up to three files that it writes or
-// locks. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +135168: owner,
+// half, number of requests, from +64 on the length
+// and the text of what it answers, at +184 the number that __httpMark raises, and behind
+// it the words of __httpTotal. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +135168: owner,
 // generation, deadline, phase, store, stored
 // bytes, header length, end, four chunk fields, keep, start, reserved bytes
 // and flags. In phase 4 the store holds what waits in memory, from +40 to +56,
@@ -6071,8 +6118,8 @@ fn __atomicAdd(p: Int, change: Int) {
     while !__cas(p, old, old + change) { old = __word(p) }
 }
 
-// A process that accepts or closes a connection has a descriptor without a record
-// for a moment. The number at +184 of its own record goes up before and after that.
+// A process that accepts or closes a connection, or opens or closes a file, has a
+// descriptor without a record for a moment. The number at +184 of its own record goes up before and after that.
 // An odd one tells the supervisor that a process has died there, or that a living
 // one is not finished.
 fn __httpMark() {
@@ -6219,15 +6266,9 @@ fn __httpSum(kind: Int) -> Int {
 // Unfinished input and output wait in an anonymous memory file. Any worker
 // can continue with it, and the total for the whole pool is limited.
 fn __httpDiscard(e: Int) {
-    let store = __word(e + 32) - 1
-    __store(e + 32, 0)
     if __word(e + 112) != 0 { __httpHold(e + 112, 0) }
-    if store >= 0 { __sys(3, store, 0, 0, 0, 0, 0) }
-    if __word(e + 24) == 4 && __word(e + 64) != 0 {
-        let file = __word(e + 64) - 1
-        __store(e + 64, 0)
-        __sys(3, file, 0, 0, 0, 0, 0)
-    }
+    __leaveFile(e + 32)
+    if __word(e + 24) == 4 { __leaveFile(e + 64) }
 }
 
 // Forget everything about the last message before the next one starts.
@@ -6251,15 +6292,26 @@ fn __bufferLimit(limit: Int) {
     __store(268500496, limit)
 }
 
-// A memory file for what waits. A sixteenth of the descriptors and 16 more are not for
+// A memory file for what waits, noted in this place. A sixteenth of the descriptors and 16 more are not for
 // such files but for those of handlers. When it comes to them, others make room.
-fn __memoryFile() -> Int {
+fn __memoryFile(place: Int) -> Int {
     let pool = __word(268438912)
     let end = __word(pool + 40) - __word(pool + 40) / 16 - 16
+    __httpMark()
     var fd = __sys(319, 268439144, 9, 0, 0, 0, 0)
     if fd == -22 { fd = __sys(319, 268439144, 1, 0, 0, 0, 0) }
+    if fd >= __word(pool + 40) {
+        __sys(3, fd, 0, 0, 0, 0, 0)
+        fd = -24
+    }
+    if fd >= 0 {
+        __store(place, fd + 1)
+        __fileBelongs(fd, 0)
+    }
+    __httpMark()
     if fd > end {
-        var used = 0
+        // The new one is not to blame.
+        var used = -1
         for i in 0..__word(pool + 32) + 1 {
             // The connection, its store, its outbox and its inbox.
             let e = __httpEntry(i)
@@ -6280,13 +6332,9 @@ fn __httpKeepBytes(e: Int, n: Int) -> Bool {
     __httpHold(e + 112, __word(e + 112) + n)
     if !__httpRoom(e, __word(e + 112), 1) { return false }
     if __word(e + 32) != 0 { return true }
-    let fd = __memoryFile()
-    if fd < 0 {
-        __store(268500504, fd)
-        return false
-    }
-    __store(e + 32, fd + 1)
-    return true
+    let fd = __memoryFile(e + 32)
+    if fd < 0 { __store(268500504, fd) }
+    return fd >= 0
 }
 
 // Below the limit for the whole pool there is room. Above it, others lose their
@@ -6894,21 +6942,22 @@ fn __badMime(mime: Int) -> Int {
 }
 
 // The connection takes the file over from the answer. If something else holds
-// the same bytes, it gets a descriptor of its own. A sudden end between two of
-// these steps can leave one open, but none is ever closed twice.
+// the same bytes, it gets a descriptor of its own. After a sudden end between two of
+// these steps the file belongs to nobody, and __httpLost closes it.
 fn __httpTakeFile(e: Int, response: Int, body: Int) {
     let from = __word(body + 40)
     var fd = __word(body + 32) - 1
     __store(e + 64, 0)
     __store(e + 24, 4)
-    if __word(response + 8) == 1 && __word(body + 8) == 1 {
-        let slot = __word(268438920)
-        for i in 5..8 { if __word(slot + 8 * i) == fd + 1 { __store(slot + 8 * i, 0) } }
-        __store(body + 32, 0)
-    } else { fd = __sys(72, fd, 1030, 0, 0, 0, 0) }
     __store(e + 88, from)
     __store(e + 48, from + __word(body))
-    if fd >= 0 { __store(e + 64, fd + 1) }
+    if __word(response + 8) == 1 && __word(body + 8) == 1 { __store(body + 32, 0) } else { fd = __copyFile(fd) }
+    if fd < 0 { return }
+    __httpMark()
+    __fileBelongs(fd, 0)
+    __store(e + 64, fd + 1)
+    __fileBelongs(fd, 0)
+    __httpMark()
 }
 
 // Send a part of a file without reading it. The word at `place` moves on up to
@@ -7408,12 +7457,13 @@ fn __httpOverdue(workers: Int, limit: Int) {
     }
 }
 
-// Family and port of this side of a socket, or zero.
+// Family and port of this side of a socket, or the error of the system.
 fn __httpHome(fd: Int) -> Int {
     let place = 268438256
     __store(place, 0)
     __store(place + 16, 4)
-    if __sys(51, fd, place, place + 16, 0, 0, 0) != 0 { return 0 }
+    let code = __sys(51, fd, place, place + 16, 0, 0, 0)
+    if code != 0 { return code }
     return __word(place)
 }
 
@@ -7429,43 +7479,96 @@ fn __httpNumber(fd: Int) -> Int {
     return __word(place)
 }
 
+// Whether this number is an open file or a folder. Memory files are files too.
+fn __httpIsFile(fd: Int) -> Bool {
+    let info = 268447744
+    if __sys(5, fd, info, 0, 0, 0, 0) != 0 { return false }
+    let kind = __number32(info + 24) / 4096
+    return kind == 8 || kind == 4
+}
+
 // A process that dies while it accepts or closes a client leaves a connection
-// without a record. The living ones have some too, for a moment. So the first look
+// without a record, and one that dies while it opens or closes a file leaves a file
+// that belongs to nobody. The living ones have some too, for a moment. So the first look
 // notes which there are, how often each descriptor was in use, and how far every
-// process is.
+// process is. A file has the number -1 here.
 fn __httpMissing(seen: Int, home: Int, processes: Int) {
-    let capacity = __word(__word(268438912) + 40)
+    let pool = __word(268438912)
+    let capacity = __word(pool + 40)
     for fd in 3..capacity {
         let note = seen + 16 * fd
         var number = 0
-        if fd != __word(268435520) - 1 && __httpHome(fd) == home {
+        var family = 0
+        if fd != __word(268435520) - 1 { family = __httpHome(fd) }
+        if family == home {
             let e = __httpEntry(fd)
             __store(note + 8, __word(e + 8))
             if __word(e) == 0 { number = __httpNumber(fd) }
+        } else if family == -88 {
+            let use = __word(__fileUse(fd))
+            if use % 1024 == 0 && (use != 0 || fd < 1024) && __httpIsFile(fd) {
+                __store(note + 8, use)
+                number = -1
+            }
         }
         if __word(note) != number { __store(note, number) }
     }
-    for i in 0..processes { __store(seen + 16 * capacity + 8 * i, __word(__httpSlot(i) + 184)) }
+    for i in 0..__word(pool + 32) + 1 {
+        let e = __httpEntry(i)
+        let box = __outboxAt(pool, i)
+        __httpKnown(seen, __word(e + 32))
+        if __word(e + 24) == 4 { __httpKnown(seen, __word(e + 64)) }
+        __httpKnown(seen, __word(box))
+        __httpKnown(seen, __word(box + 64))
+    }
+    __httpSteps(seen, processes)
 }
 
-// Whether every process has left the step in which the first look has met it. What
-// a living one had without a record then is entered or closed by now, and a
-// connection that is still the same belongs to nobody. It gets a record like any
-// other.
-fn __httpAdopt(seen: Int, processes: Int) -> Bool {
-    let pool = __word(268438912)
-    let capacity = __word(pool + 40)
+// A connection has this file.
+fn __httpKnown(seen: Int, place: Int) {
+    if place < 1 || place > __word(__word(268438912) + 40) { return }
+    if __word(seen + 16 * place - 16) == -1 { __store(seen + 16 * place - 16, 0) }
+}
+
+fn __httpSteps(seen: Int, processes: Int) {
+    let steps = seen + 16 * __word(__word(268438912) + 40)
+    for i in 0..processes { __store(steps + 8 * i, __word(__httpSlot(i) + 184)) }
+}
+
+// Whether every process has left the step in which the last look has met it.
+fn __httpMoved(seen: Int, processes: Int) -> Bool {
+    let steps = seen + 16 * __word(__word(268438912) + 40)
     for i in 0..processes {
-        let before = __word(seen + 16 * capacity + 8 * i)
+        let before = __word(steps + 8 * i)
         if before % 2 == 1 && __word(__httpSlot(i) + 184) == before { return false }
     }
-    for fd in 3..capacity {
+    return true
+}
+
+// The second look. What a living process had without a record in the first one is
+// entered or closed by now, and a connection that is still the same belongs to nobody.
+// It gets a record like any other. A file cannot tell whether it is the same: who was
+// closing it has done so, and another process may just have opened one with this number.
+// The third look sees that, because the count has changed by then.
+fn __httpAdopt(seen: Int, processes: Int) {
+    let pool = __word(268438912)
+    for fd in 3..__word(pool + 40) {
         let note = seen + 16 * fd
-        if __word(note) != 0 && __word(__httpEntry(fd)) == 0 && __word(__httpEntry(fd) + 8) == __word(note + 8) && __httpNumber(fd) == __word(note) {
+        let number = __word(note)
+        if number == -1 {
+            if __word(__fileUse(fd)) != __word(note + 8) || !__httpIsFile(fd) { __store(note, 0) }
+        } else if number != 0 && __word(__httpEntry(fd)) == 0 && __word(__httpEntry(fd) + 8) == __word(note + 8) && __httpNumber(fd) == number {
             __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + 20)
         }
     }
-    return true
+    __httpSteps(seen, processes)
+}
+
+// The third look. A file whose count is still the same belongs to nobody.
+fn __httpLost(seen: Int) {
+    for fd in 3..__word(__word(268438912) + 40) {
+        if __word(seen + 16 * fd) == -1 && __word(__fileUse(fd)) == __word(seen + 16 * fd + 8) { __sys(3, fd, 0, 0, 0, 0, 0) }
+    }
 }
 
 // A worker that dies within writeFile leaves a file that nobody will finish. Its
@@ -7518,11 +7621,13 @@ fn __httpBury(index: Int, late: Int) -> Bool {
         looks += 1
     }
     __endProgram(ends)
-    for i in 0..6 {
-        let fd = __word(__openFile(slot, i)) - 1
-        if fd >= 0 && i > 2 { __httpScrap(fd, __word(slot)) }
-        __store(__openFile(slot, i), 0)
-        if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+    for fd in 3..__word(__word(268438912) + 1120) + 1 {
+        let use = __word(__fileUse(fd)) % 4096
+        if use % 1024 == index + 1 {
+            if use > 1024 { __httpScrap(fd, __word(slot)) }
+            __fileBelongs(fd, 0)
+            __sys(3, fd, 0, 0, 0, 0, 0)
+        }
     }
     for fd in 0..__word(__word(268438912) + 32) + 1 {
         let e = __httpEntry(fd)
@@ -7625,6 +7730,7 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     __store(pool + 40, capacity)
     __store(pool + 56, parent)
     __store(pool + 80, workers)
+    __filesBefore(capacity)
     __httpClock()
     __store(pool + 48, 1)
     __store(mask, 81922)
@@ -7713,17 +7819,20 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
                     if __word(slot + 32) == 0 { retry = __nanos() + 20000000 }
                     running -= 1
                     __store(pool + 88, __word(pool + 88) + 1)
-                    if __word(slot + 184) % 2 == 1 { looks = 2 }
+                    if __word(slot + 184) % 2 == 1 { looks = 3 }
                     if __httpBury(i, seen + 16 * capacity + 4096) { again = true }
                 }
             }
             done = __sys(61, -1, status, 1, 0, 0, 0)
         }
         if again { again = __httpAskLate(seen + 16 * capacity + 4096) }
-        if looks == 2 {
+        if looks == 3 {
             __httpMissing(seen, home, all)
-            looks = 1
-        } else if looks == 1 && __httpAdopt(seen, all) { looks = 0 }
+            looks = 2
+        } else if looks > 0 && __httpMoved(seen, all) {
+            if looks == 2 { __httpAdopt(seen, all) } else { __httpLost(seen) }
+            looks -= 1
+        }
         if __word(pool + 48) == 0 {
             if __httpOpen() > 0 {
                 __httpClock()
@@ -7969,14 +8078,13 @@ fn __outboxPatience(box: Int) -> Int {
 }
 
 fn __outboxClear(box: Int) {
-    let file = __word(box) - 1
     if __word(box + 32) != 0 { __httpHold(box + 32, 0) }
     // Half a record may have left, and nothing can follow it.
     if __outboxWaits(box) { __store(box + 120, 1) }
     // The file goes last. As long as it stands here, somebody clears the rest after a death,
     // and the next client with this number does not start at old positions.
-    for i in 0..7 { __store(box + 48 - 8 * i, 0) }
-    if file >= 0 { __sys(3, file, 0, 0, 0, 0, 0) }
+    for i in 0..6 { __store(box + 48 - 8 * i, 0) }
+    __leaveFile(box)
 }
 
 // False when there is no room. A client that already holds more than all others
@@ -7989,11 +8097,11 @@ fn __outboxAdd(fd: Int, box: Int, p: Int, n: Int) -> Bool {
     if ok && __word(box) == 0 {
         __store(box + 24, __word(pool + 16))
         __store(box + 48, -1)
-        let file = __memoryFile()
+        let file = __memoryFile(box)
         if file < 0 {
             __store(268500504, file)
             ok = false
-        } else { __store(box, file + 1) }
+        }
     }
     ok = ok && __saveAt(__word(box) - 1, p, n, __word(box + 16))
     if ok { __store(box + 16, __word(box + 16) + n) } else { __httpCut(fd, e) }
@@ -8607,7 +8715,8 @@ fn __socketBury(fd: Int, e: Int) {
 // and nobody sleeps for more than 20 milliseconds without another look.
 fn __tablePages(capacity: Int) -> Int { return __min(1024, capacity / 4) }
 
-fn __tableSize(capacity: Int) -> Int { return 167936 + 640 * capacity + 2056 * __tablePages(capacity) }
+fn __tableSize(capacity: Int) -> Int { return __fileUses(capacity) + 8 * capacity }
+fn __fileUses(capacity: Int) -> Int { return 167936 + 640 * capacity + 2056 * __tablePages(capacity) }
 
 fn __pageOwners(table: Int) -> Int { return table + 167936 + 640 * __word(table + 40) }
 
@@ -8654,7 +8763,6 @@ fn __linkReady(fd: Int, events: Int, end: Int) -> Bool {
         if n > 0 { return true }
         if n < 0 && n != -4 { return false }
     }
-    return false
 }
 
 fn __linkQuiet(fd: Int) -> Bool {
@@ -8918,7 +9026,6 @@ fn __acceptConnection(id: Int) -> Int {
         if fd == -23 || fd == -24 || fd == -105 || fd == -12 { return __linkProblem(-24) }
         if fd != -4 && fd != -103 && fd != -71 && fd != -104 { return __error(__join("cannot accept a connection: ", __reason(fd))) }
     }
-    return 0
 }
 
 // Borrow a kept connection. Zero means that fewer than the limit exist. It
@@ -8956,7 +9063,6 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
         if __nanos() >= end { return __error("no free connection") }
         waits = true
     }
-    return 0
 }
 
 // The handle of a kept connection with this name, 0 for a reserved place and
@@ -9182,7 +9288,6 @@ fn __receiveData(id: Int, most: Int, wait: Int) -> Int {
         if n != -11 && n != -4 { return __error("connection lost") }
         if n == -11 && wait == 0 { return __error("timed out") }
     }
-    return 0
 }
 
 fn __appDir() -> Int {
@@ -11882,7 +11987,6 @@ fn __mapFind(p: Int, key: Int, text: Bool, tag: Int) -> Int {
         }
         slot += 1
     }
-    return -1
 }
 
 fn __mapPut(m: Int, name: Int, value: Int) -> Int {
@@ -12705,7 +12809,7 @@ fn __activateSlot(root: Int, slot: Int) -> Int {
     // The link itself is no version, and one that leads nowhere would end the installation.
     let folder = __join(__join(__dup(root), "/"), __dup(slot))
     var found = -22
-    if __pathAt(path, folder) { found = __sys(2, path, 2162688, 0, 0, 0, 0) }
+    if __pathAt(path, folder) { found = __openAt(path, 2162688) }
     if found >= 0 { __close(found) }
     if found < 0 || __isText(slot, "current") {
         __drop(slot)
@@ -12931,7 +13035,6 @@ fn __programFile(envp: Int, name: Int, place: Int) -> Int {
         if __byte(from + m) == 0 { return 0 }
         from += m + 1
     }
-    return 0
 }
 
 // Forget the descriptor first. Another worker can get its number at once.
@@ -15220,12 +15323,11 @@ fn __tlsInboxAdd(e: Int, box: Int, p: Int, n: Int) -> Bool {
     __httpHold(box + 24, __word(box + 24) + n)
     if !__httpRoom(e, __word(box + 24), 1) { return false }
     if __word(box) == 0 {
-        let file = __memoryFile()
+        let file = __memoryFile(box)
         if file < 0 {
             __store(268500504, file)
             return false
         }
-        __store(box, file + 1)
     }
     if !__saveAt(__word(box) - 1, p, n, __word(box + 8)) { return false }
     __store(box + 8, __word(box + 8) + n)
@@ -15241,13 +15343,11 @@ fn __tlsInboxLoad(box: Int, p: Int, n: Int) {
 }
 
 fn __tlsInboxClear(box: Int) {
-    let file = __word(box) - 1
     if __word(box + 24) != 0 { __httpHold(box + 24, 0) }
     __store(box + 8, 0)
     __store(box + 16, 0)
     // The file goes last. As long as it stands here, somebody closes it after a death.
-    __store(box, 0)
-    if file >= 0 { __sys(3, file, 0, 0, 0, 0, 0) }
+    __leaveFile(box)
 }
 
 // Read what a client has sent, as read() does for a socket: the number of bytes, 0 at
@@ -15311,7 +15411,6 @@ fn __tlsRead(fd: Int, e: Int, to: Int, room: Int) -> Int {
             }
         }
     }
-    return 0
 }
 
 // Open the whole records among the first n bytes and copy their contents, as far as
@@ -15440,7 +15539,6 @@ fn __tlsShake(fd: Int, e: Int) -> Bool {
             return false
         }
     }
-    return false
 }
 
 fn __tlsPlain(fd: Int) {

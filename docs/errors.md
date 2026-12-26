@@ -97,7 +97,7 @@ The message has the reason of the system, such as a missing file or a missing ri
 
 ## E204 The end of a function without its result, or lines that nothing reaches
 
-Every way through a function with a result ends in `return`, or in an operation that never comes back. A loop such as `while true { }` without `break` needs nothing behind it. Lines behind `return`, `break` or `continue` never run, so they are an error too.
+Every way through a function with a result ends in `return`, or in an operation that never comes back. A loop such as `while true { }` without `break` needs nothing behind it. Code behind `return`, `break`, `continue` or a loop that never ends would never run, so it is an error too. The message names the line that keeps it from running.
 
 ```duoryn
 fn sign(n: Int) -> Int {
@@ -275,6 +275,18 @@ fn main() {
 ```
 
 This prints 2, 1 and 0.
+
+## E505 A line does something else than it seems to
+
+Only `duoryn lint` reports this, in three cases. `total = total` gives a variable the value that it has already, so mostly another name was meant. An `else if` with a condition that an earlier part of the same `if` has never runs. And `/` between two Ints drops the fraction, so `toFloat(sum / count)` is a whole number:
+
+```duoryn
+fn mean(sum: Int, count: Int) -> Float { return toFloat(sum) / toFloat(count) }
+
+fn main() { print(mean(7, 2)) }
+```
+
+When the fraction may go, give the quotient a name: `let whole = sum / count`.
 
 ## E601 A command has a word too many
 

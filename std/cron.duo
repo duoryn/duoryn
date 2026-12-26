@@ -69,7 +69,6 @@ fn nextRun(cron: Cron, zone: Zone, after: Int) -> Option<Int> {
             Err(_outside) { return None }
         }
     }
-    return None
 }
 
 // All dates lie in the years 1 through 9999: the first moment, and the one after the last.

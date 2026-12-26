@@ -21,9 +21,9 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `x.toInt() -> Int` | Without the decimals. NaN and numbers outside of the range of Int stop the program. |
 | `x.tryToInt() -> Result<Int>` | The same with an error for these numbers |
 | `min(a: Int, b: Int) -> Int`, `max(a: Int, b: Int) -> Int` | The smaller and the larger Int |
-| `min(a: Float, b: Float) -> Float`, `max(a: Float, b: Float) -> Float` | The smaller and the larger Float. A NaN stays a NaN. |
+| `min(a: Float, b: Float) -> Float`, `max(a: Float, b: Float) -> Float` | The smaller and the larger Float. A NaN stays a NaN. Decimals work too, also beside an Int, so `max(price - discount, 0)` never goes below zero. |
 | `abs(n: Int) -> Int` | Without the sign. The smallest Int has no positive counterpart and stops the program. |
-| `abs(x: Float) -> Float` | Without the sign |
+| `abs(x: Float) -> Float` | Without the sign. A Decimal works too. |
 | `sqrt(x: Float) -> Float` | The square root |
 | `floor(x: Float) -> Float`, `ceil(x: Float) -> Float` | The whole number below and above |
 | `round(x: Float) -> Float` | The nearest whole number, a half away from zero: `(-2.5).round()` is -3 |
@@ -95,8 +95,8 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `items.count(item => condition) -> Int` | For how many items it is true |
 | `items.sum(item => number) -> Int` | The sum of the Int or Float values |
 | `numbers.sum() -> Int` | The sum of the items, an Int or a Float |
-| `items.sortedBy(item => key) -> List<T>` | In the order of an Int, Float, Text, Bool or enum without values. Items with equal keys keep their order. `-key` turns numbers around. |
-| `numbers.sorted() -> List<Int>`, `texts.sorted() -> List<Text>` | In ascending order. Text compares by Unicode scalar values. A NaN stands at the end. |
+| `items.sortedBy(item => key) -> List<T>` | In the order of an Int, Float, Text, Decimal, Bool or enum without values. Items with equal keys keep their order. `-key` turns numbers around. |
+| `numbers.sorted() -> List<Int>`, `texts.sorted() -> List<Text>` | In ascending order. Text compares by Unicode scalar values. A NaN stands at the end. Decimals work too. |
 | `items.reversed() -> List<T>` | From the last to the first |
 | `items.slice(from: Int) -> List<T>`, `items.slice(from: Int, to: Int) -> List<T>` | The items from the first position up to the second or to the end |
 | `items.trySlice(from: Int) -> Result<List<T>>`, `items.trySlice(from: Int, to: Int) -> Result<List<T>>` | The same with an error for positions outside |
@@ -139,7 +139,7 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 
 | Operation | Meaning |
 | --- | --- |
-| `toJson(value: T) -> Text` | Compact JSON of an Int, Bool, Float, Text, Decimal, enum or record, or of lists, maps and Options of them |
+| `toJson(value: T) -> Text` | Compact JSON of an Int, Bool, Float, Text, Decimal, enum or record, or of lists, maps and Options of them. JSON has no NaN and no infinity, so both become `null`. |
 | `fromJson<T>(text: Text) -> Result<T>` | Reads and checks a value of the type. The error names the place, such as `expected Int at /items/3/price, found a text`. |
 | `jsonGet(text: Text, pointer: Text) -> Result<Text>` | One value from JSON of unknown form by a JSON Pointer such as `"/users/0/name"`. A string comes decoded, everything else as JSON. A name that stands twice on the way is an error. The error names the pointer, such as `no value at /users/0/name`. |
 | `jsonRaw(text: Text, pointer: Text) -> Result<Text>` | The same, with the quotes of a string |

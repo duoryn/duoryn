@@ -675,6 +675,72 @@ fn lintBounds(body: Int, last: Int) uses workspace, console {
     }
 }
 
+// Lines that do something else than they seem to: a value that a variable has already, a
+// condition that an earlier part of the same if has, and a fraction that / drops before
+// toFloat.
+fn lintDoubtful(body: Int, last: Int) uses workspace, console {
+    for at in body..last {
+        if token(at) >= 1120000 && freshLine(at) {
+            let sign = pathEnd(at)
+            let end = 2 * sign + 1 - at
+            if token(sign) == 61 && end <= last && samePart(at, sign, sign + 1) && freshLine(end) { tellDoubt(at, spanText(begin(at), end(sign - 1)) + " gets the value that it has already") }
+        }
+        if named(token(at), "if") && !named(token(at - 1), "else") { lintConditions(at) }
+        if named(token(at), "toFloat") && token(at + 1) == 40 {
+            let sign = quotientIn(at + 2, closing(at + 1, 40, 41) - 1)
+            if sign != 0 && token(sign - 1) != 41 && token(sign + 1) != 40 {
+                let left = spanText(begin(sign - 1), end(sign - 1))
+                let right = spanText(begin(sign + 1), end(sign + 1))
+                let short = sign == at + 3 && token(at + 5) == 41
+                let way = if short { "write toFloat(" + left + ") / " + if token(sign + 1) == 128 { right + ".0" } else { "toFloat(" + right + ")" } } else { "write toFloat around both sides of the /" }
+                tellDoubt(sign, "this / of two Ints drops the fraction before toFloat sees it, " + way + ", or give the quotient a name when the fraction may go")
+            }
+        }
+    }
+}
+
+fn tellDoubt(at: Int, message: Text) uses workspace, console {
+    if toldAt(begin(at)) { return }
+    workSet(2, at)
+    warn("E505 " + message)
+}
+
+// Whether a statement can start or the one before it ends here.
+fn freshLine(at: Int) -> Bool uses workspace { return token(at - 1) == 123 || token(at - 1) == 59 || token(at) == 125 || token(at) == 59 || line(at) > line(at - 1) }
+
+// Whether the tokens up to end are the same as those that start at other.
+fn samePart(from: Int, end: Int, other: Int) -> Bool uses workspace {
+    for i in 0..end - from { if token(from + i) != token(other + i) || spanText(begin(from + i), end(from + i)) != spanText(begin(other + i), end(other + i)) { return false } }
+    return true
+}
+
+// The conditions of an if and of each else if behind it. One with a call can give another
+// answer the second time.
+fn lintConditions(first: Int) uses workspace, console {
+    var seen = emptyList<Int>()
+    var at = first
+    while named(token(at), "if") {
+        var open = at + 1
+        var calls = false
+        while token(open) != 123 && token(open) != 0 {
+            if token(open) == 40 && token(open - 1) >= 1120000 { calls = true }
+            open += 1
+        }
+        if !calls {
+            for before in seen {
+                if token(before + open - at) == 123 && samePart(at, open, before) {
+                    tellDoubt(at + 1, "the if in line " + intText(line(before)) + " asks this already, so this part never runs")
+                    return
+                }
+            }
+            seen.push(at)
+        }
+        at = closing(open, 123, 125)
+        if !named(token(at), "else") { return }
+        at += 1
+    }
+}
+
 // The variable between braces in the text of this token, or 0.
 fn inBraces(at: Int, first: Int, last: Int) -> Int uses workspace {
     for j in first + 1..last {
@@ -706,7 +772,8 @@ fn lintBindings(complete: Bool) uses workspace, console {
         }
         lintBraces(workGet(f + 15), workGet(f + 1), last)
         lintBounds(workGet(f + 1), last)
-        if complete && workGet(f + 10) == 0 && workGet(f + 48) == 0 && workGet(f + 11) == 0 && workGet(f + 59) == 0 && !hasCallers(f) && privateEntry(workGet(f)) && !inGeneric(workGet(f), f) {
+        lintDoubtful(workGet(f + 1), last)
+        if complete && workGet(f + 10) == 0 && workGet(f + 48) == 0 && workGet(f + 11) == 0 && workGet(f + 59) == 0 && !hasCallers(f) && privateEntry(workGet(f)) && !inGeneric(workGet(f), f) && !calledByName(spelling(workGet(f))) {
             workSet(2, workGet(f + 15) + 1)
             warn("E501 unused private function " + spelling(workGet(f)))
         }

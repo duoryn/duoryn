@@ -831,7 +831,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.10.0.vsix
+code --install-extension duoryn-0.11.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -956,7 +956,7 @@ This prints `to pay: 70.33` and `33.34 33.33 33.33`.
 | `a.remainder(b)` | What is left after the whole part of `a / b`, with the sign of `a` like `%` |
 | `a.rounded(places, rounding)` | To so many digits behind the point. With `-3` it is a multiple of 1000. |
 | `a < b`, `a == b`, `a.compared(b)` | By the value: `1.5` and `1.50` are the same number. `compared` gives -1, 0 or 1. |
-| `items.sortedBy(item => item.price.decimalOrder())` | In the order of the numbers |
+| `prices.sorted()`, `items.sortedBy(item => item.price)` | In the order of the numbers. `item => -item.price` begins with the largest. |
 | `amount.shares(weights, places)` | Shares an amount by weights, so that the parts add up to it exactly |
 
 You always say how to round, because the rule often comes from a contract or a law: `HalfEven`, which banks often use, `HalfUp`, which many invoices use, `HalfDown`, `Up` away from zero, `Down` towards zero, `Ceiling` to the larger and `Floor` to the smaller number. `Decimal {}` is zero.

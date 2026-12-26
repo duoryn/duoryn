@@ -493,7 +493,6 @@ fn waysMeet(part: Int, u: Int) -> Int uses workspace, console {
         a = nextStep(a)
         b = next
     }
-    return 3
 }
 
 fn sameToken(a: Int, b: Int) -> Bool uses workspace {

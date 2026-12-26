@@ -510,7 +510,6 @@ fn definitionCell(key: Int) -> Int uses workspace {
         if workGet(cell) == key || workGet(cell) == 0 { return cell }
         i = bitAnd(i + 1, mask)
     }
-    return 0
 }
 
 fn define(b: Int, v: Int, atEnd: Int, value: Int) uses workspace, console {

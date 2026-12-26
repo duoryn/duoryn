@@ -272,7 +272,11 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
                 more = eat(44)
                 continue
             }
+            // In max(0.5, price) the right side tells what the number is.
+            let chooses = choosesNumber(id) && workGet(EXACT) != 0 && called(id) == 0 && !internal() && receiver == 0
             expect(if count == 0 && readsExact(called(id)) && token(behindNumbers(lo, 1)) == 41 { workGet(EXACT) } else { argument })
+            if chooses && count == 0 && argument == 0 && token(behindNumbers(lo, 1)) == 44 { readRight(behindNumbers(lo, 1), 1) }
+            if chooses && count == 1 { expectRight(argument) }
             var t = expression(1)
             if suits(t, argument) { t = argument }
             if isExact(t) && printsHere(id) {
@@ -356,6 +360,8 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         return workGet(callee + 4)
     }
     if printsHere(id) { return printed(id, args, count) }
+    let exact = exactNumber(id, args, count)
+    if exact != 0 { return exact }
     let usual = lastArgument(id, args, count)
     if usual != 0 {
         workSet(args + count, usual)
@@ -1319,17 +1325,29 @@ fn readUpdate() uses workspace, console {
     }
 }
 
+// The statement at the cursor stands behind one that starts at this token and never
+// goes on to it.
+fn neverRuns(before: Int) uses workspace, console {
+    let word = token(before)
+    let place = spelling(word) + " in line " + intText(line(before))
+    var reason = "the " + place + " leaves before it"
+    if named(word, "while") { reason = "the " + place + " has no break and never ends" }
+    if named(word, "if") || named(word, "match") { reason = "every way through the " + place + " leaves" }
+    if (named(word, "break") || named(word, "continue")) && token(cursor()) == 128 && cursor() == before + 1 { reason = spelling(word) + " takes no number and means the innermost loop" }
+    stop("E204 this code never runs, " + reason)
+}
+
 fn block(first: Int) -> Bool uses workspace, console {
     enter()
     want(123)
     let inPart = workGet(IN_PART)
     workSet(IN_PART, 0)
     var returned = false
+    var start = 0
+    workSet(84, 0)
     while current() != 125 {
-        if returned {
-            stop("E204 unreachable statement")
-        }
-        let start = cursor()
+        if returned || workGet(84) == 1 { neverRuns(start) }
+        start = cursor()
         workSet(84, 0)
         if workGet(54) == 0 && !lenient() || !leftOut(start) { returned = statement(first) }
         eat(59)

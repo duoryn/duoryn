@@ -49,7 +49,6 @@ fn addJob(queue: JobQueue, job: Job) -> Result<Text> uses database, clock, rando
         let other = jobText(queue.store, key)?
         if other != None { return Ok(other.getOr("")) }
     }
-    return Ok("")
 }
 
 /// Keep many jobs with one commit. Those with a key follow one by one. The

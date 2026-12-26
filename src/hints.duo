@@ -291,6 +291,8 @@ fn adviceHere(message: Text) -> Text uses workspace {
         if name == "and" || name == "or" { return "conditions use &&, || and !" }
         if workGet(684) == 129 && named(before, "test") { return "the name of a test is a text, such as test \"adds numbers\" { }" }
         if c == 63 { return "a value that can be missing has a type such as Option<Text>" }
+        if c == 38 || c == 94 || c == 126 || c == 124 && workGet(684) != 123 { return "bits are combined with bitAnd, bitOr, bitXor, shiftLeft and shiftRight" }
+        if c == 58 && message.contains("item of a list") { return "a map starts with emptyMap<Text, Int>() and gets its values with map[key] = value" }
         if c == 124 { return "several cases are separated by commas" }
         if c == 61 { return "a parameter has no default value" }
         if c == 44 && (nameAt(p - 2) == "let" || nameAt(p - 2) == "var") { return "declare one name at a time" }

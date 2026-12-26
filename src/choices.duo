@@ -71,8 +71,9 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
     let steps = if cursor() < at { keepSteps() } else { [] }
     while cursor() < at {
         workSet(84, 0)
-        let wrong = (workGet(54) != 0 || lenient()) && leftOut(cursor())
-        if !wrong && (statement(own) || workGet(84) == 1) { stop("E204 unreachable statement") }
+        let start = cursor()
+        let wrong = (workGet(54) != 0 || lenient()) && leftOut(start)
+        if !wrong && (statement(own) || workGet(84) == 1) { neverRuns(start) }
         eat(59)
         retire(own, false)
     }
@@ -88,7 +89,7 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
         workSet(53, held)
         workSet(STATEMENT, before)
         eat(59)
-        if current() != 125 { stop("E204 unreachable statement") }
+        if current() != 125 { neverRuns(at) }
         advance()
         workSet(13, first)
         return 0
@@ -131,7 +132,6 @@ fn lastStatement(first: Int) -> Int uses workspace {
         if next == at || token(next) == 125 || token(next) == 0 { return at }
         at = next
     }
-    return at
 }
 
 // The token behind the statement that starts at a token. Two values never stand

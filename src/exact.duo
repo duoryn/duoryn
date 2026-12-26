@@ -192,6 +192,24 @@ fn numbersFirst(minimum: Int) uses workspace, console {
     if sign != 0 && rank > 2 && rank >= minimum { readRight(sign, rank + 1) }
 }
 
+// A number with a fraction behind an Int, as in count * 0.5 * price. It is exact when a
+// Decimal follows, and otherwise it does not go together with the Int.
+fn fractionFirst(minimum: Int) uses workspace, console {
+    var number = cursor()
+    while token(number) == 45 || token(number) == SIGN { number += 1 }
+    if token(number) != 130 || !numberAt(number) { return }
+    var sign = behindNumbers(cursor(), minimum)
+    // An operator that still belongs to this side is a matter for numbersFirst.
+    if precedence(token(sign)) >= minimum { return }
+    var next = sign
+    while next != 0 && precedence(token(next)) > 2 {
+        sign = next
+        next = behindNumbers(sign + 1, precedence(token(sign)) + 1)
+    }
+    let rank = precedence(token(sign))
+    if sign != 0 && rank > 2 { readRight(sign, rank + 1) }
+}
+
 // Learn from the right side of the operator at a token what the numbers at the cursor are.
 fn readRight(sign: Int, minimum: Int) uses workspace, console {
     let note = noteIR()
@@ -258,6 +276,7 @@ fn combineBehind(op: Int) -> Int uses workspace, console {
 // Decimal behind an Int.
 fn typedBeside(minimum: Int, t: Int, first: Int) -> Bool uses workspace, console {
     let at = cursor()
+    if t == 1 { fractionFirst(minimum) }
     let got = expression(minimum)
     noExactBeside(got, t, first, at - 1)
     if t == 1 && isExact(got) { return true }
@@ -324,6 +343,92 @@ fn receiverFor(id: Int, t: Int, first: Int) -> Int uses workspace, console {
     if t != 1 || workGet(EXACT) == 0 || f == 0 || workGet(f + 3) == 0 || !isExact(workGet(f + 17)) { return t }
     noQuotient(first, cursor() - 2)
     callExact("decimalOf")
+    return workGet(EXACT)
+}
+
+// The same for the first value of a call whose name stands at a token.
+fn noQuotientFirst(callee: Int) uses workspace, console {
+    if token(callee - 1) != 46 {
+        noQuotient(argumentAt(callee, 0), argumentAt(callee, 1) - 1)
+        return
+    }
+    var at = callee - 2
+    if token(at) != 41 { return }
+    var depth = 1
+    while depth > 0 && at > 0 {
+        at -= 1
+        if token(at) == 41 { depth += 1 }
+        if token(at) == 40 { depth -= 1 }
+    }
+    if token(at - 1) < 1120000 { noQuotient(at, callee - 1) }
+}
+
+// What to write for an operation of other types that got a Decimal, or an empty text.
+fn exactWay(name: Text, args: Int, count: Int) -> Text uses workspace {
+    if count == 0 || workGet(EXACT) == 0 { return "" }
+    let callee = workGet(81)
+    let shown = argumentText(callee, 0)
+    let at = argumentAt(callee, 0)
+    let value = if shown == "" { "a" } else if token(callee - 1) == 46 || pathHere(at, at + 1) == shown { shown } else { "(" + shown + ")" }
+    if isExact(workGet(args)) {
+        if name == "getOr" { return "this is a Decimal already and no Result, so leave .getOr(...) out" }
+        var way = ""
+        if name == "round" { way = "HalfUp" }
+        if name == "floor" { way = "Floor" }
+        if name == "ceil" { way = "Ceiling" }
+        if way != "" { return name + " takes a Float, for this Decimal write " + value + ".rounded(0, Rounding." + way + ")" }
+        if name == "sqrt" { return "sqrt takes a Float, for this Decimal write " + value + ".squareRoot(10, Rounding.HalfEven) with the digits behind the point" }
+        if name == "toFloat" { return "toFloat takes an Int, for this Decimal write parseFloat(" + value + ".decimalText())?" }
+        if name == "toInt" { return "toInt takes a Float, for this Decimal write " + value + ".decimalInt()?, which refuses a fraction" }
+        if name == "intText" || name == "floatText" { return name + " takes " + if name == "intText" { "an Int" } else { "a Float" } + ", for this Decimal write " + value + ".decimalText()" }
+        if name == "fixed" { return "fixed takes a Float, for this Decimal write " + value + ".decimalFixed(2, Rounding.HalfUp)" }
+    }
+    if name == "min" || name == "max" {
+        var exact = false
+        var floats = false
+        for i in 0..count {
+            if isExact(workGet(args + i)) { exact = true }
+            if workGet(args + i) == 5 { floats = true }
+        }
+        if exact && floats && count == 2 { return "a Float and a Decimal do not go together, decimalOfFloat(x)? makes a Decimal of the Float" }
+        if exact { return name + " takes two Decimals or a Decimal and an Int, got " + typeList(args, count) }
+    }
+    return ""
+}
+
+// The private functions of the module that only the compiler calls, see exactNumber.
+fn calledByName(name: Text) -> Bool { return ["decimalLesser", "decimalLarger", "decimalAbs", "decimalsSorted"].contains(name) }
+
+// The operations min and max.
+fn choosesNumber(id: Int) -> Bool uses workspace { return named(id, "min") || named(id, "max") }
+
+// min, max and abs of Decimals, whose types stand at args and whose values wait on the
+// stack. An Int in front becomes a Decimal, one behind it is one already. The answer is
+// the type, or 0 when no Decimal is among them.
+fn exactNumber(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    if count == 1 && isExact(workGet(args)) && named(id, "abs") {
+        emit("58")
+        callExact("decimalAbs")
+        return workGet(EXACT)
+    }
+    if count != 2 || !isExact(workGet(args + 1)) || !choosesNumber(id) { return 0 }
+    let t = workGet(args)
+    if !isExact(t) {
+        if t != 1 { return 0 }
+        noQuotientFirst(workGet(81))
+        let floor = locals()
+        let right = declare(0, workGet(EXACT), false)
+        emit("58")
+        save(right)
+        emit("58")
+        callExact("decimalOf")
+        pushValue()
+        load(right)
+        pushValue()
+        workSet(13, floor)
+    }
+    emit("58")
+    callExact(if named(id, "min") { "decimalLesser" } else { "decimalLarger" })
     return workGet(EXACT)
 }
 

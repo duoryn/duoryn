@@ -956,12 +956,12 @@ fn main() { let p: Decimal = 2 let n: Int = p print(n) }
 => 2:45 E206 type mismatch: expected Int, got Decimal, a.decimalInt()? makes an Int of a Decimal without a fraction
 
 use decimal
-fn main() { let p: Decimal = 2 print([p].sorted().len) }
-=> 2:42 E206 sorted() needs a list of Int, Float or Text, write sortedBy(item => item.decimalOrder()) for the order of a list of Decimal
+fn main() { let p: Decimal = 2 print([[p]].sorted().len) }
+=> 2:44 E206 sorted() needs a list of Int, Float or Text, write sortedBy(item => item) for the order of a list of List<Decimal>
 
 use decimal
-fn main() { let p: Decimal = 2 print([p, p].sortedBy(x => x).len) }
-=> 2:54 E206 sortedBy needs Int, Float or Text values, got Decimal, write .decimalOrder() behind it
+fn main() { let p: Decimal = 2 print([p, p].sortedBy(x => [x]).len) }
+=> 2:54 E206 sortedBy needs Int, Float or Text values, got List<Decimal>
 
 use decimal
 record Decimal { x: Int }
@@ -1229,7 +1229,7 @@ fn area(width: Int, height: Int) -> Int { return width * height }
 fn main() uses console {
     for i in 0..3 { break 2 }
 }
-=> 4:27 E204 unreachable statement
+=> 4:27 E204 this code never runs, break takes no number and means the innermost loop
 
 const LIMIT = 5
 fn area(width: Int, height: Int) -> Int { return width * height }
@@ -1505,7 +1505,7 @@ fn main() uses console {
 => 4:15 E100 expected ), found a comma, there are no tuples, use a record
 
 use decimal
-fn main() { let price: Decimal = 2 let count = 3 print(count * 0.5 * price) }
+fn main() { let price: Decimal = 2 let count = 3 print(count * 0.5, price) }
 => 2:64 E206 type mismatch: expected Int, got Float, toFloat(n) turns the Int into a Float, x.toInt() drops the decimals of the Float, or put a Decimal in front, such as price * n * 0.5
 
 use decimal
@@ -1517,3 +1517,94 @@ const X = 0.5
 const RATE: Decimal = X
 fn main() { print(RATE) }
 => 3:23 E206 type mismatch: expected Decimal, got Float, write decimalOfFloat(X)?, or write X: Decimal = 0.5 in line 2
+
+fn main() uses console {
+    while true { print(1) }
+    print(3)
+}
+=> 3:5 E204 this code never runs, the while in line 2 has no break and never ends
+
+fn sign(n: Int) -> Int {
+    if n < 0 { return -1 } else { return 1 }
+    return 0
+}
+fn main() uses console { print(sign(3)) }
+=> 3:5 E204 this code never runs, every way through the if in line 2 leaves
+
+fn main() uses console {
+    for i in 0..3 {
+        continue
+        print(i)
+    }
+}
+=> 4:9 E204 this code never runs, the continue in line 3 leaves before it
+
+fn work(n: Int) -> Int {
+    let part = if n > 3 { while true { print(n) } 5 } else { 4 }
+    return part
+}
+fn main() uses console { print(work(1)) }
+=> 2:51 E204 this code never runs, the while in line 2 has no break and never ends
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(decimal(3).getOr(0))
+}
+=> 4:22 E205 this is a Decimal already and no Result, so leave .getOr(...) out
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(price.round())
+}
+=> 4:17 E205 round takes a Float, for this Decimal write price.rounded(0, Rounding.HalfUp)
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(ceil(price * 2))
+}
+=> 4:11 E205 ceil takes a Float, for this Decimal write (price * 2).rounded(0, Rounding.Ceiling)
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(price.toInt())
+}
+=> 4:17 E205 toInt takes a Float, for this Decimal write price.decimalInt()?, which refuses a fraction
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(price.fixed(2))
+}
+=> 4:17 E205 fixed takes a Float, for this Decimal write price.decimalFixed(2, Rounding.HalfUp)
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(max(price, sqrt(4.0)))
+}
+=> 4:11 E205 a Float and a Decimal do not go together, decimalOfFloat(x)? makes a Decimal of the Float
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    let count = 7
+    print(max(count / 2, price))
+}
+=> 5:21 E206 this / drops the fraction before the Decimal behind it comes, so put the Decimal in front and write .dividedBy(b, 2, Rounding.HalfUp) with the digits behind the point and the way to round, or say that the fraction may go with decimalOf(a / b)
+
+use decimal
+fn main() uses console {
+    let price: Decimal = 19.99
+    print(max(price, 0, 3))
+}
+=> 4:11 E205 max takes two Decimals or a Decimal and an Int, got (Decimal, Decimal, Int)
+
+fn main() uses console { print(6 & 3) }
+=> 1:34 E100 expected a comma or ) behind an argument, found &, bits are combined with bitAnd, bitOr, bitXor, shiftLeft and shiftRight
+
+fn main() uses console { print(["a": 1].len) }
+=> 1:36 E100 expected a comma or ] behind an item of a list, found :, a map starts with emptyMap<Text, Int>() and gets its values with map[key] = value
