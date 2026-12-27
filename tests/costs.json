@@ -1,0 +1,82 @@
+{
+ "calls": [
+  {
+   "program": 29087775,
+   "kernel": 172277,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "numbers in a list": [
+  {
+   "program": 9632305,
+   "kernel": 3920357,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "sorting": [
+  {
+   "program": 20773712,
+   "kernel": 3952699,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "a map of texts": [
+  {
+   "program": 62622314,
+   "kernel": 1112538,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "joining texts": [
+  {
+   "program": 77866829,
+   "kernel": 2197397,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "JSON of records": [
+  {
+   "program": 64079880,
+   "kernel": 4648040,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "building the compiler": [
+  {
+   "program": 4476683724,
+   "kernel": 118027170,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "a request": [
+  {
+   "program": 3635,
+   "kernel": 34697,
+   "why": "First numbers, of 0.15.0"
+  }
+ ],
+ "a request that is passed on": [
+  {
+   "program": 24746,
+   "kernel": 80268,
+   "why": "First numbers, of 0.15.0"
+  },
+  {
+   "program": 20591,
+   "kernel": 81978,
+   "why": "passOn and the headers of an answer check and copy headers where they stand, and no longer cut each one into small texts"
+  }
+ ],
+ "a click that is passed on": [
+  {
+   "program": 105980,
+   "kernel": 83395,
+   "why": "First numbers, of 0.15.0"
+  },
+  {
+   "program": 82828,
+   "kernel": 83533,
+   "why": "passOn and the headers of an answer check and copy headers where they stand, and no longer cut each one into small texts"
+  }
+ ]
+}

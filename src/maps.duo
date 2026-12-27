@@ -367,7 +367,7 @@ fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     if count == 1 && named(id, "sorted") {
         if item != 1 && item != 3 && item != 5 {
             workSet(2, workGet(81))
-            stop("E206 sorted() needs a list of Int, Float or Text, write sortedBy(" + eachExample(8, item) + ") for the order of a list of " + describeType(item))
+            stop("E206 sorted() needs a list of Int, Float or Text, write sortedBy(" + eachExample(SORTED_BY, item) + ") for the order of a list of " + describeType(item))
         }
         effect(64)
         emit("6a")
@@ -440,23 +440,74 @@ fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     return -1
 }
 
+// Operations of a list whose names belong to the language, or that change one item.
+fn itemCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    let list = workGet(args)
+    let item = workGet(list + 1)
+    let words = rowWords(item)
+    if count == 1 && named(id, "len") {
+        runtime("__len")
+        return 1
+    }
+    if count == 2 && named(id, "tryGet") {
+        checkType(workGet(args + 1), 1)
+        effect(64)
+        if words > 0 { tryRow(words) } else { runtime("__listGet") }
+        return typeOf(2, item)
+    }
+    if count == 2 && named(id, "push") {
+        checkType(workGet(args + 1), item)
+        effect(64)
+        if words > 0 { addRow(words) } else { runtime("__listPush") }
+        return list
+    }
+    if count == 3 && named(id, "withItem") {
+        checkType(workGet(args + 1), 1)
+        checkType(workGet(args + 2), item)
+        effect(64)
+        if current() == 46 && named(token(cursor() + 1), "withItem") && token(cursor() + 2) == 40 {
+            replaceTwo(item, words)
+        } else if words > 0 {
+            emit("58 5a 59")
+            rowChange("__rowOwn", words, true)
+        } else { runtime("__listReplace") }
+        return list
+    }
+    return -1
+}
+
+// list.withItem(i, a).withItem(j, b), with the arguments of the first one on the stack.
+fn replaceTwo(item: Int, words: Int) uses workspace, console {
+    // Check before evaluating the second operation. Keep the three
+    // arguments on the stack until both replacement values exist.
+    out(232)
+    fixup(workGet(symbol("__checkReplace") + 4))
+    advance()
+    advance()
+    want(40)
+    waiting(true)
+    waiting(false)
+    waiting(managed(item))
+    typed(1, 1)
+    want(44)
+    waits(false)
+    typedValue(item)
+    arrived(4)
+    want(41)
+    pushValue()
+    releaseTarget()
+    if words > 0 {
+        // The list and the first pair move to registers, the second one waits.
+        emit("5e 5f 58 5a 59 56 57")
+        rowChange("__rowOwn", words, true)
+        emit("48 89 c1 5a 58")
+        rowChange("__rowOwn", words, true)
+    } else { runtime("__replacePair") }
+}
+
 fn hasField(t: Int, name: Int) -> Bool uses workspace {
     for i in 0..workGet(t + 2) { if workGet(workGet(t + 3) + 2 * i) == name { return true } }
     return false
-}
-
-// Operations of a list that hold a loop of their own: 1 map, 2 filter, 3 any,
-// 4 all, 5 find, 6 count, 7 sum and 8 sortedBy, or 0 for another name.
-fn eachKind(id: Int) -> Int uses workspace {
-    if named(id, "map") { return 1 }
-    if named(id, "filter") { return 2 }
-    if named(id, "any") { return 3 }
-    if named(id, "all") { return 4 }
-    if named(id, "find") { return 5 }
-    if named(id, "count") { return 6 }
-    if named(id, "sum") { return 7 }
-    if named(id, "sortedBy") { return 8 }
-    return 0
 }
 
 // Whether the first parameter of a function can have this type.
@@ -487,252 +538,6 @@ fn callEntry(id: Int, t: Int, at: Int) -> Int uses workspace, console {
         workSet(690, id)
     }
     return workGet(691)
-}
-
-// What to write between the parentheses, for a message.
-fn eachExample(what: Int, item: Int) -> Text uses workspace {
-    var part = "item"
-    if kind(item) == 3 && workGet(item + 2) > 0 { part = "item." + spelling(workGet(workGet(item + 3))) }
-    if what > 1 && what < 7 { part += " == ..." }
-    return "item => " + part
-}
-
-fn needsEach(id: Int, what: Int, item: Int) uses workspace, console {
-    let at = cursor()
-    let example = spelling(id) + "(" + eachExample(what, item) + ")"
-    if current() == 40 && (arrow(at + 3) || token(at + 2) == 44) { stop("E206 one name without parentheses stands in front of =>, such as " + example) }
-    if current() >= 1120000 && token(at + 1) == 41 && kind(item) == 3 && hasField(item, current()) {
-        stop("E205 " + nameAt(at) + " is a field, write " + spelling(id) + "(item => item." + nameAt(at) + ")")
-    }
-    stop("E206 " + spelling(id) + " needs an expression such as " + example + " or the name of a function")
-}
-
-// The variable of such a loop. The list keeps its item, but a row is a value of its own
-// in each round, which the loop itself can need behind the expression.
-fn eachVariable(p: Int, item: Int) uses workspace {
-    if rowWords(item) > 0 {
-        workSet(p + 2, KEEPS)
-        noteRow(p)
-    } else if managed(item) { workSet(p + 2, 2) }
-}
-
-// items.map(item => item.name) and its relatives, with an expression or the
-// name of a function. The loop stands in the code. The list is in RAX, the
-// cursor behind the parenthesis.
-fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
-    let item = workGet(t + 1)
-    let floor = locals()
-    let list = declare(0, t, false)
-    save(list)
-    // The first pass finds the type of the results.
-    let note = noteIR()
-    let collects = what == 1 || what == 8
-    let tests = !collects && what != 7
-    // The words of each item and of each result when they are rows
-    let words = rowWords(item)
-    let made = if what == 1 { rowWords(workGet(note)) } else { 0 }
-    var result = 0
-    if collects || what == 2 || what == 5 { effect(64) }
-    if collects {
-        pushValue()
-        emit("6a")
-        if made > 0 {
-            out(made)
-            runtime("__rowsLike")
-        } else {
-            out(if managed(workGet(note)) { 1 } else { 0 })
-            runtime("__roomLike")
-        }
-        result = declare(0, t, false)
-        save(result)
-    } else if what == 2 {
-        immediate(if ownsItems(item) { NO_ITEMS } else { NO_NUMBERS })
-        result = declare(0, t, false)
-        save(result)
-    } else if what > 5 {
-        var total = 1
-        if what == 7 && workGet(note) == 5 { total = 5 }
-        if what == 7 && isExact(workGet(note)) { total = workGet(EXACT) }
-        immediate(if isExact(total) { NO_NUMBERS } else { 0 })
-        result = declare(0, total, false)
-        save(result)
-    }
-    load(list)
-    emit("48 8b 00")
-    let limit = declare(0, 1, false)
-    save(limit)
-    immediate(0)
-    let index = declare(0, 1, false)
-    save(index)
-    let outer = workGet(56)
-    workSet(56, locals())
-    openLoop()
-    load(index)
-    compareLimit(limit)
-    emit("0f 8d")
-    let done = reserve()
-    let again = label()
-    load(index)
-    loadInto(1, list)
-    if words > 0 { rowRead(words) } else { elementRead(t, true) }
-    openBlock(LOOP_BLOCK, 0, true)
-    let at = cursor()
-    var got = item
-    var element = 0
-    var sites = emptyList<Int>()
-    // The jump that follows a test leaves when it holds, or when it fails.
-    let leaves = what == 3 || what == 5
-    if arrow(at + 1) {
-        element = declare(identifier(), item, false)
-        eachVariable(element, item)
-        save(element)
-        advance()
-        let around = workGet(BEHIND_ARROW)
-        workSet(BEHIND_ARROW, 1)
-        if current() == 123 {
-            got = part(locals(), 0, false)
-            if tests {
-                if got != 2 {
-                    workSet(2, at)
-                    stop("E206 " + spelling(id) + " needs a Bool behind =>, got " + describeType(got))
-                }
-                sites = [branch(leaves)]
-            }
-        } else if tests {
-            sites = decide(leaves)
-        } else {
-            got = expression(1)
-            if got == 0 { givesNothing() }
-        }
-        workSet(BEHIND_ARROW, around)
-        if current() == 44 { stop("E205 " + spelling(id) + " takes one expression") }
-        want(41)
-    } else if what == 7 && current() == 41 {
-        advance()
-        element = declare(0, item, false)
-        eachVariable(element, item)
-        save(element)
-        load(element)
-    } else {
-        // Variables hold no functions, so a function comes before a variable of
-        // the same name.
-        if current() < 1120000 || token(at + 1) != 41 || lookup(current()) != 0 && called(current()) == 0 && !builtin(current()) { needsEach(id, what, item) }
-        let f = identifier()
-        if called(f) == 0 && kind(item) == 3 && hasField(item, f) {
-            workSet(2, at)
-            needsEach(id, what, item)
-        }
-        element = declare(0, item, false)
-        eachVariable(element, item)
-        save(element)
-        load(element)
-        if managed(item) {
-            if words > 0 { effect(64) }
-            keepValue()
-            lends(element)
-        }
-        enter()
-        workSet(52, at)
-        got = callArgs(f, item, 0)
-        want(41)
-        exitLevel()
-        if tests && got != 2 || got == 0 {
-            workSet(2, at)
-            if got == 0 { stop("E206 " + spelling(id) + " needs a function with a result, " + spelling(f) + " has none") }
-            stop("E206 " + spelling(id) + " needs a function from " + describeType(item) + " to Bool, " + spelling(f) + " gives " + describeType(got))
-        }
-        if tests { sites = [branch(leaves)] }
-    }
-    closeBlock()
-    if what == 8 && isExact(got) {
-        // Texts stand for the numbers, in the same order.
-        callExact("decimalOrder")
-        got = 3
-    }
-    workSet(note, got)
-    if made > 0 {
-        let owned = !lent()
-        loadInto(1, result)
-        loadInto(2, index)
-        rowPlace(2, made)
-        rowWrite(made, owned)
-        emit("48 ff 01")
-    } else if collects {
-        loadInto(1, result)
-        loadInto(2, index)
-        emit("48 89 44 d1 20 48 ff 01")
-    } else if what == 2 {
-        load(element)
-        if managed(item) && words == 0 { keepValue() }
-        loadInto(1, result)
-        if words > 0 { pushRow(result, false, words, false) } else { pushItem(result, false) }
-    } else if what == 6 { incrementIndex(result) } else if what == 7 {
-        if got != 1 && got != 5 && !isExact(got) {
-            workSet(2, at)
-            stop("E206 sum adds Int or Float values, got " + describeType(got) + if got == 3 { ", texts.join(\"\") puts texts together" } else { "" })
-        }
-        workSet(result + 1, got)
-        pushValue()
-        load(result)
-        combine(43, got)
-        save(result)
-    }
-    if what == 2 || what == 6 { for site in sites { bind(site) } }
-    if words > 0 { dropLocal(element) }
-    incrementIndex(index)
-    load(index)
-    compareLimit(limit)
-    backLess(again)
-    bind(done)
-    workSet(60, workGet(60) - 1)
-    workSet(56, outer)
-    if what > 2 && what < 6 {
-        // any is false and all is true for an empty list, and find gives None.
-        if what == 3 { immediate(0) }
-        if what == 4 { immediate(1) }
-        if what == 5 { immediate(NONE) }
-        let end = jump()
-        for site in sites { bind(site) }
-        if words > 0 && what != 5 { dropLocal(element) }
-        if what == 3 { immediate(1) }
-        if what == 4 { immediate(0) }
-        if what == 5 {
-            load(element)
-            if managed(item) && words == 0 { keepValue() }
-            pushValue()
-            makeChoice(1, managed(item))
-        }
-        bind(end)
-        pushValue()
-        dropLocal(list)
-        emit("58")
-    } else if what == 8 {
-        var key = got
-        if got == 2 || enumOf(got) != 0 && !managed(got) { key = 1 }
-        if key != 1 && key != 3 && key != 5 {
-            workSet(2, at)
-            stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got))
-        }
-        load(list)
-        pushValue()
-        load(result)
-        pushValue()
-        emit("6a")
-        out(key)
-        runtime("__sortedBy")
-    } else {
-        dropLocal(list)
-        load(result)
-    }
-    label()
-    workSet(13, floor)
-    workSet(16, -1)
-    if what == 1 { return typeOf(1, got) }
-    if what == 3 || what == 4 { return 2 }
-    if what == 5 { return typeOf(5, item) }
-    if what == 6 { return 1 }
-    if what == 7 { return got }
-    return t
 }
 
 // option.getOr(value) and result.getOr(value) with the receiver in RAX. Only a

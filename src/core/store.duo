@@ -1,0 +1,1097 @@
+// The store in one file: frames with checksums, the index, commits, recovery, cleaning
+// and changes that several processes make together.
+
+// Copy a segmented view into a contiguous native span without consuming it.
+fn __flatten(dst: Int, v: Int) {
+    var i = 0
+    while i < __word(v) {
+        let n = __chunk(v, i)
+        __copy(dst + i, __addr(v, i), n)
+        i += n
+    }
+}
+
+fn __span(p: Int, n: Int) -> Int {
+    let v = __blank(n, n)
+    __copy(__word(v + 16), p, n)
+    return v
+}
+
+fn __equalSpan(v: Int, p: Int, n: Int) -> Bool {
+    if __word(v) != n { return false }
+    var q = __word(v + 16)
+    if q == 0 { q = v + 24 }
+    if q > 0 { return __differ(p, q, n) == n }
+    for i in 0..n { if __byte(p + i) != __byte(__addr(v, i)) { return false } }
+    return true
+}
+
+// The store
+//
+// Two pages of 4 KiB at the start of the file say how far it is committed. Each
+// holds a tag, the number of the commit, the size of the data, a random name of
+// the file and a checksum of all that. Behind them come the data: the tag again
+// and one frame for each change, with the lengths of the key and the value, a
+// number that follows from both, the key, the value and a checksum. The last
+// frame of a key counts. A checksum finds damage. It is no protection against
+// somebody who changes the file on purpose. See src/machine.s.
+fn __dbTag() -> Int { return __word("DUORYNDB" + 24) }
+
+fn __checksum(p: Int, n: Int) -> Int { return __checksumCode(p, n) }
+
+fn __frame(p: Int, a: Int, b: Int) {
+    __store(p, a)
+    __store(p + 8, b)
+    __store(p + 16, a * 268435457 + b)
+    __store(p + 24 + a + b, __checksum(p, 24 + a + b))
+}
+
+fn __appendFrame(fd: Int, end: Int, key: Int, value: Int) -> Int {
+    let a = __word(key)
+    let b = __word(value)
+    let total = 32 + a + b
+    if end + total > 268435456 { return __storeFull() }
+    let frame = __map(total)
+    __flatten(frame + 24, key)
+    __flatten(frame + 24 + a, value)
+    __frame(frame, a, b)
+    let result = __writeFrames(fd, end, frame, total)
+    __free(frame, total)
+    return result
+}
+
+fn __writeFrames(fd: Int, size: Int, buffer: Int, total: Int) -> Int {
+    var code = __writeWhole(fd, buffer, total)
+    if code == 0 { code = __sys(74, fd, 0, 0, 0, 0, 0) }
+    if code != 0 {
+        __sys(77, fd, size, 0, 0, 0, 0)
+        __sys(74, fd, 0, 0, 0, 0, 0)
+        return __error(__join(__reason(code), ", the store is as before"))
+    }
+    return __success(1, 0)
+}
+
+fn __storeFull() -> Int { return __error("the store is full, its current data may take 240 MiB") }
+fn __damaged() -> Int { return __error("the store is damaged, duoryn db recover saves what is left of it in a new file") }
+
+// A writer first syncs its frames and then the older of the two pages with the
+// next number. So a change counts completely or not at all. A damaged page is
+// an error, never a permission to lose a change.
+fn __dbCommit(p: Int, number: Int, size: Int, name: Int) {
+    __store(p, __dbTag())
+    __store(p + 8, number)
+    __store(p + 16, size)
+    __store(p + 24, name)
+    __store(p + 32, __checksum(p, 32))
+}
+
+fn __dbCommitted(p: Int) -> Bool {
+    return __word(p) == __dbTag() && __word(p + 8) >= 0 && __word(p + 16) >= 8 && __word(p + 16) <= 268435456 && __word(p + 32) == __checksum(p, 32)
+}
+
+fn __randomWord() -> Int {
+    let place = __STORE_RECORD
+    if __sys(318, place, 8, 1, 0, 0, 0) != 8 { __store(place, __nanos()) }
+    return __word(place)
+}
+
+// A store with the first commit of these data.
+fn __dbNew(data: Int, size: Int) -> Int {
+    let copy = __bytes(8192 + size, 0)
+    let p = __addr(copy, 0)
+    let name = __randomWord()
+    for i in 0..2 { __dbCommit(p + 4096 * i, i, size, name) }
+    __copy(p + 8192, data, size)
+    return copy
+}
+
+// The length of a frame whose three numbers agree, or 0.
+fn __validFrame(p: Int, left: Int) -> Int {
+    if left < 32 { return 0 }
+    let a = __word(p)
+    let b = __word(p + 8)
+    if a < 0 || b < 0 || a > left || b > left || a + b + 32 > left { return 0 }
+    if __word(p + 16) != a * 268435457 + b { return 0 }
+    return a + b + 32
+}
+
+fn __validChecksum(p: Int, n: Int) -> Bool {
+    return __word(p + n - 8) == __checksum(p, n - 8)
+}
+
+fn __deletedFrame(p: Int) -> Bool {
+    // No UTF-8 Text can have this payload. Compaction drops tombstones.
+    return __word(p + 8) == 1 && __byte(p + 24 + __word(p)) == 255
+}
+
+// A cell of the index is 0, or the offset of a frame with 31 bits of the hash
+// of its key above it. The random number in the hash lets nobody prepare keys
+// that collide.
+fn __dbHash(key: Int, n: Int) -> Int { return __hashCode(key, n, __mapSeed()) * 268435456 }
+
+// The place of the cell for a key: the one that has its current frame, or the
+// empty one where it belongs. Only the same hash needs a look at the data.
+fn __dbCell(stream: Int, size: Int, key: Int, n: Int, hash: Int) -> Int {
+    let cache = __word(__STORE_USED)
+    let table = __word(cache + 72)
+    let end = table + 8 * __word(cache + 64)
+    var cell = table + 8 * (hash / 268435456 % __word(cache + 64))
+    while __word(cell) != 0 {
+        let at = __word(cell) - hash
+        if at > 0 && at < 268435456 && at + 32 + n <= size && __word(stream + at) == n && __differ(stream + at + 24, key, n) == n { return cell }
+        cell += 8
+        if cell == end { cell = table }
+    }
+    return cell
+}
+
+// Double the index. The cells have all that this needs.
+fn __dbWiden(cache: Int) {
+    let n = 8 * __word(cache + 64)
+    let table = __word(cache + 72)
+    let larger = __map(2 * n)
+    for i in 0..n / 8 {
+        let cell = __word(table + 8 * i)
+        if cell != 0 {
+            var place = 8 * (cell / 268435456 % (n / 4))
+            while __word(larger + place) != 0 { place = (place + 8) % (2 * n) }
+            __store(larger + place, cell)
+        }
+    }
+    __free(table, n)
+    __store(cache + 64, n / 4)
+    __store(cache + 72, larger)
+}
+
+fn __liveBytes(frame: Int) -> Int {
+    if __deletedFrame(frame) { return 0 }
+    return 32 + __word(frame) + __word(frame + 8)
+}
+
+// Eight stores keep their index, found by path. The least recently used one
+// makes room for another.
+fn __dbSlot(hash: Int) -> Int {
+    let first = __STORE_SLOTS
+    let turn = first + 5128
+    __store(turn, __word(turn) + 1)
+    var slot = first
+    for i in 0..8 {
+        let p = first + 640 * i
+        if __word(p + 112) == hash {
+            slot = p
+            break
+        }
+        if __word(p + 104) < __word(slot + 104) { slot = p }
+    }
+    if __word(slot + 112) != hash {
+        if __word(slot + 72) != 0 { __free(__word(slot + 72), 8 * __word(slot + 64)) }
+        __fill(slot, 0, 128)
+        __store(slot + 112, hash)
+    }
+    __store(slot + 104, __word(turn))
+    return slot
+}
+
+// The offset of the current frame with this key, or 0.
+fn __currentOf(stream: Int, size: Int, key: Int, n: Int) -> Int {
+    return __word(__dbCell(stream, size, key, n, __dbHash(key, n))) % 268435456
+}
+
+fn __isCurrent(stream: Int, size: Int, pos: Int) -> Bool {
+    return __currentOf(stream, size, stream + pos + 24, __word(stream + pos)) == pos
+}
+
+// How much more the current data take after these frames. A key that stands in
+// them twice counts twice, which only errs on the safe side.
+fn __dbNet(stream: Int, size: Int, frames: Int, n: Int) -> Int {
+    var net = 0
+    var pos = 0
+    while pos < n {
+        let frame = frames + pos
+        let old = __currentOf(stream, size, frame + 24, __word(frame))
+        net += __liveBytes(frame)
+        if old != 0 { net -= __liveBytes(stream + old) }
+        pos += 32 + __word(frame) + __word(frame + 8)
+    }
+    return net
+}
+
+// A log only grows, so an index stays valid for the part that it covers. The
+// last bytes of that part tell whether someone overwrote the file in place.
+fn __sameTail(cache: Int, stream: Int) -> Bool {
+    let size = __word(cache + 8)
+    var n = 512
+    if size < n { n = size }
+    let p = stream + size - n
+    for i in 0..n / 8 {
+        if __word(cache + 128 + 8 * i) != __word(p + 8 * i) { return false }
+    }
+    return true
+}
+
+// The frame that holds the current value of a key, 0 without one or -1 in a
+// damaged store. The index has only offsets. Another file, a smaller one and
+// other times of the same commit need a new index. After any number of commits
+// by other processes only the new part is read. What the system says about the
+// file stands at __FILE_INFO. It was asked under the same lock that showed this
+// boundary.
+fn __indexed(stream: Int, size: Int, number: Int, key: Int) -> Int {
+    let info = __FILE_INFO
+    let cache = __word(__STORE_USED)
+    var pos = 8
+    let name = __word(stream - 8192 + 24)
+    if __word(cache + 72) != 0 && __word(cache + 16) == __word(info) && __word(cache + 24) == __word(info + 8) && __word(cache + 120) == name {
+        if __word(cache) == number && __word(cache + 8) == size {
+            pos = size
+            for i in 0..4 {
+                if __word(info + 88 + 8 * i) != __word(cache + 32 + 8 * i) { pos = 8 }
+            }
+        } else if __word(cache) >= 0 && __word(cache) < number && __word(cache + 8) < size && __sameTail(cache, stream) {
+            pos = __word(cache + 8)
+        }
+    }
+    // Capacity tracks frame count, not payload size. A single large
+    // document must not reserve an equally large index.
+    if __word(cache + 72) == 0 {
+        __store(cache + 64, 512)
+        __store(cache + 72, __map(4096))
+    }
+    if pos == 8 {
+        __fill(__word(cache + 72), 0, 8 * __word(cache + 64))
+        for i in 0..3 { __store(cache + 80 + 8 * i, 0) }
+    }
+    __store(cache, -2)
+    var used = __word(cache + 80)
+    var live = __word(cache + 88)
+    while pos < size {
+        let frame = stream + pos
+        let step = __validFrame(frame, size - pos)
+        if step == 0 || !__validChecksum(frame, step) { return -1 }
+        if used >= __word(cache + 64) / 2 { __dbWiden(cache) }
+        let hash = __dbHash(frame + 24, __word(frame))
+        let cell = __dbCell(stream, size, frame + 24, __word(frame), hash)
+        let old = __word(cell) % 268435456
+        if old == 0 { used += 1 } else { live -= __liveBytes(stream + old) }
+        __store(cell, hash + pos)
+        live += __liveBytes(frame)
+        pos += step
+    }
+    if __word(cache + 8) != size {
+        var n = 512
+        if size < n { n = size }
+        __copy(cache + 128, stream + size - n, n)
+    }
+    __store(cache + 80, used)
+    __store(cache + 88, live)
+    __store(cache, number)
+    __store(cache + 8, size)
+    __store(cache + 16, __word(info))
+    __store(cache + 24, __word(info + 8))
+    __store(cache + 120, name)
+    for i in 0..4 { __store(cache + 32 + 8 * i, __word(info + 88 + 8 * i)) }
+    if key == 0 { return 0 }
+    let at = __currentOf(stream, size, __addr(key, 0), __word(key))
+    if at == 0 { return 0 }
+    let step = __validFrame(stream + at, size - at)
+    if step == 0 || !__validChecksum(stream + at, step) { return -1 }
+    if __deletedFrame(stream + at) { return 0 }
+    return stream + at
+}
+
+// All current data in a store of their own, for a backup. Every frame is
+// checked once more on the way.
+fn __dbCopy(stream: Int, size: Int) -> Int {
+    let total = 8 + __word(__word(__STORE_USED) + 88)
+    let copy = __bytes(8192 + total, 0)
+    let start = __addr(copy, 0)
+    let name = __randomWord()
+    for i in 0..2 { __dbCommit(start + 4096 * i, i, total, name) }
+    __store(start + 8192, __dbTag())
+    var to = 8
+    var pos = 8
+    while pos < size {
+        let frame = stream + pos
+        let step = __validFrame(frame, size - pos)
+        if step == 0 { break }
+        if __liveBytes(frame) != 0 && __isCurrent(stream, size, pos) {
+            if to + step > total || !__validChecksum(frame, step) { break }
+            __copy(start + 8192 + to, frame, step)
+            to += step
+        }
+        pos += step
+    }
+    if pos == size && to == total { return __success(copy, 1) }
+    __drop(copy)
+    return __damaged()
+}
+
+// What is left of a damaged store: a new one, and behind it a text about
+// everything that is not in it. Complete frames behind the last proven commit
+// may belong to a change that never ended, so they stay out.
+fn __dbSalvage(data: Int, n: Int) -> Int {
+    let stream = data + 8192
+    var size = n - 8192
+    let first = size >= 8 && __dbCommitted(data)
+    let second = size >= 8 && __dbCommitted(data + 4096)
+    var notes = __references(0)
+    if first || second {
+        var newest = data
+        if !first || second && __word(data + 4104) > __word(data + 8) { newest = data + 4096 }
+        let known = __word(newest + 16)
+        if first != second { notes = __listPush(notes, "one of the two commit pages is damaged, so the last change may be missing") }
+        if known > size { notes = __listPush(notes, __join(__join("the file ends ", __intText(known - size)), " bytes before its last commit")) }
+        if known < size {
+            notes = __listPush(notes, __join(__join("left out ", __intText(size - known)), " bytes behind the last commit"))
+            size = known
+        }
+    } else {
+        if size < 8 || __word(stream) != __dbTag() {
+            __drop(notes)
+            return __error("nothing in this file shows that it was a store")
+        }
+        notes = __listPush(notes, "both commit pages are damaged, so an unfinished change may be in the copy")
+    }
+    let out = __map(size)
+    __store(out, __dbTag())
+    var sums = 0
+    var pos = 8
+    var total = 8
+    while pos < size {
+        let from = pos
+        var step = __validFrame(stream + pos, size - pos)
+        if step > 0 && __validChecksum(stream + pos, step) { __copy(out + total, stream + pos, step) } else {
+            let mended = __dbMended(stream + pos, size - pos, out + total)
+            if mended > 0 {
+                notes = __dbNote(notes, __join("repaired the lengths of the entry at ", __intText(8192 + pos)))
+                step = mended
+            } else {
+                if step > 0 { pos += step } else {
+                    // Look for the next place where a complete frame starts.
+                    if sums == 0 { sums = __dbSums(stream, size) }
+                    pos += 1
+                    while pos < size && !__dbSummed(sums, stream, pos, __validFrame(stream + pos, size - pos)) { pos += 1 }
+                }
+                notes = __dbLost(notes, from, pos - from)
+                if step == 0 { notes = __dbDoubt(notes, stream, pos, size) }
+                step = 0
+            }
+        }
+        total += step
+        pos += step
+    }
+    if sums != 0 { __free(sums, size / 32 + 8) }
+    if __word(__WATCH_FAILED) != 0 { notes = __listPush(notes, "the disk or device could not read all of the store, and these parts count as damaged") }
+    let count = __word(notes)
+    let result = __references(count + 1)
+    __add(result, __dbNew(out, total))
+    for i in 0..count { __add(result, __dup(__child(notes, i))) }
+    __drop(notes)
+    __free(out, size)
+    return __success(result, 1)
+}
+
+fn __dbLost(notes: Int, at: Int, n: Int) -> Int {
+    let place = __join(__join(__intText(n), " damaged bytes at "), __intText(8192 + at))
+    return __dbNote(notes, __join(__join("left out ", place), ", a key in them has its older value now or is missing"))
+}
+
+// A hundred notes are enough to see that a store is beyond help.
+fn __dbNote(notes: Int, text: Int) -> Int {
+    if __word(notes) < 100 { return __listPush(notes, text) }
+    __drop(text)
+    if __word(notes) == 100 { return __listPush(notes, "there is more damage behind these places") }
+    return notes
+}
+
+// The head of a frame holds both lengths twice. So when one of its numbers is
+// damaged, the others tell it, and the checksum proves that. The result is the
+// size of the whole frame, which then stands in `out`, or 0.
+fn __dbMended(frame: Int, left: Int, out: Int) -> Int {
+    if left < 32 { return 0 }
+    let both = __word(frame + 16)
+    for i in 0..2 {
+        var a = __word(frame)
+        var b = __word(frame + 8)
+        if i == 1 {
+            a = both / 268435457
+            b = both % 268435457
+        }
+        if a >= 0 && b >= 0 && a <= left && b <= left && a + b + 32 <= left {
+            __copy(out, frame, a + b + 32)
+            __store(out, a)
+            __store(out + 8, b)
+            __store(out + 16, a * 268435457 + b)
+            if __validChecksum(out, a + b + 32) { return a + b + 32 }
+        }
+    }
+    return 0
+}
+
+// A value can contain what looks like entries. They only turn up when the head
+// of the entry around them is lost, and then the row of them ends before the
+// store does. Nothing tells them from real ones, so a person has to.
+fn __dbDoubt(notes: Int, stream: Int, start: Int, size: Int) -> Int {
+    var pos = start
+    var count = 0
+    var keys = ""
+    var step = __validFrame(stream + pos, size - pos)
+    while step > 0 && __validChecksum(stream + pos, step) {
+        if count < 5 { keys = __join(__join(keys, if count > 0 { ", " } else { " " }), __quoted(__span(stream + pos + 24, __word(stream + pos)))) }
+        count += 1
+        pos += step
+        step = __validFrame(stream + pos, size - pos)
+    }
+    if count == 0 || pos == size {
+        __drop(keys)
+        return notes
+    }
+    if count > 5 { keys = __join(keys, __join(__join(" and ", __intText(count - 5)), " more")) }
+    return __dbNote(notes, __join(__join(__join("what stands at ", __intText(8192 + start)), " may be a part of a damaged value and no change of its own, so check"), keys))
+}
+
+// The checksums of everything up to each 256th byte. With them the checksum of
+// any part takes few steps, however many places look like the start of a frame.
+fn __dbSums(stream: Int, size: Int) -> Int {
+    let sums = __map(size / 32 + 8)
+    var sum = 0
+    for i in 0..size {
+        if i % 256 == 0 { __store(sums + i / 32, sum) }
+        sum = (sum * 257 + __byte(stream + i)) % 2147483647
+    }
+    return sums
+}
+
+fn __dbSumTo(sums: Int, stream: Int, end: Int) -> Int {
+    var sum = __word(sums + end / 256 * 8)
+    for i in end / 256 * 256..end { sum = (sum * 257 + __byte(stream + i)) % 2147483647 }
+    return sum
+}
+
+// Whether the n bytes at a place end with their checksum, which starts at 17.
+fn __dbSummed(sums: Int, stream: Int, at: Int, n: Int) -> Bool {
+    if n == 0 { return false }
+    var power = 1
+    var base = 257
+    var left = n - 8
+    while left > 0 {
+        if left % 2 == 1 { power = power * base % 2147483647 }
+        base = base * base % 2147483647
+        left /= 2
+    }
+    let start = (17 + 2147483647 - __dbSumTo(sums, stream, at)) % 2147483647
+    return __word(stream + at + n - 8) == (start * power + __dbSumTo(sums, stream, at + n - 8)) % 2147483647
+}
+
+// Every change leaves the previous version behind. Once old versions take more
+// than half of a store, the next write copies the current ones to a new file,
+// which then takes over the name. The caller holds the exclusive lock, and
+// whoever waited for it checks the name before going on. Stopping at any point
+// leaves one complete store and at most the unfinished copy, which the next
+// attempt uses again. The old file stays when the copy cannot keep its owner,
+// the folder accepts no new file or the store has a second name. A sync after
+// every 8 MiB bounds the time without a sign of life for those who wait.
+fn __dbTidy(path: Int, fd: Int, stream: Int, size: Int, number: Int) -> Bool {
+    let from = __SCRATCH
+    let to = from + 4096
+    let old = __FILE_INFO
+    let new = old + 160
+    let n = __word(path)
+    if n > 4000 || __sys(5, fd, old, 0, 0, 0, 0) != 0 || __word(old + 16) != 1 { return false }
+    __flatten(to, path)
+    __writeByte(to + n, 0)
+    var end = n
+    while end > 0 && __byte(to + end - 1) != 47 { end -= 1 }
+    __copy(from, to, end)
+    __flatten(from + end, ".duoryn-tidy-")
+    __copy(from + end + 13, to + end, n - end + 1)
+    let out = __openNamed(133185)
+    if out < 0 { return false }
+    // Only the holder of this second lock may use the copy. It must still have
+    // its name, belong to this user and be an ordinary file.
+    if __sys(73, out, 6, 0, 0, 0, 0) != 0 || __sys(5, out, new, 0, 0, 0, 0) != 0 || __sys(6, from, new + 160, 0, 0, 0, 0) != 0 ||
+        __word(new) != __word(new + 160) || __word(new + 8) != __word(new + 168) || __word(new + 16) != 1 ||
+        __number32(new + 24) / 4096 != 8 || __number32(new + 28) != __sys(107, 0, 0, 0, 0, 0, 0) || __sys(77, out, 0, 0, 0, 0, 0) != 0 {
+        __close(out)
+        return false
+    }
+    let mode = __number32(old + 24) % 4096
+    let buffer = __map(65536)
+    __store(buffer + 8192, __word(stream))
+    var parts = 0
+    var filled = 8200
+    var total = 8
+    var pos = 8
+    var ok = true
+    while ok && pos < size {
+        let frame = stream + pos
+        // The index has proven every frame, but this page may not have been readable now.
+        let step = __validFrame(frame, size - pos)
+        if step == 0 {
+            ok = false
+            break
+        }
+        if __liveBytes(frame) != 0 && __isCurrent(stream, size, pos) {
+            var done = 0
+            while ok && done < step {
+                var part = step - done
+                if part > 65536 - filled { part = 65536 - filled }
+                __copy(buffer + filled, frame + done, part)
+                filled += part
+                done += part
+                if filled == 65536 {
+                    ok = __writeAll(out, buffer, filled)
+                    filled = 0
+                    parts += 1
+                    if ok && parts % 128 == 0 {
+                        ok = __sys(75, out, 0, 0, 0, 0, 0) == 0
+                        // The same mode again only renews the change time.
+                        __sys(91, fd, mode, 0, 0, 0, 0)
+                    }
+                }
+            }
+            total += step
+        }
+        pos += step
+    }
+    if ok { ok = __writeAll(out, buffer, filled) }
+    __free(buffer, 65536)
+    // The numbers go on under a new name, so no index of the old file fits.
+    let name = __randomWord()
+    let record = __STORE_RECORD
+    for i in 0..2 {
+        __dbCommit(record, number + 1 + i, total, name)
+        if ok { ok = __sys(18, out, record, 40, 4096 * i, 0, 0) == 40 }
+    }
+    let user = __number32(old + 28)
+    let group = __number32(old + 32)
+    if ok && (user != __number32(new + 28) || group != __number32(new + 32)) { ok = __sys(93, out, user, group, 0, 0, 0) == 0 }
+    if ok && mode != __number32(new + 24) % 4096 { ok = __sys(91, out, mode, 0, 0, 0, 0) == 0 }
+    if ok { ok = __word(__WATCH_FAILED) == 0 && __sys(74, out, 0, 0, 0, 0, 0) == 0 && __sys(82, from, to, 0, 0, 0, 0) == 0 }
+    if !ok { __sys(87, from, 0, 0, 0, 0, 0) }
+    __close(out)
+    if ok { __syncParent(path) }
+    return ok
+}
+
+fn __number32(p: Int) -> Int {
+    return __byte(p) + 256 * __byte(p + 1) + 65536 * __byte(p + 2) + 16777216 * __byte(p + 3)
+}
+
+fn __writeAll(fd: Int, p: Int, n: Int) -> Bool { return __writeWhole(fd, p, n) == 0 }
+
+// Compare a key in a frame with bytes in memory.
+fn __keyOrder(frame: Int, p: Int, n: Int) -> Int {
+    let m = __word(frame)
+    var both = m
+    if n < both { both = n }
+    let i = __differ(frame + 24, p, both)
+    if i == both { return m - n }
+    return __byte(frame + 24 + i) - __byte(p + i)
+}
+
+// Move the last entry of a heap up to its place, the largest key on top.
+fn __keyUp(heap: Int, at: Int) {
+    let frame = __word(heap + 8 * at)
+    var i = at
+    while i > 0 && __keyOrder(frame, __word(heap + 8 * ((i - 1) / 2)) + 24, __word(__word(heap + 8 * ((i - 1) / 2)))) > 0 {
+        __store(heap + 8 * i, __word(heap + 8 * ((i - 1) / 2)))
+        i = (i - 1) / 2
+    }
+    __store(heap + 8 * i, frame)
+}
+
+// Put a frame at the top of a heap with n entries.
+fn __keyDown(heap: Int, n: Int, frame: Int) {
+    var i = 0
+    while 2 * i + 1 < n {
+        var child = 2 * i + 1
+        if child + 1 < n && __keyOrder(__word(heap + 8 * child), __word(heap + 8 * child + 8) + 24, __word(__word(heap + 8 * child + 8))) < 0 { child += 1 }
+        let next = __word(heap + 8 * child)
+        if __keyOrder(frame, next + 24, __word(next)) >= 0 {
+            __store(heap + 8 * i, frame)
+            return
+        }
+        __store(heap + 8 * i, next)
+        i = child
+    }
+    __store(heap + 8 * i, frame)
+}
+
+// The keys behind one key that start with a prefix, in the order of their
+// bytes. Only as many as the caller asked for are ever sorted.
+fn __dbList(stream: Int, size: Int, prefix: Int, after: Int) -> Int {
+    let limit = __word(__STORE_LIST_LIMIT)
+    let cache = __word(__STORE_USED)
+    let capacity = __word(cache + 64)
+    let table = __word(cache + 72)
+    let a = __word(prefix)
+    let b = __word(after)
+    let text = __room(a + b + 8)
+    __flatten(text, prefix)
+    __flatten(text + a, after)
+    var most = __word(cache + 80)
+    if limit < most { most = limit }
+    let heap = __room(8 * most + 8)
+    var count = 0
+    var bad = false
+    for i in 0..capacity {
+        let off = __word(table + 8 * i) % 268435456
+        if off != 0 {
+            let frame = stream + off
+            if off < 8 || off > size - 32 || __validFrame(frame, size - off) == 0 {
+                bad = true
+            } else if !__deletedFrame(frame) && __word(frame) >= a && __differ(frame + 24, text, a) == a && (b == 0 || __keyOrder(frame, text + a, b) > 0) {
+                if count < most {
+                    __store(heap + 8 * count, frame)
+                    __keyUp(heap, count)
+                    count += 1
+                } else if __keyOrder(frame, __word(heap) + 24, __word(__word(heap))) < 0 { __keyDown(heap, count, frame) }
+            }
+        }
+    }
+    __free(text, a + b + 8)
+    var result = 0
+    if bad { result = __damaged() } else {
+        for i in 0..count {
+            let last = count - 1 - i
+            let frame = __word(heap + 8 * last)
+            __store(heap + 8 * last, __word(heap))
+            if last > 0 { __keyDown(heap, last, frame) }
+        }
+        let keys = __references(count)
+        for i in 0..count {
+            let frame = __word(heap + 8 * i)
+            let key = __tryText(__span(frame + 24, __word(frame)))
+            if __word(key + 32) == 0 && result == 0 { result = __dup(key) }
+            if __word(key + 32) == 0 { __drop(key) } else { __add(keys, __field(key, 1)) }
+        }
+        if result == 0 { result = __success(keys, 1) } else { __drop(keys) }
+    }
+    __free(heap, 8 * most + 8)
+    return result
+}
+
+fn __dbKeys(path: Int, prefix: Int, after: Int, limit: Int) -> Int {
+    if limit < 1 || limit > 1000000 {
+        __drop(path)
+        __drop(prefix)
+        __drop(after)
+        return __error(__found("expected a limit of 1 to 1000000 keys", limit))
+    }
+    __store(__STORE_LIST_LIMIT, limit)
+    let result = __dbOperation(path, prefix, 0, 3, after)
+    __drop(after)
+    return result
+}
+
+// Work on an open store under its lock. What to do: 0 reads or writes one key,
+// 1 writes several, 2 deletes one, 3 lists keys, 4 writes several as long as
+// those of a list have their expected texts, 5 copies the current data. The
+// result 0 asks the caller to open the path again.
+fn __dbWork(path: Int, data: Int, n: Int, key: Int, value: Int, fd: Int, mode: Int, expected: Int) -> Int {
+    if n < 8200 || __word(data) != __dbTag() && __word(data + 4096) != __dbTag() { return __error("this file is no store") }
+    if !__dbCommitted(data) || !__dbCommitted(data + 4096) { return __damaged() }
+    var active = data
+    var other = data + 4096
+    if __word(other + 8) > __word(active + 8) { active = data + 4096 other = data }
+    let number = __word(active + 8)
+    let size = __word(active + 16)
+    let stream = data + 8192
+    if number != __word(other + 8) + 1 || size < __word(other + 16) || size > n - 8192 || __word(stream) != __dbTag() || __word(active + 24) != __word(other + 24) { return __damaged() }
+    var sought = 0
+    if mode == 0 || mode == 2 { sought = key }
+    let found = __indexed(stream, size, number, sought)
+    if found < 0 { return __damaged() }
+    if mode == 3 { return __dbList(stream, size, key, expected) }
+    if mode == 5 { return __dbCopy(stream, size) }
+    if value == 0 {
+        if found == 0 { return __success(__none(), 1) }
+        let text = __tryText(__span(found + 24 + __word(found), __word(found + 8)))
+        if __word(text + 32) == 0 { return text }
+        return __success(__success(__field(text, 1), 1), 1)
+    }
+    if mode == 4 {
+        for i in 0..__word(key) {
+            let plain = __solid(__word(key + 32 + 8 * i))
+            let frame = __indexed(stream, size, number, plain)
+            if plain != __word(key + 32 + 8 * i) { __drop(plain) }
+            if frame < 0 { return __damaged() }
+            let wanted = __word(expected + 32 + 8 * i)
+            if __word(wanted + 32) != 0 && (frame == 0 || !__holds(frame, __word(wanted + 40))) || __word(wanted + 32) == 0 && frame != 0 { return __success(0, 0) }
+        }
+    } else if expected != 0 && (found == 0 || !__holds(found, expected)) { return __success(0, 0) }
+    if mode == 2 && found == 0 { return __success(0, 0) }
+    let several = mode == 1 || mode == 4
+    let start = size + 8192
+    var growth = __word(value)
+    if !several { growth += 32 + __word(key) }
+    let cache = __word(__STORE_USED)
+    let live = __word(cache + 88)
+    // Current data may take 240 MiB. The rest of the file serves changes and
+    // deletions, so that a full store can still be worked with and emptied.
+    if mode != 2 && live + growth > 251658240 {
+        var net = growth
+        if several { net = __dbNet(stream, size, __addr(value, 0), growth) } else if found != 0 { net = growth - __liveBytes(found) }
+        if net > 4096 && live + net > 251658240 { return __storeFull() }
+    }
+    let old = size - 8 - live
+    if start + growth > 268435456 && old >= growth || old > live && start >= 1048576 && size >= __word(cache + 96) {
+        if __dbTidy(path, fd, stream, size, number) { return 0 }
+        // Try again when the file has grown by an eighth.
+        __store(cache + 96, size + size / 8)
+    }
+    let name = __word(active + 24)
+    // Nothing is written on the ground of pages that could not be read, see __dbWatch.
+    if __word(__WATCH_FAILED) != 0 { return __damaged() }
+    if n > start && __sys(77, fd, start, 0, 0, 0, 0) != 0 { return __error("the system does not cut the end of an unfinished write from the store") }
+    if __sys(8, fd, start, 0, 0, 0, 0) != start { return __damaged() }
+    var written = 0
+    if several {
+        if start + growth > 268435456 { return __storeFull() }
+        written = __writeFrames(fd, start, __addr(value, 0), growth)
+    } else { written = __appendFrame(fd, start, key, value) }
+    if __word(written + 32) == 0 { return written }
+    let record = __STORE_RECORD
+    __dbCommit(record, number + 1, size + growth, name)
+    if __sys(18, fd, record, 40, other - data, 0, 0) != 40 || __sys(74, fd, 0, 0, 0, 0, 0) != 0 {
+        __drop(written)
+        return __error("the disk reports an error at the end of a write, so the store holds either the old or the new state. Read it before you write again")
+    }
+    return written
+}
+
+fn __holds(frame: Int, text: Int) -> Bool { return __equalSpan(text, frame + 24 + __word(frame), __word(frame + 8)) }
+
+// Everybody queues at one byte far behind the data before asking for the file
+// lock. Otherwise readers that overlap could keep a writer waiting forever. A
+// file system without such locks works without the queue.
+fn __dbQueue(fd: Int, kind: Int) -> Int {
+    let place = __STORE_RECORD
+    __store(place, kind)
+    __store(place + 8, 1099511627776)
+    __store(place + 16, 1)
+    __store(place + 24, 0)
+    return __sys(72, fd, 37, place, 0, 0, 0)
+}
+
+// Nobody waits forever for a process that hangs with the lock. But as long as
+// others change the store, waiting is worth it. So the wait ends after two
+// seconds without a commit, or after thirty seconds in total.
+fn __dbWait(fd: Int, state: Int) -> Bool {
+    let info = state + 40
+    let now = __nanos()
+    if __sys(5, fd, info, 0, 0, 0, 0) != 0 { return false }
+    if __word(state + 16) != __word(info + 48) || __word(state + 24) != __word(info + 112) {
+        __store(state + 8, now)
+        __store(state + 16, __word(info + 48))
+        __store(state + 24, __word(info + 112))
+    }
+    if now - __word(state + 8) >= 2000000000 || now - __word(state) >= 30000000000 { return false }
+    let pause = __word(state + 32)
+    __handlerWaits()
+    __pause(pause)
+    __handlerGoesOn()
+    if pause < 500000 { __store(state + 32, 2 * pause) }
+    return true
+}
+
+fn __dbLock(fd: Int, write: Bool) -> Int {
+    var kind = 0
+    if write { kind = 1 }
+    // The start, the last change with its size and time, and the next pause.
+    let state = __STORE_WAIT
+    __store(state, __nanos())
+    __store(state + 16, -1)
+    __store(state + 32, 20000)
+    var queued = __dbQueue(fd, kind)
+    while queued == -11 || queued == -13 || queued == -4 {
+        if !__dbWait(fd, state) { return -11 }
+        queued = __dbQueue(fd, kind)
+    }
+    __store(state + 32, 20000)
+    var locked = __sys(73, fd, kind + 5, 0, 0, 0, 0)
+    while locked == -11 || locked == -4 {
+        if !__dbWait(fd, state) { return -11 }
+        locked = __sys(73, fd, kind + 5, 0, 0, 0, 0)
+    }
+    if queued == 0 { __dbQueue(fd, 2) }
+    return locked
+}
+
+// The first look at a store reads all of it, and so does the first one after
+// many changes by others. Nobody has to wait for that. What was committed stays
+// in its place, so the lock is needed only to see how far it goes.
+fn __dbAhead(fd: Int) {
+    let info = __FILE_INFO
+    let cache = __word(__STORE_USED)
+    var behind = __word(info + 48)
+    if __word(cache + 72) != 0 && __word(cache + 16) == __word(info) && __word(cache + 24) == __word(info + 8) { behind -= __word(cache + 8) }
+    if behind < 1048576 || __dbLock(fd, false) != 0 { return }
+    let n = __dbSize(fd)
+    var data = 0
+    if n >= 8200 && n <= 268435456 { data = __sys(9, 0, n, 1, 2, fd, 0) }
+    var number = -1
+    var size = 0
+    if data > 0 && __dbCommitted(data) && __dbCommitted(data + 4096) {
+        var active = data
+        if __word(data + 4104) > __word(data + 8) { active = data + 4096 }
+        number = __word(active + 8)
+        size = __word(active + 16)
+    }
+    __sys(73, fd, 8, 0, 0, 0, 0)
+    if number >= 0 && size <= n - 8192 && __word(data + 8192) == __dbTag() {
+        __sys(28, data, n, 3, 0, 0, 0)
+        __dbWatch(data, n)
+        __indexed(data + 8192, size, number, 0)
+        __dbWatched()
+    }
+    if data > 0 { __sys(11, data, n, 0, 0, 0, 0) }
+}
+
+// The size of a store. The rest of the answer stays where __indexed looks.
+fn __dbSize(fd: Int) -> Int {
+    let info = __FILE_INFO
+    if __sys(5, fd, info, 0, 0, 0, 0) != 0 { return -1 }
+    return __word(info + 48)
+}
+
+// When a disk fails, and when somebody cuts the file, the system sends a signal to who reads
+// the mapped pages. From here on they are zeros instead, and the word at __WATCH_FAILED is 1.
+fn __dbWatch(data: Int, n: Int) {
+    if __word(__WATCHES) == 0 {
+        __store(__WATCHES, 1)
+        __needSignal(7)
+        let action = __guardCode(__POLL)
+        __store(action + 8, 67108868)
+        __store(action + 16, __word(action))
+        __store(action + 24, 0)
+        __sys(13, 7, action, 0, 8, 0, 0)
+    }
+    __store(__WATCH_START, data)
+    __store(__WATCH_SIZE, n)
+    __store(__WATCH_FAILED, 0)
+}
+
+// The end of this, and whether everything could be read. Otherwise the index is worth nothing.
+fn __dbWatched() -> Bool {
+    __store(__WATCH_SIZE, 0)
+    if __word(__WATCH_FAILED) == 0 { return true }
+    __store(__word(__STORE_USED), -2)
+    return false
+}
+
+fn __dbLocked(path: Int, fd: Int, key: Int, value: Int, mode: Int, expected: Int) -> Int {
+    let info = __FILE_INFO
+    if __dbSize(fd) < 0 || __number32(info + 24) / 4096 != 8 {
+        var code = -1000
+        if __number32(info + 24) / 4096 == 4 { code = -21 }
+        return __pathError(__dup(path), code)
+    }
+    let name = __SCRATCH
+    __pathAt(name, path)
+    __store(__STORE_USED, __dbSlot(__checksum(name, __word(path)) + 1))
+    if mode != 6 { __dbAhead(fd) }
+    let locked = __dbLock(fd, value != 0)
+    if locked == -11 { return __error(__join("the store is busy, somebody holds its lock for too long: ", __dup(path))) }
+    if locked != 0 { return __pathError(__dup(path), locked) }
+    let n = __dbSize(fd)
+    // Another process may have replaced the file during the wait.
+    if __sys(6, name, info + 160, 0, 0, 0, 0) != 0 || __word(info + 160) != __word(info) || __word(info + 168) != __word(info + 8) { return 0 }
+    if n < 0 || n > 268435456 { return __error(__join("no store of up to 256 MiB: ", __dup(path))) }
+    if n == 0 { return __error(__join("this file is empty and no store: ", __dup(path))) }
+    let mapped = (n + 4095) / 4096 * 4096
+    __peakCheck(mapped)
+    let data = __sys(9, 0, n, 1, 2, fd, 0)
+    if data <= 0 { return __pathError(__dup(path), data) }
+    __bump(__MAPPED_BYTES, mapped)
+    var result = 0
+    __dbWatch(data, n)
+    if mode == 6 { result = __dbSalvage(data, n) } else { result = __dbWork(path, data, n, key, value, fd, mode, expected) }
+    let whole = __dbWatched()
+    __sys(11, data, n, 0, 0, 0, 0)
+    __bump(__MAPPED_BYTES, -mapped)
+    if whole || mode == 6 { return result }
+    if result != 0 { __drop(result) }
+    return __pathError(__dup(path), -5)
+}
+
+// Synchronize the directory entry for a newly created file.
+fn __syncParent(path: Int) -> Bool {
+    var end = __word(path)
+    while end > 0 && __byte(__addr(path, end - 1)) != 47 { end -= 1 }
+    var parent = "."
+    if end > 0 {
+        parent = __bytes(end, 0)
+        for i in 0..end { __writeByte(__addr(parent, i), __byte(__addr(path, i))) }
+    }
+    let fd = __open(parent, 65536)
+    if fd < 0 { return false }
+    let ok = __sys(74, fd, 0, 0, 0, 0, 0) == 0
+    return __close(fd) == 0 && ok
+}
+
+// Pack all changes before taking the lock. The commit page publishes the
+// entire batch at once, even after an interrupted write. When the values are
+// options, None deletes its key.
+fn __dbFrames(keys: Int, values: Int, options: Bool) -> Int {
+    let count = __word(keys)
+    if count == 0 || count != __word(values) { return __error("expected equal nonempty key and value lists") }
+    let gone = __bytes(1, 255)
+    var total = 0
+    for i in 0..count { total += 32 + __word(__word(keys + 32 + i * 8)) + __word(__dbValue(values, i, options, gone)) }
+    if total > 268435456 - 8200 {
+        __drop(gone)
+        return __storeFull()
+    }
+    let frames = __bytes(total, 0)
+    var p = __addr(frames, 0)
+    for i in 0..count {
+        let key = __word(keys + 32 + i * 8)
+        let value = __dbValue(values, i, options, gone)
+        __flatten(p + 24, key)
+        __flatten(p + 24 + __word(key), value)
+        __frame(p, __word(key), __word(value))
+        p += 32 + __word(key) + __word(value)
+    }
+    __drop(gone)
+    return __success(frames, 1)
+}
+
+fn __dbValue(values: Int, i: Int, options: Bool, gone: Int) -> Int {
+    let value = __word(values + 32 + i * 8)
+    if !options { return value }
+    if __word(value + 32) == 0 { return gone }
+    return __word(value + 40)
+}
+
+// Give a complete empty store its final name in one step. Several first
+// writers may race for it, and nobody can see an unfinished file. Ending
+// early leaves only a temporary .duoryn-new file in the same directory.
+fn __dbFound(path: Int) -> Int {
+    let from = __SCRATCH
+    let to = from + 4096
+    if !__pathAt(to, path) { return __pathError(__dup(path), -22) }
+    var end = __word(path)
+    while end > 0 && __byte(to + end - 1) != 47 { end -= 1 }
+    __randomWord()
+    __writeByte(__STORE_RECORD + 7, 0)
+    let temp = __join(__span(to, end), __join(".duoryn-new-", __intText(__word(__STORE_RECORD))))
+    let empty = "DUORYNDB" + 24
+    var code = __freshCode(__dup(temp), __dbNew(empty, 8))
+    if code == 0 {
+        __pathAt(from, temp)
+        code = __sys(316, -100, from, -100, to, 1, 0)
+        if code != 0 && code != -17 { code = __sys(86, from, to, 0, 0, 0, 0) }
+        // This file system has neither an exclusive rename nor hard links.
+        if code != 0 && code != -17 { code = __freshCode(__dup(path), __dbNew(empty, 8)) }
+        __pathAt(from, temp)
+        __sys(87, from, 0, 0, 0, 0, 0)
+    }
+    __drop(temp)
+    // Another process was quicker, and its file is as good as this one.
+    if code == -17 { return __success(1, 0) }
+    if code != 0 { return __createError(__dup(path), code) }
+    return __confirmed(__dup(path))
+}
+
+// The answer of a store that nobody has written to yet.
+fn __dbNothing(mode: Int) -> Int {
+    if mode == 0 { return __success(__none(), 1) }
+    if mode == 3 { return __success(__references(0), 1) }
+    return __success(0, 0)
+}
+
+// Whether one of these options has a text.
+fn __anyText(options: Int) -> Bool {
+    for i in 0..__word(options) { if __word(__word(options + 32 + 8 * i) + 32) != 0 { return true } }
+    return false
+}
+
+// The name is the key, or for mode 4 the list of all known keys.
+fn __dbOperation(path: Int, name: Int, value: Int, mode: Int, expected: Int) -> Int {
+    var key = name
+    if mode != 4 { key = __solid(name) }
+    var flags = 133120
+    if value != 0 { flags += 2 }
+    var result = 0
+    var tries = 0
+    while result == 0 {
+        var fd = __open(__dup(path), flags)
+        if fd == -2 && mode < 5 {
+            if value == 0 { result = __dbNothing(mode) break }
+            if mode == 2 || expected != 0 && (mode != 4 || __anyText(expected)) { result = __success(0, 0) break }
+            // Never initialize an existing empty file. It may be a damaged store.
+            result = __dbFound(path)
+            if __word(result + 32) == 0 { break }
+            __drop(result)
+            fd = __open(__dup(path), flags)
+        }
+        if fd < 0 { result = __pathError(__dup(path), fd) break }
+        result = __dbLocked(path, fd, key, value, mode, expected)
+        let closed = __close(fd) == 0
+        if result != 0 && value != 0 && (!closed || !__syncParent(path)) {
+            __drop(result)
+            result = __error(__join("the change is done, but the system does not confirm that it is on the disk: ", __dup(path)))
+        }
+        tries += 1
+        if result == 0 && tries == 100 { result = __error("somebody replaces this store again and again") }
+    }
+    result = __withStore(result, path)
+    __drop(path)
+    if key != name { __drop(key) }
+    __drop(name)
+    if value != 0 { __drop(value) }
+    return result
+}
+
+// Name the store in every error.
+fn __withStore(result: Int, path: Int) -> Int {
+    if __word(result + 32) != 0 { return result }
+    let reason = __word(result + 40)
+    if __hasEdge(__dup(reason), __dup(path), 1) { return result }
+    let named = __error(__join(__join(__dup(reason), ": "), __dup(path)))
+    __drop(result)
+    return named
+}
+
+fn __dbGet(path: Int, key: Int) -> Int { return __dbOperation(path, key, 0, 0, 0) }
+fn __dbPut(path: Int, key: Int, value: Int) -> Int { return __dbOperation(path, key, value, 0, 0) }
+fn __dbDelete(path: Int, key: Int) -> Int { return __dbOperation(path, key, __bytes(1, 255), 2, 0) }
+fn __dbBackup(path: Int) -> Int { return __dbOperation(path, "", 0, 5, 0) }
+fn __dbRecover(path: Int) -> Int { return __dbOperation(path, "", 0, 6, 0) }
+
+fn __dbReplace(path: Int, key: Int, expected: Int, value: Int) -> Int {
+    let result = __dbOperation(path, key, value, 0, expected)
+    __drop(expected)
+    return result
+}
+
+fn __dbBatch(path: Int, keys: Int, values: Int) -> Int {
+    let frames = __dbFrames(keys, values, false)
+    __drop(keys)
+    __drop(values)
+    if __word(frames + 32) == 0 {
+        __drop(path)
+        return frames
+    }
+    return __dbOperation(path, "", __field(frames, 1), 1, 0)
+}
+
+// The same as long as one key holds the expected text, or does not exist.
+fn __dbChange(path: Int, key: Int, expected: Int, keys: Int, values: Int) -> Int {
+    return __dbChangeAll(path, __add(__references(1), key), __add(__references(1), expected), keys, values)
+}
+
+fn __dbChangeAll(path: Int, known: Int, expected: Int, keys: Int, values: Int) -> Int {
+    var frames = 0
+    if __word(known) == 0 || __word(known) != __word(expected) { frames = __error("expected equal nonempty lists of known keys and their texts") } else { frames = __dbFrames(keys, values, true) }
+    __drop(keys)
+    __drop(values)
+    var result = frames
+    if __word(frames + 32) == 0 {
+        __drop(path)
+        __drop(known)
+    } else { result = __dbOperation(path, known, __field(frames, 1), 4, expected) }
+    __drop(expected)
+    return result
+}

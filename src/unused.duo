@@ -204,7 +204,7 @@ fn standsAt(id: Int, at: Int) -> Bool uses workspace { return token(at) == id &&
 
 // Whether push, put, remove, dropLast or insert of the language changes the
 // variable at a token, when nothing uses the value of the line.
-fn fills(at: Int) -> Bool uses workspace { return !mayBeOwn(token(pathEnd(at) + 1)) && placeUpdate(at) > 1 }
+fn fills(at: Int) -> Bool uses workspace { return !mayBeOwn(token(pathEnd(at) + 1)) && placeUpdate(at) > ASSIGN }
 
 // The same for a variable that such lines fill. The last line of a part gives
 // its value, so there a push reads the variable.

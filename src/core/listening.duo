@@ -1,0 +1,276 @@
+// Addresses of IPv4 and IPv6 and local sockets, and the sockets that wait for clients.
+
+// One listener per process. The word at __LISTENER holds its descriptor
+// plus 1, and the one at __CLIENT that of the request in work.
+fn __listen(port: Int) -> Int { return __listenOn("127.0.0.1", port) }
+
+// The four numbers of an IPv4 address, or false. It stands behind the first bytes of the text.
+fn __hostAt(p: Int, host: Int, from: Int) -> Bool {
+    var cursor = from
+    for i in 0..4 {
+        let start = cursor
+        var octet = 0
+        while cursor < __word(host) && __byte(__addr(host, cursor)) != 46 {
+            let digit = __byte(__addr(host, cursor)) - 48
+            if digit < 0 || digit > 9 || cursor - start >= 3 { return false }
+            octet = 10 * octet + digit
+            cursor += 1
+        }
+        if cursor == start || octet > 255 || cursor > start + 1 && __byte(__addr(host, start)) == 48 { return false }
+        __writeByte(p + i, octet)
+        if i < 3 { cursor += 1 }
+    }
+    return cursor == __word(host)
+}
+
+// The socket address of a numeric IPv4 or IPv6 address. The result is its size, or 0 for
+// any other text.
+fn __addressAt(p: Int, host: Int, port: Int) -> Int {
+    __fill(p, 0, 32)
+    __writeByte(p + 2, port / 256)
+    __writeByte(p + 3, port % 256)
+    __writeByte(p, 2)
+    if __hostAt(p + 4, host, 0) { return 16 }
+    __store(p + 4, 0)
+    __writeByte(p, 10)
+    let n = __word(host)
+    let ip = p + 8
+    var size = 0
+    var gap = -1
+    var i = 0
+    if n > 1 && __byte(__addr(host, 0)) == 58 && __byte(__addr(host, 1)) == 58 {
+        gap = 0
+        i = 2
+    }
+    while i < n {
+        let start = i
+        var value = 0
+        while i < n && __hexValue(__byte(__addr(host, i))) >= 0 {
+            value = 16 * value + __hexValue(__byte(__addr(host, i)))
+            i += 1
+            if i > start + 4 { return 0 }
+        }
+        if i < n && __byte(__addr(host, i)) == 46 {
+            if size > 12 || !__hostAt(ip + size, host, start) { return 0 }
+            size += 4
+            i = n
+        } else {
+            if i == start || size == 16 { return 0 }
+            __writeByte(ip + size, value / 256)
+            __writeByte(ip + size + 1, value % 256)
+            size += 2
+        }
+        if i < n {
+            if __byte(__addr(host, i)) != 58 || i + 1 == n { return 0 }
+            i += 1
+            if __byte(__addr(host, i)) == 58 {
+                if gap >= 0 { return 0 }
+                gap = size
+                i += 1
+            }
+        }
+    }
+    // Two colons stand for one group of zeros or more.
+    if gap < 0 && size != 16 || gap >= 0 && size > 14 { return 0 }
+    if gap >= 0 {
+        for k in 1..size - gap + 1 { __writeByte(ip + 16 - k, __byte(ip + size - k)) }
+        for k in gap..gap + 16 - size { __writeByte(ip + k, 0) }
+    }
+    return 28
+}
+
+fn __hexValue(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+// The numeric form of a socket address without its port, as RFC 5952 writes it. An IPv4
+// address inside of an IPv6 one stands alone. Empty for a local socket.
+fn __addressName(p: Int) -> Int {
+    let family = __byte(p) + 256 * __byte(p + 1)
+    if family != 2 && family != 10 { return "" }
+    let ip = p + 8
+    let inside = family == 10 && __word(ip) == 0 && __number32(ip + 8) == 4294901760
+    if family == 2 || inside {
+        var four = p + 4
+        if inside { four = ip + 12 }
+        let from = __SCRATCH + 1024
+        var to = from
+        for i in 0..4 {
+            to += __decimal(to, __byte(four + i))
+            __writeByte(to, 46)
+            to += 1
+        }
+        return __span(from, to - 1 - from)
+    }
+    // The longest run of at least two groups of zeros becomes two colons.
+    var gap = 8
+    var most = 1
+    for i in 0..8 {
+        var k = i
+        while k < 8 && __byte(ip + 2 * k) + __byte(ip + 2 * k + 1) == 0 { k += 1 }
+        if k - i > most {
+            most = k - i
+            gap = i
+        }
+    }
+    let digits = "0123456789abcdef" + 24
+    let place = __SCRATCH + 1024
+    var at = place
+    var i = 0
+    while i < 8 {
+        if i == gap {
+            __writeByte(at, 58)
+            __writeByte(at + 1, 58)
+            at += 2
+            i += most
+        } else {
+            if i > 0 && i != gap + most {
+                __writeByte(at, 58)
+                at += 1
+            }
+            let value = 256 * __byte(ip + 2 * i) + __byte(ip + 2 * i + 1)
+            var unit = 4096
+            while unit > 0 {
+                if value >= unit || unit == 1 {
+                    __writeByte(at, __byte(digits + value / unit % 16))
+                    at += 1
+                }
+                unit /= 16
+            }
+            i += 1
+        }
+    }
+    return __span(place, at - place)
+}
+
+// A local socket is a file that other programs on this machine connect to. A server
+// that has ended leaves its file behind. Nobody answers there any more, so the next one
+// may take its place, but never that of a living server or of another file. Meanwhile it
+// locks the folder, because several can start at once: between bind and listen a new
+// server refuses connections like a dead one.
+fn __listenAt(host: Int, port: Int) -> Int {
+    let addr = __SCRATCH
+    let n = __word(host) - 5
+    let path = __slice(__dup(host), 5, n + 5)
+    var problem = 0
+    if port != 0 { problem = __found("a local socket has no port, expected 0", port) }
+    else if n > 107 || !__pathAt(addr + 2, path) { problem = __join("expected a path of 1 to 107 bytes behind unix:, found ", __quote(__excerpt(__dup(path), 0))) }
+    else if __word(__LISTENER) != 0 { problem = "this program listens already" }
+    __drop(path)
+    if problem != 0 {
+        __drop(host)
+        return __error(problem)
+    }
+    __writeByte(addr, 1)
+    __writeByte(addr + 1, 0)
+    let fd = __sys(41, 1, 524289, 0, 0, 0, 0)
+    var code = fd
+    var tries = 0
+    let folder = addr + 512
+    var name = n
+    while name > 0 && __byte(addr + 1 + name) != 47 { name -= 1 }
+    if name == 0 { __writeByte(folder, 46) } else { __copy(folder, addr + 2, name) }
+    __writeByte(folder + __max(name, 1), 0)
+    while fd >= 0 {
+        // Without the right to read the folder it goes on without the lock.
+        let lock = __sys(2, folder, 591872, 0, 0, 0, 0)
+        let busy = lock >= 0 && __sys(73, lock, 6, 0, 0, 0, 0) == -11
+        code = -98
+        if !busy { code = __sys(49, fd, addr, n + 3, 0, 0, 0) }
+        if code == -98 && !busy {
+            let info = addr + 256
+            if __sys(6, addr + 2, info, 0, 0, 0, 0) == 0 && __number32(info + 24) / 4096 != 12 { problem = "a file that is no socket stands there" } else {
+                let probe = __sys(41, 1, 526337, 0, 0, 0, 0)
+                let answer = __sys(42, probe, addr, n + 3, 0, 0, 0)
+                if probe >= 0 { __sys(3, probe, 0, 0, 0, 0, 0) }
+                if answer == -111 {
+                    __sys(87, addr + 2, 0, 0, 0, 0, 0)
+                    code = __sys(49, fd, addr, n + 3, 0, 0, 0)
+                }
+            }
+        }
+        if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+        if lock >= 0 { __sys(3, lock, 0, 0, 0, 0, 0) }
+        if busy && tries == 100 { problem = "another program holds a lock on its folder" }
+        if code != -98 || problem != 0 || tries == 100 { break }
+        tries += 1
+        __pause(10000000)
+    }
+    if code != 0 {
+        if problem == 0 && code == -98 { problem = "another program uses this socket" }
+        if problem == 0 { problem = __reason(code) }
+        if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+        return __error(__join(__join(__join("cannot listen on ", host), ": "), problem))
+    }
+    __drop(host)
+    __store(__LISTENER, fd + 1)
+    return __success(0, 0)
+}
+
+// The workers of a server that was killed can live a few milliseconds longer than it. So a
+// place in use gets a second to become free, and a server can start again at once.
+fn __listenOn(host: Int, port: Int) -> Int {
+    if __same(__take(__dup(host), 5), "unix:") { return __listenAt(host, port) }
+    return __bindOn(host, port, 1)
+}
+
+// The kind is 1 for connections and 2 for packets.
+fn __bindOn(host: Int, port: Int, kind: Int) -> Int {
+    let addr = __SCRATCH
+    let option = addr + 64
+    let size = __addressAt(addr, host, port)
+    var problem = 0
+    if size == 0 {
+        problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, found "
+        if kind == 1 { problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, or unix:/path, found " }
+        problem = __join(problem, __quote(__excerpt(__dup(host), 0)))
+    }
+    else if port < 0 || port > 65535 { problem = __found("expected a port from 0 to 65535", port) }
+    else if __word(__LISTENER) != 0 { problem = "this program listens already" }
+    if problem != 0 {
+        __drop(host)
+        return __error(problem)
+    }
+    let fd = __sys(41, __byte(addr), kind, 0, 0, 0, 0)
+    var code = fd
+    // Several programs could take the same port for packets this way.
+    __store(option, 1)
+    if fd >= 0 && kind == 1 { code = __sys(54, fd, 1, 2, option, 4, 0) }
+    // The address :: takes visitors with IPv4 as well, whatever the system usually does.
+    __store(option, 0)
+    if code >= 0 && size == 28 { code = __sys(54, fd, 41, 26, option, 4, 0) }
+    if code > 0 { code = 0 }
+    var bound = false
+    var tries = 0
+    while code == 0 {
+        if !bound { code = __sys(49, fd, addr, size, 0, 0, 0) }
+        if code == 0 {
+            bound = true
+            if kind == 1 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+        }
+        if code != -98 || tries == 100 { break }
+        tries += 1
+        code = 0
+        __pause(10000000)
+    }
+    __store(option, size)
+    if code == 0 { code = __sys(51, fd, addr, option, 0, 0, 0) }
+    if code != 0 {
+        var reason = 0
+        if code == -98 { reason = "another program uses this port" }
+        if code == -99 { reason = "this machine does not have this address" }
+        if code == -97 { reason = "this machine has no IPv6" }
+        if code == -13 { reason = "permission denied, ports below 1024 need the right to use them" }
+        if reason == 0 { reason = __reason(code) }
+        if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+        var place = host
+        if size == 28 { place = __join(__join("[", host), "]") }
+        return __error(__join(__join(__join("cannot listen on ", place), __join(":", __intText(port))), __join(": ", reason)))
+    }
+    __drop(host)
+    __store(__LISTENER, fd + 1)
+    return __success(__byte(addr + 2) * 256 + __byte(addr + 3), 0)
+}

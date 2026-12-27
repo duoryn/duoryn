@@ -1,0 +1,850 @@
+// Arithmetic with large numbers: X25519, P-256, P-384, Ed25519 and RSA.
+
+// Numbers for __limbs have their lowest word first. A field holds the number
+// of words, the inverse and the modulus. A product carries the factor 2^(-64)
+// for each word, so numbers for products are kept multiplied by its inverse.
+fn __run(program: Int, registers: Int, field: Int) { __limbs(program + 24, (__word(program) + 1) / 5, registers, field) }
+
+fn __turned(to: Int, from: Int, n: Int) { for i in 0..n { __writeByte(to + i, __byte(from + n - 1 - i)) } }
+
+fn __loadHex(to: Int, text: Int, bytes: Int) {
+    __fill(to, 0, bytes)
+    let n = __word(text) / 2
+    for i in 0..n { __writeByte(to + n - 1 - i, 16 * __hex(__byte(text + 24 + 2 * i)) + __hex(__byte(text + 25 + 2 * i))) }
+}
+
+fn __bit(p: Int, i: Int) -> Int {
+    var b = __byte(p + i / 8)
+    for k in 0..i % 8 { b /= 2 }
+    return b % 2
+}
+
+fn __digit(p: Int, i: Int) -> Int {
+    let b = __byte(p + i / 2)
+    if i % 2 == 0 { return b % 16 }
+    return b / 16
+}
+
+// Whether a is less than b, in the same time for all numbers of this size: whether
+// a - b borrows in the end.
+fn __below(a: Int, b: Int, words: Int) -> Bool {
+    var borrow = 0
+    for i in 0..8 * words { borrow = __shiftRight(__byte(a + i) - __byte(b + i) - borrow, 63) }
+    return borrow == 1
+}
+
+fn __zero(p: Int, words: Int) -> Bool {
+    for i in 0..words { if __word(p + 8 * i) != 0 { return false } }
+    return true
+}
+
+// The words of a field, without the mark for the faster instructions.
+fn __fieldWords(f: Int) -> Int { return __word(f) % 4294967296 }
+
+// Prepare a field after its modulus. The scale 2^(128 w) for w words brings a
+// number into the form for products. Start from the highest power of two
+// below the modulus, double it up to 2^(64 w + odd) and square the rest.
+fn __fieldStart(f: Int, words: Int, scale: Int) {
+    __store(f, words + __processor() / 8 * 4294967296)
+    __store(f + 8, __inverse(__word(f + 16)))
+    var top = 64 * words - 1
+    while __bit(f + 16, top) == 0 { top -= 1 }
+    __fill(scale, 0, 8 * words)
+    var b = 1
+    for i in 0..top % 8 { b *= 2 }
+    __writeByte(scale + top / 8, b)
+    var odd = 64 * words
+    var squares = 0
+    while odd % 2 == 0 {
+        odd /= 2
+        squares += 1
+    }
+    for i in 0..64 * words - top + odd { __run("AA+A", scale, f) }
+    for i in 0..squares { __run("AA*A", scale, f) }
+}
+
+// A = B^e for a public exponent of so many digits of four bits. C holds one already,
+// and D to R are workspace for the powers up to 15.
+fn __fieldPower(f: Int, r: Int, e: Int, digits: Int) {
+    let step = __POLL
+    let size = 8 * __fieldWords(f)
+    __copy(step, "DC*B" + 24, 4)
+    for i in 1..16 {
+        __writeByte(step, 67 + i)
+        __writeByte(step + 1, 66 + i)
+        __limbs(step, 1, r, f)
+    }
+    __copy(r, r + 2 * size, size)
+    __copy(step, "AA*C" + 24, 4)
+    var i = digits
+    while i > 0 {
+        i -= 1
+        __run("AA*A AA*A AA*A AA*A", r, f)
+        let digit = __digit(e, i)
+        if digit != 0 {
+            __writeByte(step + 3, 67 + digit)
+            __limbs(step, 1, r, f)
+        }
+    }
+}
+
+// The inverse for a prime modulus, whose last byte is at least 2.
+fn __fieldInverse(f: Int, r: Int) {
+    let size = 8 * __fieldWords(f)
+    let e = r + 18 * size
+    __copy(e, f + 16, size)
+    __writeByte(e, __byte(e) - 2)
+    __fieldPower(f, r, e, 2 * size)
+}
+
+// X25519. The ladder keeps two points in A, B and C, D. Its time does not
+// depend on the secret. E is the given point, F the constant of the curve, P
+// the scale and Q a plain one.
+fn __ladder(secret: Int, point: Int, out: Int) {
+    let w = __room(8192)
+    let r = w + 512
+    __loadHex(w + 16, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", 32)
+    __fieldStart(w, 4, r + 480)
+    let k = w + 128
+    __copy(k, secret, 32)
+    __writeByte(k, __byte(k) / 8 * 8)
+    __writeByte(k + 31, __byte(k + 31) % 64 + 64)
+    __fill(r, 0, 480)
+    __copy(r + 128, point, 32)
+    __writeByte(r + 159, __byte(r + 159) % 128)
+    __store(r + 160, 121665)
+    __fill(r + 512, 0, 32)
+    __store(r + 512, 1)
+    __run("EE*P FF*P AQ*P DQ*P", r, w)
+    __copy(r + 64, r + 128, 32)
+    var last = 0
+    var i = 255
+    while i > 0 {
+        i -= 1
+        let bit = __bit(k, i)
+        __swapIf(__xor(last, bit), r, r + 64, 8)
+        last = bit
+        __run("GA+B HA-B IC+D JC-D KG*G LH*H MK-L NJ*G OI*H CN+O CC*C DN-O DD*D DE*D AK*L BF*M BK+B BM*B", r, w)
+    }
+    __swapIf(last, r, r + 64, 8)
+    // Divide by B and leave the scaled form.
+    __run("CQ*P", r, w)
+    let p = r + 1024
+    __copy(p + 32, r + 32, 64)
+    __fieldInverse(w, p)
+    __copy(r + 32, p, 32)
+    __run("AA*B AA*Q", r, w)
+    __copy(out, r, 32)
+    __fill(w, 0, 8192)
+    __free(w, 8192)
+}
+
+// The curves P-256 and P-384 with y^2 = x^3 - 3x + b. The work area holds the
+// field at 0, the field of the group order at 128, registers at 512, tables
+// of multiples at 4096 and 6400, registers for powers at 8704 and numbers at
+// 12288. A, B, C is a point with x = A/C and y = B/C, and D, E, F another one.
+// G holds b, P the scale and Q a plain one.
+fn __curveStart(w: Int, curve: Int) -> Int {
+    var words = 4
+    if curve == 384 { words = 6 }
+    let size = 8 * words
+    let r = w + 512
+    if curve == 256 {
+        __loadHex(w + 16, "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", size)
+        __loadHex(w + 144, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", size)
+        __loadHex(r + 6 * size, "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", size)
+    } else {
+        __loadHex(w + 16, "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", size)
+        __loadHex(w + 144, "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", size)
+        __loadHex(r + 6 * size, "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", size)
+    }
+    __fieldStart(w, words, r + 15 * size)
+    __fill(r + 16 * size, 0, size)
+    __store(r + 16 * size, 1)
+    __run("GG*P", r, w)
+    return size
+}
+
+fn __curveBase(r: Int, size: Int, field: Int) {
+    if size == 32 {
+        __loadHex(r + 96, "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", 32)
+        __loadHex(r + 128, "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", 32)
+    } else {
+        __loadHex(r + 144, "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", 48)
+        __loadHex(r + 192, "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", 48)
+    }
+    __run("DD*P EE*P FQ*P", r, field)
+}
+
+// Read an uncompressed point into D, E, F. Refuse one outside the curve.
+fn __curvePoint(w: Int, size: Int, p: Int, n: Int) -> Bool {
+    let r = w + 512
+    if n != 2 * size + 1 || __byte(p) != 4 { return false }
+    __turned(r + 3 * size, p + 1, size)
+    __turned(r + 4 * size, p + 1 + size, size)
+    let words = size / 8
+    if !__below(r + 3 * size, w + 16, words) || !__below(r + 4 * size, w + 16, words) { return false }
+    __run("DD*P EE*P FQ*P HE*E ID*D II*D JD+D JJ+D II-J II+G HH-I", r, w)
+    return __zero(r + 7 * size, words)
+}
+
+// Complete formulas by Renes, Costello and Batina. They hold for every pair of
+// points, also for equal ones and for zero, so there is nothing to decide.
+fn __curveAdd(r: Int, field: Int) {
+    __run("KA*D LB*E MC*F NA+B OD+E NN*O OK+L NN-O OB+C HE+F OO*H HL+M OO-H HA+C ID+F HH*I IK+M IH-I JG*M HI-J JH+H HH+J JL-H HL+H IG*I LM+M ML+M II-M II-K LI+I IL+I LK+K KL+K KK-M LO*I MK*I BH*J BB+M AN*H AA-L CO*J LN*K CC+L", r, field)
+}
+
+fn __curveDouble(r: Int, field: Int) {
+    __run("KA*A LB*B MC*C NA*B NN+N JA*C JJ+J IG*M II-J HI+I IH+I HL-I IL+I IH*I HH*N NM+M MM+N JG*J JJ-M JJ-K NJ+J JJ+N NK+K KN+K KK-M KK*J OB*C BI+K OO+O JO*J AH-J CO*L CC+C CC+C", r, field)
+}
+
+// Sixteen multiples of D, E, F, from zero on.
+fn __curveTable(w: Int, size: Int, table: Int) {
+    let r = w + 512
+    __fill(r, 0, 3 * size)
+    __copy(r + size, r + 5 * size, size)
+    for i in 0..16 {
+        __copy(table + 3 * size * i, r, 3 * size)
+        __curveAdd(r, w)
+    }
+}
+
+// A, B, C = k times the point of a table. Every step reads the whole table,
+// so the time does not depend on the number.
+fn __curveTimes(w: Int, size: Int, k: Int, table: Int) {
+    let r = w + 512
+    __copy(r, table, 3 * size)
+    var i = 2 * size
+    while i > 0 {
+        i -= 1
+        for twice in 0..4 { __curveDouble(r, w) }
+        __pick(table, 16, __digit(k, i), 3 * size / 8, r + 3 * size)
+        __curveAdd(r, w)
+    }
+}
+
+// Write the coordinates of A, B, C. False means zero.
+fn __curveOut(w: Int, size: Int, out: Int) -> Bool {
+    let r = w + 512
+    if __zero(r + 2 * size, size / 8) { return false }
+    let p = w + 8704
+    __copy(p + size, r + 2 * size, size)
+    __run("HQ*P", r, w)
+    __copy(p + 2 * size, r + 7 * size, size)
+    __fieldInverse(w, p)
+    __copy(r + 7 * size, p, size)
+    __run("AA*H BB*H AA*Q BB*Q", r, w)
+    __turned(out, r, size)
+    __turned(out + size, r + size, size)
+    return true
+}
+
+fn __curveKey(curve: Int, secret: Int) -> Int {
+    if curve == 25519 {
+        let base = __bytes(32, 0)
+        __writeByte(__addr(base, 0), 9)
+        return __curveShared(curve, secret, base)
+    }
+    return __curveSecret(curve, secret, 0)
+}
+
+fn __curveShared(curve: Int, secret: Int, point: Int) -> Int {
+    if curve != 25519 { return __curveSecret(curve, secret, point) }
+    if __word(secret) != 32 || __word(point) != 32 {
+        __drop(secret)
+        __drop(point)
+        return __error("invalid key")
+    }
+    let out = __bytes(32, 0)
+    let p = __addr(out, 0)
+    __ladder(__addr(secret, 0), __addr(point, 0), p)
+    __drop(secret)
+    __drop(point)
+    if __zero(p, 4) {
+        __drop(out)
+        return __error("invalid key")
+    }
+    return __success(out, 1)
+}
+
+// A, B, C = k times the base point. For P-256 the process keeps 64 tables with 16 points
+// each: 0 to 15 times 16 to the power of the number of the table. One addition for each of
+// them does the work, without a doubling, and reads one whole table. They take 96 KiB, and
+// the workers of a server share those that main has made.
+fn __curveBaseTimes(w: Int, size: Int, k: Int) {
+    let r = w + 512
+    __curveBase(r, size, w)
+    if size != 32 {
+        __curveTable(w, size, w + 4096)
+        __curveTimes(w, size, k, w + 4096)
+        return
+    }
+    if __word(__CURVE_TABLES) == 0 {
+        let tables = __sys(9, 0, 98304, 3, 34, -1, 0)
+        if tables <= 0 { __fail("cannot allocate memory for a curve\n") }
+        __store(__CURVE_TABLES, tables)
+        let one = w + 4096
+        __copy(one, r + 160, 32)
+        for i in 0..64 {
+            // The sum in the end is 16 times the point, the next one.
+            __fill(r, 0, 96)
+            __copy(r + 32, one, 32)
+            for j in 0..16 {
+                __copy(tables + 1536 * i + 96 * j, r, 96)
+                __curveAdd(r, w)
+            }
+            __copy(r + 96, r, 96)
+        }
+    }
+    let tables = __word(__CURVE_TABLES)
+    __copy(r, tables, 96)
+    for i in 0..64 {
+        __pick(tables + 1536 * i, 16, __digit(k, i), 12, r + 96)
+        __curveAdd(r, w)
+    }
+}
+
+// The public point of a secret number, or the first coordinate of the point
+// that it shares with another one.
+fn __curveSecret(curve: Int, secret: Int, point: Int) -> Int {
+    if curve != 256 && curve != 384 { __fail("unknown curve\n") }
+    let w = __room(16384)
+    let size = __curveStart(w, curve)
+    let k = w + 12288
+    var ok = __word(secret) == size
+    if ok {
+        __flatten(k + 256, secret)
+        __turned(k, k + 256, size)
+        ok = !__zero(k, size / 8) && __below(k, w + 144, size / 8)
+    }
+    if point != 0 {
+        let n = __word(point)
+        if n > 97 { ok = false }
+        if ok {
+            __flatten(k + 256, point)
+            ok = __curvePoint(w, size, k + 256, n)
+        }
+        __drop(point)
+    }
+    __drop(secret)
+    var result = 0
+    if ok {
+        if point == 0 { __curveBaseTimes(w, size, k) } else {
+            __curveTable(w, size, w + 4096)
+            __curveTimes(w, size, k, w + 4096)
+        }
+        __writeByte(k + 255, 4)
+        ok = __curveOut(w, size, k + 256)
+        if ok { if point == 0 { result = __span(k + 255, 2 * size + 1) } else { result = __span(k + 256, size) } }
+    }
+    __fill(w, 0, 16384)
+    __free(w, 16384)
+    if !ok { return __error("invalid key") }
+    return __success(result, 1)
+}
+
+// Check a signature r, s of a digest against a public point.
+fn __curveVerify(curve: Int, key: Int, digest: Int, signature: Int) -> Bool {
+    if curve != 256 && curve != 384 { __fail("unknown curve\n") }
+    let w = __room(16384)
+    let size = __curveStart(w, curve)
+    let words = size / 8
+    let r = w + 512
+    let k = w + 12288
+    var ok = __word(key) == 2 * size + 1 && __word(signature) == 2 * size && __word(digest) >= 32 && __word(digest) <= 64
+    if ok {
+        __flatten(k + 512, key)
+        ok = __curvePoint(w, size, k + 512, 2 * size + 1)
+    }
+    if ok {
+        __flatten(k + 512, signature)
+        __turned(k, k + 512, size)
+        __turned(k + 64, k + 512 + size, size)
+        ok = !__zero(k, words) && !__zero(k + 64, words) && __below(k, w + 144, words) && __below(k + 64, w + 144, words)
+    }
+    if ok {
+        __curveTable(w, size, w + 6400)
+        __curveBase(r, size, w)
+        __curveTable(w, size, w + 4096)
+        // The first bits of the digest count.
+        let n = __min(__word(digest), size)
+        __flatten(k + 512, digest)
+        __fill(k + 128, 0, 64)
+        __turned(k + 128, k + 512, n)
+        // u = digest / s and v = r / s modulo the group order.
+        let q = w + 8704
+        __fieldStart(w + 128, words, q + 3 * size)
+        __fill(q + 2 * size, 0, size)
+        __store(q + 2 * size, 1)
+        __copy(q + size, k + 64, size)
+        __run("BB*D CC*D", q, w + 128)
+        __fieldInverse(w + 128, q)
+        __copy(q + size, k + 128, size)
+        __copy(q + 2 * size, k, size)
+        __run("BB*A CC*A", q, w + 128)
+        __copy(k + 128, q + size, 2 * size)
+        __copy(r, w + 4096, 3 * size)
+        var i = 2 * size
+        while i > 0 {
+            i -= 1
+            for twice in 0..4 { __curveDouble(r, w) }
+            let u = __digit(k + 128, i)
+            if u != 0 {
+                __copy(r + 3 * size, w + 4096 + 3 * size * u, 3 * size)
+                __curveAdd(r, w)
+            }
+            let v = __digit(k + 128 + size, i)
+            if v != 0 {
+                __copy(r + 3 * size, w + 6400 + 3 * size * v, 3 * size)
+                __curveAdd(r, w)
+            }
+        }
+        ok = !__zero(r + 2 * size, words)
+        // x must be r, or r plus the group order if that is still in the field.
+        __copy(r + 7 * size, k, size)
+        __copy(r + 8 * size, w + 144, size)
+        __run("IH+I JH*P JJ*C JA-J KI*P KK*C KA-K", r, w)
+        ok = ok && (__zero(r + 9 * size, words) || __below(k, r + 8 * size, words) && __zero(r + 10 * size, words))
+    }
+    __drop(key)
+    __drop(digest)
+    __drop(signature)
+    __free(w, 16384)
+    return ok
+}
+
+// value^exponent modulo a number of 1,024 to 8,192 bits. Only for public
+// numbers, such as those of a signature check.
+fn __rsaPower(modulus: Int, exponent: Int, value: Int) -> Int {
+    let n = __word(modulus)
+    let m = __word(exponent)
+    let words = (n + 7) / 8
+    var ok = n >= 128 && n <= 1024 && m > 0 && m <= 8 && __word(value) == n
+    var out = 0
+    if ok {
+        let size = 8 * words
+        let room = 1024 + 8 * size
+        let w = __room(room)
+        __fill(w, 0, room)
+        let r = w + 16 + 2 * size
+        let t = r + 5 * size
+        __flatten(t, modulus)
+        __turned(w + 16, t, n)
+        ok = __byte(t) != 0 && __byte(w + 16) % 2 == 1
+        __flatten(t, value)
+        __turned(r + size, t, n)
+        ok = ok && __below(r + size, w + 16, words)
+        __flatten(t, exponent)
+        var first = 0
+        while first < 8 * m - 1 && __bit(t + first / 8, 7 - first % 8) == 0 { first += 1 }
+        ok = ok && first < 8 * m - 1 && __byte(t + m - 1) % 2 == 1
+        if ok {
+            __fieldStart(w, words, r + 2 * size)
+            __store(r + 3 * size, 1)
+            __run("BB*C", r, w)
+            __copy(r, r + size, size)
+            for i in first + 1..8 * m {
+                __run("AA*A", r, w)
+                if __bit(t + i / 8, 7 - i % 8) == 1 { __run("AA*B", r, w) }
+            }
+            __run("AA*D", r, w)
+            __turned(t, r, n)
+            out = __success(__span(t, n), 1)
+        }
+        __free(w, room)
+    }
+    __drop(modulus)
+    __drop(exponent)
+    __drop(value)
+    if out == 0 { return __error("invalid key") }
+    return out
+}
+
+// A signature r, s of a digest with a secret number and a second one that must
+// never serve twice. The time depends on neither. A number outside of
+// 1 to the group order gives an error.
+fn __curveSign(curve: Int, secret: Int, once: Int, digest: Int) -> Int {
+    if curve != 256 && curve != 384 { __fail("unknown curve\n") }
+    let w = __room(16384)
+    let size = __curveStart(w, curve)
+    let words = size / 8
+    let order = w + 144
+    let k = w + 12288
+    var ok = __word(secret) == size && __word(once) == size && __word(digest) >= 32 && __word(digest) <= 64
+    if ok {
+        __flatten(k + 256, once)
+        __turned(k, k + 256, size)
+        __flatten(k + 256, secret)
+        __turned(k + 64, k + 256, size)
+        ok = !__zero(k, words) && !__zero(k + 64, words) && __below(k, order, words) && __below(k + 64, order, words)
+    }
+    var out = 0
+    if ok {
+        __curveBaseTimes(w, size, k)
+        ok = __curveOut(w, size, k + 512)
+        // The first bits of the digest count.
+        let n = __min(__word(digest), size)
+        __flatten(k + 256, digest)
+        __fill(k + 128, 0, 64)
+        __turned(k + 128, k + 256, n)
+        // s = (digest + r * secret) / once modulo the group order. The registers
+        // from T on survive the division, and X holds a plain one.
+        let q = w + 8704
+        let field = w + 128
+        __fieldStart(field, words, q + 3 * size)
+        __copy(q + size, k, size)
+        __copy(q + 19 * size, k + 64, size)
+        __turned(q + 20 * size, k + 512, size)
+        __copy(q + 21 * size, k + 128, size)
+        __fill(q + 23 * size, 0, size)
+        __store(q + 23 * size, 1)
+        __run("CX*D BB*D TT*D UU*D VV*D WU*X TU*T TT+V", q, field)
+        __fieldInverse(field, q)
+        __run("AA*T AA*X", q, field)
+        ok = ok && !__zero(q + 22 * size, words) && !__zero(q, words)
+        if ok {
+            __turned(k + 512, q + 22 * size, size)
+            __turned(k + 512 + size, q, size)
+            out = __success(__span(k + 512, 2 * size), 1)
+        }
+    }
+    __drop(secret)
+    __drop(once)
+    __drop(digest)
+    __fill(w, 0, 16384)
+    __free(w, 16384)
+    if !ok { return __error("invalid key") }
+    return out
+}
+
+// Ed25519, the curve -x^2 + y^2 = 1 + d x^2 y^2. The work area holds the field
+// at 0, the field of the group order at 128, registers at 512, tables of
+// multiples at 4096 and 6400, registers for powers at 8704 and numbers at
+// 12288. A, B, C, D is a point with x = A/C, y = B/C and D = x y C, and E, F, G,
+// H another one. I holds 2d, R the scale and S a plain one.
+fn __edwardsStart(w: Int) {
+    let r = w + 512
+    __loadHex(w + 16, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed", 32)
+    __loadHex(w + 144, "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed", 32)
+    __fieldStart(w, 4, r + 544)
+    __loadHex(r + 256, "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3", 32)
+    __fill(r + 576, 0, 32)
+    __store(r + 576, 1)
+    __run("II*R II+I", r, w)
+}
+
+fn __edwardsBase(r: Int, field: Int) {
+    __loadHex(r + 128, "216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a", 32)
+    __loadHex(r + 160, "6666666666666666666666666666666666666666666666666666666666666658", 32)
+    __run("EE*R FF*R GS*R HE*F", r, field)
+}
+
+// Complete formulas by Hisil, Wong, Carter and Dawson. They hold for every
+// pair of points, also for equal ones and for zero.
+fn __edwardsAdd(r: Int, field: Int) {
+    __run("JB-A KF-E JJ*K KB+A LF+E KK*L LD*H LL*I MC*G MM+M NK-J OM-L PM+L QK+J AN*O BP*Q DN*Q CO*P", r, field)
+}
+
+fn __edwardsDouble(r: Int, field: Int) {
+    __run("JA*A KB*B LC*C LL+L QJ+K NA+B NN*N NQ-N PJ-K OL+P AN*O BP*Q DN*Q CO*P", r, field)
+}
+
+// A, B, C, D = zero.
+fn __edwardsZero(r: Int, field: Int) {
+    __fill(r, 0, 128)
+    __run("BS*R CS*R", r, field)
+}
+
+// Sixteen multiples of E, F, G, H, from zero on.
+fn __edwardsTable(w: Int, table: Int) {
+    let r = w + 512
+    __edwardsZero(r, w)
+    for i in 0..16 {
+        __copy(table + 128 * i, r, 128)
+        __edwardsAdd(r, w)
+    }
+}
+
+// Write y of A, B, C and the lowest bit of x as the highest bit.
+fn __edwardsOut(w: Int, out: Int) {
+    let r = w + 512
+    let p = w + 8704
+    __copy(p + 32, r + 64, 32)
+    __run("HS*R", r, w)
+    __copy(p + 64, r + 224, 32)
+    __fieldInverse(w, p)
+    __copy(r + 224, p, 32)
+    __run("AA*H BB*H AA*S BB*S", r, w)
+    __copy(out, r + 32, 32)
+    __writeByte(out + 31, __byte(out + 31) + __byte(r) % 2 * 128)
+}
+
+// Read a point into E, F, G, H. Refuse a y that is too large or on no point.
+fn __edwardsPoint(w: Int, from: Int) -> Bool {
+    let r = w + 512
+    let p = w + 8704
+    let odd = __byte(from + 31) / 128
+    __copy(r + 160, from, 32)
+    __writeByte(r + 191, __byte(from + 31) % 128)
+    if !__below(r + 160, w + 16, 4) { return false }
+    // x^2 = u / v with u = y^2 - 1 in J and v = d y^2 + 1 in K. Try the power
+    // u v^3 (u v^7)^(2^252 - 3), and that times the root of -1.
+    __loadHex(r + 352, "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3", 32)
+    __run("FF*R GS*R JF*F KL*R KK*J KK+G JJ-G LK*K LL*K ML*L MM*K MM*J LL*J", r, w)
+    __copy(p + 32, r + 384, 32)
+    __copy(p + 64, r + 192, 32)
+    let e = p + 640
+    __fill(e, 255, 32)
+    __writeByte(e, 253)
+    __writeByte(e + 31, 15)
+    __fieldPower(w, p, e, 64)
+    __copy(r + 384, p, 32)
+    __loadHex(r + 416, "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0", 32)
+    __run("NN*R EL*M OE*E OO*K PO-J QO+J", r, w)
+    if !__zero(r + 480, 4) {
+        if !__zero(r + 512, 4) { return false }
+        __run("EE*N", r, w)
+    }
+    __run("PE*S", r, w)
+    if __zero(r + 480, 4) && odd == 1 { return false }
+    if __byte(r + 480) % 2 != odd { __run("OE-E EO-E", r, w) }
+    __run("HE*F", r, w)
+    return true
+}
+
+// H = a number of up to 64 bytes modulo the group order, ready for products.
+// The registers start at q, with the scale of that field in D.
+fn __edwardsNumber(q: Int, field: Int, v: Int) {
+    __fill(q + 192, 0, 64)
+    __flatten(q + 192, v)
+    __run("GG*D HH*D HH*D HH+G", q, field)
+}
+
+// The point that is so many times the base point, in 32 bytes. The number has
+// up to 64 bytes with the lowest one first. The time does not depend on it.
+fn __edwardsKey(number: Int) -> Int {
+    if __word(number) > 64 { __fail("a number for this curve has at most 64 bytes\n") }
+    let w = __room(16384)
+    let r = w + 512
+    let k = w + 12288
+    __edwardsStart(w)
+    let q = w + 8704
+    __fieldStart(w + 128, 4, q + 96)
+    __edwardsNumber(q, w + 128, number)
+    __fill(q + 128, 0, 32)
+    __store(q + 128, 1)
+    __run("HH*E", q, w + 128)
+    __copy(k, q + 224, 32)
+    __drop(number)
+    __edwardsBase(r, w)
+    __edwardsTable(w, w + 4096)
+    __edwardsZero(r, w)
+    var i = 64
+    while i > 0 {
+        i -= 1
+        for twice in 0..4 { __edwardsDouble(r, w) }
+        __pick(w + 4096, 16, __digit(k, i), 16, r + 128)
+        __edwardsAdd(r, w)
+    }
+    __edwardsOut(w, k + 64)
+    let out = __span(k + 64, 32)
+    __fill(w, 0, 16384)
+    __free(w, 16384)
+    return out
+}
+
+// a + b c modulo the group order, in 32 bytes. The time depends on none of them.
+fn __edwardsSum(a: Int, b: Int, c: Int) -> Int {
+    if __word(a) > 64 || __word(b) > 64 || __word(c) > 64 { __fail("a number for this curve has at most 64 bytes\n") }
+    let w = __room(4096)
+    let q = w + 512
+    __loadHex(w + 16, "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed", 32)
+    __fieldStart(w, 4, q + 96)
+    __edwardsNumber(q, w, a)
+    __copy(q, q + 224, 32)
+    __edwardsNumber(q, w, b)
+    __copy(q + 32, q + 224, 32)
+    __edwardsNumber(q, w, c)
+    __fill(q + 128, 0, 32)
+    __store(q + 128, 1)
+    __run("BB*H AA+B AA*E", q, w)
+    __drop(a)
+    __drop(b)
+    __drop(c)
+    let out = __span(q, 32)
+    __fill(w, 0, 4096)
+    __free(w, 4096)
+    return out
+}
+
+// Whether s times the base point is R + number * key for a signature R, s.
+fn __edwardsVerify(key: Int, number: Int, signature: Int) -> Bool {
+    let w = __room(16384)
+    let r = w + 512
+    let k = w + 12288
+    __edwardsStart(w)
+    var ok = __word(key) == 32 && __word(number) <= 64 && __word(signature) == 64
+    if ok {
+        __flatten(k + 256, key)
+        __flatten(k + 320, signature)
+        // Only one s of all equal ones counts.
+        ok = __below(k + 352, w + 144, 4) && __edwardsPoint(w, k + 256)
+    }
+    if ok {
+        // The table of the key has its negative multiples.
+        __fill(r + 448, 0, 32)
+        __run("EO-E HO-H", r, w)
+        __edwardsTable(w, w + 6400)
+        __edwardsBase(r, w)
+        __edwardsTable(w, w + 4096)
+        let q = w + 8704
+        __fieldStart(w + 128, 4, q + 96)
+        __edwardsNumber(q, w + 128, number)
+        __fill(q + 128, 0, 32)
+        __store(q + 128, 1)
+        __run("HH*E", q, w + 128)
+        __copy(k, q + 224, 32)
+        __edwardsZero(r, w)
+        var i = 64
+        while i > 0 {
+            i -= 1
+            for twice in 0..4 { __edwardsDouble(r, w) }
+            let u = __digit(k + 352, i)
+            if u != 0 {
+                __copy(r + 128, w + 4096 + 128 * u, 128)
+                __edwardsAdd(r, w)
+            }
+            let v = __digit(k, i)
+            if v != 0 {
+                __copy(r + 128, w + 6400 + 128 * v, 128)
+                __edwardsAdd(r, w)
+            }
+        }
+        __edwardsOut(w, k + 128)
+        ok = __differ(k + 128, k + 320, 32) == 32
+    }
+    __drop(key)
+    __drop(number)
+    __drop(signature)
+    __free(w, 16384)
+    return ok
+}
+
+// value^exponent modulo a number of 2,048 to 8,192 bits with a secret exponent
+// of the same length. Every step reads the whole table of powers.
+fn __rsaSecretPower(modulus: Int, exponent: Int, value: Int) -> Int {
+    let n = __word(modulus)
+    let words = n / 8
+    let size = 8 * words
+    var ok = n >= 256 && n <= 1024 && n % 8 == 0 && __word(value) == n && __word(exponent) == n
+    var out = 0
+    if ok {
+        let room = 4096 + 24 * size
+        let w = __room(room)
+        __fill(w, 0, room)
+        let r = w + 2048
+        let table = r + 5 * size
+        let e = table + 16 * size
+        let t = e + size
+        __flatten(t, modulus)
+        __turned(w + 16, t, n)
+        ok = __byte(t) != 0 && __byte(w + 16) % 2 == 1
+        __flatten(t, value)
+        __turned(r + size, t, n)
+        ok = ok && __below(r + size, w + 16, words)
+        __flatten(t, exponent)
+        __turned(e, t, n)
+        if ok {
+            // A is the result, B the value, C the scale, D a plain one, E a power.
+            __fieldStart(w, words, r + 2 * size)
+            __store(r + 3 * size, 1)
+            __run("BB*C AD*C", r, w)
+            for i in 0..16 {
+                __copy(table + size * i, r, size)
+                __run("AA*B", r, w)
+            }
+            __copy(r, table, size)
+            var i = 2 * size
+            while i > 0 {
+                i -= 1
+                __run("AA*A AA*A AA*A AA*A", r, w)
+                __pick(table, 16, __digit(e, i), words, r + 4 * size)
+                __run("AA*E", r, w)
+            }
+            __run("AA*D", r, w)
+            __turned(t, r, n)
+            out = __success(__span(t, n), 1)
+        }
+        __fill(w, 0, room)
+        __free(w, room)
+    }
+    __drop(modulus)
+    __drop(exponent)
+    __drop(value)
+    if out == 0 { return __error("invalid key") }
+    return out
+}
+
+// The contents of every complete block "-----BEGIN label-----" in a PEM file.
+fn __pemBlocks(data: Int, label: Int) -> Int {
+    var list = __references(0)
+    let n = __word(data)
+    let m = __word(label)
+    if m > 64 || n > 16777216 {
+        __drop(data)
+        __drop(label)
+        return list
+    }
+    let room = 512 + n
+    let w = __room(room)
+    let p = w + 512
+    __flatten(p, data)
+    __flatten(w + 300, label)
+    __drop(data)
+    __drop(label)
+    __fill(w, 255, 256)
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for i in 0..64 { __writeByte(w + __byte(letters + 24 + i), i) }
+    let quick = __processor() % 4 == 3
+    // Line breaks and spaces mean nothing, and an equals sign ends the data.
+    for c in 9..33 { if c < 14 || c == 32 { __writeByte(w + c, 254) } }
+    __writeByte(w + 61, 253)
+    var at = 0
+    while at < n {
+        at += __scan(p + at, 45, n - at)
+        if n - at > 16 + m && __differ(p + at, "-----BEGIN " + 24, 11) == 11 && __differ(p + at + 11, w + 300, m) == m && __differ(p + at + 11 + m, "-----" + 24, 5) == 5 {
+            at += 16 + m
+            let end = at + __scan(p + at, 45, n - at)
+            // Decode in place. The output never overtakes the input.
+            let start = at
+            var to = at
+            var held = 0
+            var bits = 0
+            var good = n - end > 14 + m && __differ(p + end, "-----END " + 24, 9) == 9 && __differ(p + end + 9, w + 300, m) == m
+            var ended = false
+            while at < end {
+                if bits == 0 && !ended && quick {
+                    let some = __decodeLetters(p + at, p + to, end - at)
+                    at += some
+                    to += some / 4 * 3
+                }
+                let v = __byte(w + __byte(p + at))
+                at += 1
+                if v < 64 {
+                    held = held * 64 + v
+                    bits += 6
+                    if ended { good = false }
+                    if bits >= 8 {
+                        if bits == 8 { __writeByte(p + to, held) held = 0 bits = 0 }
+                        if bits == 10 { __writeByte(p + to, held / 4) held = held % 4 bits = 2 }
+                        if bits == 12 { __writeByte(p + to, held / 16) held = held % 16 bits = 4 }
+                        to += 1
+                    }
+                } else if v == 253 { ended = true } else if v == 255 { good = false }
+            }
+            if good && held == 0 && bits < 6 { list = __listPush(list, __span(p + start, to - start)) }
+        } else { at += 1 }
+    }
+    __free(w, room)
+    return list
+}

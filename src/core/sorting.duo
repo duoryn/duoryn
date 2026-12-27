@@ -1,0 +1,519 @@
+// Sorting, comparing whole values, and lists that are cut, joined and searched.
+
+// Sorted by value. Int and Float move as plain words. Texts are compared by
+// eight bytes at a time.
+fn __sorted(list: Int, kind: Int) -> Int {
+    if kind == 3 { return __sortedBy(__dup(list), list, 3) }
+    let n = __word(list)
+    if n < 2 { return list }
+    let p = __own(list)
+    let data = p + 32
+    var flip = 0
+    if kind == 5 { flip = 1 }
+    __sortKeys(data, 8, n, data, flip)
+    let room = __alloc(8 * n)
+    if __sortWords(data, room, n) != data { __copy(data, room, 8 * n) }
+    __release(room, 8 * n)
+    __sortKeys(data, 8, n, data, 2 * flip)
+    return p
+}
+
+// Order items by the keys at the same positions. Equal keys keep the order of
+// their items.
+fn __sortedBy(items: Int, keys: Int, kind: Int) -> Int {
+    let n = __word(items)
+    let size = 16 * n
+    let pairs = __alloc(size)
+    let room = __alloc(size)
+    var sorted = pairs
+    if kind == 3 { __textOrder(pairs, room, n, keys + 32) } else {
+        var flip = 0
+        if kind == 5 { flip = 1 }
+        __sortKeys(keys + 32, 16, n, pairs, flip)
+        sorted = __sortPairs(pairs, room, n)
+    }
+    __drop(keys)
+    let words = __itemWords(items)
+    var out = items
+    if words > 1 {
+        out = __rows(n, words)
+        for i in 0..n { __copyWords(out + 32 + 8 * words * i, items + 32 + 8 * words * __word(sorted + 16 * i + 8), words) }
+        __store(out, n)
+        __drop(items)
+    } else if __word(items + 8) == 1 {
+        // Collect in the free block first. Every item only moves.
+        let other = pairs + room - sorted
+        __gather(sorted, n, items + 32, other)
+        __copy(items + 32, other, 8 * n)
+    } else if n > 0 {
+        if __word(items + 16) == -5 { out = __references(n) } else { out = __packed(n) }
+        __gather(sorted, n, items + 32, out + 32)
+        __store(out, n)
+        if __word(items + 16) == -5 { __share(out, 0, n) }
+        __drop(items)
+    }
+    __release(pairs, size)
+    __release(room, size)
+    return out
+}
+
+fn __copyWords(to: Int, from: Int, count: Int) { for k in 0..count { __store(to + 8 * k, __word(from + 8 * k)) } }
+
+fn __textOrder(pairs: Int, room: Int, n: Int, texts: Int) {
+    for i in 0..n { __store(pairs + 16 * i + 8, i) }
+    if n > 1 { __textRun(pairs, room, n, texts, 0, 16) }
+}
+
+// Sort texts that agree in their first bytes. Skip what all have in common,
+// sort by the next eight bytes and continue with every group that still ties.
+// Texts that only differ in zeros at the end tie until their lengths decide.
+// A group that stays together for many rounds would need one for each of its
+// texts in the worst case, so whole texts are compared then.
+fn __textRun(pairs: Int, room: Int, n: Int, texts: Int, start: Int, rounds: Int) {
+    if rounds == 0 {
+        __mergeTexts(pairs, room, n, texts, start)
+        return
+    }
+    let first = __word(texts + 8 * __word(pairs + 8))
+    var from = __word(first)
+    var longest = 0
+    for i in 0..n {
+        let text = __word(texts + 8 * __word(pairs + 16 * i + 8))
+        longest = __max(longest, __word(text))
+        from = __min(from, __word(text))
+        if from > start { from = __common(first, text, start, from) }
+    }
+    if from < start { from = start }
+    for i in 0..n {
+        let slot = pairs + 16 * i
+        let text = __word(texts + 8 * __word(slot + 8))
+        if from >= longest { __store(slot, __word(text)) } else { __store(slot, __textFront(text, from)) }
+    }
+    if __sortPairs(pairs, room, n) != pairs { __copy(pairs, room, 16 * n) }
+    if from >= longest { return }
+    var i = 0
+    while i < n {
+        let key = __word(pairs + 16 * i)
+        var next = i + 1
+        while next < n && __word(pairs + 16 * next) == key { next += 1 }
+        if next - i > 1 { __textRun(pairs + 16 * i, room, next - i, texts, __min(longest, from + 8), rounds - 1) }
+        i = next
+    }
+}
+
+// Merge sorted runs of 1, 2, 4 and so on. Texts that are equal keep their order.
+fn __mergeTexts(pairs: Int, room: Int, n: Int, texts: Int, start: Int) {
+    var from = pairs
+    var to = room
+    var width = 1
+    while width < n {
+        var first = 0
+        while first < n {
+            let middle = __min(n, first + width)
+            let end = __min(n, middle + width)
+            var a = first
+            var b = middle
+            for k in first..end {
+                var next = __word(from + 16 * a + 8)
+                if b < end && (a == middle || __textBefore(texts, __word(from + 16 * b + 8), next, start)) {
+                    next = __word(from + 16 * b + 8)
+                    b += 1
+                } else { a += 1 }
+                __store(to + 16 * k + 8, next)
+            }
+            first = end
+        }
+        let other = from
+        from = to
+        to = other
+        width *= 2
+    }
+    if from != pairs { __copy(pairs, from, 16 * n) }
+}
+
+// Whether a text comes before another one with the same first bytes
+fn __textBefore(texts: Int, one: Int, other: Int, start: Int) -> Bool {
+    let a = __word(texts + 8 * one)
+    let b = __word(texts + 8 * other)
+    let n = __min(__word(a), __word(b))
+    let i = __common(a, b, __min(start, n), n)
+    if i == n { return __word(a) < __word(b) }
+    return __byte(__addr(a, i)) < __byte(__addr(b, i))
+}
+
+fn __max(a: Int, b: Int) -> Int {
+    if a > b { return a }
+    return b
+}
+
+fn __textFront(v: Int, from: Int) -> Int {
+    let left = __word(v) - from
+    if left < 1 { return 0 }
+    if __word(v + 16) >= 0 { return __front(__addr(v, from), left) }
+    let part = __slice(__dup(v), from, from + __min(8, left))
+    let front = __front(__addr(part, 0), __word(part))
+    __drop(part)
+    return front
+}
+
+fn __reversed(list: Int) -> Int {
+    let n = __word(list)
+    if n < 2 { return list }
+    let p = __own(list)
+    let words = __itemWords(p)
+    if words > 1 {
+        __turnRows(p + 32, n, words)
+        return p
+    }
+    var low = p + 32
+    var high = p + 24 + 8 * n
+    while low < high {
+        let item = __word(low)
+        __store(low, __word(high))
+        __store(high, item)
+        low += 8
+        high -= 8
+    }
+    return p
+}
+
+fn __turnRows(start: Int, n: Int, words: Int) {
+    for i in 0..n / 2 {
+        for k in 0..words {
+            let low = start + 8 * (words * i + k)
+            let high = start + 8 * (words * (n - 1 - i) + k)
+            let item = __word(low)
+            __store(low, __word(high))
+            __store(high, item)
+        }
+    }
+}
+
+fn __listRemove(list: Int, i: Int) -> Int {
+    let n = __word(list)
+    if i < 0 || i >= n { __noItem(i, n) }
+    let p = __own(list)
+    let size = 8 * __itemWords(p)
+    let slot = p + 32 + size * i
+    if __word(p + 16) == -5 { __drop(__word(slot)) }
+    __copy(slot, slot + size, size * (n - 1 - i))
+    __store(p, n - 1)
+    return p
+}
+
+fn __dropLast(list: Int) -> Int {
+    if __word(list) == 0 { __fail("dropLast needs a list with an item, this one is empty\n") }
+    return __listRemove(list, __word(list) - 1)
+}
+
+// An empty list with room for as many items as this one has.
+fn __roomLike(list: Int, managed: Int) -> Int {
+    if managed == 1 { return __references(__word(list)) }
+    return __packed(__word(list))
+}
+
+fn __rowsLike(list: Int, words: Int) -> Int { return __rows(__word(list), words) }
+
+fn __listInsert(list: Int, i: Int, value: Int) -> Int {
+    let n = __word(list)
+    if i < 0 || i > n { __noItem(i, n) }
+    let p = __listPush(list, value)
+    __copy(p + 40 + 8 * i, p + 32 + 8 * i, 8 * (n - i))
+    __store(p + 32 + 8 * i, value)
+    return p
+}
+
+fn __tryListSlice(p: Int, from: Int, to: Int) -> Int {
+    let n = __word(p)
+    if from < 0 || to < from || to > n {
+        __drop(p)
+        return __error(__badSlice(from, to, "the list has ", n, " item"))
+    }
+    return __success(__listSlice(p, from, to), 1)
+}
+
+fn __listSlice(p: Int, from: Int, to: Int) -> Int {
+    if from < 0 || to < from || to > __word(p) { __noSlice(from, to, "the list has ", __word(p), " item") }
+    let n = to - from
+    if n == __word(p) { return p }
+    let kind = __word(p + 16)
+    var size = 8
+    var q = 0
+    if kind == -2 { q = __packed(n) } else if kind == -5 { q = __references(n) } else {
+        size = 8 * __itemWords(p)
+        q = __rows(n, size / 8)
+    }
+    if n > 0 {
+        __copy(q + 32, p + 32 + size * from, size * n)
+        __store(q, n)
+        __copiedMore(size * n)
+        if kind == -5 { __share(q, 0, n) }
+    }
+    __drop(p)
+    return q
+}
+
+// Count one more owner for the values in these places of a list.
+fn __share(p: Int, from: Int, to: Int) { for i in from..to { __dup(__word(p + 32 + 8 * i)) } }
+
+// The items of both lists. The first one grows in place when nobody else
+// holds it, so a loop of a += b takes linear time.
+fn __listJoin(a: Int, b: Int) -> Int {
+    let n = __word(a)
+    let m = __word(b)
+    if m == 0 || n == 0 {
+        if m == 0 {
+            __drop(b)
+            return a
+        }
+        __drop(a)
+        return b
+    }
+    let kind = __word(a + 16)
+    var words = 1
+    var first = 8 * n
+    var second = 8 * m
+    if kind < -6 {
+        words = __itemWords(a)
+        first *= words
+        second *= words
+    }
+    var p = a
+    if __word(a + 8) == 1 {
+        if 8 * __word(a + 24) < first + second {
+            let target = __rowsRoom(__max(n + m, n + 1 + n / 2), words)
+            if n + m > 134217728 { __fail("a list has at most 134,217,728 items\n") }
+            p = __listGrow(a, target, words)
+        }
+    } else {
+        if n + m > 134217728 { __fail("a list has at most 134,217,728 items\n") }
+        if kind == -2 { p = __packed(n + m) } else if kind == -5 { p = __references(n + m) } else { p = __rows(n + m, words) }
+        __copy(p + 32, a + 32, first)
+        __copiedMore(first)
+        if kind == -5 { __share(p, 0, n) }
+        __drop(a)
+    }
+    __copy(p + 32 + first, b + 32, second)
+    __store(p, n + m)
+    if kind == -5 {
+        // The items of a list that ends here just move.
+        if __word(b + 8) == 1 { __store(b, 0) } else { __share(p, n, n + m) }
+    }
+    __drop(b)
+    return p
+}
+
+// The position of a value in a list, or its length. For a Text mode has bit 0,
+// and with bit 1 only the presence counts.
+fn __listFind(list: Int, value: Int, mode: Int) -> Int {
+    let n = __word(list)
+    var i = 0
+    if mode % 2 == 1 {
+        while i < n && !__isText(__word(list + 32 + 8 * i), value) { i += 1 }
+        __drop(value)
+    } else {
+        while i < n && __word(list + 32 + 8 * i) != value { i += 1 }
+    }
+    __drop(list)
+    if mode < 2 { return i }
+    if i < n { return 1 }
+    return 0
+}
+
+// The same for items of any other type, with a constant that describes it. A row counts as
+// a record that begins four words in front of it, for only its fields are read.
+// The answer is the position (1) or whether there is one (2).
+fn __listSeek(list: Int, value: Int, constant: Int, answer: Int) -> Int {
+    let n = __word(list)
+    let shape = constant + 24
+    let place = __word(shape)
+    var i = 0
+    if place > 7 && __word(list + 16) != -5 {
+        let size = 8 * __itemWords(list)
+        while i < n && !__alike(list + size * i, value, shape, place) { i += 1 }
+    } else { while i < n && !__alike(__word(list + 32 + 8 * i), value, shape, place) { i += 1 } }
+    if place != 5 { __drop(value) }
+    __drop(list)
+    if answer == 1 { return i }
+    if i < n { return 1 }
+    return 0
+}
+
+// Two Floats are equal whatever the sign of a zero. A value that is not a
+// number equals nothing.
+fn __sameFloat(x: Int, y: Int) -> Bool {
+    var size = x
+    if x < 0 { size = x + 9223372036854775807 + 1 }
+    if x != y { return size == 0 && (y == 0 || y < 0 && y + 9223372036854775807 == -1) }
+    return size <= 9218868437227405312
+}
+
+fn __alikePart(x: Int, y: Int, place: Int) -> Bool {
+    if place == 3 { return x == y || __isText(x, y) }
+    if place == 5 { return __sameFloat(x, y) }
+    return x == y
+}
+
+// The same for two rows, which have only plain parts, with the place of their description.
+fn __alikeRow(x: Int, y: Int, shape: Int, place: Int) -> Bool {
+    var node = place
+    var skip = 0
+    if __word(node) == 12 {
+        // The values of a variant stand behind its number.
+        if __word(x) != __word(y) { return false }
+        node = shape + __word(node + 16 + 8 * __word(x))
+        skip = 8
+    }
+    for k in 0..__word(node + 16) { if !__alikePart(__word(x + skip + 8 * k), __word(y + skip + 8 * k), __word(node + 24 + 8 * k)) { return false } }
+    return true
+}
+
+// Whether two values are equal, along the description of their type that
+// src/equality.duo explains. Both stay with their owners. No function calls
+// itself here, so values may be nested to any depth: pairs with parts that
+// still wait stand in a block of memory, with 32 bytes for each.
+fn __alike(first: Int, second: Int, shape: Int, place: Int) -> Bool {
+    if place < 8 { return __alikePart(first, second, place) }
+    var a = first
+    var b = second
+    var node = shape + place
+    if a == b && __word(node + 8) == 0 { return true }
+    var i = 0
+    var stack = 0
+    var room = 0
+    var used = 0
+    var same = true
+    var going = true
+    while going {
+        if __word(node) == 12 {
+            let variant = __word(a + 32)
+            same = variant == __word(b + 32)
+            node = shape + __word(node + 16 + 8 * variant)
+        }
+        let kind = __word(node)
+        var n = __word(node + 16)
+        let items = __word(node + 24)
+        // The next pair with parts of its own, if there is one.
+        var x = 0
+        var y = 0
+        var down = 0
+        if kind == 6 {
+            n = __word(a)
+            if i == 0 { same = n == __word(b) }
+            if same && items == 1 {
+                same = __differ(a + 32, b + 32, 8 * n) == 8 * n
+                i = n
+            }
+            if items < 8 {
+                while same && i < n {
+                    same = __alikePart(__word(a + 32 + 8 * i), __word(b + 32 + 8 * i), items)
+                    i += 1
+                }
+            }
+            while same && down == 0 && i < n {
+                x = __word(a + 32 + 8 * i)
+                y = __word(b + 32 + 8 * i)
+                i += 1
+                if x != y || __word(shape + items + 8) != 0 { down = items }
+            }
+        } else if kind == 7 {
+            // Rows of plain words. Without a Float they are equal when all bytes are.
+            n = __word(a)
+            same = n == __word(b)
+            let size = 8 * __itemWords(a)
+            if __word(node + 8) == 0 { same = same && __differ(a + 32, b + 32, size * n) == size * n } else {
+                while same && i < n {
+                    same = __alikeRow(a + 32 + size * i, b + 32 + size * i, shape, shape + items)
+                    i += 1
+                }
+            }
+            i = n
+        } else if kind == 10 {
+            // The order of the keys does not matter.
+            if i == 0 { same = __mapLeft(a) == __mapLeft(b) }
+            let keys = __word(a + 32)
+            n = __word(keys)
+            while same && down == 0 && i < n {
+                if !__mapGone(a, i) {
+                    let key = __word(keys + 32 + 8 * i)
+                    var at = __mapSeek(b, key)
+                    if at == -2 { at = __mapSearch(b, key) }
+                    same = at >= 0
+                    if same {
+                        x = __word(__word(a + 40) + 32 + 8 * i)
+                        y = __word(__word(b + 40) + 32 + 8 * at)
+                        if items < 8 { same = __alikePart(x, y, items) } else if x != y || __word(shape + items + 8) != 0 { down = items }
+                    }
+                }
+                i += 1
+            }
+        } else {
+            // The values of a variant stand behind its number.
+            var skip = 0
+            if kind == 9 { skip = 1 }
+            while same && down == 0 && i < n {
+                x = __word(__fieldAt(a, skip + i))
+                y = __word(__fieldAt(b, skip + i))
+                let part = __word(node + 24 + 8 * i)
+                i += 1
+                if part < 8 { same = __alikePart(x, y, part) } else if x != y || __word(shape + part + 8) != 0 { down = part }
+            }
+        }
+        if same && down != 0 {
+            if i < n {
+                if used == room {
+                    let size = __max(512, 2 * room)
+                    let next = __alloc(size)
+                    if room != 0 {
+                        __copy(next, stack, used)
+                        __release(stack, room)
+                    }
+                    stack = next
+                    room = size
+                }
+                __store(stack + used, a)
+                __store(stack + used + 8, b)
+                __store(stack + used + 16, node)
+                __store(stack + used + 24, i)
+                used += 32
+            }
+            a = x
+            b = y
+            node = shape + down
+            i = 0
+        } else if same && used > 0 {
+            used -= 32
+            a = __word(stack + used)
+            b = __word(stack + used + 8)
+            node = __word(stack + used + 16)
+            i = __word(stack + used + 24)
+        } else { going = false }
+    }
+    if room != 0 { __release(stack, room) }
+    return same
+}
+
+// Bit 0 of owned gives the first value away and bit 1 the second one.
+fn __sameValues(a: Int, b: Int, constant: Int, owned: Int) -> Bool {
+    let same = __alike(a, b, constant + 24, __word(constant + 24))
+    if owned % 2 == 1 { __drop(a) }
+    if owned > 1 { __drop(b) }
+    return same
+}
+
+fn __checkReplace(p: Int, i: Int, value: Int) {
+    if i < 0 || i >= __word(p) { __noItem(i, __word(p)) }
+}
+
+fn __replacePair(p: Int, i: Int, first: Int, j: Int, second: Int) -> Int {
+    return __listReplace(__listUpdate(p, i, first), j, second)
+}
+
+fn __listReplace(p: Int, index: Int, value: Int) -> Int {
+    if index < 0 || index >= __word(p) { __noItem(index, __word(p)) }
+    if __word(p + 8) == 1 && __word(p + 16) == -2 {
+        __store(p + 32 + 8 * index, value)
+        return p
+    }
+    return __listUpdate(p, index, value)
+}

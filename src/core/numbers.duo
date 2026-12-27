@@ -1,0 +1,419 @@
+// Texts to numbers and numbers to texts, exact for every Float.
+
+fn __parseInt(v: Int) -> Int {
+    let n = __word(v)
+    var i = 0
+    var minus = false
+    if n > 0 {
+        let sign = __byte(__addr(v, 0))
+        minus = sign == 45
+        if minus || sign == 43 {
+            i = 1
+        }
+    }
+    var ok = i < n
+    var large = false
+    var x = 0
+    while i < n && ok {
+        let b = __byte(__addr(v, i)) - 48
+        if b < 0 || b > 9 || x < -922337203685477580 || x == -922337203685477580 && (b > 8 || b > 7 && !minus) {
+            ok = false
+            large = b >= 0 && b <= 9
+        } else {
+            x = x * 10 - b
+        }
+        i += 1
+    }
+    if !ok {
+        let shown = __excerpt(v, 0)
+        if large { return __error(__join(__join("the number ", shown), " does not fit an Int of 64 bits")) }
+        return __error(__join("expected an Int, found ", __quote(shown)))
+    }
+    __drop(v)
+    if minus {
+        return __success(x, 0)
+    }
+    return __success(-x, 0)
+}
+
+// Whole numbers of any size for exact conversions: the count of limbs, then the
+// limbs to the base 10^9 from the lowest on. Each has a slot of 2048 bytes. The
+// longest one here needs 127 limbs.
+fn __bigSet(p: Int, value: Int) {
+    __store(p, 1)
+    __store(p + 8, value % 1000000000)
+    if value >= 1000000000 {
+        __store(p, 2)
+        __store(p + 16, value / 1000000000)
+    }
+}
+
+fn __bigScale(p: Int, factor: Int, add: Int) {
+    var carry = add
+    let n = __word(p)
+    for i in 1..n + 1 {
+        let slot = p + 8 * i
+        let x = __word(slot) * factor + carry
+        carry = x / 1000000000
+        __store(slot, x - carry * 1000000000)
+    }
+    if carry != 0 {
+        __store(p, n + 1)
+        __store(p + 8 * (n + 1), carry)
+    }
+}
+
+// Times 10^n.
+fn __bigTens(p: Int, n: Int) {
+    let count = __word(p)
+    let more = n / 9
+    if count == 1 && __word(p + 8) == 0 { return }
+    if more > 0 {
+        for i in 0..count { __store(p + 8 * (count + more - i), __word(p + 8 * (count - i))) }
+        __fill(p + 8, 0, 8 * more)
+        __store(p, count + more)
+    }
+    var factor = 1
+    for i in 0..n % 9 { factor *= 10 }
+    __bigScale(p, factor, 0)
+}
+
+// Times 2^n.
+fn __bigTwos(p: Int, n: Int) {
+    for i in 0..n / 29 { __bigScale(p, 536870912, 0) }
+    var factor = 1
+    for i in 0..n % 29 { factor *= 2 }
+    __bigScale(p, factor, 0)
+}
+
+fn __bigCmp(a: Int, b: Int) -> Int {
+    var i = __word(a)
+    if i != __word(b) { return i - __word(b) }
+    while i > 0 {
+        let d = __word(a + 8 * i) - __word(b + 8 * i)
+        if d != 0 { return d }
+        i -= 1
+    }
+    return 0
+}
+
+// The Float nearest to digits, of which there are up to 18, times a power of ten.
+fn __nearest(digits: Int, power: Int) -> Int {
+    if power < -342 { return 0 }
+    if power > 308 { return 9218868437227405312 }
+    return __scaled(digits, power, __tenBits(power, __TEN_BITS))
+}
+
+// The Float nearest to a decimal number, or NaN when the bytes are none. The
+// first 18 digits decide, and only when the ones behind them could change the
+// result, all of them count.
+fn __readFloat(from: Int, end: Int) -> Int {
+    let bad = 9221120237041090560
+    var p = from
+    var sign = 0
+    if p < end && (__byte(p) == 45 || __byte(p) == 43) {
+        if __byte(p) == 45 { sign = -9223372036854775807 - 1 }
+        p += 1
+    }
+    let first = p
+    var digits = 0
+    var power = 0
+    var point = 0
+    var seen = false
+    var more = false
+    var number = true
+    while p < end && number {
+        let c = __byte(p) - 48
+        if c >= 0 && c <= 9 {
+            seen = true
+            power -= point
+            if digits < 100000000000000000 { digits = digits * 10 + c } else {
+                power += 1
+                if c > 0 { more = true }
+            }
+        } else if c == -2 && point == 0 { point = 1 } else { number = false }
+        if number { p += 1 }
+    }
+    let last = p
+    if !seen { return bad }
+    if p < end {
+        if __byte(p) != 101 && __byte(p) != 69 { return bad }
+        p += 1
+        let minus = p < end && __byte(p) == 45
+        if minus || p < end && __byte(p) == 43 { p += 1 }
+        if p == end { return bad }
+        var n = 0
+        while p < end {
+            let c = __byte(p) - 48
+            if c < 0 || c > 9 { return bad }
+            if n < 1000000000000 { n = n * 10 + c }
+            p += 1
+        }
+        if minus { power -= n } else { power += n }
+    }
+    if digits == 0 { return sign }
+    let low = __nearest(digits, power)
+    if !more || __nearest(digits + 1, power) == low { return sign + low }
+    return sign + __closer(first, last, power, low)
+}
+
+// A number that has more than 18 digits lies between this Float and the next
+// one. Compare all digits with the middle of both, which has fewer than 800. The
+// power belongs to the 18th digit.
+fn __closer(first: Int, last: Int, power: Int, low: Int) -> Int {
+    let a = __BIG_NUMBERS
+    let b = a + 2048
+    var from = first
+    while __byte(from) == 48 || __byte(from) == 46 { from += 1 }
+    var stop = from
+    var count = 0
+    while stop < last && count < 800 {
+        if __byte(stop) != 46 { count += 1 }
+        stop += 1
+    }
+    var more = false
+    for p in stop..last { if __byte(p) > 48 { more = true } }
+    var limbs = 0
+    var limb = 0
+    var unit = 1
+    var p = stop
+    while p > from {
+        p -= 1
+        let c = __byte(p) - 48
+        if c >= 0 {
+            limb += c * unit
+            unit *= 10
+            if unit == 1000000000 || p == from {
+                limbs += 1
+                __store(a + 8 * limbs, limb)
+                limb = 0
+                unit = 1
+            }
+        }
+    }
+    __store(a, limbs)
+    // The Float is c times 2^(e - 1074).
+    var c = low % 4503599627370496
+    var e = low / 4503599627370496
+    if e > 0 {
+        c += 4503599627370496
+        e -= 1
+    }
+    __bigSet(b, 2 * c + 1)
+    let ten = power + 18 - count
+    if ten > 0 { __bigTens(a, ten) } else { __bigTens(b, -ten) }
+    if e > 1075 { __bigTwos(b, e - 1075) } else { __bigTwos(a, 1075 - e) }
+    let order = __bigCmp(a, b)
+    if order > 0 || order == 0 && (more || low % 2 == 1) { return low + 1 }
+    return low
+}
+
+fn __parseFloat(v: Int) -> Int {
+    let text = __solid(v)
+    let bits = __readFloat(__start(text), __start(text) + __word(text))
+    if text != v { __drop(text) }
+    if bits == 9221120237041090560 { return __error(__join("expected a Float, found ", __quote(__excerpt(v, 0)))) }
+    if bits == 9218868437227405312 || bits == -4503599627370496 { return __error(__join(__join("the number ", __excerpt(v, 0)), " does not fit a Float")) }
+    __drop(v)
+    return __success(bits, 0)
+}
+
+fn __arithmeticError() -> Int {
+    return __error("integer overflow, the result needs more than 64 bits")
+}
+
+fn __checkedDivision(a: Int, b: Int, remainder: Int) -> Int {
+    if b == 0 { return __error("division by zero") }
+    if a == -9223372036854775807 - 1 && b == -1 { return __arithmeticError() }
+    if remainder == 1 { return __success(a % b, 0) }
+    return __success(a / b, 0)
+}
+
+fn __tryToInt(bits: Int) -> Int {
+    var magnitude = bits
+    if bits < 0 { magnitude = (bits + 9223372036854775807) + 1 }
+    if magnitude > 4890909195324358656 || bits == 4890909195324358656 {
+        return __error(__noWhole(bits))
+    }
+    return __success(__toInt(bits), 0)
+}
+
+fn __lesserFloat(a: Int, b: Int, high: Int) -> Int { return __lesserCode(a, b, high) }
+fn __wholeFloat(x: Int, kind: Int) -> Int { return __wholeCode(x, kind) }
+
+// What is left of a / b, exact and with the sign of a, on the bits of both. A long
+// division, ten places at a time, since the numbers may be up to 2^2098 apart.
+fn __floatRest(a: Int, b: Int) -> Int {
+    let size = __and(a, 9223372036854775807)
+    let unit = __and(b, 9223372036854775807)
+    let sign = a - size
+    if unit == 0 || size >= 9218868437227405312 || unit > 9218868437227405312 { return 9221120237041090560 }
+    if size < unit { return a }
+    // The smallest numbers have no hidden first bit and the exponent of the next larger ones.
+    var power = __max(unit / 4503599627370496, 1)
+    var left = __max(size / 4503599627370496, 1) - power
+    let whole = unit - (power - 1) * 4503599627370496
+    var rest = (size - (left + power - 1) * 4503599627370496) % whole
+    while left > 0 && rest != 0 {
+        let step = __min(left, 10)
+        rest = __shiftLeft(rest, step) % whole
+        left -= step
+    }
+    if rest == 0 { return sign }
+    while rest < 4503599627370496 && power > 1 {
+        rest += rest
+        power -= 1
+    }
+    return sign + (power - 1) * 4503599627370496 + rest
+}
+
+fn __noWhole(bits: Int) -> Int { return __join(__join("the Float ", __floatText(bits)), " does not fit an Int of 64 bits") }
+
+fn __wholeInt(bits: Int) -> Int {
+    var magnitude = bits
+    if bits < 0 { magnitude = (bits + 9223372036854775807) + 1 }
+    if magnitude > 4890909195324358656 || bits == 4890909195324358656 { __end(__noWhole(bits)) }
+    return __toInt(bits)
+}
+
+// Divide a long number by one below 2^30.
+fn __bigDivide(p: Int, divisor: Int) {
+    var n = __word(p)
+    var rest = 0
+    for i in 0..n {
+        let slot = p + 8 * (n - i)
+        let x = rest * 1000000000 + __word(slot)
+        __store(slot, x / divisor)
+        rest = x % divisor
+    }
+    while n > 1 && __word(p + 8 * n) == 0 { n -= 1 }
+    __store(p, n)
+}
+
+// A Float with this many decimals. The binary value is taken exactly, so
+// 1.005 with two decimals gives 1.00, and a half is rounded away from zero.
+fn __fixed(x: Int, decimals: Int) -> Int {
+    if decimals < 0 || decimals > 100 { __fail("expected 0 to 100 decimals\n") }
+    var bits = x
+    if bits < 0 { bits = (bits + 9223372036854775807) + 1 }
+    if bits >= 9218868437227405312 { return __floatText(x) }
+    var power = -1074
+    var m = bits % 4503599627370496
+    if bits >= 4503599627370496 {
+        power = bits / 4503599627370496 - 1075
+        m += 4503599627370496
+    }
+    let a = __BIG_NUMBERS
+    __bigSet(a, m)
+    __bigTens(a, decimals)
+    if power > 0 { __bigTwos(a, power) }
+    if power < 0 {
+        // Halve all but once, then add one before the last time.
+        var left = -power - 1
+        while left > 0 && (__word(a) > 1 || __word(a + 8) != 0) {
+            var step = 1
+            for i in 0..__min(left, 29) { step *= 2 }
+            __bigDivide(a, step)
+            left -= 29
+        }
+        __bigScale(a, 1, 1)
+        __bigDivide(a, 2)
+    }
+    // Digits from the end, at least one before the point.
+    let n = __word(a)
+    let end = a + 2048 + 9 * n + 128
+    var p = end
+    for i in 1..n + 1 {
+        var limb = __word(a + 8 * i)
+        for j in 0..9 {
+            p -= 1
+            __writeByte(p, 48 + limb % 10)
+            limb /= 10
+        }
+    }
+    while p < end - decimals - 1 && __byte(p) == 48 { p += 1 }
+    while p > end - decimals - 1 {
+        p -= 1
+        __writeByte(p, 48)
+    }
+    if decimals > 0 {
+        let whole = end - decimals - p
+        __copy(p - 1, p, whole)
+        p -= 1
+        __writeByte(p + whole, 46)
+    }
+    if x < 0 && bits != 0 {
+        p -= 1
+        __writeByte(p, 45)
+    }
+    return __span(p, end - p)
+}
+
+fn __floatText(x: Int) -> Int {
+    let base = __FLOAT_TEXT
+    return __span(base, __writeFloat(x, base) - base)
+}
+
+// Write a Float with the fewest digits that read back as the same value. It
+// takes up to 40 bytes.
+fn __writeFloat(x: Int, start: Int) -> Int {
+    var bits = x
+    var to = start
+    if bits < 0 {
+        __writeByte(to, 45)
+        to += 1
+        bits = (bits + 9223372036854775807) + 1
+    }
+    if bits >= 9218868437227405312 {
+        if bits > 9218868437227405312 {
+            __copy(start, "NaN" + 24, 3)
+            return start + 3
+        }
+        __copy(to, "inf" + 24, 3)
+        return to + 3
+    }
+    if bits == 0 {
+        __writeByte(to, 48)
+        return to + 1
+    }
+    // The last digit that can matter has the place of the distance between the
+    // middles to both neighbours. Below a power of two that is only 3/4 as much.
+    let exp = bits / 4503599627370496
+    var distance = (__max(exp, 1) - 1075) * 1262611
+    if exp > 1 && bits % 4503599627370496 == 0 { distance -= 524031 }
+    let place = (distance + 1677721600) / 4194304 - 400
+    let cell = __TEN_BITS
+    let digits = __shortest(bits, place, __tenBits(-place, cell))
+    // Decimals behind the point, or zeros in front of it.
+    let behind = -__word(cell)
+    let text = cell + 16
+    let count = __writeInt(digits, text) - text
+    let exponent = count - 1 - behind
+    if exponent < -6 || exponent > 14 {
+        __writeByte(to, __byte(text))
+        to += 1
+        if count > 1 {
+            __writeByte(to, 46)
+            __copy(to + 1, text + 1, count - 1)
+            to += count
+        }
+        __writeByte(to, 101)
+        return __writeInt(exponent, to + 1)
+    }
+    if exponent < 0 {
+        __copy(to, "0.000000" + 24, 1 - exponent)
+        to += 1 - exponent
+        __copy(to, text, count)
+        return to + count
+    }
+    if behind <= 0 {
+        __copy(to, text, count)
+        __fill(to + count, 48, -behind)
+        return to + count - behind
+    }
+    __copy(to, text, count - behind)
+    to += count - behind
+    __writeByte(to, 46)
+    __copy(to + 1, text + count - behind, behind)
+    return to + 1 + behind
+}

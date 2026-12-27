@@ -4,7 +4,7 @@
 // and behind it there is room for the values of the largest one. The words that a variant
 // does not use are 0. A value of such an enum has the same words wherever it stands. The
 // type alone tells whether it is a row. Word j of item i stands at 32 + 8 * (i * words + j),
-// and src/core.duo explains the first words of such a list.
+// and src/core/objects.duo explains the first words of such a list.
 //
 // Whoever needs an item as a whole makes a record of the fields. The optimizer opens a
 // record that never leaves its function and drops the reads that nobody uses, so the

@@ -1,0 +1,415 @@
+// JSON as text: checking a document, finding a value by its pointer, and quoting.
+
+// JSON routines use bounded spans and validate the complete document.
+// A JSON Pointer is walked only after validation, with a 128-level limit.
+fn __hex(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+fn __hex4(p: Int) -> Int {
+    var n = 0
+    for i in 0..4 {
+        let x = __hex(__byte(p + i))
+        if x < 0 {
+            return -1
+        }
+        n = n * 16 + x
+    }
+    return n
+}
+
+fn __encode(dst: Int, scalar: Int) -> Int {
+    if scalar < 128 {
+        __writeByte(dst, scalar)
+        return 1
+    }
+    if scalar < 2048 {
+        __writeByte(dst, 192 + scalar / 64)
+        __writeByte(dst + 1, 128 + scalar % 64)
+        return 2
+    }
+    var i = 0
+    if scalar < 65536 {
+        __writeByte(dst, 224 + scalar / 4096)
+    } else {
+        __writeByte(dst, 240 + scalar / 262144)
+        __writeByte(dst + 1, 128 + scalar / 4096 % 64)
+        i = 1
+    }
+    __writeByte(dst + i + 1, 128 + scalar / 64 % 64)
+    __writeByte(dst + i + 2, 128 + scalar % 64)
+    return i + 3
+}
+
+// The escape sequence at p as 16 times its scalar value plus its length, or
+// -1. A pair of surrogates counts as one sequence.
+fn __escape(p: Int, end: Int) -> Int {
+    if end - p < 2 { return -1 }
+    let c = __byte(p + 1)
+    if c == 34 || c == 92 || c == 47 { return 16 * c + 2 }
+    if c == 110 { return 162 }
+    if c == 116 { return 146 }
+    if c == 114 { return 210 }
+    if c == 98 { return 130 }
+    if c == 102 { return 194 }
+    if c != 117 || end - p < 6 { return -1 }
+    let hi = __hex4(p + 2)
+    if hi < 0 || hi >= 56320 && hi <= 57343 { return -1 }
+    if hi < 55296 || hi > 56319 { return 16 * hi + 6 }
+    if end - p < 12 || __byte(p + 6) != 92 || __byte(p + 7) != 117 { return -1 }
+    let lo = __hex4(p + 8)
+    if lo < 56320 || lo > 57343 { return -1 }
+    return 16 * (65536 + (hi - 55296) * 1024 + lo - 56320) + 12
+}
+
+// The text is no JSON from this place on, for this reason, which is a constant.
+fn __noJson(at: Int, reason: Int) -> Int {
+    __store(__JSON_FAULT, at)
+    __store(__JSON_REASON, reason)
+    return 0
+}
+
+// The same where something is missing.
+fn __jsonLacks(at: Int, end: Int, reason: Int) -> Int {
+    if at >= end { return __noJson(at, "the text ends too early") }
+    return __noJson(at, reason)
+}
+
+// The message about it for a text that starts at start.
+fn __jsonFault(start: Int) -> Int {
+    let at = __word(__JSON_FAULT)
+    var line = 1
+    for p in start..at { if __byte(p) == 10 { line += 1 } }
+    var text = __join("invalid JSON at byte ", __intText(at - start))
+    if line > 1 { text = __join(__join(text, " in line "), __intText(line)) }
+    return __join(__join(text, ": "), __word(__JSON_REASON))
+}
+
+// The end of the string that starts at start, or 0 when it is not valid.
+fn __stringEnd(start: Int, end: Int) -> Int {
+    var p = __plain(start + 1, end)
+    while p < end {
+        let c = __byte(p)
+        if c == 34 { return p + 1 }
+        if c != 92 { return __noJson(p, "a line end or another control character in a text needs an escape such as \\n") }
+        let code = __escape(p, end)
+        if code < 0 { return __noJson(p, "an unknown escape") }
+        p = __plain(p + code % 16, end)
+    }
+    return __noJson(start, "this text has no end")
+}
+
+// Decode the contents of a valid string to memory of the same size. The
+// result is the number of bytes written.
+fn __unescape(from: Int, end: Int, to: Int) -> Int {
+    var p = from
+    var n = 0
+    while p < end {
+        let run = __scan(p, 92, end - p)
+        __copy(to + n, p, run)
+        n += run
+        p += run
+        if p < end {
+            let code = __escape(p, end)
+            n += __encode(to + n, code / 16)
+            p += code % 16
+        }
+    }
+    return n
+}
+
+// The value of the valid string from start to end, quotes included.
+fn __stringValue(start: Int, end: Int) -> Int {
+    let n = end - start - 2
+    let v = __blank(n, n)
+    let to = __word(v + 16)
+    if __scan(start + 1, 92, n) == n {
+        __copy(to, start + 1, n)
+        return v
+    }
+    let size = __unescape(start + 1, end - 1, to)
+    __store(v, size)
+    __account(size - n)
+    return v
+}
+
+fn __space(start: Int, end: Int) -> Int {
+    var p = start
+    while p < end {
+        let b = __byte(p)
+        if b != 32 && b != 9 && b != 13 && b != 10 {
+            return p
+        }
+        p += 1
+    }
+    return p
+}
+
+fn __digits(start: Int, end: Int) -> Int {
+    var p = start
+    while p < end && __byte(p) >= 48 && __byte(p) <= 57 {
+        p += 1
+    }
+    return p
+}
+
+// The end of the valid value that starts at start, or 0.
+fn __jsonEnd(start: Int, end: Int, depth: Int) -> Int {
+    if start >= end { return __jsonLacks(start, end, 0) }
+    let c = __byte(start)
+    if c == 34 { return __stringEnd(start, end) }
+    if c == 123 || c == 91 {
+        if depth > 127 { return __jsonDeep(start) }
+        return __jsonParts(start, end, depth, 0)
+    }
+    return __jsonPlain(start, end)
+}
+
+fn __jsonDeep(at: Int) -> Int { return __noJson(at, "more than 128 levels") }
+
+// A number, true, false or null.
+fn __jsonPlain(start: Int, end: Int) -> Int {
+    var p = start
+    let c = __byte(p)
+    if c > 57 {
+        if c == 102 && end - p >= 5 && __equalSpan("false", p, 5) { return p + 5 }
+        if end - p >= 4 && (__equalSpan("true", p, 4) || __equalSpan("null", p, 4)) { return p + 4 }
+        return __noJson(p, "expected a value")
+    }
+    if c == 45 { p += 1 }
+    if p < end && __byte(p) == 48 { p += 1 } else {
+        let digits = __digits(p, end)
+        if digits == p {
+            if c == 45 { return __jsonLacks(p, end, "expected a digit") }
+            if c == 39 { return __noJson(p, "a text needs double quotes") }
+            return __noJson(p, "expected a value")
+        }
+        p = digits
+    }
+    if p < end && __byte(p) == 46 {
+        p += 1
+        let digits = __digits(p, end)
+        if digits == p { return __jsonLacks(p, end, "expected a digit") }
+        p = digits
+    }
+    if p < end && (__byte(p) == 101 || __byte(p) == 69) {
+        p += 1
+        if p < end && (__byte(p) == 43 || __byte(p) == 45) { p += 1 }
+        let digits = __digits(p, end)
+        if digits == p { return __jsonLacks(p, end, "expected a digit") }
+        p = digits
+    }
+    return p
+}
+
+// A list or an object. The search is 0, or an address with the rest of a JSON
+// pointer, its end, the start and end of the value found, an error text and
+// 1 for a name that occurs twice.
+fn __jsonParts(start: Int, end: Int, depth: Int, search: Int) -> Int {
+    let close = __byte(start) + 2
+    var key = 0
+    var size = 0
+    var index = -1
+    if search != 0 {
+        key = __word(search) + 1
+        size = __pointerPart(search)
+        if close == 93 && __word(search + 32) == 0 { index = __pointerIndex(search, key, size) }
+        if __word(search + 32) != 0 { key = 0 }
+    }
+    var found = false
+    var item = 0
+    var p = __space(start + 1, end)
+    if p < end && __byte(p) == close {
+        if key != 0 && __word(search + 32) == 0 { __store(search + 32, "no value at ") }
+        return p + 1
+    }
+    while p > 0 {
+        var equal = item == index
+        if close == 125 {
+            let name = p
+            p = __jsonName(p, end)
+            if p == 0 { return 0 }
+            equal = key != 0 && __sameName(name, p, key, size)
+            p = __jsonColon(p, end)
+            if p == 0 { return 0 }
+        }
+        if equal && found { __store(search + 40, 1) }
+        if equal && !found {
+            found = true
+            p = __jsonFind(p, end, depth + 1, search)
+        } else {
+            p = __jsonEnd(p, end, depth + 1)
+        }
+        if p != 0 { p = __jsonNext(p, end, close) }
+        item += 1
+    }
+    if p < 0 && key != 0 && !found { __store(search + 32, "no value at ") }
+    return -p
+}
+
+fn __sameName(start: Int, end: Int, key: Int, size: Int) -> Bool {
+    let n = end - start - 2
+    if n == size && __differ(start + 1, key, n) == n { return true }
+    if n <= size || __scan(start + 1, 92, n) == n { return false }
+    let name = __stringValue(start, end)
+    let equal = __equalSpan(name, key, size)
+    __drop(name)
+    return equal
+}
+
+// The value at start is on the way to the target, or the target itself.
+fn __jsonFind(start: Int, end: Int, depth: Int, search: Int) -> Int {
+    if __word(search) == __word(search + 8) {
+        let finish = __jsonEnd(start, end, depth)
+        __store(search + 16, start)
+        __store(search + 24, finish)
+        return finish
+    }
+    if __byte(__word(search)) != 47 { __store(search + 32, "expected a JSON pointer such as /users/0/name, found ") }
+    else if start < end && depth < 128 && (__byte(start) == 123 || __byte(start) == 91) { return __jsonParts(start, end, depth, search) }
+    else { __store(search + 32, "no value at ") }
+    return __jsonEnd(start, end, depth)
+}
+
+// Decode the next part of the pointer in place and step over it.
+fn __pointerPart(search: Int) -> Int {
+    let last = __word(search + 8)
+    var part = __word(search) + 1
+    let key = part
+    var n = 0
+    while part < last && __byte(part) != 47 {
+        var b = __byte(part)
+        part += 1
+        if b == 126 {
+            if part == last || __byte(part) != 48 && __byte(part) != 49 {
+                __store(search + 32, "expected 0 or 1 behind a ~ in the JSON pointer ")
+                return 0
+            }
+            if __byte(part) == 49 { b = 47 }
+            part += 1
+        }
+        __writeByte(key + n, b)
+        n += 1
+    }
+    __store(search, part)
+    return n
+}
+
+fn __pointerIndex(search: Int, key: Int, n: Int) -> Int {
+    if n == 0 || n > 10 || n > 1 && __byte(key) == 48 || __digits(key, key + n) != key + n {
+        __store(search + 32, "expected a number for a list in the JSON pointer ")
+        return -1
+    }
+    var index = 0
+    for i in 0..n { index = index * 10 + __byte(key + i) - 48 }
+    return index
+}
+
+fn __jsonGet(v: Int, pointer: Int) -> Int { return __selectJson(v, pointer, false) }
+
+fn __jsonRaw(v: Int, pointer: Int) -> Int { return __selectJson(v, pointer, true) }
+
+// One block of memory for a text that consists of several.
+fn __solid(v: Int) -> Int {
+    if __word(v + 16) == -6 { __fetch(v) }
+    if __word(v + 16) >= 0 { return v }
+    let n = __word(v)
+    let copy = __blank(n, n)
+    __append(__word(copy + 16), v)
+    return copy
+}
+
+fn __selectJson(text: Int, pointer: Int, raw: Bool) -> Int {
+    let v = __solid(text)
+    let m = __word(pointer)
+    let search = __alloc(48 + m)
+    __append(search + 48, __dup(pointer))
+    __store(search, search + 48)
+    __store(search + 8, search + 48 + m)
+    for i in 2..6 { __store(search + 8 * i, 0) }
+    let start = __addr(v, 0)
+    let end = start + __word(v)
+    let whole = __jsonFind(__space(start, end), end, 0, search)
+    var result = 0
+    if whole != 0 && __space(whole, end) != end { __jsonRest(__space(whole, end)) }
+    if whole == 0 || __space(whole, end) != end { result = __error(__jsonFault(start)) }
+    else if __word(search + 40) != 0 { result = __error(__join("a name occurs twice on the way to ", __excerpt(__dup(pointer), 0))) }
+    else if __word(search + 32) != 0 { result = __error(__join(__word(search + 32), __excerpt(__dup(pointer), 0))) }
+    else {
+        let from = __word(search + 16)
+        let to = __word(search + 24)
+        if !raw && __byte(from) == 34 { result = __success(__stringValue(from, to), 1) } else {
+            result = __success(__span(from, to - from), 1)
+        }
+    }
+    __release(search, 48 + m)
+    __drop(pointer)
+    __drop(v)
+    return result
+}
+
+// The same for a message, without most of a long text.
+fn __quoted(text: Int) -> Int { return __quote(__excerpt(text, 0)) }
+
+fn __quote(text: Int) -> Int {
+    let v = __solid(text)
+    let n = __word(v)
+    let start = __addr(v, 0)
+    let end = start + n
+    var size = n + 2
+    var p = __plain(start, end)
+    while p < end {
+        if __escapeLetter(__byte(p)) == 0 { size += 5 } else { size += 1 }
+        p = __plain(p + 1, end)
+    }
+    let out = __blank(size, size)
+    __quoteTo(start, end, __word(out + 16))
+    __drop(v)
+    return out
+}
+
+fn __escapeLetter(b: Int) -> Int {
+    if b == 34 || b == 92 { return b }
+    if b < 8 || b > 13 || b == 11 { return 0 }
+    return __byte("btn fr" + 24 + b - 8)
+}
+
+// Write a quoted string and return its end.
+fn __quoteTo(start: Int, end: Int, out: Int) -> Int {
+    var to = out
+    __writeByte(to, 34)
+    to += 1
+    var p = start
+    while p < end {
+        let stop = __plain(p, end)
+        __copy(to, p, stop - p)
+        to += stop - p
+        p = stop
+        if p < end {
+            let b = __byte(p)
+            let letter = __escapeLetter(b)
+            __writeByte(to, 92)
+            if letter != 0 {
+                __writeByte(to + 1, letter)
+                to += 2
+            } else {
+                __copy(to + 1, "u00" + 24, 3)
+                __writeByte(to + 4, 48 + b / 16)
+                __writeByte(to + 5, __byte("0123456789abcdef" + 24 + b % 16))
+                to += 6
+            }
+            p += 1
+        }
+    }
+    __writeByte(to, 34)
+    return to + 1
+}

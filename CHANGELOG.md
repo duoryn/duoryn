@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.0
+
+Released on 27 December 2026. Before the release we attacked the new parts, and what came out is repaired.
+
+- **Long calculations no longer hold up the server.** As many requests that computed for long as there are `workers` kept all others waiting until they were done. Now another process stands in for such a request, as for one that waits. With four workers and four endless requests a short one waited 10 seconds, and now about half a second at most. Short calculations in great number count as well: beside 16 of 100 ms at a time, 16 workers answered 2,300 short requests a second, and now 23,000 on the same busy machine. Such requests count towards `waitLimit`, and with `waitLimit(0)` everything stays as it was. While one computes, also with short waits between, the time limit of `serveHttp` counts the time that it had a processor, so many at once do not end each other. See [requests that wait](docs/language.md#requests-that-wait).
+- **WebSockets behind `passOn` can say goodbye.** When the server stopped, it cut them off at once, and so it did with `joinConnection`. Now they go on until one side ends or nobody has sent anything for three seconds. The server still stops within ten seconds.
+- **Up to 32 KiB of headers in an answer.** `responseHeader`, `responseHeaderLines` and `passOn` allowed 8 KiB, too little for a server that sets several large cookies. One byte more is an error that names the header without room. A server that sends short heads needs no more memory than before.
+- **`passOn` costs less.** A request with the headers of a browser takes 22 percent fewer instructions of the program, a short one 17 percent. Headers are checked and copied where they stand, and no longer cut into many small texts. What may go on and what may not has stayed the same: the new `tests/proxy_fuzz.py` holds the old and the new version against the same rules.
+- When a visitor names a header in `Connection`, `passOn` now drops it in both spellings, `X-Two` and `X_Two`. Before, a name written with `_` did not count. The same now holds for the answer: what the other server names in its `Connection` header is meant for the proxy alone and no longer reaches the visitor.
+- An error of `responseHeaderLines` about a line that is no valid text shows its bytes as numbers. Such a message could be a `Text` with invalid bytes.
+- A program can have a function named `answerHandshakes`. The name belongs to the module `https`, and an own function with it was called wrongly.
+- **Easier to change.** The runtime was one file with 16,900 lines. Now it has one file for each topic, and each fixed place in memory has a name. The longest functions of the compiler and the server are split by what they do. Programs stay the same byte for byte through that. `tests/costs.py` counts the instructions of typical work and stops at a rise of 3 percent without a written reason.
+
 ## 0.15.0
 
 Released on 27 December 2026. Before the release we attacked the new parts, and what came out is repaired.

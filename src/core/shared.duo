@@ -1,0 +1,303 @@
+// Memory that several processes share: the cells of `workGet` and `workSet`, and the
+// shared part with its atomic operations and sealed ranges.
+
+// The cells of workGet and workSet cost memory only where a program uses them.
+fn __openCells(count: Int) -> Bool {
+    __store(__CELL_COUNT, count)
+    return __sys(9, 553648128, 8 * count, 3, 1064994, -1, 0) == 553648128
+}
+
+fn __openWorkspace() { if !__openCells(8388608) { __fail("no memory for the workspace\n") } }
+
+// A compiler has 2 GiB. A system that promises no more memory than it has can
+// refuse them, and then 128 MiB must do. Cell 8,388,607 says how many cells
+// there are.
+fn __openTables() {
+    if !__openCells(268435456) && !__openCells(16777216) { __fail("no memory for the workspace\n") }
+    __store(__cell(8388607), __word(__CELL_COUNT))
+}
+
+fn __cell(i: Int) -> Int {
+    if i < 0 || i >= __word(__CELL_COUNT) { __cellFailure(i) }
+    return 553648128 + i * 8
+}
+
+fn __cellFailure(i: Int) { __end(__outside(__join("workspace index ", __intText(i)), "the workspace has ", __word(__CELL_COUNT), " cell")) }
+
+// Whole pages of slots that this process and all it starts from now on have in
+// common, such as the workers of serveHttp. They start with zeros. The word at __WORK_WAITS
+// has the address of a page that all of them share from the first call on. It counts who
+// waits for a cell, in the word with the number of the cell modulo 512.
+fn __shareWork(from: Int, count: Int) {
+    if from < 0 || from % 512 != 0 { __tooSmallOrLarge("expected a multiple of 512 as the first cell", from) }
+    if count < 512 || count % 512 != 0 { __tooSmallOrLarge("expected a multiple of 512 as the number of cells", count) }
+    if from > __word(__CELL_COUNT) || count > __word(__CELL_COUNT) - from { __cell(from + count - 1) }
+    let at = 553648128 + from * 8
+    let got = __sys(9, at, count * 8, 3, 49, -1, 0)
+    if got != at { __end(__join("cannot share cells of the workspace: ", __reason(got))) }
+    if __word(__WORK_WAITS) == 0 {
+        let page = __sys(9, 0, 4096, 3, 33, -1, 0)
+        if page > 0 { __store(__WORK_WAITS, page) }
+    }
+}
+
+// Steps on shared cells that no other process can divide.
+fn __workAdd(i: Int, change: Int) -> Int {
+    let p = __cell(i)
+    while true {
+        let old = __word(p)
+        let new = old + change
+        if (new < old) != (change < 0) { __arithmeticFailure() }
+        if __cas(p, old, new) { return new }
+    }
+}
+
+fn __workSwap(i: Int, old: Int, new: Int) -> Bool { return __cas(__cell(i), old, new) }
+
+// Sleep until a cell has another value or the time is over. The kernel looks at the
+// lower half of the cell, so a change of the upper half alone is seen a little later.
+fn __workWait(i: Int, value: Int, millis: Int) -> Bool {
+    let p = __cell(i)
+    if millis < 0 || millis > 86400000 { __tooSmallOrLarge("expected 0 to 86400000 milliseconds to wait", millis) }
+    if __word(p) != value { return true }
+    let end = __nanos() + millis * 1000000
+    let waits = __word(__WORK_WAITS)
+    if waits != 0 { __atomicAdd(waits + i % 512 * 8, 1) }
+    let changed = __workSleep(p, value, end)
+    if waits != 0 { __atomicAdd(waits + i % 512 * 8, -1) }
+    return changed
+}
+
+fn __workSleep(p: Int, value: Int, end: Int) -> Bool {
+    while __word(p) == value {
+        let now = __nanos()
+        if now >= end { return false }
+        let until = __min(end, now + 100000000)
+        __store(__POLL, until / 1000000000)
+        __store(__POLL_MORE, until % 1000000000)
+        __handlerWaits()
+        __sys(202, p, 9, __and(value, 4294967295), __POLL, 0, 4294967295)
+        __handlerGoesOn()
+    }
+    return true
+}
+
+
+// The exchange also puts what this process has written before in front of the look at the
+// counter. So the one who waits is counted here, or sees the new value and does not sleep.
+// Somebody killed while waiting stays counted, which only costs the system call.
+fn __workWake(i: Int) {
+    let p = __cell(i)
+    let waits = __word(__WORK_WAITS)
+    if waits != 0 && __cas(waits + i % 512 * 8, 0, 0) { return }
+    __sys(202, p, 1, 2147483647, 0, 0, 0)
+}
+
+// Eight bytes stand in each cell.
+fn __workRange(from: Int, count: Int) -> Int {
+    if count < 0 { __tooSmallOrLarge("expected a number of bytes from 0", count) }
+    let p = __cell(from)
+    if count > 0 { __cell(from + (count - 1) / 8) }
+    return p
+}
+
+fn __workBytes(from: Int, count: Int) -> Int {
+    let p = __workRange(from, count)
+    let v = __bytes(count, 0)
+    __copy(__addr(v, 0), p, count)
+    return v
+}
+
+fn __workStore(from: Int, data: Int) {
+    __flatten(__workRange(from, __word(data)), data)
+    __drop(data)
+}
+
+// One range of bytes that this process and all that it starts later have in common.
+// It begins at 17592186044416, and the word at __SHARED_SIZE has its size. Another
+// process can change a byte at any moment, so nothing here looks at one twice, and no
+// value ever points into the range. A page behind the end lets a word be read at the
+// last byte. The word at __SEALED_COUNT is the number of separate parts that this process
+// can only read, and the one at __SEALED has the address of their starts and ends.
+fn __shareMemory(size: Int) -> Int {
+    if size < 1 || size > 1099511627776 { __tooSmallOrLarge("expected 1 to 1099511627776 bytes of shared memory", size) }
+    if __word(__SHARED_SIZE) != 0 { return __error("this program has its shared memory already") }
+    if __word(__WORKER) != 0 { return __error("call shareMemory before serveHttp, then all workers have the same memory") }
+    let room = (size + 4095) / 4096 * 4096 + 4096
+    // Shared, without a file, in a free place, and taken only where it is used.
+    let got = __sys(9, 17592186044416, room, 3, 1064993, -1, 0)
+    if got != 17592186044416 {
+        if got > 0 { __sys(11, got, room, 0, 0, 0, 0) }
+        return __error(__join("cannot share memory: ", __reason(got)))
+    }
+    __sys(28, got, room, 14, 0, 0, 0)
+    __store(__SHARED_SIZE, size)
+    return __success(1, 0)
+}
+
+// Put the used pages of a part together into pages of 2 MiB. The processor then finds
+// its addresses faster. Blocks that nobody has used so far stay as they are.
+fn __largePages(at: Int, count: Int) -> Bool {
+    let p = __sharedPart(at, count)
+    let size = 2097152
+    var from = (p + size - 1) / size * size
+    var done = false
+    while from + size <= p + count {
+        var code = __sys(28, from, size, 25, 0, 0, 0)
+        while code == -4 { code = __sys(28, from, size, 25, 0, 0, 0) }
+        if code == 0 { done = true }
+        from += size
+    }
+    return done
+}
+
+// The address of a part of the shared memory.
+fn __sharedPart(at: Int, count: Int) -> Int {
+    let size = __word(__SHARED_SIZE)
+    if at < 0 || count < 0 || at > size || count > size - at { __sharedFailure(at, count) }
+    return 17592186044416 + at
+}
+
+fn __sharedFailure(at: Int, count: Int) {
+    if __word(__SHARED_SIZE) == 0 { __fail("call shareMemory first\n") }
+    if count < 0 { __tooSmallOrLarge("expected a number of bytes from 0", count) }
+    __end(__outside(__join(__join(__intText(count), " bytes of shared memory from "), __intText(at)), "it has ", __word(__SHARED_SIZE), " byte"))
+}
+
+// The same for a part that will be changed.
+fn __sharedPlace(at: Int, count: Int) -> Int {
+    let p = __sharedPart(at, count)
+    if __word(__SEALED_COUNT) != 0 && count > 0 { __refuseSealed(at, count) }
+    return p
+}
+
+fn __refuseSealed(at: Int, count: Int) {
+    let table = __word(__SEALED)
+    for i in 0..__word(__SEALED_COUNT) {
+        if at < __word(table + 16 * i + 8) && at + count > __word(table + 16 * i) {
+            __end(__join(__join("this process can only read the shared memory at ", __intText(at)), "\n"))
+        }
+    }
+}
+
+// From now on this process and all that it starts can only read these pages.
+fn __sealMemory(from: Int, count: Int) {
+    let p = __sharedPart(from, count)
+    if from % 4096 != 0 { __tooSmallOrLarge("expected a multiple of 4096 as the start", from) }
+    if count < 4096 || count % 4096 != 0 { __tooSmallOrLarge("expected a multiple of 4096 as the number of bytes", count) }
+    if __word(__SEALED) == 0 {
+        let table = __sys(9, 0, 4096, 3, 34, -1, 0)
+        if table < 0 { __end(__join(__join("cannot seal shared memory: ", __reason(table)), "\n")) }
+        __store(__SEALED, table)
+    }
+    // Parts that touch become one, so that a write has few of them to look at.
+    let table = __word(__SEALED)
+    var n = __word(__SEALED_COUNT)
+    var start = from
+    var end = from + count
+    var i = 0
+    while i < n {
+        let first = __word(table + 16 * i)
+        let last = __word(table + 16 * i + 8)
+        if first <= end && last >= start {
+            if first < start { start = first }
+            if last > end { end = last }
+            n -= 1
+            __store(table + 16 * i, __word(table + 16 * n))
+            __store(table + 16 * i + 8, __word(table + 16 * n + 8))
+            // The larger part can touch one that was passed by before.
+            i = 0
+        } else { i += 1 }
+    }
+    if n == 256 { __fail("a process can seal 256 separate parts of the shared memory, and it has done so\n") }
+    let code = __sys(10, p, count, 1, 0, 0, 0)
+    if code != 0 { __end(__join(__join("cannot seal shared memory: ", __reason(code)), "\n")) }
+    __store(table + 16 * n, start)
+    __store(table + 16 * n + 8, end)
+    __store(__SEALED_COUNT, n + 1)
+}
+
+fn __clearShared(at: Int, count: Int) { __fillBlock(__sharedPlace(at, count), 0, count) }
+
+// Give whole pages back to the system. Who reads them again finds zeros in new ones.
+fn __dropShared(from: Int, count: Int) {
+    let p = __sharedPlace(from, count)
+    if from % 4096 != 0 { __tooSmallOrLarge("expected a multiple of 4096 as the start", from) }
+    if count % 4096 != 0 { __tooSmallOrLarge("expected a multiple of 4096 as the number of bytes", count) }
+    if count > 0 && __sys(28, p, count, 9, 0, 0, 0) != 0 { __fillBlock(p, 0, count) }
+}
+
+fn __setSharedInt(at: Int, value: Int) { __store(__sharedPlace(at, 8), value) }
+
+fn __sharedNumber(at: Int, size: Int) -> Int {
+    if size < 1 || size > 7 { __tooSmallOrLarge("expected 1 to 7 bytes for a number, sharedInt reads 8", size) }
+    return __and(__word(__sharedPart(at, size)), __shiftLeft(1, 8 * size) - 1)
+}
+
+fn __setSharedNumber(at: Int, size: Int, value: Int) {
+    if size < 1 || size > 7 { __tooSmallOrLarge("expected 1 to 7 bytes for a number, setSharedInt writes 8", size) }
+    if value < 0 || __shiftRight(value, 8 * size) != 0 { __noRoom(value, size) }
+    let p = __sharedPlace(at, size)
+    for i in 0..size { __writeByte(p + i, __and(__shiftRight(value, 8 * i), 255)) }
+}
+
+fn __sharedBytes(at: Int, count: Int) -> Int {
+    let p = __sharedPart(at, count)
+    let v = __bytes(count, 0)
+    __copy(__addr(v, 0), p, count)
+    return v
+}
+
+fn __setSharedBytes(at: Int, data: Int) {
+    __flatten(__sharedPlace(at, __word(data)), data)
+    __drop(data)
+}
+
+fn __moveShared(from: Int, to: Int, count: Int) { __move(__sharedPlace(to, count), __sharedPart(from, count), count) }
+
+fn __compareShared(at: Int, count: Int, data: Int) -> Int {
+    let p = __sharedPart(at, count)
+    let whole = __solid(data)
+    let q = __addr(whole, 0)
+    let n = __min(count, __word(whole))
+    var order = 0
+    var i = 0
+    while i < n && order == 0 {
+        i += __differ(p + i, q + i, n - i)
+        // When another process has made this byte equal by now, the rest decides.
+        if i < n { order = __byte(p + i) - __byte(q + i) }
+        i += 1
+    }
+    if order == 0 { order = count - __word(whole) }
+    __drop(whole)
+    if order < 0 { return -1 }
+    if order > 0 { return 1 }
+    return 0
+}
+
+// From an open file into the shared memory, without a copy between them.
+fn __readShared(file: Int, start: Int, at: Int, count: Int) -> Int {
+    let p = __sharedPlace(at, count)
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    if start < 0 { return __error("expected a place from 0") }
+    var n = 0
+    while n < count {
+        let got = __sys(17, fd, p + n, count - n, start + n, 0, 0)
+        if got > 0 { n += got } else if got == 0 { return __success(n, 0) } else if got != -4 { return __diskError(file, got) }
+    }
+    return __success(n, 0)
+}
+
+fn __writeShared(file: Int, start: Int, at: Int, count: Int) -> Int {
+    let p = __sharedPart(at, count)
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    if start < 0 { return __error("expected a place from 0") }
+    var n = 0
+    while n < count {
+        let part = __sys(18, fd, p + n, count - n, start + n, 0, 0)
+        if part > 0 { n += part } else if part == 0 { return __diskError(file, -5) } else if part != -4 { return __diskError(file, part) }
+    }
+    return __success(1, 0)
+}

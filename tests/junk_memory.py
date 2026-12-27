@@ -11,7 +11,7 @@ import changed_compiler
 
 # File, how often the text stands there, the text and what replaces it.
 CHANGES = [
-    ("src/core.duo", 1, "fn __room(n: Int) -> Int {\n", """fn __room(n: Int) -> Int {
+    ("src/core/memory.duo", 1, "fn __room(n: Int) -> Int {\n", """fn __room(n: Int) -> Int {
     let p = __cleanRoom(n)
     __fill(p, 90, (n + 4095) / 4096 * 4096)
     return p
@@ -20,12 +20,12 @@ CHANGES = [
 fn __cleanRoom(n: Int) -> Int {
 """),
     # Pages that are known to be clean are not cleared again. Here none is clean.
-    ("src/core.duo", 1, "    if __word(268499680) != known { __fill(p, 0, 4096 * pages) }\n", "    __fill(p, 0, 4096 * pages)\n"),
-    ("src/core.duo", 1, "    let known = __word(268499680)\n    let p = __room(n)\n", "    let p = __room(n)\n"),
+    ("src/core/memory.duo", 1, "    if __word(__WAITING_BYTES) != known { __fill(p, 0, 4096 * pages) }\n", "    __fill(p, 0, 4096 * pages)\n"),
+    ("src/core/memory.duo", 1, "    let known = __word(__WAITING_BYTES)\n    let p = __room(n)\n", "    let p = __room(n)\n"),
     # The same holds for large lists of zeros.
-    ("src/core.duo", 1, "if n <= 32764 || __word(268499680) != known {", "if known >= 0 {"),
-    ("src/core.duo", 1, "if n * words <= 32764 || __word(268499680) != known {", "if known >= 0 {"),
-    ("src/core.duo", 1, "fn __alloc(n: Int) -> Int {\n", """fn __alloc(n: Int) -> Int {
+    ("src/core/lists.duo", 1, "if n <= 32764 || __word(__WAITING_BYTES) != known {", "if known >= 0 {"),
+    ("src/core/lists.duo", 1, "if n * words <= 32764 || __word(__WAITING_BYTES) != known {", "if known >= 0 {"),
+    ("src/core/memory.duo", 1, "fn __alloc(n: Int) -> Int {\n", """fn __alloc(n: Int) -> Int {
     let p = __oldOrNew(n)
     __fill(p, 90, n)
     return p
@@ -33,7 +33,7 @@ fn __cleanRoom(n: Int) -> Int {
 
 fn __oldOrNew(n: Int) -> Int {
 """),
-    ("src/core.duo", 1, "    if __mayWait(size) { __wait(p, size) } else", """    if __mayWait(size) {
+    ("src/core/memory.duo", 1, "    if __mayWait(size) { __wait(p, size) } else", """    if __mayWait(size) {
         __fill(p, 165, size)
         __wait(p, size)
     } else"""),

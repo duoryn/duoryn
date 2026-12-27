@@ -1,0 +1,144 @@
+// What a program gets from the system around it, and tests from their runner.
+// The arguments are on the stack, the result is in RAX, and -1 means that nothing here fits. See dispatch.
+
+// A program and its surroundings: arguments, input, output, random bytes and its memory.
+fn programCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "argCount") && sig == 0 {
+        effect(2)
+        runtime("__argc")
+        return 1
+    }
+    if named(id, "arg") && sig == 1 {
+        effect(2)
+        runtime("__arg")
+        return 3
+    }
+    if named(id, "tryArg") && sig == 1 {
+        effect(2)
+        runtime("__tryArg")
+        return typeOf(2, 3)
+    }
+    if named(id, "environment") && sig == 3 {
+        effect(512)
+        runtime("__environment")
+        return typeOf(2, 3)
+    }
+    if named(id, "exitProgram") && sig == 1 {
+        effect(1)
+        if workGet(24) > 0 {
+            immediate(workGet(21))
+            pushValue()
+            runtime("__report")
+        }
+        runtime("__status")
+        return 0
+    }
+    if named(id, "readLine") && sig == 0 {
+        effect(8)
+        runtime("__readLine")
+        return typeOf(2, typeOf(5, 3))
+    }
+    if named(id, "readUpTo") && sig == 1 {
+        effect(8)
+        runtime("__readUpTo")
+        return typeOf(2, 4)
+    }
+    if named(id, "readExact") && sig == 1 {
+        effect(8)
+        runtime("__readExact")
+        return typeOf(2, 4)
+    }
+    if named(id, "inputWaiting") && sig == 0 {
+        effect(8)
+        runtime("__inputWaiting")
+        return 2
+    }
+    if named(id, "writeBytes") && sig == 4 {
+        effect(1)
+        runtime("__writeBytes")
+        return 0
+    }
+    if named(id, "randomBytes") && sig == 1 {
+        effect(1024)
+        if workGet(17) == 1 { runtime("__testBytes") } else { runtime("__randomBytes") }
+        return typeOf(2, 4)
+    }
+    if named(id, "memoryLive") && sig == 0 {
+        runtime("__live")
+        return 1
+    }
+    if named(id, "memoryPeak") && sig == 0 {
+        runtime("__peak")
+        return 1
+    }
+    if named(id, "memoryCopied") && sig == 0 {
+        runtime("__copied")
+        return 1
+    }
+    if named(id, "memoryShared") && sig == 0 {
+        runtime("__shared")
+        return 1
+    }
+    return -1
+}
+
+// The clock, and waiting for a time or for a word of another process.
+fn timeCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "unixMillis") && sig == 0 {
+        effect(2048)
+        if workGet(17) == 1 { runtime("__testMillis") } else { runtime("__unixMillis") }
+        return 1
+    }
+    if named(id, "monotonicNanos") && sig == 0 {
+        effect(2048)
+        if workGet(17) == 1 { runtime("__testNanos") } else { runtime("__nanos") }
+        return 1
+    }
+    if named(id, "sleepMillis") && sig == 1 {
+        effect(2048)
+        if workGet(17) == 1 { runtime("__testSleep") } else { runtime("__sleepMillis") }
+        return 0
+    }
+    if named(id, "timeLimit") && sig == 1 {
+        effect(2048)
+        runtime("__timeLimit")
+        return 0
+    }
+    if named(id, "stopping") && sig == 0 {
+        effect(2048)
+        runtime("__stopping")
+        return 2
+    }
+    if named(id, "wakeOn") && sig == 3 {
+        effect(2048)
+        runtime("__wakeOn")
+        return 0
+    }
+    if named(id, "wake") && sig == 3 {
+        effect(2048)
+        runtime("__wake")
+        return 2
+    }
+    return -1
+}
+
+// What only a test can ask for.
+fn testCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "testFolder") && sig == 0 {
+        effect(4)
+        effect(64)
+        runtime("__testFolder")
+        return 3
+    }
+    if named(id, "testClock") && sig == 1 {
+        effect(2048)
+        runtime("__testClock")
+        return 0
+    }
+    if named(id, "testRandom") && sig == 1 {
+        effect(1024)
+        runtime("__testRandom")
+        return 0
+    }
+    return -1
+}

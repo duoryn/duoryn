@@ -51,6 +51,8 @@ from opened import opened
 import postgres_server
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import runtime
 DUO = ROOT / "duoryn"
 
 
@@ -2027,7 +2029,7 @@ fn main() uses random, clock, net, files, console {
     def test_every_message_has_a_code(self):
         """The first word of every message of the compiler is its code."""
         for path in sorted((ROOT/"src").glob("*.duo")):
-            if path.name in ("core.duo", "standard.duo", "manual.duo", "machine.duo", "ciphers.duo"): continue
+            if path.name in ("standard.duo", "manual.duo", "machine.duo", "ciphers.duo"): continue
             for i, line in enumerate(path.read_text(encoding="utf8").split("\n"), 1):
                 for text in re.findall(r'\b(?:stop|problem|warn|expected|badToken|tooLarge)\((?:if .*? \{ )?"(.{5})', line):
                     self.assertRegex(text, r"^E[1-6]\d\d", f"{path.name}:{i}")
@@ -2036,7 +2038,7 @@ fn main() uses random, clock, net, files, console {
         """docs/errors.md has a chapter for every code that the compiler uses, and guide prints it."""
         used = set()
         for path in (ROOT/"src").glob("*.duo"):
-            if path.name not in ("core.duo", "standard.duo", "manual.duo", "machine.duo", "ciphers.duo"):
+            if path.name not in ("standard.duo", "manual.duo", "machine.duo", "ciphers.duo"):
                 used |= set(re.findall(r'"(E[1-6]\d\d)[ "]', path.read_text(encoding="utf8")))
         page = (ROOT/"docs/errors.md").read_text(encoding="utf8")
         heads = [set(re.findall(r"E\d\d\d", line)) for line in page.splitlines() if line.startswith("## ")]
@@ -3757,7 +3759,9 @@ fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2, 3) }
             self.assertLessEqual(kinds[b"500"], 20)
             self.assertGreaterEqual(kinds[b"500"], 5)
             self.assertLessEqual({a.result()[9:12] for a in long}, {b"504", b"500"})
-            state = json.loads(ask("/state").split(b"\r\n\r\n")[1])
+            # The supervisor notes a moment after the answer 504 that this process waits no more.
+            deadline = time.time() + 3
+            while (state := json.loads(ask("/state").split(b"\r\n\r\n")[1]))[15] and time.time() < deadline: time.sleep(.01)
             self.assertEqual((state[1], state[15]), (1, 0))
             self.assertLessEqual(self.descriptors(proc), before + 3)
             # Those that wait when the server stops get their answers.
@@ -3765,6 +3769,8 @@ fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2, 3) }
             time.sleep(.5)
             proc.terminate()
             self.assertEqual([a.result()[9:12] for a in last], [b"200"] * 30)
+            # A second SIGTERM while it ends would count as its reason.
+            self.assertEqual(proc.wait(timeout=12), 0)
 
     def test_requests_go_on_to_another_server(self):
         """passOn hands over headers, bodies, streams and WebSockets, and nothing that belongs to one connection."""
@@ -3828,6 +3834,7 @@ fn main() uses net, args, console, connect, files, clock, random {
         threading.Thread(target=accept, daemon=True).start()
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         for secure in False, True:
             with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, proc):
                 more.clear()
@@ -3905,6 +3912,307 @@ fn main() uses net, args, console, connect, files, clock, random {
                 last.sendall(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
                 self.assertTrue(last.recv(100).startswith(b"HTTP/1.1 101 "))
                 while not seen.empty(): seen.get()
+
+    def test_many_headers_in_an_answer(self):
+        """Up to 32 KiB of headers go out, whole, in parts, as a WebSocket and through passOn, and none too many."""
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        code = '''use http
+use https
+use proxy
+fn handle(req: Request) -> Response uses net, connect, files, clock, random {
+    if req.path == "/on" { return match passOn(req, PassTo { server: "unix:back.sock" }) { Ok(r) { r } Err(why) { Response { status: 502, body: why } } } }
+    if req.path == "/line" { var line = "a?".asBytes() line[1] = 255 return match responseHeaderLines([line]) { Ok(done) { Response { body: "taken" } } Err(why) { Response { body: why } } } }
+    // Each header takes 4,096 bytes, and the last one what is left.
+    for i in 0..7 { responseHeader("set-cookie", intText(i) + "x".repeat(4081)) }
+    let last = parseInt(requestQuery()).getOr(0)
+    match tryResponseHeader("x-last", "y".repeat(last)) { Ok(done) {} Err(why) { return Response { body: why } } }
+    if req.path == "/ws" && openSocket(req, "") { return Response {} }
+    if req.path == "/named" { return match responseHeaderLines([(requestQuery() + ": 7").asBytes()]) { Ok(done) { Response { body: "taken" } } Err(why) { Response { body: why } } } }
+    if req.path == "/parts" { let _ = startStream(200, "text/plain") let _ = sendPart("o".asBytes()) return Response { body: "k" } }
+    return Response { body: "ok" }
+}
+fn hear(message: Message) {}
+fn main() uses net, args, console, connect, files, clock, random {
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    print(listen(0)?)
+    serveHttp(handle, 1, 30, hear)
+}'''
+        head = b""
+        def answer(client):
+            with client, contextlib.suppress(OSError):
+                while client.recv(65536): client.sendall(head)
+        back = socket.socket(socket.AF_UNIX)
+        self.addCleanup(back.close)
+        back.bind(str(self.dir / "back.sock"))
+        back.listen(64)
+        def accept():
+            with contextlib.suppress(OSError):
+                while True: threading.Thread(target=answer, args=(back.accept()[0],), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+        context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        room = 4096 - len("x-last: \r\n")
+        for secure in False, True:
+            with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, _):
+                client = socket.create_connection(("127.0.0.1", port), timeout=10)
+                if secure: client = context.wrap_socket(client, server_hostname="localhost")
+                with client, client.makefile("rb") as source:
+                    def ask(path):
+                        """All answers come over one connection, so nothing may stay behind an answer."""
+                        client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".encode())
+                        lines = list(iter(source.readline, b"\r\n"))
+                        size = [int(l[15:]) for l in lines if l.lower().startswith(b"content-length:")]
+                        if size: return lines, source.read(size[0])
+                        body = b""
+                        while n := int(source.readline(), 16): body += source.read(n + 2)[:-2]
+                        source.readline()
+                        return lines, body
+                    # In no spelling can a handler write what the server itself writes.
+                    for name in "content-length", "transfer-encoding", "connection", "keep-alive", "trailer", "upgrade", "content-type":
+                        for spelled in name, name.title(), name.upper():
+                            lines, body = ask("/named?" + spelled)
+                            self.assertIn(body, (b"the server itself sends the header " + spelled.encode(), b"the content type is a field of the Response"))
+                            self.assertNotIn(spelled.encode() + b": 7\r\n", lines)
+                    for spelled in "date", "Date", "DATE":
+                        lines, body = ask("/named?" + spelled)
+                        self.assertEqual((body, [l for l in lines if l.lower().startswith(b"date")]), (b"taken", [spelled.encode() + b": 7\r\n"]))
+                    for path in "/whole", "/parts":
+                        for size in 0, room - 1, room:
+                            lines, body = ask(f"{path}?{size}")
+                            self.assertEqual((lines[0], body), (b"HTTP/1.1 200 OK\r\n", b"ok"))
+                            self.assertEqual([l for l in lines if l.startswith((b"set-cookie", b"x-last"))], [b"set-cookie: %d" % i + b"x" * 4081 + b"\r\n" for i in range(7)] + [b"x-last: " + b"y" * size + b"\r\n"])
+                        lines, body = ask(f"{path}?{room + 1}")
+                        self.assertEqual(body, b"all headers of an answer together have at most 32768 bytes, there is no room for x-last")
+                        self.assertEqual(len([l for l in lines if l.startswith(b"set-cookie")]), 7)
+                    if not secure:
+                        other, stream, lines = self.join(port, room)
+                        self.assertEqual(lines.count(b"set-cookie: "), 7)
+                        self.assertTrue(lines.startswith(b"HTTP/1.1 101 ") and lines.endswith(b"\r\nx-last: " + b"y" * room + b"\r\n"), lines[-99:])
+                        other.sendall(self.frame(9, b"hi"))
+                        self.assertEqual(self.next_frame(stream), (10, b"hi"))
+                    cookies = [b"Set-Cookie: c%d=" % i + b"z" * 4078 + b"\r\n" for i in range(8)]
+                    self.assertEqual(sum(map(len, cookies)), 32768 - 8)
+                    def passed(lines):
+                        nonlocal head
+                        head = b"HTTP/1.1 200 OK\r\nContent-Type: a/b\r\n" + b"".join(lines) + b"Content-Length: 2\r\n\r\nhi"
+                        lines, body = ask("/on")
+                        return int(lines[0][9:12]), [l for l in lines if l.lower().startswith((b"set-cookie", b"x:", b"a:"))], body
+                    self.assertEqual(passed(cookies), (200, cookies, b"hi"))
+                    cookies[0] = cookies[0][:-2] + b"z" * 8 + b"\r\n"
+                    self.assertEqual(passed(cookies), (200, cookies, b"hi"))
+                    cookies[0] = cookies[0][:-2] + b"z\r\n"
+                    self.assertEqual(passed(cookies), (502, [], b"all headers of an answer together have at most 32768 bytes, there is no room for Set-Cookie"))
+                    self.assertEqual(passed([b"a: 1\r\n"] * 5461), (200, [b"a: 1\r\n"] * 5461, b"hi"))
+                    self.assertEqual(passed([b"a: 1\r\n"] * 5462)[::2], (502, b"all headers of an answer together have at most 32768 bytes, there is no room for a"))
+                    self.assertEqual(passed([b"a: 1\r\n"] * 40000)[::2], (502, b"the headers of the answer are larger than 64 KiB"))
+                    # Bytes that are no text give an error that is one.
+                    self.assertEqual(ask("/line")[1].decode(), 'expected a header such as "Name: value", found [97,255]')
+                    status, _, body = passed([b"X\xff\xe9: 1\r\n"])
+                    self.assertEqual((status, body.decode()), (502, 'expected the name of a header, found [88,255,233]'))
+                    self.assertEqual(passed([b"X: \t a\t b \t\r\n", b"a:\r\n", b"a:  \r\n"]), (200, [b"X: a\t b\r\n", b"a: \r\n", b"a: \r\n"], b"hi"))
+
+    def test_long_calculations_hold_up_nobody(self):
+        """A request that computes for long gives up its place, and others get theirs back when it is done."""
+        code = '''use http
+use web
+fn compute(rounds: Int) -> Int {
+    var x = 1
+    for i in 0..1000 * rounds { x = (x * 31 + i) % 1000003 }
+    return x
+}
+fn handle(req: Request) -> Response uses net, process {
+    if req.path == "/state" { return Response { body: toJson(poolState()) } }
+    if req.path == "/ws" { return Response { status: if openSocket(req, "all") { 200 } else { 503 } } }
+    let rounds = parseInt(requestQuery()).getOr(0)
+    if req.path == "/many" { return Response { body: intText([rounds, rounds].parallelMap(compute).getOr([]).len) } }
+    return Response { body: intText(compute(rounds)) }
+}
+fn message(m: Message) uses net { if m.data.len > 0 { sendSocket(m.socket, intText(compute(parseInt(m.data.asText()).getOr(0)))) } }
+fn main() uses net, console, args, process {
+    if arg(1) == "0" { waitLimit(0) }
+    print(listen(0)?)
+    serveHttp(handle, 2, 2, message)
+}'''
+        def ask(path):
+            began = time.monotonic()
+            with socket.create_connection(("127.0.0.1", port), timeout=60) as client:
+                client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                answer = client.makefile("rb").read()
+            return int(answer[9:12] or 0), time.monotonic() - began, answer.split(b"\r\n\r\n")[-1]
+        def state():
+            return json.loads(ask("/state")[2])
+        def settled(workers):
+            end = time.monotonic() + 15
+            while (now := state())[15] or now[0] > workers:
+                if time.monotonic() > end: return now
+                time.sleep(.1)
+        with self.serving(code, "") as (port, proc), concurrent.futures.ThreadPoolExecutor(40) as pool:
+            second = int(40000 / min(ask("/?40000")[1] for _ in range(3)))
+            endless = [pool.submit(ask, "/?1000000000") for _ in range(4)]
+            time.sleep(1.6)
+            self.assertLess(ask("/")[1], 1)
+            self.assertEqual(state()[15], 4)
+            self.assertEqual({e.result()[0] for e in endless}, {504})
+            self.assertIsNone(settled(2))
+            # Whoever only waits for others that compute gets no more time.
+            status, took, _ = ask("/many?1000000000")
+            self.assertTrue(status == 504 and took < 5, (status, took))
+            self.assertIsNone(settled(2))
+            # Each needs less processor time than the limit, but all together share the processors.
+            self.assertEqual({a[0] for a in pool.map(ask, [f"/?{second * 9 // 10}"] * 24)}, {200})
+            self.assertIsNone(settled(2))
+            # One that dies takes its place in the count along.
+            dies = [pool.submit(ask, "/?1000000000") for _ in range(2)]
+            time.sleep(1)
+            busy = [pid for pid in self.workers(proc) if Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] == "R"]
+            for pid in busy: os.kill(pid, signal.SIGKILL)
+            self.assertEqual({d.result()[0] for d in dies}, {500})
+            self.assertIsNone(settled(2))
+            # The same for a message.
+            clients = [self.join(port, "") for _ in range(2)]
+            for client, stream, _ in clients: client.sendall(self.frame(1, str(second * 3 // 2).encode()))
+            time.sleep(.8)
+            self.assertLess(ask("/")[1], .8)
+            for client, stream, _ in clients:
+                self.assertEqual(self.next_frame(stream)[0], 1)
+                client.close()
+            self.assertIsNone(settled(2))
+        with self.serving(code, "0") as (port, proc), concurrent.futures.ThreadPoolExecutor(4) as pool:
+            endless = [pool.submit(ask, "/?1000000000") for _ in range(2)]
+            time.sleep(1)
+            self.assertEqual(len(self.workers(proc)), 2)
+            self.assertGreater(ask("/")[1], .5)
+            self.assertEqual({e.result()[0] for e in endless}, {504})
+        # A calculation without an end does not hold up the end of the server.
+        with self.serving(code, "") as (port, proc), concurrent.futures.ThreadPoolExecutor(4) as pool:
+            endless = [pool.submit(ask, "/?1000000000") for _ in range(3)]
+            time.sleep(1)
+            proc.terminate()
+            self.assertEqual({e.result()[0] for e in endless}, {504})
+            self.assertEqual(proc.wait(timeout=12), 0)
+
+    def test_the_time_limit_counts_all_of_a_calculation(self):
+        """Short waits between do not start its processor time anew, and requests on one processor do not end each other."""
+        code = '''use http
+use time
+fn compute(rounds: Int) -> Int {
+    var x = 1
+    for i in 0..1000 * rounds { x = (x * 31 + i) % 1000003 }
+    return x
+}
+fn handle(req: Request) -> Response uses net, clock {
+    let rounds = parseInt(requestQuery()).getOr(0)
+    if req.path == "/pieces" { for _ in 0..2 { let _ = compute(rounds) sleepMillis(600) } }
+    if req.path == "/short" { for _ in 0..7 { let _ = compute(rounds) sleepMillis(50) } }
+    return Response { body: intText(compute(rounds)) }
+}
+fn main() uses net, console, args, clock {
+    print(listen(0)?)
+    serveHttp(handle, parseInt(arg(1)).getOr(0), parseInt(arg(2)).getOr(0))
+}'''
+        def ask(path):
+            began = time.monotonic()
+            with socket.create_connection(("127.0.0.1", port), timeout=60) as client:
+                client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                answer = client.makefile("rb").read()
+            return int(answer[9:12] or 0), time.monotonic() - began
+        with self.serving(code, "1", "9") as (port, proc), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            second = int(40000 / min(ask("/?40000")[1] for _ in range(5)))
+            # The words of each process: how many requests it had, and its processor time when the last one began.
+            seen = set()
+            with open(f"/proc/{proc.pid}/mem", "rb", 0) as memory:
+                words, _ = self.clock(memory)
+                table = words(268438912, 1)[0] + 4096
+                pieces = pool.submit(ask, f"/pieces?{second * 3 // 5}")
+                while not pieces.done():
+                    for slot in range(table, table + 1024, 256):
+                        if words(slot + 8, 1)[0] > 0 and words(slot + 32, 1) == words(slot + 232, 1): seen.add(words(slot + 248, 1)[0])
+                    time.sleep(.02)
+            self.assertEqual((pieces.result()[0], len(seen)), (200, 1))
+        with self.serving(code, "2", "2") as (port, proc), concurrent.futures.ThreadPoolExecutor(12) as pool:
+            def idle(): return {int(l.split()[0][3:]): int(l.split()[4]) for l in Path("/proc/stat").read_text().splitlines() if re.match(r"cpu\d", l)}
+            before = idle()
+            time.sleep(.5)
+            after = idle()
+            one = max(os.sched_getaffinity(0), key=lambda cpu: after[cpu] - before[cpu])
+            for pid in [proc.pid, *self.workers(proc)]: os.sched_setaffinity(pid, {one})
+            began = time.monotonic()
+            found = {a[0] for a in pool.map(ask, [f"/?{second * 4 // 5}"] * 8 + [f"/short?{second // 10}"] * 4)}
+            # When other programs take most of this processor, a request may end early.
+            if time.monotonic() - began < 15: self.assertEqual(found, {200})
+
+    def test_joined_connections_end_with_a_goodbye(self):
+        """When the server stops, WebSockets behind passOn go on until they are quiet, and never beyond its time."""
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        code = '''use http
+use https
+use proxy
+fn handle(req: Request) -> Response uses net, connect, files, clock, random {
+    return match passOn(req, PassTo { server: "unix:back.sock" }) { Ok(r) { r } Err(why) { Response { status: 502, body: why } } }
+}
+fn main() uses net, args, console, connect, files, clock, random {
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    print(listen(0)?)
+    serveHttp(handle, 2)
+}'''
+        back = socket.socket(socket.AF_UNIX)
+        self.addCleanup(back.close)
+        back.bind(str(self.dir / "back.sock"))
+        back.listen(8)
+        back.settimeout(20)
+        context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        def joined(port, secure):
+            client = socket.create_connection(("127.0.0.1", port), timeout=20)
+            if secure: client = context.wrap_socket(client, server_hostname="localhost")
+            self.addCleanup(client.close)
+            client.sendall(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            behind = back.accept()[0]
+            behind.settimeout(20)
+            self.addCleanup(behind.close)
+            while not behind.recv(65536).endswith(b"\r\n\r\n"): pass
+            behind.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            self.assertTrue(client.recv(1000).startswith(b"HTTP/1.1 101 "))
+            return client, behind
+        for secure in False, True:
+            with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, proc):
+                client, behind = joined(port, secure)
+                proc.terminate()
+                began = time.monotonic()
+                # Each byte counts anew, so this takes longer than three seconds.
+                for _ in range(2):
+                    time.sleep(2)
+                    behind.sendall(b"goodbye")
+                    self.assertEqual(client.recv(100), b"goodbye")
+                    client.sendall(b"bye")
+                    self.assertEqual(behind.recv(100), b"bye")
+                client.close()
+                self.assertEqual(behind.recv(100), b"")
+                self.assertEqual(proc.wait(timeout=3), 0)
+                self.assertGreater(time.monotonic() - began, 4)
+        with self.serving(code) as (port, proc):
+            client, behind = joined(port, False)
+            time.sleep(4)
+            proc.terminate()
+            began = time.monotonic()
+            time.sleep(.2)
+            proc.terminate()
+            self.assertEqual((client.recv(100), behind.recv(100)), (b"", b""))
+            self.assertTrue(2.5 < time.monotonic() - began < 6, time.monotonic() - began)
+            self.assertEqual(proc.wait(timeout=5), 0)
+        # Whoever never stops talking is cut off with the server.
+        with self.serving(code) as (port, proc):
+            client, behind = joined(port, False)
+            proc.terminate()
+            began = time.monotonic()
+            with contextlib.suppress(OSError):
+                while client.recv(100) if behind.send(b"more") else True: time.sleep(.1)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertTrue(8 < time.monotonic() - began < 13, time.monotonic() - began)
 
     def test_requests_go_on_a_second_time(self):
         """notSent() is only true when the other server got nothing, so a POST never runs twice."""
@@ -5667,10 +5975,43 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             dumb.close()
             good.close()
 
+    def test_the_global_area_has_one_name_for_each_word(self):
+        """Each address of the global area has one name, which some file uses, and stands under the file that owns it."""
+        code = {file.name: re.sub(r"(?m)^\s*//.*", "", file.read_text()) for file in runtime.files()}
+        table = (ROOT / "src/core/globals.duo").read_text()
+        del code["globals.duo"]
+        addresses = []
+        for part in table.split("\n\n")[1:]:
+            owner, *words = part.strip().split("\n")
+            for word in words:
+                name, address = re.fullmatch(r"const (__[A-Z_]+) = (\d+) // .+", word).groups()
+                users = [file for file, text in code.items() if re.search(rf"\b{name}\b", text)]
+                with self.subTest(name=name):
+                    if owner == "// Several files": self.assertGreater(len(users), 1)
+                    else: self.assertEqual(["// " + user for user in users], [owner])
+                addresses.append(address)
+        self.assertEqual(len(addresses), len(set(addresses)))
+        # The same numbers also stand for sizes, such as 256 MiB, but never behind these words.
+        for file, text in code.items():
+            self.assertNotRegex(text, r"__(?:word|store|bump)\(26[89]\d{6}\b", file)
+
+    def test_places_in_the_files_of_the_runtime(self):
+        """An error in the runtime names its file and the line there, and a missing file is one too."""
+        shutil.copytree(ROOT / "src", self.dir / "src")
+        maps = self.dir / "src/core/maps.duo"
+        good = maps.read_text()
+        def error():
+            return subprocess.run([DUO, "bootstrap", "src/compiler.duo", "src/core", "-o", "next"], cwd=self.dir, capture_output=True, text=True).stderr
+        maps.write_text(good.replace("__word(", "__wort(", 1))
+        row = good[:good.index("__word(")].count("\n") + 1
+        self.assertRegex(error(), rf"^src/core/maps.duo:{row}:\d+  E205  the runtime has no operation __wort")
+        maps.unlink()
+        self.assertEqual(error(), "src/core/maps.duo:1:1  E112  cannot open source, no such file or folder\n")
+
     def test_death_while_a_client_comes_in(self):
         """A worker that dies while it takes in the client with the highest number leaves no connection behind."""
         root = Path(DUO).parent
-        core = (root / "src/core.duo").read_text()
+        core = runtime.source(root)
         begin = core.index("fn __httpAdmit(")
         at = core.index("two owners", begin)
         at = core.index("\n", at) + 1
@@ -10809,6 +11150,8 @@ fn main() uses random, console {
         listed = (ROOT / "docs/ai-guide.md").read_text(encoding="utf8").split("Only these names are fixed: ")[1].split(".")[0]
         self.assertEqual(sorted(re.findall("`([^`]+)`", listed)), sorted(fixed))
         operations = [line for line in self.cli("guide", "reference").stdout.decode().splitlines() if line not in fixed and not line.startswith("use ")]
+        # The module https uses this one, so the reference does not name it.
+        operations.append("answerHandshakes")
         src = self.source("".join(f"fn {n}(only: Bool) -> Int {{ if only {{ return 1 }} return 0 }}\n" for n in sorted(set(operations)))
                           + "fn main() { print(" + " + ".join(f"{n}(true) + true.{n}()" for n in sorted(set(operations))) + ") }")
         self.assertGreater(len(set(operations)), 170)
@@ -12434,7 +12777,7 @@ fn main() uses net, console {
 
     def test_reference_is_complete(self):
         known = set()
-        for name in ["headers", "builtins", "maps", "numbers", "aggregates", "parser", "ciphers"]:
+        for name in ["headers", "builtins", "bytes", "memory", "network", "files", "system", "calls", "workers", "maps", "each", "numbers", "aggregates", "parser", "ciphers"]:
             known |= set(re.findall(r'named\((?:id|callee), "(\w+)"\)', (ROOT/f"src/{name}.duo").read_text()))
         # Types, the ground floor of the modules tls and https, and what only the compiler itself uses.
         known -= set("""_ Bool Bytes Float Int List Map Option Result Text answerHandshakes bundledCode bundledCore alertConnection cipherSuites
@@ -13476,7 +13819,7 @@ fn main() uses process, console, clock, files {
     c.variables = ["NAME"]
     show(runCommand(c))
     let started = monotonicNanos()
-    c = command("sh", ["-c", "sleep 31 & echo begun; sleep 31"])
+    c = command("sh", ["-c", "sleep 31.MINE & echo begun; sleep 31.MINE"])
     c.timeoutMillis = 200
     show(runCommand(c))
     c = command("yes", [])
@@ -13495,7 +13838,7 @@ fn main() uses process, console, clock, files {
     match listDir("/proc/self/fd") { Ok(names) { print(names.len) } Err(reason) { print(reason) } }
 }
 fn match_is(r: Result<Text>, wanted: Text) -> Bool { match r { Ok(found) { return found == wanted } Err(reason) { return false } } }'''
-        lines = self.run_app(self.build(code))
+        lines = self.run_app(self.build(code.replace("MINE", str(os.getpid()))))
         live, files = int(lines[-2]), int(lines[-1])
         self.assertEqual(lines[:-2], [
             '0 28 0 a b $HOME; ls "quoted" * ü', 'ok "one||three four|"', "failed sh ended with status 3: wrong", "failed false ended with status 1",
@@ -13506,7 +13849,7 @@ fn match_is(r: Result<Text>, wanted: Text) -> Bool { match r { Ok(found) { retur
         # The last command and nothing else is still in memory.
         self.assertLess(live, 500)
         self.assertLessEqual(files, 5)
-        self.assertEqual(subprocess.run(["pgrep", "-f", "^sleep 31$"], capture_output=True).stdout, b"")
+        self.assertEqual(subprocess.run(["pgrep", "-f", f"^sleep 31.{os.getpid()}$"], capture_output=True).stdout, b"")
         src = self.source('use process\nfn main() uses console { match outputOf("ls", []) { Ok(t) { print(t) } Err(r) { print(r) } } }')
         self.assertIn(b"missing permission process in function main", self.cli("check", src, status=1).stderr)
         src = self.source('fn main() { system("ls") }')
@@ -13522,6 +13865,8 @@ fn handle(req: Request) -> Response uses net, process {
     }
 }
 fn main() uses net, args, console, process { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 8, 1) }'''
+        # Another copy of this test may run on the same machine.
+        mine = f"32.{os.getpid()}"
         with self.serving(code) as (port, proc):
             def ask(path):
                 try:
@@ -13532,12 +13877,12 @@ fn main() uses net, args, console, process { print(listen(parseInt(arg(0))?)?) s
                 self.assertEqual(list(many.map(ask, [f"/{i}?0.0{i % 10}" for i in range(80)])), [(200, f"/{i}") for i in range(80)])
                 before = self.descriptors(proc)
                 # The deadline of a handler ends the worker, and with it the program.
-                self.assertEqual(set(many.map(ask, ["/late?32"] * 4)), {(504, "")})
+                self.assertEqual(set(many.map(ask, [f"/late?{mine}"] * 4)), {(504, "")})
                 self.assertEqual(ask("/again?0"), (200, "/again"))
             deadline = time.time() + 3
             # Also what the program has started goes.
-            while subprocess.run(["pgrep", "-f", "sleep 32"], capture_output=True).stdout and time.time() < deadline: time.sleep(.05)
-            self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 32"], capture_output=True).stdout, b"")
+            while subprocess.run(["pgrep", "-f", f"sleep {mine}"], capture_output=True).stdout and time.time() < deadline: time.sleep(.05)
+            self.assertEqual(subprocess.run(["pgrep", "-f", f"sleep {mine}"], capture_output=True).stdout, b"")
             self.assertLessEqual(self.descriptors(proc), before + 2)
             for worker in self.workers(proc):
                 self.assertEqual(Path(f"/proc/{worker}/task/{worker}/children").read_text(), "")
@@ -14065,7 +14410,7 @@ fn main() {
 
     def test_operations_need_their_permissions(self):
         """No operation reaches a system call that its permission does not name."""
-        core = re.sub(r"//.*", "", re.sub(r'"(?:[^"\\]|\\.)*"', '""', (ROOT / "src/core.duo").read_text()))
+        core = re.sub(r"//.*", "", re.sub(r'"(?:[^"\\]|\\.)*"', '""', runtime.source(ROOT)))
         parts = {re.match(r"\w+", part)[0]: part for part in re.split(r"^(?:fn|const) ", core, flags=re.M)[1:]}
         calls = {name: set(re.findall(r"__\w+", part)) & set(parts) for name, part in parts.items()}
         systems = {name: {int(n) for n in re.findall(r"__sys\((\d+),", part)} for name, part in parts.items()}

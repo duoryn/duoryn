@@ -43,7 +43,7 @@ def reproduce(sources=ROOT, archive=None):
 
         # The old compiler only knows the machine operations of its own runtime, so that one comes first.
         first = build(seed, work / "core.duo", "first")
-        second = build(first, "src/core.duo", "second")
+        second = build(first, "src/core", "second")
         made, given = digest(second.read_bytes()), digest((sources / "duoryn").read_bytes())
     if made != given:
         raise SystemExit(f"{sources / 'duoryn'} is not what Duoryn {SEED} makes of these sources\nexpected {made}\nfound    {given}")

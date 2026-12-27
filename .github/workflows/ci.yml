@@ -101,6 +101,7 @@ jobs:
       - name: Send many requests at once to servers that misbehave
         run: |
           python3 -B tests/client_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/proxy_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/postgres_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/mysql_fuzz.py --seconds 40 --seed "$SEED"
       - name: Talk to servers of Redis, WebSocket, mail and object stores, real ones and hostile ones

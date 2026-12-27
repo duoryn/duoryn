@@ -1,0 +1,490 @@
+// Records of TLS 1.3 for connections to other servers.
+
+// Records of TLS 1.3. Once a connection is secured, sendData() and
+// receiveData() work with its plain contents. Slot +40 of its record holds the
+// cipher suite plus one, +48 a private block of the owner and +56 how it
+// ended: 1 after a proper goodbye, 2 when it was cut, and a negative code of
+// __secureOpen when something was wrong with a record. Slot +64 is a block
+// with sealed records that have not left completely. It starts with its size,
+// the position and the end behind its first 1,024 bytes and the number of
+// plain bytes in it.
+//
+// The keys lie in a second record of 256 bytes, so that a kept connection can
+// move on to another process: suite, records sent at +8 and received at +16,
+// stage at +24, a key change that the other side has asked for at +32, bytes
+// to skip of a later message at +40, its header with the count at +48, the
+// secrets at +64 and +112, starting values at +160 and +176 and keys at +192
+// and +224. Sending comes first in each pair. Stage 0 has no keys yet, 1 is the
+// rest of the handshake and 2 is for data.
+fn __vault(fd: Int) -> Int {
+    let table = __linkTable()
+    return table + 2232320 + 256 * (__word(table + 40) + fd)
+}
+
+fn __suiteBits(suite: Int) -> Int {
+    if suite == 2 { return 384 }
+    return 256
+}
+
+fn __vaultKeys(v: Int, secret: Int, start: Int, key: Int) {
+    let suite = __word(v)
+    let m = __room(1024)
+    __macKey(m, __suiteBits(suite), secret, __suiteBits(suite) / 8)
+    var size = 32
+    if suite == 1 { size = 16 }
+    __expand(m, "tls13 key", key, size)
+    __expand(m, "tls13 iv", start, 12)
+    __fill(m, 0, 1024)
+    __free(m, 1024)
+}
+
+// Move on to the next secret of one direction.
+fn __vaultTurn(v: Int, secret: Int, start: Int, key: Int) {
+    let bits = __suiteBits(__word(v))
+    let m = __room(1024)
+    __macKey(m, bits, secret, bits / 8)
+    __expand(m, "tls13 traffic upd", secret, bits / 8)
+    __fill(m, 0, 1024)
+    __free(m, 1024)
+    __vaultKeys(v, secret, start, key)
+}
+
+fn __secureConnection(id: Int, suite: Int, stage: Int, sending: Int, receiving: Int) -> Bool {
+    let e = __linkEntry(id)
+    let size = __suiteBits(suite) / 8
+    var ok = e != 0 && stage >= 0 && stage <= 2
+    if stage > 0 && (suite < 1 || suite > 3 || __word(sending) != size || __word(receiving) != size || suite < 3 && __processor() % 4 != 3) { ok = false }
+    if ok && stage > 0 && (__word(e + 40) == 0 || __word(e + 56) != 0) { ok = false }
+    // Whatever came too early or has not left yet belongs to the old keys.
+    if ok && (__word(e + 48) != 0 && __word(__word(e + 48)) != 0 || __word(e + 64) != 0) { ok = false }
+    if ok {
+        let v = __vault(id % 4294967296)
+        __fill(v, 0, 256)
+        __store(v, suite)
+        __store(v + 24, stage)
+        if stage > 0 {
+            __flatten(v + 64, sending)
+            __flatten(v + 112, receiving)
+            __vaultKeys(v, v + 64, v + 160, v + 192)
+            __vaultKeys(v, v + 112, v + 176, v + 224)
+        }
+        __store(e + 40, suite + 1)
+    }
+    __drop(sending)
+    __drop(receiving)
+    return ok
+}
+
+fn __vaultNonce(out: Int, start: Int, number: Int) {
+    __copy(out, start, 12)
+    __bigEndian(out + 16, number, 8)
+    __store(out + 4, __xor(__word(out + 4), __word(out + 16)))
+}
+
+// Close one record over n bytes at p + 5 and return its size. Its number is
+// used up before anything can leave, so no number ever serves twice.
+fn __vaultSeal(v: Int, k: Int, kind: Int, n: Int, p: Int) -> Int {
+    let number = __word(v + 8)
+    __store(v + 8, number + 1)
+    if __word(v + 24) == 0 {
+        __writeByte(p, kind)
+        __bigEndian(p + 1, 771, 2)
+        if number == 0 { __writeByte(p + 2, 1) }
+        __bigEndian(p + 3, n, 2)
+        return n + 5
+    }
+    __writeByte(p + 5 + n, kind)
+    __writeByte(p, 23)
+    __bigEndian(p + 1, 771, 2)
+    __bigEndian(p + 3, n + 17, 2)
+    __vaultNonce(k + 704, v + 160, number)
+    __sealMix(k, k + 704, p + 5, p + 5, n + 1)
+    __sealTag(k, k + 704, p, 5, p + 5, n + 1, p + 6 + n)
+    return n + 22
+}
+
+fn __viewCopy(to: Int, v: Int, from: Int, n: Int) {
+    var done = 0
+    while done < n {
+        let part = __min(n - done, __chunk(v, from + done))
+        __copy(to + done, __addr(v, from + done), part)
+        done += part
+    }
+}
+
+// Push sealed bytes until all of them have left or the time is over. An end of
+// zero means not to wait. The result is what has left or a negative code, -62
+// for the time.
+fn __securePush(fd: Int, p: Int, n: Int, flags: Int, end: Int) -> Int {
+    var sent = 0
+    while sent < n {
+        let some = __httpPush(fd, p + sent, n - sent, flags)
+        if some < 0 { return some }
+        sent += some
+        if sent < n {
+            if end == 0 { return sent }
+            if !__linkReady(fd, 4, end) { return -62 }
+        }
+    }
+    return sent
+}
+
+// Send a view from a position on. The result is the next position or a
+// negative code. A record that is cut off leaves the connection unusable.
+// Only without a time the rest of it waits for the next call.
+fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
+    // After a goodbye of the other side this one may still talk.
+    if __word(e + 56) == 2 || __word(e + 56) < 0 { return -104 }
+    let v = __vault(fd)
+    let stage = __word(v + 24)
+    let n = __word(data)
+    var at = from
+    let rest = __word(e + 64)
+    if rest != 0 {
+        let sent = __word(rest + 8)
+        let left = __word(rest + 16) - sent
+        let some = __securePush(fd, rest + 1024 + sent, left, 0, end)
+        if some < 0 {
+            __store(e + 56, 2)
+            return some
+        }
+        __store(rest + 8, sent + some)
+        if some < left { return at }
+        if end == 0 { at = __min(n, at + __word(rest + 24)) }
+        __store(e + 64, 0)
+        __free(rest, __word(rest))
+    }
+    if at == n { return n }
+    let room = 1152 + __min(n - at + (n - at) / 16384 * 22, 65624)
+    let k = __room(room)
+    let p = k + 1024
+    var fill = 0
+    var kind = 23
+    if stage < 2 { kind = 22 }
+    if stage > 0 { __sealKey(k, __word(v), v + 192) }
+    if stage == 1 && __word(v + 8) == 0 {
+        // Old devices on the way expect this record of six bytes.
+        __bigEndian(p, 22003167789313, 6)
+        __writeByte(p, 20)
+        fill = 6
+    }
+    if stage == 2 && (__word(v + 32) != 0 || __word(v + 8) >= 4194304) {
+        __bigEndian(p + 5, 103079215360, 5)
+        __writeByte(p + 5, 24)
+        fill = __vaultSeal(v, k, 22, 5, p)
+        __store(v + 32, 0)
+        __store(v + 8, 0)
+        __vaultTurn(v, v + 64, v + 160, v + 192)
+        __sealKey(k, __word(v), v + 192)
+    }
+    var problem = 0
+    while at < n && problem == 0 {
+        let start = at
+        while at < n && (fill < 128 || fill + 16406 <= 65624) {
+            let part = __min(16384, n - at)
+            __viewCopy(p + fill + 5, data, at, part)
+            fill += __vaultSeal(v, k, kind, part, p + fill)
+            at += part
+        }
+        var flags = 0
+        if at < n { flags = 32768 }
+        let sent = __securePush(fd, p, fill, flags, end)
+        if sent < 0 { problem = sent } else if sent < fill {
+            __fill(k, 0, 1024)
+            __store(k, room)
+            __store(k + 8, sent)
+            __store(k + 16, fill)
+            __store(k + 24, at - start)
+            __store(e + 64, k)
+            return start
+        }
+        fill = 0
+    }
+    __fill(k, 0, 1024)
+    __free(k, room)
+    if problem == 0 { return n }
+    __store(e + 56, 2)
+    return problem
+}
+
+// One alert without waiting. Level 1 is a goodbye and 2 an error. Nothing can
+// follow the first half of a record.
+fn __secureTell(fd: Int, e: Int, level: Int, code: Int) {
+    if __word(e + 64) != 0 { return }
+    let v = __vault(fd)
+    let k = __room(1152)
+    let p = k + 1024
+    if __word(v + 24) > 0 { __sealKey(k, __word(v), v + 192) }
+    __writeByte(p + 5, level)
+    __writeByte(p + 6, code)
+    let n = __vaultSeal(v, k, 21, 2, p)
+    __httpPush(fd, p, n, 0)
+    __fill(k, 0, 1024)
+    __free(k, 1152)
+}
+
+fn __alertConnection(id: Int, code: Int) -> Bool {
+    let e = __linkEntry(id)
+    if e == 0 || code < 0 || code > 255 { return false }
+    if __word(e + 40) == 0 || __word(e + 56) == 2 || __word(e + 56) < 0 { return false }
+    __secureTell(id % 4294967296, e, 2, code)
+    __store(e + 56, 2)
+    return true
+}
+
+fn __alertText(code: Int) -> Int {
+    if code == 10 { return "unexpected message" }
+    if code == 20 { return "damaged record" }
+    if code == 22 { return "record is too large" }
+    if code == 40 { return "handshake failure" }
+    if code == 42 { return "bad certificate" }
+    if code == 43 { return "unsupported certificate" }
+    if code == 44 { return "certificate revoked" }
+    if code == 45 { return "certificate expired" }
+    if code == 46 { return "certificate unknown" }
+    if code == 47 { return "illegal parameter" }
+    if code == 48 { return "unknown certificate authority" }
+    if code == 49 { return "access denied" }
+    if code == 50 { return "cannot decode message" }
+    if code == 51 { return "cannot decrypt message" }
+    if code == 70 { return "protocol version" }
+    if code == 71 { return "insufficient security" }
+    if code == 80 { return "internal error" }
+    if code == 109 { return "missing extension" }
+    if code == 110 { return "unsupported extension" }
+    if code == 112 { return "unknown server name" }
+    if code == 116 { return "client certificate required" }
+    if code == 120 { return "no common application protocol" }
+    return __join("alert ", __intText(code))
+}
+
+// Later messages of the handshake can only be key changes, and from a server also
+// tickets, which nobody uses here. They may come in pieces.
+fn __secureLater(v: Int, k: Int, p: Int, n: Int, server: Bool) -> Int {
+    var i = 0
+    while i < n {
+        let left = __word(v + 40)
+        if left > 0 {
+            let part = __min(left, n - i)
+            __store(v + 40, left - part)
+            i += part
+        } else {
+            let have = __byte(v + 55)
+            __writeByte(v + 48 + have, __byte(p + i))
+            __writeByte(v + 55, have + 1)
+            i += 1
+            let kind = __byte(v + 48)
+            if have == 3 {
+                let size = 65536 * __byte(v + 49) + 256 * __byte(v + 50) + __byte(v + 51)
+                if kind == 4 && !server && size < 131072 {
+                    __store(v + 40, size)
+                    __writeByte(v + 55, 0)
+                } else if kind != 24 { return -11 } else if size != 1 { return -51 }
+            } else if have == 4 {
+                // Nothing may follow under the old key.
+                let asked = __byte(v + 52)
+                if i != n { return -11 }
+                if asked > 1 { return -48 }
+                if asked == 1 { __store(v + 32, 1) }
+                __writeByte(v + 55, 0)
+                __store(v + 16, 0)
+                __vaultTurn(v, v + 112, v + 176, v + 224)
+                __sealKey(k, __word(v), v + 224)
+            }
+        }
+    }
+    return 0
+}
+
+// Open the record at p with n bytes behind its header and move its contents
+// to an address at or before it. The result is their size, -1 - code for an
+// error here and -1000 - code for one that the other side reports. The code 0 is
+// its goodbye.
+fn __secureOpen(v: Int, k: Int, p: Int, n: Int, to: Int, server: Bool) -> Int {
+    let stage = __word(v + 24)
+    var kind = __byte(p)
+    var size = n
+    var from = p + 5
+    if __byte(p + 1) != 3 { return -71 }
+    if stage == 0 || stage == 1 && kind != 23 {
+        if kind == 20 && n == 1 && __byte(from) == 1 { return 0 }
+        if stage == 1 && kind == 22 { return -11 }
+        if n > 16384 { return -23 }
+    } else {
+        if kind != 23 { return -11 }
+        if n < 17 { return -21 }
+        let number = __word(v + 16)
+        size = n - 16
+        __vaultNonce(k + 704, v + 176, number)
+        __sealTag(k, k + 704, p, 5, from, size, k + 736)
+        if __tagDiffers(k + 736, from + size, 16) != 0 { return -21 }
+        __store(v + 16, number + 1)
+        __sealMix(k, k + 704, from, to, size)
+        while size > 0 && __byte(to + size - 1) == 0 { size -= 1 }
+        if size == 0 { return -11 }
+        size -= 1
+        kind = __byte(to + size)
+        if size > 16384 { return -23 }
+        from = to
+    }
+    if kind == 21 {
+        if size == 0 { return -11 }
+        if size != 2 { return -51 }
+        let code = __byte(from + 1)
+        if code == 90 { return 0 }
+        return -1000 - code
+    }
+    if stage == 2 && kind == 23 { return size }
+    if kind != 22 || size == 0 { return -11 }
+    if stage == 2 { return __secureLater(v, k, to, size, server) }
+    if from != to { __copy(to, from, size) }
+    return size
+}
+
+// Return what has arrived, up to a limit. The private block keeps either the
+// rest of a record that was larger than the limit, or the start of one that
+// has not arrived completely. Its words are 1 or 2 for that, position, size.
+fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
+    let v = __vault(fd)
+    var hold = __word(e + 48)
+    if hold != 0 && __word(hold) == 1 {
+        let at = __word(hold + 8)
+        let left = __word(hold + 16)
+        let n = __min(most, left)
+        __store(hold + 8, at + n)
+        __store(hold + 16, left - n)
+        if n == left { __store(hold, 0) }
+        return __success(__span(hold + 32 + at, n), 1)
+    }
+    let state = __word(e + 56)
+    if state == 1 { return __success(__bytes(0, 0), 1) }
+    if state == 2 { return __error("connection lost") }
+    if state < 0 { return __error(__secureReason(state)) }
+    let largest = 16645
+    // Handshake messages and small requests take one record at a time.
+    let bulk = __word(v + 24) == 2 && most >= largest
+    var size = largest
+    var have = 0
+    if hold != 0 && __word(hold) == 2 { have = __word(hold + 16) }
+    if bulk {
+        __store(__POLL, 0)
+        __sys(16, fd, 21531, __POLL, 0, 0, 0)
+        size = __min(__httpLater(__word(__POLL) + have, largest), __min(most, 1048576))
+    }
+    let room = 1024 + size
+    let k = __room(room)
+    let d = k + 1024
+    if have > 0 {
+        __copy(d, hold + 32, have)
+        __store(hold, 0)
+    }
+    if __word(v + 24) > 0 { __sealKey(k, __word(v), v + 224) }
+    var at = 0
+    var out = 0
+    var vain = 0
+    var problem = 0
+    var open = true
+    while open && problem == 0 {
+        var need = 5
+        if have - at >= 5 { need = 5 + 256 * __byte(d + at + 3) + __byte(d + at + 4) }
+        if have - at >= 5 && __word(v + 24) == 0 && __byte(d + at + 1) != 3 { problem = 3 } else if need > largest { problem = -23 } else if have - at >= need && need > 5 {
+            let n = __secureOpen(v, k, d + at, need - 5, d + out, false)
+            at += need
+            if n == -1000 { __store(e + 56, 1) } else if n < 0 { problem = n } else { out += n }
+            open = (out == 0 || bulk) && __word(e + 56) == 0
+            // Records without data keep the time from being looked at. No server needs
+            // so many of them.
+            if out == 0 { vain += 1 }
+            if vain > 1000 && problem == 0 { problem = -11 }
+        } else if have - at >= 5 && need == 5 { problem = -11 } else if out > 0 { open = false } else {
+            if at > 0 {
+                __copy(d, d + at, have - at)
+                have -= at
+                at = 0
+            }
+            var want = size - have
+            if !bulk { want = need - have }
+            let n = __sys(45, fd, d + have, want, 64, 0, 0)
+            if n > 0 { have += n } else if n == -11 {
+                if !__linkReady(fd, 1, end) { problem = 1 }
+            } else if n != -4 { problem = 2 }
+        }
+    }
+    var rest = have - at
+    // Whatever stands behind a goodbye is nobody's business any more.
+    if __word(e + 56) != 0 { rest = 0 }
+    if problem < 0 && out > 0 {
+        // Hand over what was still in order. The next call reports the error.
+        __store(e + 56, problem)
+        if problem > -1000 { __secureTell(fd, e, 2, -1 - problem) }
+        problem = 0
+    } else if problem >= 0 && problem < 2 && (rest > 0 || out > most) {
+        if hold == 0 {
+            hold = __room(20480)
+            __store(e + 48, hold)
+        }
+        if out > most {
+            __copy(hold + 32, d + most, out - most)
+            __store(hold + 16, out - most)
+            __store(hold, 1)
+            out = most
+        } else {
+            __copy(hold + 32, d + at, rest)
+            __store(hold + 16, rest)
+            __store(hold, 2)
+        }
+        __store(hold + 8, 0)
+    }
+    var result = 0
+    if problem == 0 {
+        if out <= 2016 { result = __span(d, out) } else {
+            result = __unset(out)
+            __copy(__word(result + 16), d, out)
+        }
+    }
+    __fill(k, 0, 1024)
+    __free(k, room)
+    if problem == 0 { return __success(result, 1) }
+    if problem == 1 { return __error("timed out") }
+    if problem > 1 {
+        __store(e + 56, 2)
+        if problem == 3 { return __error("the server answers without TLS") }
+        return __error("connection lost")
+    }
+    if problem > -1000 { __secureTell(fd, e, 2, -1 - problem) }
+    __store(e + 56, 2)
+    return __error(__secureReason(problem))
+}
+
+// The text for a problem that __secureOpen found.
+fn __secureReason(problem: Int) -> Int {
+    if problem > -1000 { return __join("TLS: ", __alertText(-1 - problem)) }
+    return __join("TLS refused by the server: ", __alertText(-1000 - problem))
+}
+
+// Whether a connection can wait for a later handler. Its private block goes.
+fn __secureIdle(fd: Int, e: Int) -> Bool {
+    let v = __vault(fd)
+    let hold = __word(e + 48)
+    if __word(e + 56) != 0 || __word(e + 64) != 0 || __word(v + 24) != 2 || __word(v + 40) != 0 || __byte(v + 55) != 0 || hold != 0 && __word(hold) != 0 { return false }
+    if hold != 0 { __free(hold, 20480) }
+    __store(e + 48, 0)
+    return true
+}
+
+// Say goodbye and forget the keys. A process that cleans up after a dead one
+// does not know what that has sent, so it stays silent.
+fn __secureEnd(fd: Int, e: Int) {
+    if __word(e) == __linkOwner() {
+        let state = __word(e + 56)
+        if (state == 0 || state == 1) && __word(__vault(fd) + 24) > 0 { __secureTell(fd, e, 1, 0) }
+        let hold = __word(e + 48)
+        if hold != 0 { __free(hold, 20480) }
+        let rest = __word(e + 64)
+        if rest != 0 { __free(rest, __word(rest)) }
+    }
+    __fill(__vault(fd), 0, 256)
+    __store(e + 40, 0)
+    __store(e + 48, 0)
+    __store(e + 64, 0)
+}

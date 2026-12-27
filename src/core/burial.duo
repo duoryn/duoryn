@@ -1,0 +1,245 @@
+// What a process of a server leaves behind when it dies: its answer, its files and
+// connections, and those that belong to nobody since.
+
+// Tell why a process ended that could not say so itself.
+fn __httpEnded(status: Int, slot: Int, job: Int) {
+    let signal = __number32(status) % 128
+    if signal == 0 { return }
+    let work = __httpWork(slot, job)
+    if signal == 14 {
+        __eprint(__join("time limit over while running ", work))
+        return
+    }
+    var why = " was ended from outside, perhaps because the system had no memory left"
+    if signal != 9 { why = __join(" was ended by the signal ", __intText(signal)) }
+    __eprint(__join(work, why))
+}
+
+// Release what a dead worker held in the shared descriptor table. The client gets
+// 504 when the supervisor has ended the worker and 500 otherwise. The queue
+// reports each event once, and the dead worker may have taken it for a waiting
+// client. So every such event is asked for again. The result tells whether
+// __httpAskLate has to look at some of them later.
+fn __httpBury(index: Int, late: Int) -> Bool {
+    var again = false
+    let slot = __httpSlot(index)
+    let tag = 2 + 2 * index
+    __httpHeldOn(slot)
+    __cas(__word(__POOL) + 72, tag, 0)
+    // The process of a program writes its pid as the first thing it does. That can be
+    // a moment after the end of the worker that has started it, and a longer one when
+    // the machine is busy.
+    let ends = __programEnds(slot)
+    let until = __nanos() + 1000000000
+    var looks = 0
+    while __word(ends + 32) != 0 && __number32(ends + 28) == 4294967295 && __number32(ends + 24) != 4294967295 && (looks < 20 || __nanos() < until && __httpStarts(slot, __number32(ends + 24))) {
+        __pause(250000)
+        looks += 1
+    }
+    __endProgram(ends)
+    for fd in 3..__word(__word(__POOL) + 1120) + 1 {
+        let use = __word(__fileUse(fd)) % 65536
+        if use % 16384 == index + 1 {
+            if use > 16384 { __httpScrap(fd, __word(slot)) }
+            __fileBelongs(fd, 0)
+            __sys(3, fd, 0, 0, 0, 0, 0)
+        }
+    }
+    for fd in 0..__word(__word(__POOL) + 32) + 1 {
+        let e = __httpEntry(fd)
+        // It may have died within a frame. Nobody closes a connection while its lock
+        // is taken.
+        if __cas(__socketTag(fd), tag, 17410) {
+            if __word(e + 24) == 6 { __socketBreak(fd, e) }
+            __store(__socketTag(fd), 0)
+        }
+        let owner = __word(e)
+        if owner == tag && __word(e + 24) == 7 { __linkDrop(__word(__POOL), fd, e) } else if owner == tag && __word(e + 24) == 6 { __socketBury(fd, e) } else if owner == tag {
+            if __word(slot + 16) == fd + 1 {
+                var message = __httpBroken()
+                if __word(slot + 8) == -1 { message = __httpSlow() }
+                __httpTell(fd, message, __word(slot + 24) > 4294967296)
+                if __word(__TLS) != 0 { __tlsSay(fd, 0) }
+            }
+            // After an answer that stopped in the middle, no goodbye may say that it was all.
+            __store(__tlsBox(fd) + 56, 1)
+            __httpFinish(fd, e)
+        } else if owner == 1 || owner == tag + 1 { __httpAsk(fd, e, owner) } else if owner % 2 == 1 {
+            // Another process is just giving this one back. Look again when it has.
+            __writeByte(late + fd, 1)
+            again = true
+        }
+    }
+    for i in 0..9 { __store(slot + 8 * i, 0) }
+    __store(slot + 232, 0)
+    if __word(slot + 184) % 2 == 1 { __store(slot + 184, __word(slot + 184) + 1) }
+    return again
+}
+
+// The connections that somebody was giving back when a worker died.
+fn __httpAskLate(late: Int) -> Bool {
+    var again = false
+    for fd in 0..__word(__word(__POOL) + 32) + 1 {
+        if __byte(late + fd) != 0 {
+            let owner = __word(__httpEntry(fd))
+            if owner % 2 == 0 || owner == 1 { __writeByte(late + fd, 0) } else { again = true }
+            if owner == 1 { __httpAsk(fd, __httpEntry(fd), 1) }
+        }
+    }
+    return again
+}
+
+// Whether a descriptor belongs to a living process that no other worker has started.
+fn __httpStarts(slot: Int, fd: Int) -> Bool {
+    if __askProcess(fd) != 0 { return false }
+    for i in 0..__word(__word(__POOL) + 1168) {
+        let other = __httpSlot(i)
+        let ends = __programEnds(other)
+        if other != slot && __word(ends + 32) != 0 && __number32(ends + 24) == fd { return false }
+    }
+    return true
+}
+
+// A worker that dies within writeFile leaves a file that nobody will finish. Its
+// name has the number of the process.
+fn __httpScrap(fd: Int, process: Int) {
+    let name = __SCRATCH
+    let link = __join("/proc/self/fd/", __intText(fd))
+    __pathAt(name, link)
+    __drop(link)
+    let n = __sys(89, name, name + 4096, 4095, 0, 0, 0)
+    if n <= 0 { return }
+    let path = name + 4096
+    __writeByte(path + n, 0)
+    var last = n
+    while last > 0 && __byte(path + last - 1) != 47 { last -= 1 }
+    if __hasEdge(__span(path + last, n - last), __join(__join(".duoryn-", __intText(process)), "-"), 0) { __sys(87, path, 0, 0, 0, 0, 0) }
+}
+
+// Family and port of this side of a socket, or the error of the system.
+fn __httpHome(fd: Int) -> Int {
+    let place = __POLL
+    __store(place, 0)
+    __store(place + 16, 4)
+    let code = __sys(51, fd, place, place + 16, 0, 0, 0)
+    if code != 0 { return code }
+    return __word(place)
+}
+
+// Whether this is a local socket and no network connection.
+fn __httpLocal(fd: Int) -> Bool { return __httpHome(fd) % 65536 == 1 }
+
+// The number that the kernel gives to a socket and to no other one.
+fn __httpNumber(fd: Int) -> Int {
+    let place = __POLL
+    __store(place, 0)
+    __store(place + 16, 8)
+    if __sys(55, fd, 1, 57, place, place + 16, 0) != 0 { return 0 }
+    return __word(place)
+}
+
+// Whether this number is open for something that a worker can leave behind: a file, a
+// folder, one end of a pipe or the handle of a program. Memory files are files too.
+fn __httpIsFile(fd: Int) -> Bool {
+    let info = __FILE_INFO
+    if __sys(5, fd, info, 0, 0, 0, 0) != 0 { return false }
+    let kind = __number32(info + 24) / 4096
+    if kind == 0 {
+        let answer = __askProcess(fd)
+        return answer == 0 || answer == -3
+    }
+    return kind == 8 || kind == 4 || kind == 1
+}
+
+// Send the signal 0, which only asks for the process behind a handle: 0 when it is
+// there and -3 when it has ended. Other descriptors give another error.
+fn __askProcess(fd: Int) -> Int { return __sys(424, fd, 0, 0, 0, 0, 0) }
+
+// A process that dies while it accepts or closes a client leaves a connection
+// without a record, and one that dies while it opens or closes a file or a pipe leaves it
+// open, and it belongs to nobody. The living ones have some too, for a moment. So the first look
+// notes which there are, how often each descriptor was in use, and how far every
+// process is. A file has the number -1 here.
+fn __httpMissing(seen: Int, processes: Int) {
+    let pool = __word(__POOL)
+    let capacity = __word(pool + 40)
+    for fd in 3..capacity {
+        let note = seen + 16 * fd
+        var number = 0
+        var family = 0
+        // What was open before serveHttp belongs to the program.
+        if fd != __word(__LISTENER) - 1 && __word(__fileUse(fd)) != 16383 { family = __httpHome(fd) }
+        if family > 0 {
+            let e = __httpEntry(fd)
+            __store(note + 8, __word(e + 8))
+            if __word(e) == 0 { number = __httpNumber(fd) }
+        } else if family == -88 {
+            let use = __word(__fileUse(fd))
+            if use % 16384 == 0 && (use != 0 || fd < 1024) && __httpIsFile(fd) {
+                __store(note + 8, use)
+                number = -1
+            }
+        }
+        if __word(note) != number { __store(note, number) }
+    }
+    for i in 0..__word(pool + 32) + 1 {
+        let e = __httpEntry(i)
+        let box = __outboxAt(pool, i)
+        __httpKnown(seen, __word(e + 32))
+        if __word(e + 24) == 4 { __httpKnown(seen, __word(e + 64)) }
+        __httpKnown(seen, __word(box))
+        __httpKnown(seen, __word(box + 64))
+    }
+    for i in 0..processes {
+        let ends = __programEnds(__httpSlot(i))
+        for k in 0..7 { __httpKnown(seen, __number32(ends + 4 * k) + 1) }
+    }
+    __httpSteps(seen, processes)
+}
+
+// A connection or a started program has this file.
+fn __httpKnown(seen: Int, place: Int) {
+    if place < 1 || place > __word(__word(__POOL) + 40) { return }
+    if __word(seen + 16 * place - 16) == -1 { __store(seen + 16 * place - 16, 0) }
+}
+
+fn __httpSteps(seen: Int, processes: Int) {
+    let steps = seen + 16 * __word(__word(__POOL) + 40)
+    for i in 0..processes { __store(steps + 8 * i, __word(__httpSlot(i) + 184)) }
+}
+
+// Whether every process has left the step in which the last look has met it.
+fn __httpMoved(seen: Int, processes: Int) -> Bool {
+    let steps = seen + 16 * __word(__word(__POOL) + 40)
+    for i in 0..processes {
+        let before = __word(steps + 8 * i)
+        if before % 2 == 1 && __word(__httpSlot(i) + 184) == before { return false }
+    }
+    return true
+}
+
+// The second look. What a living process had without a record in the first one is
+// entered or closed by now, and a connection that is still the same belongs to nobody.
+// It gets a record like any other, and one to another server is closed. A file cannot tell whether it is the same: who was
+// closing it has done so, and another process may just have opened one with this number.
+// The third look sees that, because the count has changed by then.
+fn __httpAdopt(seen: Int, processes: Int) {
+    let pool = __word(__POOL)
+    for fd in 3..__word(pool + 40) {
+        let note = seen + 16 * fd
+        let number = __word(note)
+        if number == -1 {
+            if __word(__fileUse(fd)) != __word(note + 8) || !__httpIsFile(fd) { __store(note, 0) }
+        } else if number != 0 && __word(__httpEntry(fd)) == 0 && __word(__httpEntry(fd) + 8) == __word(note + 8) && __httpNumber(fd) == number {
+            if __httpHome(fd) == __httpHome(__word(__LISTENER) - 1) { __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + 20) } else { __sys(3, fd, 0, 0, 0, 0, 0) }
+        }
+    }
+    __httpSteps(seen, processes)
+}
+
+// The third look. A file whose count is still the same belongs to nobody.
+fn __httpLost(seen: Int) {
+    for fd in 3..__word(__word(__POOL) + 40) {
+        if __word(seen + 16 * fd) == -1 && __word(__fileUse(fd)) == __word(seen + 16 * fd + 8) { __sys(3, fd, 0, 0, 0, 0, 0) }
+    }
+}

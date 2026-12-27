@@ -116,6 +116,13 @@ fn save(p: Int) uses workspace, console {
     operand(0, p)
 }
 
+// A variable without a name for the value in RAX.
+fn holdValue(t: Int) -> Int uses workspace, console {
+    let p = declare(0, t, false)
+    save(p)
+    return p
+}
+
 // Compare RAX with a variable.
 fn compareLimit(p: Int) uses workspace, console {
     emit("48 3b")

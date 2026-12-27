@@ -40,7 +40,8 @@ fn fileAt(position: Int) -> Int uses workspace {
 }
 
 fn filePath(position: Int) -> Text uses workspace {
-    if workGet(22) <= workGet(1012) { return "core.duo" }
+    // showAt finds the file of the runtime.
+    if position < workGet(4) || workGet(22) <= workGet(1012) { return "core.duo" }
     return pathOf(fileAt(position))
 }
 

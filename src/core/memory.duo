@@ -1,0 +1,454 @@
+// Memory: areas for small values, runs of pages for larger ones, the lists of what is
+// free, and the counters behind `simulate` and `peak`.
+
+// Allocator statistics measure actual mapping sizes, occupied metadata and
+// reuse separately from the program's live payload.
+// The code of all block copies and fills. See src/machine.s.
+fn __move(to: Int, from: Int, count: Int) { __moveCode(to, from, count) }
+fn __fillBlock(to: Int, byte: Int, count: Int) { __fillCode(to, byte, count) }
+
+// A peak contract limits the live mappings charged to this process,
+// including pool pages, metadata and caller-owned allocations. Calls may
+// tighten the limit. The compiler restores it on every normal return.
+fn __peakCheck(increase: Int) {
+    let limit = __word(__PEAK_LIMIT)
+    if limit > 0 && __word(__MAPPED_BYTES) + increase > limit {
+        __trimPages()
+        if __word(__MAPPED_BYTES) + increase > limit { __fail("managed memory peak limit exceeded\n") }
+    }
+}
+
+fn __trimPages() {
+    // An empty area that waits for the next block of its size.
+    for i in 0..36 {
+        let head = __SIZE_LISTS + 16 * i
+        while __word(head) != 0 && __word(__word(head) + 16) == 1 {
+            let area = __word(head)
+            __unlink(area)
+            __metadata(-64)
+            __returnArea(area)
+            __takeFirst(head, 1)
+        }
+    }
+    while __word(__FREE_AREAS) != 0 {
+        let area = __word(__FREE_AREAS)
+        __store(__FREE_AREAS, __word(area))
+        __returnArea(area)
+    }
+    for pages in 1..65 {
+        let head = __FREE_RUNS + 8 * pages
+        while __word(head) != 0 {
+            let p = __word(head)
+            __store(head, __word(p))
+            __unmap(p, 4096 * pages)
+        }
+    }
+    while __word(__FREE_RUNS) != 0 {
+        let p = __word(__FREE_RUNS)
+        __store(__FREE_RUNS, __word(p))
+        __unmap(p, __word(p + 8))
+    }
+    __store(__WAITING_BYTES, 0)
+    __unmap(0, 0)
+}
+
+// Whether an idle worker may have something to trim, because it has taken blocks since
+// it was idle the last time. A request that trims on its way can release more after it.
+fn __canTrim() -> Bool { return __word(__ALLOCATIONS_SEEN) != __word(__ALLOCATIONS) }
+
+// Collect neighbours, so that a large structure needs few system calls. An
+// address of zero sends off what is left.
+fn __unmap(p: Int, size: Int) {
+    let start = __word(__UNMAP_START)
+    let end = __word(__UNMAP_END)
+    if p != 0 && end - start < 1048576 {
+        if p + size == start { __store(__UNMAP_START, p) return }
+        if p == end { __store(__UNMAP_END, p + size) return }
+    }
+    if end > start { __giveBack(start, end - start) }
+    __store(__UNMAP_START, p)
+    __store(__UNMAP_END, p + size)
+}
+
+// Unmapping the middle of a mapping can exceed the number of mappings that
+// the kernel allows. The pages then stay for later requests.
+fn __giveBack(start: Int, size: Int) {
+    if __sys(11, start, size, 0, 0, 0, 0) == 0 {
+        __bump(__MAPPED_BYTES, -size)
+        return
+    }
+    for i in 0..size / 4096 {
+        __store(start + 4096 * i, __word(__FREE_PAGES))
+        __store(__FREE_PAGES, start + 4096 * i)
+    }
+    __store(__WAITING_BYTES, __word(__WAITING_BYTES) + size)
+}
+
+fn __enterPeak(limit: Int) -> Int {
+    let previous = __word(__PEAK_LIMIT)
+    if previous == 0 || limit < previous { __store(__PEAK_LIMIT, limit) }
+    __peakCheck(0)
+    return previous
+}
+
+fn __leavePeak(previous: Int) { __store(__PEAK_LIMIT, previous) }
+
+// Whole pages with zeros. __room leaves the contents open.
+fn __map(n: Int) -> Int {
+    let pages = (n + 4095) / 4096
+    let known = __word(__WAITING_BYTES)
+    let p = __room(n)
+    if __word(__WAITING_BYTES) != known { __fill(p, 0, 4096 * pages) }
+    return p
+}
+
+fn __room(n: Int) -> Int {
+    let size = (n + 4095) / 4096 * 4096
+    if size <= 262144 {
+        let head = __FREE_RUNS + size / 512
+        let p = __word(head)
+        if p != 0 {
+            __store(head, __word(p))
+            __store(__WAITING_BYTES, __word(__WAITING_BYTES) - size)
+            return p
+        }
+    } else if __word(__FREE_RUNS) != 0 {
+        let p = __roomAgain(size)
+        if p != 0 { return p }
+    }
+    __peakCheck(size)
+    let p = __sys(9, 0, size, 3, 34, -1, 0)
+    if p <= 0 { __fail("out of memory\n") }
+    __bump(__MAPPED_BYTES, size)
+    return p
+}
+
+// The smallest of the large blocks that is large enough gives its first pages. When none
+// is, the kernel adds pages to the largest one, and those that it has need no new fault.
+fn __roomAgain(size: Int) -> Int {
+    var best = __FREE_RUNS
+    var held = __word(__word(best) + 8)
+    var link = __word(best)
+    while __word(link) != 0 {
+        let have = __word(__word(link) + 8)
+        if have >= size && (held < size || have < held) || held < size && have > held {
+            best = link
+            held = have
+        }
+        link = __word(link)
+    }
+    if held >= size { return __takeWaiting(best, size) }
+    let p = __takeWaiting(best, held)
+    __peakCheck(size - held)
+    let moved = __sys(25, p, held, size, 1, 0, 0)
+    if moved <= 0 {
+        __giveBack(p, held)
+        return 0
+    }
+    __bump(__MAPPED_BYTES, size - held)
+    return moved
+}
+
+// Memory of a moment ago is likely to be used again. Up to 64 MiB may wait, but
+// not more than twice of what the program used within the last second: a list
+// that grows leaves about as much behind as it needs at the end. The state is at
+// __FREE_STATE: most bytes in use, frees until the next look, time of the last.
+fn __soonAgain(kept: Int) -> Bool {
+    if __word(__PEAK_LIMIT) > 0 { return false }
+    let state = __FREE_STATE
+    let used = __word(__MAPPED_BYTES) - __word(__WAITING_BYTES)
+    if used > __word(state) { __store(state, used) }
+    let left = __word(state + 8) - 1
+    __store(state + 8, left)
+    if left < 0 {
+        __store(state + 8, 64)
+        let now = __nanos()
+        if now - __word(state + 16) > 1000000000 {
+            let first = __word(state + 16) == 0
+            __store(state + 16, now)
+            if !first {
+                __store(state, __word(__MAPPED_BYTES) - kept)
+                __trimPages()
+                return false
+            }
+        }
+    }
+    return kept < 67108864 && kept <= 2 * __word(state)
+}
+
+fn __free(p: Int, n: Int) {
+    let size = (n + 4095) / 4096 * 4096
+    if size > 262144 { __store(__FREES_LEFT, 0) }
+    if __mayWait(size) { __wait(p, size) } else { __giveBack(p, size) }
+}
+
+// Released blocks of up to 64 pages wait in a list for each size at __FREE_RUNS + 8 * pages.
+// Larger ones stand in the list at __FREE_RUNS and have their size behind the link. Such a
+// block joins those that wait right in front of it and behind it.
+fn __wait(p: Int, size: Int) {
+    if size <= 262144 {
+        __store(p, __word(__FREE_RUNS + size / 512))
+        __store(__FREE_RUNS + size / 512, p)
+        return
+    }
+    var start = p
+    var held = size
+    var cell = __FREE_RUNS
+    while __word(cell) != 0 {
+        let next = __word(cell)
+        let more = __word(next + 8)
+        if next + more == start || start + held == next {
+            __store(cell, __word(next))
+            start = __min(start, next)
+            held += more
+        } else { cell = next }
+    }
+    __store(start, __word(__FREE_RUNS))
+    __store(start + 8, held)
+    __store(__FREE_RUNS, start)
+}
+
+// The first pages of the large block that a cell of the list leads to. The rest waits on.
+fn __takeWaiting(cell: Int, size: Int) -> Int {
+    let p = __word(cell)
+    let held = __word(p + 8)
+    __store(cell, __word(p))
+    __store(__WAITING_BYTES, __word(__WAITING_BYTES) - size)
+    if held > size { __wait(p + size, held - size) }
+    return p
+}
+
+// Whether a released block may wait for the next request. Those that wait already are
+// older than this one, so they go first.
+fn __mayWait(size: Int) -> Bool {
+    var kept = __word(__WAITING_BYTES) + size
+    if (size > 262144 || kept > 1048576 + __word(__MAPPED_BYTES) / 8) && !__soonAgain(kept) {
+        __trimPages()
+        kept = size
+        if !__soonAgain(size) { return false }
+    }
+    __store(__WAITING_BYTES, kept)
+    return true
+}
+
+fn __live() -> Int { return __word(__LIVE_BYTES) }
+fn __peak() -> Int { return __word(__PEAK_BYTES) }
+fn __copied() -> Int { return __word(__COPIED_BYTES) }
+fn __shared() -> Int { return __word(__SHARED_BYTES) }
+
+fn __account(n: Int) { __bump(__LIVE_BYTES, n) }
+fn __metadata(n: Int) { __bump(__METADATA_BYTES, n) }
+fn __copiedMore(n: Int) { __store(__COPIED_BYTES, __copied() + n) }
+
+fn __min(a: Int, b: Int) -> Int {
+    if a < b { return a }
+    return b
+}
+
+// Small blocks stand in areas of 64 KiB that begin at a multiple of this size, so every
+// block finds its area. The header of an area has the next area of a list, the link back
+// or 0, blocks in use, free blocks, the end of the part that has been handed out, the
+// list of its size, and the end of the part that counts as memory in use. It stands at
+// one of 64 places behind the start, and the blocks follow it. Otherwise the headers of
+// all areas would compete for the same few lines of the caches, and so would blocks of
+// the same size.
+// Each size has a list of areas with free blocks at __SIZE_LISTS with 16 bytes: the first area
+// and the size. The first one counts a block too many, so it stays when it becomes empty.
+// The bytes at __SMALL_SIZES map a size of up to 1,024 bytes in steps of 8 to its list, those at
+// __LARGE_SIZES the larger ones in steps of 64.
+fn __areaOf(p: Int) -> Int { return p - p % 65536 + p / 65536 % 64 * 64 }
+
+fn __unlink(area: Int) {
+    let link = __word(area + 8)
+    let next = __word(area)
+    __store(link, next)
+    if next != 0 { __store(next + 8, link) }
+    __store(area + 8, 0)
+}
+
+// Put an area behind the cell that leads to the next one: the start of the list, or the
+// first word of another area.
+fn __link(area: Int, cell: Int) {
+    let next = __word(cell)
+    __store(area, next)
+    if next != 0 { __store(next + 8, area) }
+    __store(area + 8, cell)
+    __store(cell, area)
+}
+
+fn __takeFirst(head: Int, change: Int) {
+    let area = __word(head)
+    if area != 0 { __store(area + 16, __word(area + 16) + change) }
+}
+
+fn __slotSizes() {
+    let sizes = "000400050006000700080010001200140016002000240028003200400048005600720088010401200136016802000232026403280392045605200648077609041016127215281912" + 24
+    var small = 0
+    var large = 0
+    for i in 0..36 {
+        var size = 0
+        for k in 0..4 { size = 10 * size + __byte(sizes + 4 * i + k) - 48 }
+        size *= 8
+        __store(__SIZE_BYTES + 16 * i, size)
+        while small <= 1024 && small <= size {
+            __writeByte(__SMALL_SIZES + small / 8, i)
+            small += 8
+        }
+        while large <= size {
+            __writeByte(__LARGE_SIZES + large / 64, i)
+            large += 64
+        }
+    }
+}
+
+// The list for blocks of a size
+fn __sizeList(n: Int) -> Int {
+    if __word(__SIZE_BYTES) == 0 { __slotSizes() }
+    if n <= 1024 { return __SIZE_LISTS + 16 * __byte(__SMALL_SIZES + (n + 7) / 8) }
+    return __SIZE_LISTS + 16 * __byte(__LARGE_SIZES + (n + 63) / 64)
+}
+
+fn __alloc(n: Int) -> Int {
+    let p = __freeSlot(n)
+    if p != 0 { return p }
+    __store(__ALLOCATIONS, __word(__ALLOCATIONS) + 1)
+    if n > 15296 { return __room(n) }
+    return __newSlot(__sizeList(n))
+}
+
+fn __newSlot(head: Int) -> Int {
+    let size = __word(head + 8)
+    var area = __word(head)
+    while area != 0 && __word(area + 24) == 0 && !__moreBlocks(area, size) {
+        // It is full, so it leaves the list until one of its blocks comes back.
+        __takeFirst(head, -1)
+        __unlink(area)
+        __takeFirst(head, 1)
+        area = __word(head)
+    }
+    if area == 0 {
+        area = __area()
+        __store(area + 16, 1)
+        __store(area + 24, 0)
+        __store(area + 32, area + 64)
+        __store(area + 40, head)
+        __link(area, head)
+        __moreBlocks(area, size)
+    }
+    let p = __word(area + 24)
+    __store(area + 24, __word(p))
+    __store(area + 16, __word(area + 16) + 1)
+    return p
+}
+
+// The next blocks of an area that nobody has used so far, up to 4 KiB of them, become
+// free ones. False when there are none.
+fn __moreBlocks(area: Int, size: Int) -> Bool {
+    let first = __word(area + 32)
+    if first + size > area - area % 65536 + 65536 { return false }
+    if first + size > __word(area + 48) { __usePages(area, first + size) }
+    let count = __max(1, __min(4096, __word(area + 48) - first) / size)
+    var p = first
+    for _ in 1..count {
+        __store(p, p + size)
+        p += size
+    }
+    __store(p, 0)
+    __store(area + 24, first)
+    __store(area + 32, p + size)
+    return true
+}
+
+// More pages of an area count as memory in use, at least up to an address. The kernel
+// fills all of them at once. An area begins with one page, and each step doubles its
+// pages, until the program has shown that it needs many areas.
+fn __usePages(area: Int, least: Int) {
+    let start = area - area % 65536
+    let from = __word(area + 48)
+    var to = (least + 4095) / 4096 * 4096
+    if __word(__PEAK_LIMIT) == 0 {
+        to = __max(to, start + __min(65536, 2 * (from - start)))
+        if __word(__RUN_SIZE) > 2097152 { to = start + 65536 }
+    }
+    // The limit for memory can trim, and this area has to stay.
+    __store(area + 16, __word(area + 16) + 1)
+    __peakCheck(to - from)
+    __store(area + 16, __word(area + 16) - 1)
+    __bump(__MAPPED_BYTES, to - from)
+    __store(area + 48, to)
+    if to - from > 4096 { __sys(28, from, to - from, 23, 0, 0, 0) }
+}
+
+// An area that waits, or the next one of the present run. The first page of a new one
+// holds its header.
+fn __area() -> Int {
+    __metadata(64)
+    let known = __word(__FREE_AREAS)
+    if known != 0 {
+        __store(__FREE_AREAS, __word(known))
+        __store(__WAITING_BYTES, __word(__WAITING_BYTES) - __usedPages(known))
+        return known
+    }
+    __peakCheck(4096)
+    if __word(__RUN_START) == __word(__RUN_END) { __newRun() }
+    let start = __word(__RUN_START)
+    __store(__RUN_START, start + 65536)
+    __bump(__MAPPED_BYTES, 4096)
+    let area = __areaOf(start)
+    __store(area + 48, start + 4096)
+    return area
+}
+
+// Address space for the next areas. It takes no memory until they are used. The kernel
+// only knows pages, so it needs room to begin at a multiple of 64 KiB.
+fn __newRun() {
+    var size = __max(__word(__RUN_SIZE), 524288)
+    var p = __sys(9, 0, size + 65536, 3, 34, -1, 0)
+    if p <= 0 {
+        size = 65536
+        p = __sys(9, 0, size + 65536, 3, 34, -1, 0)
+        if p <= 0 { __fail("out of memory\n") }
+    }
+    let start = (p + 65535) / 65536 * 65536
+    __store(__RUN_START, start)
+    __store(__RUN_END, start + size)
+    __store(__RUN_SIZE, __min(2 * size, 67108864))
+}
+
+fn __usedPages(area: Int) -> Int { return __word(area + 48) - (area - area % 65536) }
+
+fn __release(p: Int, n: Int) {
+    if n > 15296 {
+        __free(p, n)
+        return
+    }
+    if __giveSlot(p) != 0 { __settleArea(__areaOf(p)) }
+}
+
+// An area that was full gets a place among those with free blocks, but the first one
+// stays the first. An empty area waits for a new use, or it goes.
+fn __settleArea(area: Int) {
+    if __word(area + 8) == 0 {
+        let head = __word(area + 40)
+        if __word(head) == 0 {
+            __link(area, head)
+            __takeFirst(head, 1)
+        } else { __link(area, __word(head)) }
+    }
+    if __word(area + 16) != 0 { return }
+    __unlink(area)
+    __metadata(-64)
+    if __mayWait(__usedPages(area)) {
+        __store(area, __word(__FREE_AREAS))
+        __store(__FREE_AREAS, area)
+    } else {
+        __returnArea(area)
+        __unmap(0, 0)
+    }
+}
+
+// The whole area leaves the program, also the pages that never counted.
+fn __returnArea(area: Int) {
+    __store(__MAPPED_BYTES, __word(__MAPPED_BYTES) + 65536 - __usedPages(area))
+    __unmap(area - area % 65536, 65536)
+}

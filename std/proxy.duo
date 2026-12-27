@@ -36,7 +36,7 @@ private record ProxyLink { id: Int, out: Bytes, rest: Bytes, sent: Int = 0, unus
 /// long as both sides want. The server learns the address of the visitor in
 /// `X-Forwarded-For`, the name that the visitor has asked for in `Host` and
 /// `X-Forwarded-Host`, and http or https in `X-Forwarded-Proto`. All headers of the
-/// answer together have at most 8 KiB. Return the Response from the handler. An error
+/// answer together have at most 32 KiB. Return the Response from the handler. An error
 /// says why there is none, usually for the status 502. notSent(reason) tells whether you
 /// can safely try again.
 fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, files, clock, random {
@@ -91,39 +91,47 @@ private fn proxyWords(values: List<Bytes>) -> List<Text> {
     return words
 }
 
-private fn proxyName(line: Bytes) -> Text { return lossyText(line.take(line.indexOf(58, 0))).asciiLower() }
+// Whether a header of the visitor, with its name in lower case, may go on.
+private fn proxyPasses(name: Text, forwarded: Bool) -> Bool {
+    return match name {
+        // These belong to one connection, or the proxy writes them itself.
+        "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "expect" { false }
+        // And these say what only a proxy can know, so a visitor who sends them wants to deceive.
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded" { !forwarded }
+        else { true }
+    }
+}
 
 private fn proxyHead(request: Request, to: PassTo, socket: Bool) -> Result<Bytes> uses net {
-    // These belong to one connection, or the proxy writes them itself.
-    var without = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "expect"]
-    // And these say what only a proxy can know, so a visitor who sends them wants to deceive.
-    if to.forwarded { without += ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded"] }
     var own = emptyList<Text>()
     for line in to.headers {
         let data = line.asBytes()
         if data.indexOf(58, 0) == data.len || data.indexOf(13, 0) < data.len || data.indexOf(10, 0) < data.len || data.indexOf(0, 0) < data.len { return Err("expected a header such as \"Name: value\", found " + quoted(line)) }
-        own.push(proxyName(data).trim().replace("_", "-"))
+        own.push(lossyText(data.take(data.indexOf(58, 0))).asciiLower().trim().replace("_", "-"))
     }
-    let named = proxyWords(requestHeaders("connection")).filter(word => word != "host")
+    // Some servers take X_Gate for X-Gate, so both spellings are one name here.
+    let named = proxyWords(requestHeaders("connection")).map(word => word.replace("_", "-"))
     var out = (request.method + " " + requestTarget() + " HTTP/1.1\r\n").asBytes()
     for line in requestHeaderLines() {
-        // Some servers take X_Gate for X-Gate.
-        let name = proxyName(line).replace("_", "-")
-        if without.contains(name) || own.contains(name) || named.contains(name) { continue }
-        out += line
-        out += "\r\n".asBytes()
+        let name = line.take(line.indexOf(58, 0)).asText().replace("_", "-")
+        if proxyPasses(name, to.forwarded) && !own.contains(name) && (name == "host" || !named.contains(name)) { out += line + "\r\n".asBytes() }
     }
     let host = requestHeader("host")
     // HTTP/1.0 knows requests without a host, and HTTP/1.1 does not.
-    if host == "" && !own.contains("host") { out += ("host: " + (if to.server.startsWith("unix:") { "localhost" } else { to.server }) + "\r\n").asBytes() }
+    if host == "" { out += proxyTells("host", if to.server.startsWith("unix:") { "localhost" } else { to.server }, own) }
     for line in to.headers { out += (line + "\r\n").asBytes() }
-    for told in [["x-forwarded-for", requestAddress()], ["x-forwarded-host", host], ["x-forwarded-proto", if requestSecure() { "https" } else { "http" }]] {
-        if to.forwarded && told[1] != "" && !own.contains(told[0]) { out += (told.join(": ") + "\r\n").asBytes() }
+    if to.forwarded {
+        out += proxyTells("x-forwarded-for", requestAddress(), own)
+        out += proxyTells("x-forwarded-host", host, own)
+        out += proxyTells("x-forwarded-proto", if requestSecure() { "https" } else { "http" }, own)
     }
     if socket { out += "connection: upgrade\r\nupgrade: websocket\r\n".asBytes() }
     if request.body.len > 0 || request.method == "POST" || request.method == "PUT" || request.method == "PATCH" { out += ("content-length: " + intText(request.body.len) + "\r\n").asBytes() }
     return Ok(out + "\r\n".asBytes())
 }
+
+// A header of the proxy, unless `headers` has one with this name.
+private fn proxyTells(name: Text, value: Text, own: List<Text>) -> Bytes { return if value == "" || own.contains(name) { "" } else { (name + ": " + value + "\r\n").asBytes() } }
 
 private fn proxyClosed(link: ProxyLink) -> Text { return if link.unused { UNUSED } else { CLOSED } }
 
@@ -175,34 +183,35 @@ private fn proxyReads(head: Bytes) -> Result<ProxyHead> {
     if first.len < 12 || first.take(7) != "HTTP/1.".asBytes() || first[8] != 32 { return Err("the server does not speak HTTP/1.1") }
     var found = ProxyHead { status: proxyDigits(first.slice(9, 12)), keep: first[7] == 49 }
     if found.status < 100 || found.status > 599 || first.len > 12 && first[12] != 32 { return Err("the server does not speak HTTP/1.1") }
+    var named = emptyList<Text>()
     var at = first.len + 2
     while at < head.len - 2 {
         let stop = head.indexOf(13, at)
-        let line = head.slice(at, stop)
-        let colon = line.indexOf(58, 0)
-        if colon == 0 || colon == line.len || head[stop + 1] != 10 { return Err("the answer has a broken header") }
+        let colon = head.indexOf(58, at)
+        if colon == at || colon >= stop || head[stop + 1] != 10 { return Err("the answer has a broken header") }
         var from = colon + 1
-        var last = line.len
-        while from < last && (line[from] == 32 || line[from] == 9) { from += 1 }
-        while last > from && (line[last - 1] == 32 || line[last - 1] == 9) { last -= 1 }
-        let value = line.slice(from, last)
-        match proxyName(line) {
+        var last = stop
+        while from < last && (head[from] == 32 || head[from] == 9) { from += 1 }
+        while last > from && (head[last - 1] == 32 || head[last - 1] == 9) { last -= 1 }
+        match lossyText(head.slice(at, colon)).asciiLower() {
             "content-length" {
-                let length = proxyDigits(value)
+                let length = proxyDigits(head.slice(from, last))
                 if length < 0 || found.length >= 0 && found.length != length { return Err("the answer has a wrong Content-Length") }
                 found.length = length
             }
             "transfer-encoding" {
-                if found.chunked || lossyText(value).asciiLower() != "chunked" { return Err("the answer has an unknown Transfer-Encoding") }
+                if found.chunked || lossyText(head.slice(from, last)).asciiLower() != "chunked" { return Err("the answer has an unknown Transfer-Encoding") }
                 found.chunked = true
             }
-            "connection" { if proxyWords([value]).contains("close") { found.keep = false } }
-            "content-type" { found.kind = lossyText(value) }
+            "connection" { for word in proxyWords([head.slice(from, last)]) { if word == "close" { found.keep = false } else if word != "keep-alive" && word != "upgrade" { named.push(word.replace("_", "-")) } } }
+            "content-type" { found.kind = lossyText(head.slice(from, last)) }
             "keep-alive", "proxy-connection", "trailer", "upgrade", "date" {}
-            else { found.lines.push(lossyText(line.take(colon)).asBytes() + ": ".asBytes() + value) }
+            else { found.lines.push(head.slice(at, last)) }
         }
         at = stop + 2
     }
+    // What the server names in Connection is for this connection alone.
+    if named.len > 0 { found.lines = found.lines.filter(line => !named.contains(lossyText(line.take(line.indexOf(58, 0))).asciiLower().replace("_", "-"))) }
     for c in found.kind.asBytes() { if c < 32 || c > 126 || found.kind.len > 1024 { return Err("the answer has a wrong Content-Type") } }
     // Two lengths in one answer are a known trick, so nothing else comes over this connection.
     if found.chunked && found.length >= 0 { found.keep = false }

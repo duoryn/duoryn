@@ -1,0 +1,710 @@
+// Connections to other servers: opening, keeping them for the next request, sharing
+// them between workers, and datagrams.
+
+// Outgoing connections are phase 7 of the same records. Their handles carry
+// the generation of the record, so a stale one never reaches a descriptor
+// that something else uses now. Every connection has a name. A kept one waits
+// under it, and the next handler can borrow it in any worker. The supervisor
+// closes what a dead worker held and what nobody has borrowed for a minute.
+// A handler that ends gives up everything that it did not keep. Programs
+// without a server pool have private records at __LINKS. The next slot
+// counts connections in use here and an address of 112 bytes follows at +16.
+// Slot __LAST_KEPT names the descriptor that this process kept last, plus one,
+// and the next slot holds the handle of a reserved place.
+//
+// Behind the records, names, TLS keys and the ends of started programs follow
+// pages of 256 numbers. A connection takes one when a driver first wants to
+// remember more than one number. The words before the pages hold the
+// descriptors of their owners, plus one, and word +112 of a record the number
+// of its page, plus one. Handlers that wait for a free connection count at
+// +104 of the table and sleep on the word at +96, which changes when somebody
+// gives one back. The supervisor clears the count after the death of a worker,
+// and nobody sleeps for more than 20 milliseconds, and one more for each that waits,
+// without another look.
+fn __tablePages(capacity: Int) -> Int { return __min(1024, capacity / 4) }
+
+fn __tableSize(capacity: Int) -> Int { return __fileUses(capacity) + 8 * capacity }
+fn __fileUses(capacity: Int) -> Int { return 2789376 + 640 * capacity + 2056 * __tablePages(capacity) }
+
+fn __pageOwners(table: Int) -> Int { return table + 2789376 + 640 * __word(table + 40) }
+
+fn __linkTable() -> Int {
+    var table = __word(__POOL)
+    if table == 0 { table = __word(__LINKS) }
+    if table == 0 {
+        table = __sys(9, 0, __tableSize(1024), 3, 34, -1, 0)
+        if table <= 0 { return 0 }
+        __store(table + 40, 1024)
+        __store(__LINKS, table)
+    }
+    return table
+}
+
+fn __linkOwner() -> Int {
+    let tag = __word(__OWNER)
+    if tag == 0 { return 2 }
+    return tag
+}
+
+// The record of a connection that this process has open, or zero.
+fn __linkEntry(id: Int) -> Int {
+    let table = __linkTable()
+    let fd = id % 4294967296
+    if table == 0 || id <= 0 || fd >= __word(table + 40) { return 0 }
+    let e = __recordAt(table, fd)
+    if __word(e) != __linkOwner() || __word(e + 24) != 7 || __word(e + 8) != id / 4294967296 { return 0 }
+    return e
+}
+
+fn __linkNamed(table: Int, fd: Int, text: Int, n: Int) -> Bool {
+    let place = __nameAt(table, fd)
+    return __word(__recordAt(table, fd) + 24) == 7 && __word(place + 8) == n && __differ(place + 16, text, n) == n
+}
+
+// Wait until the socket is ready or the time is over.
+fn __linkReady(fd: Int, events: Int, end: Int) -> Bool {
+    while true {
+        let left = end - __nanos()
+        if left <= 0 { return false }
+        __store(__POLL, events * 4294967296 + fd)
+        __handlerWaits()
+        let n = __sys(7, __POLL, 1, left / 1000000 + 1, 0, 0, 0)
+        __handlerGoesOn()
+        if n > 0 { return true }
+        if n < 0 && n != -4 { return false }
+    }
+}
+
+fn __linkQuiet(fd: Int) -> Bool {
+    return __sys(45, fd, __CHUNK_HEAD, 1, 66, 0, 0) == -11
+}
+
+fn __linkDrop(table: Int, fd: Int, e: Int) {
+    if __word(e + 40) != 0 { __secureEnd(fd, e) }
+    if __word(e + 112) != 0 { __cas(__pageOwners(table) + 8 * __word(e + 112) - 8, fd + 1, 0) }
+    let group = __linkGroupOf(table, fd)
+    __store(e + 24, 0)
+    __httpMark()
+    __cas(e, __word(e), 0)
+    __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+    __linkFreed(table, group)
+}
+
+// Handlers that wait for different names sleep in up to 32 groups, one bit
+// for each.
+fn __linkGroup(text: Int, n: Int) -> Int {
+    var bit = 1
+    for i in 0..(5 * __byte(text + n - 1) + __byte(text + n / 2)) % 32 { bit += bit }
+    return bit
+}
+
+fn __linkGroupOf(table: Int, fd: Int) -> Int {
+    let place = __nameAt(table, fd)
+    if __word(place + 8) == 0 { return 1 }
+    return __linkGroup(place + 16, __word(place + 8))
+}
+
+fn __linkWaits(table: Int, change: Int) {
+    var old = __word(table + 104)
+    while old + change >= 0 && !__cas(table + 104, old, old + change) { old = __word(table + 104) }
+}
+
+// Wake one handler of a group. Both sides pass a locked instruction between
+// their write and their look at the other one, so none misses the other.
+fn __linkFreed(table: Int, group: Int) {
+    if __word(table + 104) > 0 {
+        __atomicAdd(table + 96, 1)
+        __sys(202, table + 96, 10, 1, 0, 0, group)
+    }
+}
+
+// One that comes back soon goes to a handler that waits here already. Another process would
+// only wait for it too, so this counts as waiting after 20 milliseconds.
+fn __linkSleep(table: Int, seen: Int, group: Int, end: Int, began: Int) {
+    let now = __nanos()
+    let short = now - began < 20000000
+    // The more there are, the less often each looks, or their looks would be all that is done.
+    var until = __min(end, now + 20000000 + 1000000 * __word(table + 104))
+    if short { until = __min(until, began + 20000000) }
+    __store(__POLL, until / 1000000000)
+    __store(__POLL_MORE, until % 1000000000)
+    if !short { __handlerWaits() }
+    __sys(202, table + 96, 9, seen % 4294967296, __POLL, 0, group)
+    __handlerGoesOn()
+}
+
+// Enter a descriptor under a name and return its handle.
+fn __linkEnter(table: Int, fd: Int, text: Int, n: Int) -> Int {
+    let e = __recordAt(table, fd)
+    let place = __nameAt(table, fd)
+    let generation = __nextGeneration(table)
+    for i in 2..16 { __store(e + 8 * i, 0) }
+    __store(e + 8, generation)
+    __store(place + 8, n)
+    __copy(place + 16, text, n)
+    __store(e + 24, 7)
+    if !__cas(e, 0, __linkOwner()) { __fail("a connection has two owners\n") }
+    var top = __word(table + 32)
+    while fd > top && !__cas(table + 32, top, fd) { top = __word(table + 32) }
+    __store(__LINKS_OPEN, __word(__LINKS_OPEN) + 1)
+    return fd + generation * 4294967296
+}
+
+// Take over a kept connection if it has this name and is still open.
+fn __linkClaim(table: Int, fd: Int, text: Int, n: Int) -> Int {
+    let e = __recordAt(table, fd)
+    if __word(e) != 1 || !__linkNamed(table, fd, text, n) || !__cas(e, 1, __linkOwner()) { return 0 }
+    if __linkNamed(table, fd, text, n) {
+        if __linkQuiet(fd) {
+            let generation = __nextGeneration(table)
+            __store(e + 8, generation)
+            __store(__LINKS_OPEN, __word(__LINKS_OPEN) + 1)
+            return fd + generation * 4294967296
+        }
+        // The other side has closed it in the meantime.
+        __linkDrop(table, fd, e)
+    } else if __word(e + 24) == 7 { __store(e, 1) } else { __httpWait(fd, e, __word(e + 16)) }
+    return 0
+}
+
+// One process at a time counts places or turns one into a connection. The
+// supervisor opens the lock if its owner dies.
+fn __linkLock(table: Int) {
+    while !__cas(table + 72, 0, __linkOwner()) { __pause(20000) }
+}
+
+// Take one place under the limit. An unconnected socket holds it, so it ends
+// with its handler or process like any other connection.
+fn __linkReserve(table: Int, text: Int, n: Int, limit: Int) -> Bool {
+    __linkLock(table)
+    __httpMark()
+    let fd = __sys(41, 1, 524289, 0, 0, 0, 0)
+    var free = fd >= 0 && fd < __word(table + 40)
+    if free {
+        var count = 0
+        for i in 0..__word(table + 32) + 1 {
+            if __word(__recordAt(table, i)) != 0 && __linkNamed(table, i, text, n) { count += 1 }
+        }
+        free = count < limit
+        if free { __store(__RESERVED, __linkEnter(table, fd, text, n)) }
+    }
+    if !free && fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+    __httpMark()
+    __store(table + 72, 0)
+    return free
+}
+
+// Give back a reserved place that has not become a connection.
+fn __linkYield(table: Int) {
+    let id = __word(__RESERVED)
+    let e = __linkEntry(id)
+    if e != 0 {
+        __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
+        __linkDrop(table, id % 4294967296, e)
+    }
+    __store(__RESERVED, 0)
+}
+
+// Close everything that the last handler left open.
+fn __linkEnd() {
+    let table = __linkTable()
+    for fd in 0..__word(table + 32) + 1 {
+        let e = __recordAt(table, fd)
+        if __word(e) == __linkOwner() && __word(e + 24) == 7 { __linkDrop(table, fd, e) }
+    }
+    __store(__LINKS_OPEN, 0)
+}
+
+fn __linkProblem(code: Int) -> Int {
+    if code == -111 { return __error("connection refused") }
+    if code == -110 || code == -11 { return __error("connection timed out") }
+    if code == -101 || code == -113 || code == -99 || code == -97 { return __error("no route to this address") }
+    if code == -2 { return __error("no socket at this path") }
+    if code == -1 || code == -13 { return __error("connection not permitted") }
+    if code == -23 || code == -24 || code == -105 || code == -12 { return __error("too many open connections") }
+    return __error("cannot connect")
+}
+
+// Why an operation of a connection cannot wait this long, or 0.
+fn __badWait(wait: Int, least: Int) -> Int {
+    if wait >= least && wait <= 3600000 { return 0 }
+    return __found(__join(__join("expected a time limit of ", __intText(least)), " to 3600000 ms"), wait)
+}
+
+// The address is a complete socket address for IPv4, IPv6 or a local socket.
+// Without a time the connection may still be on its way. Then it is ready for
+// sending as soon as it stands or has failed.
+fn __openConnection(address: Int, datagram: Int, name: Int, wait: Int) -> Int {
+    let place = __CONNECT_ADDRESS
+    let n = __word(address)
+    let m = __word(name)
+    var family = 0
+    if n > 2 && n <= 110 {
+        __flatten(place, address)
+        family = __byte(place) + 256 * __byte(place + 1)
+    }
+    __drop(address)
+    let table = __linkTable()
+    var problem = __badWait(wait, 0)
+    if problem == 0 {
+        if family != 1 && family != 2 && family != 10 { problem = "expected an address from numericAddress or addresses" } else if m > 112 { problem = __found("expected a name of at most 112 bytes", m) } else if table == 0 { problem = "no memory for connections" }
+    }
+    if problem != 0 {
+        __drop(name)
+        return __error(problem)
+    }
+    let end = __nanos() + wait * 1000000
+    __httpMark()
+    let fd = __sys(41, family, 526337 + datagram, 0, 0, 0, 0)
+    if fd < 0 || fd >= __word(table + 40) {
+        __drop(name)
+        if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+        __httpMark()
+        return __linkProblem(-24)
+    }
+    let text = __SCRATCH
+    __flatten(text, name)
+    __drop(name)
+    let held = __word(__RESERVED)
+    let reserved = held != 0 && __linkNamed(table, held % 4294967296, text, m)
+    // Nobody may count between these two steps and miss both.
+    if reserved { __linkLock(table) }
+    let id = __linkEnter(table, fd, text, m)
+    __httpMark()
+    if reserved {
+        __linkYield(table)
+        __store(table + 72, 0)
+    }
+    let e = __recordAt(table, fd)
+    if table == __word(__POOL) && __word(table + 48) == 0 { __sys(62, __word(table + 56), 17, 0, 0, 0, 0) }
+    let option = __POLL
+    if family != 1 && datagram == 0 {
+        __store(option, 1)
+        __sys(54, fd, 6, 1, option, 4, 0)
+    }
+    var code = __sys(42, fd, place, n, 0, 0, 0)
+    // A local listener with a full queue asks for another attempt.
+    while code == -11 && __nanos() < end {
+        __pause(1000000)
+        code = __sys(42, fd, place, n, 0, 0, 0)
+    }
+    if wait == 0 && (code == -115 || code == -4) { code = 0 } else if code == -115 || code == -4 {
+        code = -110
+        if __linkReady(fd, 4, end) {
+            __store(option, 0)
+            __store(option + 8, 4)
+            code = __sys(55, fd, 1, 4, option, option + 8, 0)
+            if code == 0 { code = -__word(option) }
+        }
+    }
+    if code != 0 {
+        __linkDrop(table, fd, e)
+        __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
+        return __linkProblem(code)
+    }
+    return __success(id, 0)
+}
+
+// A listener for a protocol of the program's own stands in the same table as the
+// connections, and waitConnections names it when somebody waits there.
+fn __openListener(host: Int, port: Int) -> Int { return __openDoor(host, port, 1) }
+
+// Packets that anybody can send there and that it can send to anybody.
+fn __openDatagrams(host: Int, port: Int) -> Int { return __openDoor(host, port, 2) }
+
+fn __openDoor(host: Int, port: Int, kind: Int) -> Int {
+    let own = __word(__LISTENER)
+    __store(__LISTENER, 0)
+    __httpMark()
+    var result = 0
+    if kind == 1 { result = __listenOn(host, port) } else { result = __bindOn(host, port, 2) }
+    let fd = __word(__LISTENER) - 1
+    __store(__LISTENER, own)
+    if fd < 0 {
+        __httpMark()
+        return result
+    }
+    __drop(result)
+    let table = __linkTable()
+    if table == 0 || fd >= __word(table + 40) {
+        __sys(3, fd, 0, 0, 0, 0, 0)
+        __httpMark()
+        return __linkProblem(-24)
+    }
+    // Not for other programs, and accepting never waits.
+    __sys(72, fd, 2, 1, 0, 0, 0)
+    __sys(72, fd, 4, 2048, 0, 0, 0)
+    let id = __linkEnter(table, fd, __SCRATCH, 0)
+    __httpMark()
+    return __success(id, 0)
+}
+
+// The port of a listener, 0 for a local socket and for anything else.
+fn __listenerPort(id: Int) -> Int {
+    if __linkEntry(id) == 0 { return 0 }
+    let addr = __PORT_ADDRESS
+    __store(addr, 0)
+    __store(addr + 16, 16)
+    if __sys(51, id % 4294967296, addr, addr + 16, 0, 0, 0) != 0 || __byte(addr) != 2 && __byte(addr) != 10 { return 0 }
+    return __byte(addr + 2) * 256 + __byte(addr + 3)
+}
+
+// The address of the sender and the contents of the next packet, or an empty list when the
+// time is over. A packet may be empty.
+fn __receiveDatagram(id: Int, wait: Int) -> Int {
+    let late = __badWait(wait, 0)
+    if late != 0 { return __error(late) }
+    if __linkEntry(id) == 0 { return __error("connection is not open") }
+    let fd = id % 4294967296
+    let end = __nanos() + wait * 1000000
+    let addr = __SCRATCH
+    let data = __room(65536)
+    var found = __references(0)
+    var problem = 0
+    while problem == 0 {
+        __store(addr + 64, 28)
+        let n = __sys(45, fd, data, 65536, 64, addr, addr + 64)
+        let size = __word(addr + 64) % 4294967296
+        if n >= 0 && (size == 16 || size == 28) {
+            found = __listPush(__listPush(found, __span(addr, size)), __span(data, n))
+            break
+        }
+        if n >= 0 || n == -107 || n == -22 { problem = "this connection takes no packets, open one with openDatagrams" } else if n == -11 {
+            if wait == 0 || !__linkReady(fd, 1, end) { break }
+        } else if n != -4 { problem = __join("cannot receive a packet: ", __reason(n)) }
+    }
+    __free(data, 65536)
+    if problem == 0 { return __success(found, 1) }
+    __drop(found)
+    return __error(problem)
+}
+
+fn __sendDatagram(id: Int, address: Int, data: Int) -> Int {
+    let n = __word(data)
+    let size = __word(address)
+    let addr = __SCRATCH
+    __fill(addr, 0, 32)
+    if size == 16 || size == 28 { __flatten(addr, address) }
+    __drop(address)
+    var problem = 0
+    if __byte(addr) != 2 && __byte(addr) != 10 || __byte(addr + 1) != 0 { problem = "expected the address of a packet or one from numericAddress" }
+    else if __byte(addr + 2) == 0 && __byte(addr + 3) == 0 { problem = "no packet can go to port 0" }
+    else if n > 65507 { problem = __found("a packet has at most 65507 bytes", n) }
+    else if __linkEntry(id) == 0 { problem = "connection is not open" }
+    var code = -11
+    if problem == 0 {
+        let fd = id % 4294967296
+        let end = __nanos() + 1000000000
+        let room = __room(n + 1)
+        __flatten(room, data)
+        // While the queue of the system is full, it waits for up to a second.
+        while code == -4 || code == -11 {
+            code = __sys(44, fd, room, n, 16448, addr, size)
+            if code == -11 && !__linkReady(fd, 4, end) { break }
+        }
+        __free(room, n + 1)
+    }
+    __drop(data)
+    if problem != 0 { return __error(problem) }
+    if code >= 0 { return __success(1, 0) }
+    if code == -90 { return __error("the packet is too large for the way there") }
+    if code == -32 || code == -107 || code == -106 || code == -22 { return __error("this connection sends no packets there, open one with openDatagrams") }
+    return __linkProblem(code)
+}
+
+fn __acceptConnection(id: Int) -> Int {
+    if __linkEntry(id) == 0 { return __error("listener is not open") }
+    let table = __linkTable()
+    while true {
+        __httpMark()
+        let fd = __sys(288, id % 4294967296, 0, 0, 526336, 0, 0)
+        var connection = 0
+        if fd >= __word(table + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 { connection = __linkEnter(table, fd, __SCRATCH, 0) }
+        __httpMark()
+        if fd == -11 { return __success(__none(), 1) }
+        if fd >= 0 {
+            if connection == 0 { return __linkProblem(-24) }
+            __store(__POLL, 1)
+            __sys(54, fd, 6, 1, __POLL, 4, 0)
+            if table == __word(__POOL) && __word(table + 48) == 0 { __sys(62, __word(table + 56), 17, 0, 0, 0, 0) }
+            return __success(__success(connection, 0), 1)
+        }
+        if fd == -22 || fd == -95 || fd == -88 { return __error("this connection is no listener") }
+        // Somebody who has gone again while waiting does not count.
+        if fd == -23 || fd == -24 || fd == -105 || fd == -12 { return __linkProblem(-24) }
+        if fd != -4 && fd != -103 && fd != -71 && fd != -104 { return __error(__join("cannot accept a connection: ", __reason(fd))) }
+    }
+}
+
+// Borrow a kept connection. Zero means that fewer than the limit exist. It
+// reserves a place, so the caller can open another one under the same name.
+// At the limit, wait until a connection is free.
+fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
+    let table = __linkTable()
+    let n = __word(name)
+    var problem = __badWait(wait, 0)
+    if problem == 0 {
+        if n < 1 || n > 112 { problem = __found("expected a name of 1 to 112 bytes", n) } else if limit < 1 { problem = __found("expected a limit of at least 1 connection", limit) } else if table == 0 { problem = "no memory for connections" }
+    }
+    if problem != 0 {
+        __drop(name)
+        return __error(problem)
+    }
+    let text = __SCRATCH
+    __flatten(text, name)
+    __drop(name)
+    if __word(__RESERVED) != 0 { __linkYield(table) }
+    // The last connection of this process is most likely free.
+    let last = __word(__LAST_KEPT) - 1
+    if last >= 0 {
+        let id = __linkClaim(table, last, text, n)
+        if id != 0 { return __success(id, 0) }
+    }
+    let began = __nanos()
+    let end = began + wait * 1000000
+    let group = __linkGroup(text, n)
+    var waits = false
+    while true {
+        if waits { __linkWaits(table, 1) }
+        let seen = __word(table + 96)
+        let id = __linkFind(table, text, n, limit)
+        if waits {
+            if id < 0 { __linkSleep(table, seen, group, end, began) }
+            __linkWaits(table, -1)
+        }
+        if id >= 0 { return __success(id, 0) }
+        if __nanos() >= end { return __error("no free connection") }
+        waits = true
+    }
+}
+
+// The handle of a kept connection with this name, 0 for a reserved place and
+// -1 if all are in use.
+fn __linkFind(table: Int, text: Int, n: Int, limit: Int) -> Int {
+    var count = 0
+    for fd in 0..__word(table + 32) + 1 {
+        let e = __recordAt(table, fd)
+        if __word(e) != 0 && __linkNamed(table, fd, text, n) {
+            let id = __linkClaim(table, fd, text, n)
+            if id != 0 { return id }
+            if __word(e) != 0 { count += 1 }
+        }
+    }
+    // Without a limit of its own the descriptors of the program are the limit.
+    if limit >= __word(table + 40) || count < limit && __linkReserve(table, text, n, limit) { return 0 }
+    return -1
+}
+
+// Leave a connection open under its name for a later handler. If there is
+// unread input at that time, both sides disagree about where they are, and
+// the next borrower closes it instead.
+fn __keepConnection(id: Int) -> Bool {
+    let e = __linkEntry(id)
+    if e == 0 { return false }
+    let table = __linkTable()
+    let fd = id % 4294967296
+    __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
+    if __word(table) != 0 || __word(__nameAt(table, fd) + 8) == 0 || __word(e + 40) != 0 && !__secureIdle(fd, e) {
+        __linkDrop(table, fd, e)
+        return false
+    }
+    __store(__LAST_KEPT, fd + 1)
+    __store(e + 16, __word(table + 16) + 120)
+    let group = __linkGroupOf(table, fd)
+    __cas(e, __linkOwner(), 1)
+    __linkFreed(table, group)
+    return true
+}
+
+// The address of one of the 256 numbers of a connection, or zero.
+fn __linkPlace(fd: Int, e: Int, place: Int, make: Bool) -> Int {
+    if place == 0 { return e + 104 }
+    let table = __linkTable()
+    let owners = __pageOwners(table)
+    let pages = __tablePages(__word(table + 40))
+    var page = __word(e + 112)
+    if page == 0 && make {
+        var i = 0
+        while page == 0 && i < pages {
+            if __word(owners + 8 * i) == 0 {
+                // The record comes first. After a sudden end, whoever closes
+                // the connection then gives the page back.
+                __store(e + 112, i + 1)
+                if __cas(owners + 8 * i, 0, fd + 1) { page = i + 1 }
+            }
+            i += 1
+        }
+        __store(e + 112, page)
+        if page != 0 { __fill(owners + 8 * pages + 2048 * page - 2048, 0, 2048) }
+    }
+    if page == 0 { return 0 }
+    return owners + 8 * pages + 2048 * page - 2048 + 8 * place
+}
+
+// Numbers that stay with a connection for the next handlers that borrow it,
+// for example a session key. There are 256 places, and each starts with zero.
+// False means that the connection is gone or that no page is left.
+fn __markConnection(id: Int, place: Int, value: Int) -> Bool {
+    let e = __linkEntry(id)
+    if e == 0 || place < 0 || place > 255 { return false }
+    let at = __linkPlace(id % 4294967296, e, place, value != 0)
+    if at == 0 { return value == 0 }
+    __store(at, value)
+    return true
+}
+
+fn __connectionMark(id: Int, place: Int) -> Int {
+    let e = __linkEntry(id)
+    if e == 0 || place < 0 || place > 255 { return 0 }
+    let at = __linkPlace(id % 4294967296, e, place, false)
+    if at == 0 { return 0 }
+    return __word(at)
+}
+
+fn __closeConnection(id: Int) -> Bool {
+    let e = __linkEntry(id)
+    if e == 0 { return false }
+    __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
+    __linkDrop(__linkTable(), id % 4294967296, e)
+    return true
+}
+
+fn __sendData(id: Int, data: Int, wait: Int) -> Int {
+    var problem = __badWait(wait, 1)
+    if problem == 0 && __linkEntry(id) == 0 { problem = "connection is not open" }
+    if problem == 0 {
+        let fd = id % 4294967296
+        let end = __nanos() + wait * 1000000
+        let e = __linkEntry(id)
+        var n = __word(data)
+        if __word(e + 40) != 0 {
+            let code = __secureSend(fd, e, data, 0, end)
+            if code == -62 { problem = "timed out" } else if code < 0 { problem = "connection lost" }
+            n = 0
+        }
+        var done = 0
+        while done < n && problem == 0 {
+            let size = __chunk(data, done)
+            var flags = 0
+            if done + size < n { flags = 32768 }
+            let k = __httpPush(fd, __addr(data, done), size, flags)
+            if k < 0 { problem = "connection lost" } else {
+                done += k
+                if k < size && !__linkReady(fd, 4, end) { problem = "timed out" }
+            }
+        }
+    }
+    __drop(data)
+    if problem != 0 { return __error(problem) }
+    return __success(1, 0)
+}
+
+// Send from a position on what the connection takes without waiting. The
+// result is the next position. A record of an encrypted connection may leave
+// only in part. The rest of it stays in a private block then, and the position
+// at its start until all of it is on its way. So nothing is left to do when
+// the position is the end of the data.
+fn __sendSome(id: Int, data: Int, from: Int) -> Int {
+    let n = __word(data)
+    let e = __linkEntry(id)
+    let fd = id % 4294967296
+    var at = from
+    var problem = 0
+    if e == 0 { problem = "connection is not open" } else if from < 0 || from > n { problem = __found(__join("expected a position from 0 to ", __intText(n)), from) } else {
+        var open = true
+        if __word(e + 40) != 0 {
+            at = __secureSend(fd, e, data, from, 0)
+            open = false
+        }
+        while open && at < n {
+            let size = __chunk(data, at)
+            var flags = 0
+            if at + size < n { flags = 32768 }
+            let k = __httpPush(fd, __addr(data, at), size, flags)
+            if k < 0 { at = k } else { at += k }
+            open = k == size
+        }
+    }
+    __drop(data)
+    if problem != 0 { return __error(problem) }
+    if at >= 0 { return __success(at, 0) }
+    // The first data on a new connection also finds out whether it stands.
+    if at == -111 || at == -110 || at == -113 || at == -101 { return __linkProblem(at) }
+    return __error("connection lost")
+}
+
+// What poll() has to look at for a connection. All bits stand for one that
+// does not have to wait, because it is gone or has contents in memory.
+fn __linkWatch(id: Int, events: Int) -> Int {
+    let e = __linkEntry(id)
+    if e == 0 { return -1 }
+    let hold = __word(e + 48)
+    if events == 1 && __word(e + 40) != 0 && (__word(e + 56) != 0 || hold != 0 && __word(hold) == 1) { return -1 }
+    return events * 4294967296 + id % 4294967296
+}
+
+// Wait until one of several connections can go on. Those of the first list
+// want to receive and those of the second to send. The result names all that
+// are ready, and nobody when the time is over.
+fn __waitConnections(receiving: Int, sending: Int, wait: Int) -> Int {
+    let a = __word(receiving)
+    let n = a + __word(sending)
+    let end = __nanos() + __min(__max(wait, 0), 3600000) * 1000000
+    let set = __room(8 * n + 8)
+    var found = __packed(0)
+    var count = -4
+    while count == -4 {
+        var left = __max(0, end - __nanos()) / 1000000
+        if __nanos() + 1000000 * left < end { left += 1 }
+        for i in 0..n {
+            var watch = 0
+            if i < a { watch = __linkWatch(__word(receiving + 32 + 8 * i), 1) } else { watch = __linkWatch(__word(sending + 32 + 8 * (i - a)), 4) }
+            if watch < 0 { left = 0 }
+            __store(set + 8 * i, watch)
+        }
+        if left > 0 { __handlerWaits() }
+        count = __sys(7, set, n, left, 0, 0, 0)
+        __handlerGoesOn()
+    }
+    for i in 0..n {
+        let watch = __word(set + 8 * i)
+        if count < 0 || watch < 0 || watch >= 281474976710656 || watch % 4294967296 == 4294967295 {
+            var id = 0
+            if i < a { id = __word(receiving + 32 + 8 * i) } else { id = __word(sending + 32 + 8 * (i - a)) }
+            found = __listPush(found, id)
+        }
+    }
+    // Whoever waits by the clock of a test would never come to the end otherwise.
+    if count == 0 && __word(__TEST_MARK) != 0 { __testPass(1000000 * __min(__max(wait, 0), 3600000)) }
+    __free(set, 8 * n + 8)
+    __drop(receiving)
+    __drop(sending)
+    return found
+}
+
+// Return what has arrived, up to a limit. Empty bytes mark the end. Without a
+// time only what is there already counts.
+fn __receiveData(id: Int, most: Int, wait: Int) -> Int {
+    let late = __badWait(wait, 0)
+    if late != 0 { return __error(late) }
+    if most < 1 || most > 16777216 { return __error(__found("expected a size of 1 to 16777216 bytes", most)) }
+    if __linkEntry(id) == 0 { return __error("connection is not open") }
+    let fd = id % 4294967296
+    let end = __nanos() + wait * 1000000
+    let e = __linkEntry(id)
+    if __word(e + 40) != 0 { return __secureReceive(fd, e, most, end) }
+    let place = __POLL
+    while true {
+        if wait > 0 && !__linkReady(fd, 1, end) { return __error("timed out") }
+        __store(place, 0)
+        __sys(16, fd, 21531, place, 0, 0, 0)
+        let data = __bytes(__min(__httpLater(__word(place), 1), most), 0)
+        let n = __sys(45, fd, __addr(data, 0), __word(data), 64, 0, 0)
+        if n == __word(data) { return __success(data, 1) }
+        if n >= 0 { return __success(__take(data, n), 1) }
+        __drop(data)
+        if n != -11 && n != -4 { return __error("connection lost") }
+        if n == -11 && wait == 0 { return __error("timed out") }
+    }
+}

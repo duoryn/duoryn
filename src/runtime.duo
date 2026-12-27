@@ -1,0 +1,43 @@
+// The private runtime stands in several files, one for each topic, and this is their order.
+// The functions of a program follow it, so another order makes other programs.
+const RUNTIME: List<Text> = [
+    "globals", "start", "memory", "buffers", "checks", "input", "files", "shared", "launch", "objects", "numbers", "parallel",
+    "store", "jsontext", "listening", "requests", "streams", "clients", "server", "supervisor", "burial", "counters", "websocket",
+    "connections", "system", "tests", "lists", "text", "json", "maps", "sorting", "programs", "digests", "curves", "tls", "tlsserver",
+]
+
+const FILE_MARK = "// The file "
+
+// The source of the runtime, from its folder or from a single file. In front of each file
+// of the folder stands a line with its path, for the messages.
+fn runtimeSource(path: Text) -> Bytes uses files, workspace, console {
+    if path.endsWith(".duo") { return contentsOf(path) }
+    var all = bytes(0)
+    for name in RUNTIME {
+        let file = path + "/" + name + ".duo"
+        all = all + (FILE_MARK + file + "\n").asBytes() + contentsOf(file)
+    }
+    return all
+}
+
+// Where the file of the runtime starts that holds this position, or -1 when it came from a
+// single file.
+fn runtimeFile(position: Int) -> Int uses workspace {
+    let mark = FILE_MARK.asBytes()
+    var at = position
+    while at >= 0 {
+        if at == 0 || source(at - 1) == 10 {
+            var same = 0
+            while same < mark.len && source(at + same) == mark[same] { same += 1 }
+            if same == mark.len { return at }
+        }
+        at -= 1
+    }
+    return -1
+}
+
+fn runtimePath(start: Int) -> Text uses workspace {
+    var end = start
+    while source(end) != 10 { end += 1 }
+    return spanText(start + FILE_MARK.len, end)
+}

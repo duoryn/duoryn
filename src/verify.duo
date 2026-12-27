@@ -26,7 +26,7 @@ fn verifyCompiler() uses workspace, console, files, executable {
     }
     resetCompiler()
     workSet(36, 1)
-    compile("src/compiler.duo", ownFile("src/core.duo"), true)
+    compile("src/compiler.duo", runtimeSource("src/core"), true)
     link()
     let rebuilt = image()
     if rebuilt != ownFile("duoryn") {

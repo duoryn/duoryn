@@ -1,0 +1,203 @@
+// Files, folders and the store of a program.
+// The arguments are on the stack, the result is in RAX, and -1 means that nothing here fits. See dispatch.
+
+// Files by their paths.
+fn fileCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if (sig == 3 || sig == 31) && (named(id, "readFile") || named(id, "readText")) {
+        effect(4)
+        if sig == 3 {
+            immediate(1073741824)
+            pushValue()
+        }
+        if named(id, "readText") {
+            runtime("__readText")
+            return typeOf(2, 3)
+        }
+        runtime("__readFile")
+        return typeOf(2, 4)
+    }
+    if named(id, "readRange") && sig == 311 {
+        effect(4)
+        runtime("__readRange")
+        return typeOf(2, 4)
+    }
+    if named(id, "readRangeInto") && sig == 314 {
+        effect(4)
+        runtime("__readRangeInto")
+        return typeOf(2, 4)
+    }
+    if named(id, "fileBytes") && (sig == 3 || sig == 311) {
+        if sig == 3 { emit("6a 00 6a ff") }
+        effect(4)
+        effect(64)
+        runtime("__fileBytes")
+        return typeOf(2, 4)
+    }
+    if named(id, "writeFile") && sig == 34 {
+        effect(4)
+        runtime("__writeFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "createFile") && sig == 34 {
+        effect(4)
+        runtime("__createFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "appendFile") && sig == 34 {
+        effect(4)
+        runtime("__appendFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "renameFile") && sig == 33 {
+        effect(4)
+        runtime("__renameFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "deleteFile") && sig == 3 {
+        effect(4)
+        runtime("__deleteFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "fileInfo") && sig == 3 {
+        effect(4)
+        runtime("__fileInfo")
+        return typeOf(2, typeOf(1, 1))
+    }
+    return -1
+}
+
+// Folders, and the version that a link of an app names.
+fn folderCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "listDir") && sig == 3 {
+        effect(4)
+        runtime("__listDir")
+        return typeOf(2, typeOf(1, 3))
+    }
+    if named(id, "createDir") && sig == 3 {
+        effect(4)
+        runtime("__createDir")
+        return typeOf(2, 2)
+    }
+    if named(id, "deleteDir") && sig == 3 {
+        effect(4)
+        runtime("__deleteDir")
+        return typeOf(2, 2)
+    }
+    if named(id, "workingDirectory") && sig == 0 {
+        effect(4)
+        runtime("__workingDir")
+        return 3
+    }
+    if named(id, "appDirectory") && sig == 0 {
+        effect(4)
+        runtime("__appDir")
+        return 3
+    }
+    if named(id, "activateSlot") && sig == 33 {
+        effect(4)
+        runtime("__activateSlot")
+        return typeOf(2, 2)
+    }
+    return -1
+}
+
+// Files that stay open, and locks.
+fn openFileCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "openFile") && sig == 32 {
+        effect(4)
+        runtime("__openDisk")
+        return typeOf(2, 1)
+    }
+    if named(id, "readAt") && sig == 111 {
+        effect(4)
+        effect(64)
+        runtime("__diskRead")
+        return typeOf(2, 4)
+    }
+    if named(id, "writeAt") && sig == 114 {
+        effect(4)
+        runtime("__diskWrite")
+        return typeOf(2, 2)
+    }
+    if named(id, "syncFile") && sig == 1 {
+        effect(4)
+        runtime("__diskSync")
+        return typeOf(2, 2)
+    }
+    if named(id, "openSize") && sig == 1 {
+        effect(4)
+        runtime("__diskSize")
+        return typeOf(2, 1)
+    }
+    if named(id, "resizeFile") && sig == 11 {
+        effect(4)
+        runtime("__diskResize")
+        return typeOf(2, 2)
+    }
+    if named(id, "reserveFile") && sig == 11 {
+        effect(4)
+        runtime("__diskReserve")
+        return typeOf(2, 2)
+    }
+    if named(id, "closeFile") && sig == 1 {
+        effect(4)
+        runtime("__diskClose")
+        return typeOf(2, 2)
+    }
+    if named(id, "lockFile") && sig == 32 {
+        effect(4)
+        runtime("__lockFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "tryLockFile") && sig == 32 {
+        effect(4)
+        runtime("__tryLockFile")
+        return typeOf(2, 2)
+    }
+    if named(id, "unlockFile") && sig == 0 {
+        effect(4)
+        runtime("__unlockFile")
+        return 0
+    }
+    return -1
+}
+
+// The store. The calls with lists are in listArguments.
+fn storeCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "dbGet") && sig == 33 {
+        effect(256)
+        runtime("__dbGet")
+        return typeOf(2, typeOf(5, 3))
+    }
+    if named(id, "dbKeys") && sig == 3331 {
+        effect(256)
+        runtime("__dbKeys")
+        return typeOf(2, typeOf(1, 3))
+    }
+    if named(id, "dbPut") && sig == 333 {
+        effect(256)
+        runtime("__dbPut")
+        return typeOf(2, 2)
+    }
+    if named(id, "dbReplace") && sig == 3333 {
+        effect(256)
+        runtime("__dbReplace")
+        return typeOf(2, 2)
+    }
+    if named(id, "dbDelete") && sig == 33 {
+        effect(256)
+        runtime("__dbDelete")
+        return typeOf(2, 2)
+    }
+    if named(id, "dbBackup") && sig == 3 {
+        effect(256)
+        runtime("__dbBackup")
+        return typeOf(2, 4)
+    }
+    if named(id, "dbRecover") && sig == 3 {
+        effect(256)
+        runtime("__dbRecover")
+        return typeOf(2, typeOf(1, 4))
+    }
+    return -1
+}

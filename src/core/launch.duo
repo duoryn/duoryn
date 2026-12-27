@@ -1,0 +1,32 @@
+// Starting the program that the compiler has just built.
+
+fn __writeImage(fd: Int, v: Int) {
+    var i = 0
+    while i < __word(v) {
+        let n = __chunk(v, i)
+        __send(fd, __addr(v, i), n)
+        i += n
+    }
+}
+
+// The run and test commands hand their just-built ELF to Linux using a
+// temporary, anonymous file. A successful exec replaces the compiler and
+// closes this descriptor, so application RSS excludes the compiler.
+fn __launch(v: Int, skip: Int) {
+    if skip < 0 || skip > __argc() {
+        __fail("invalid argument offset\n")
+    }
+    let sp = __given()
+    let argv = sp + 8 + skip * 8
+    let envp = sp + 24 + 8 * __argc()
+    let name = __LAUNCH_NAME
+    let label = "duoryn-run"
+    __copy(name, label + 24, __word(label))
+    let fd = __sys(319, name, 1, 0, 0, 0, 0)
+    if fd < 0 {
+        __fail("cannot create temporary executable, use build -o\n")
+    }
+    __writeImage(fd, v)
+    __sys(322, fd, name + 16, argv, envp, 4096, 0)
+    __fail("cannot start temporary executable, use build -o\n")
+}

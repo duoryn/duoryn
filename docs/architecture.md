@@ -18,11 +18,14 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [inline.duo](../src/inline.duo) | Small functions in the place of their calls |
 | [cache.duo](../src/cache.duo) | Embedding and restoring relocatable runtime code |
 | [parser.duo](../src/parser.duo) and [locals.duo](../src/locals.duo) | Typed expressions, control flow, retention checks and consumer lifetimes |
+| [calls.duo](../src/calls.duo) | The call of a function or of an operation, from its parenthesis to its result |
+| [workers.duo](../src/workers.duo) | Operations such as `serveHttp` and `parallelMap`, which get a function because another process calls it |
 | [constants.duo](../src/constants.duo) | Constants at the top level and patterns that a program prepares once |
 | [unused.duo](../src/unused.duo) | Lines and names that nothing uses |
 | [usage.duo](../src/usage.duo) | The version, all commands with their words, and the help |
 | [places.duo](../src/places.duo) | Updates of variables, fields and elements in place |
 | [maps.duo](../src/maps.duo) | Types and calls of maps, list and text operations |
+| [each.duo](../src/each.duo) | Operations that go through a list with an expression, such as `items.map(item => item.name)` |
 | [enums.duo](../src/enums.duo) | Enums, and `match` for enums, Int and Text |
 | [schema.duo](../src/schema.duo) | Descriptions of types for `toJson` and `fromJson` |
 | [machine.s](../src/machine.s) and [machine.duo](../src/machine.duo) | Hand-written routines for copying, comparing, hashing, sorting, decimal conversion and the allocator |
@@ -32,7 +35,8 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [aggregates.duo](../src/aggregates.duo) | Records, lists, specialization and float lowering |
 | [choices.duo](../src/choices.duo) | `if` and `match` as statements and as values, and parts that leave |
 | [assertions.duo](../src/assertions.duo) | `assert`, and the values in its message |
-| [builtins.duo](../src/builtins.duo) | Checked runtime calls and their required effects |
+| [builtins.duo](../src/builtins.duo) | Which operation of the language a call means, for its name and the types of its arguments |
+| [bytes.duo](../src/bytes.duo), [memory.duo](../src/memory.duo), [files.duo](../src/files.duo), [network.duo](../src/network.duo) and [system.duo](../src/system.duo) | These operations by topic: Bytes and Text, shared memory, files and stores, servers and connections, and what a program gets from the system. Each one says which types it takes, which effect it needs and which function of the runtime does it |
 | [arithmetic.duo](../src/arithmetic.duo) | Checked operators |
 | [exact.duo](../src/exact.duo) | Numbers in the source and operators for the type `Decimal` of the module `decimal` |
 | [rows.duo](../src/rows.duo) | Lists that hold the plain words of their records and enum values themselves |
@@ -54,7 +58,7 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [editor.duo](../src/editor.duo) and [answers.duo](../src/answers.duo) | The language server, and what the compiler knows about one place of a program |
 | [maintenance.duo](../src/maintenance.duo) | Commands for stores, local installation, rollback and dependency snapshots |
 | [disk.duo](../src/disk.duo) | The source files of a project, and replacing a file without a moment in which it is missing |
-| [core.duo](../src/core.duo) | Private runtime for memory, text, aggregates, parallel work, system calls and services |
+| [runtime.duo](../src/runtime.duo) and [core](../src/core) | The order of the files of the private runtime, and these files: one for each topic, such as memory, the store or the server. Each begins with a line that says what it holds. [globals.duo](../src/core/globals.duo) names the words of the global area and says which file owns them |
 | [commands.duo](../src/commands.duo) | Formatting, documentation, diagnostics, project scaffolding and contract comparison |
 | [verify.duo](../src/verify.duo) | Reproducibility and end-to-end release checks |
 
@@ -63,12 +67,12 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 A source distribution includes the native compiler executable as its seed. A machine with no Duoryn executable needs one compatible seed to begin.
 
 ```sh
-./duoryn bootstrap src/compiler.duo src/core.duo -o duoryn.next
+./duoryn bootstrap src/compiler.duo src/core -o duoryn.next
 ./duoryn.next build src/compiler.duo -o duoryn.check
 cmp duoryn.next duoryn.check
 ```
 
-Use output paths in an existing directory. Rebuilding a marked executable stages an atomic replacement. The `bootstrap` command reads trusted core source explicitly. The following build uses the core embedded in the new compiler. On a release build the resulting files match byte for byte, including the installed `duoryn`. If a change affects the emitted machine code, iterate the build with the latest compiler and compare consecutive outputs.
+Use output paths in an existing directory. Rebuilding a marked executable stages an atomic replacement. The `bootstrap` command reads trusted core source explicitly, from the folder or from one file with all of it. The following build uses the core embedded in the new compiler. On a release build the resulting files match byte for byte, including the installed `duoryn`. If a change affects the emitted machine code, iterate the build with the latest compiler and compare consecutive outputs.
 
 For the full verification, run `./duoryn verify` from the distribution root. It compares a rebuilt image with `./duoryn`, executes examples in separate processes and runs the standard library and runtime tests. For three rebuilds and an additional 100,000 deterministic checks of slices, snapshots, mutations, list access and release counters, run `./duoryn verify --production`. Long-running tests and measurements run independently. Reproducibility demonstrates consistency for these inputs. Correctness also depends on independent tests and review of the compiler and runtime. `python3 scripts/reproduce.py` builds the compiler with an [older release](releases.md#check-the-compiler), so that the file in the repository does not have to speak for itself.
 
@@ -133,7 +137,7 @@ After writing the files the installer checks the compiler bytes and marks the sl
 - Target Linux x86-64 with 4 KiB pages. The compiler uses fixed workspace regions with bounds checks, listed in [tables.duo](../src/tables.duo). They take memory only as far as a program fills them. The source of a program and all its modules can have 16 MiB. Further limits are 8,000,000 tokens, 100,000 functions, 5,000 versions of one generic function, 100,000 composite types, 1,700,000 record fields across a compilation, 64 MB of native output, 16 parameters and 1,024 simultaneous locals per function. On a system without overcommitted memory and in the portable edition the compiler has 128 MiB for everything. The source then can have 2 MB, with 525,000 tokens, 18,000 different names, 4,600 functions, 8,000 composite types, 24,000 record fields and 2.5 MB of native output.
 - A buffer request can allocate at most 1 GiB. Range reads require seekable inputs. Regular reads support bounded streams. Compiled functions check stack headroom. Iterative aggregate cleanup avoids recursive destruction. The compiler and runtime are experimental and have no formal safety proof.
 - The listener defaults to loopback. An explicit `listenOn` accepts a numeric IPv4 or IPv6 address, `"::"` for both kinds, or the path of a local socket. The server speaks HTTP/1.1 and HTTP/1.0 with connections that stay open, pipelining, streams and WebSocket. It accepts up to 16 KiB of headers and 1 MiB of fixed-length or chunked body. `bodyLimit(bytes)` sets another limit for bodies. Use origin-form requests. Trailers remain unsupported. The module `https` adds TLS 1.3 to a server. See [the server](#the-server).
-- Each process handles one request at a time. Waiting clients occupy no worker, and while a handler waits, another process stands in for it. Processes have separate heaps. Shared application state needs a store, shared counters or another service. The example uses four workers.
+- Each process handles one request at a time. Waiting clients occupy no worker, and while a handler waits or computes for long, another process stands in for it. Processes have separate heaps. Shared application state needs a store, shared counters or another service. The example uses four workers.
 - Treat data and request bytes as untrusted input. Use recoverable operations for conversions, validate list indexes and cap file reads. The release assumes trusted program and runtime sources. It has no general sandbox for executing arbitrary user code.
 
 ### The server
@@ -165,11 +169,12 @@ A function that waits for a name sleeps on a number in the memory that all proce
 | Idle connection | 75 seconds |
 | Response or message of which the client takes less than 4 KiB | 10 seconds |
 | Client that has its last answer and still sends | 10 seconds |
-| Headers that the handler adds to an answer | 8 KiB |
+| Headers that the handler adds to an answer | 32 KiB |
 | WebSocket message, incoming and outgoing | 1 MiB and 16 MiB |
 | Waiting messages of a WebSocket client, above which nothing more is read from it | 1 MiB |
 | WebSocket ping, and answer to it | after 30 seconds, within 10 seconds. A slow client first takes what was sent before the ping, at least 4 KiB in 10 seconds |
 | Shutdown after SIGTERM or SIGINT | 10 seconds |
+| Connection joined with another server, after SIGTERM or SIGINT | 3 seconds without a byte |
 | Open descriptors | the hard limit of the process, at most 65,536 |
 
 The pool answers 413 to a body above 1 MiB, or above the number of bytes in `bodyLimit(bytes)`. After `bodyLimit(bytes, true)` the handler answers instead: it gets such a request without the body, `bodyTooLarge()` is true, and the connection ends after the answer.

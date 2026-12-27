@@ -148,6 +148,9 @@ the gateway without TLS.
 - `python3 -B tests/client_fuzz.py --seconds 60` sends many outgoing requests
   at once to servers that split, delay, cut and refuse their answers, and
   compares each result with a model.
+- `python3 -B tests/proxy_fuzz.py --seconds 60` sends random headers through
+  `passOn`, in both directions, whole, broken, in single bytes and as large as
+  the limit, and compares what arrives with a model of the rules.
 - `python3 -B tests/postgres_fuzz.py --seconds 60` answers the PostgreSQL client
   with random tables and damages many of these answers and logins. It compares
   each whole answer with a model, and no damage may stop the program or hold it

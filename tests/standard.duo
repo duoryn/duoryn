@@ -1,7 +1,7 @@
 test "bounded input and recoverable paths" uses files {
-    match readFile("src/core.duo", 10) {
+    match readFile("src/compiler.duo", 10) {
         Ok(inputData) { assert(false) }
-        Err(reason) { assert(reason == "longer than the limit of 10 bytes: src/core.duo") }
+        Err(reason) { assert(reason == "longer than the limit of 10 bytes: src/compiler.duo") }
     }
     match readFile("") {
         Ok(inputData) { assert(false) }

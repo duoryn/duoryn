@@ -1,0 +1,919 @@
+// Files and folders: reading whole or in parts, writing, locks, open files for data of
+// one's own, and which descriptor belongs to whom.
+
+fn __readRange(path: Int, start: Int, count: Int) -> Int {
+    return __readWindow(path, start, count, 0)
+}
+
+fn __readRangeInto(path: Int, start: Int, buffer: Int) -> Int {
+    return __readWindow(path, start, __word(buffer), buffer)
+}
+
+fn __readWindow(path: Int, start: Int, count: Int, buffer: Int) -> Int {
+    if start < 0 || count < 0 || count > 1073741824 {
+        if buffer != 0 { __drop(buffer) }
+        return __error(__join("expected a start from 0 and a length of 0 to 1 GiB for ", path))
+    }
+    let fd = __open(__dup(path), 2048)
+    if fd < 0 {
+        if buffer != 0 { __drop(buffer) }
+        return __pathError(path, fd)
+    }
+    let length = __sys(8, fd, 0, 2, 0, 0, 0)
+    if length < 0 {
+        if buffer != 0 { __drop(buffer) }
+        __close(fd)
+        return __error(__join("only a file has parts that can be read, not a pipe: ", path))
+    }
+    var n = 0
+    if start < length { n = __min(count, length - start) }
+    // A short final read must have its own exact-size descriptor. In all
+    // other cases overwrite only a direct, uniquely owned allocation.
+    var data = buffer
+    if data != 0 && (n != count || __word(data + 8) != 1 || __word(data + 16) <= 0 || __word(data + 24) != 0) {
+        __drop(data)
+        data = 0
+    }
+    if data == 0 { data = __bytes(n, 0) }
+    var pos = 0
+    var code = 0
+    while pos < n && code == 0 {
+        let got = __sys(17, fd, __addr(data, pos), n - pos, start + pos, 0, 0)
+        if got > 0 { pos += got } else if got == 0 { code = 1 } else if got != -4 { code = got }
+    }
+    __close(fd)
+    if code < 0 {
+        __drop(data)
+        return __pathError(path, code)
+    }
+    __drop(path)
+    if pos < n { return __success(__take(data, pos), 1) }
+    return __success(data, 1)
+}
+
+// Bytes of a file that stay there until something reads them. Such a view has
+// the descriptor plus one at +32, the place of its first byte at +40 and the
+// path at +48. An answer of the server takes the descriptor over instead of
+// reading anything, see __httpReply.
+fn __fileBytes(path: Int, start: Int, count: Int) -> Int {
+    if start < 0 || count < -1 { return __error(__join("expected a start and a length from 0 for ", path)) }
+    let fd = __open(__dup(path), 2048)
+    if fd < 0 { return __pathError(path, fd) }
+    let info = __FILE_INFO
+    var code = __sys(5, fd, info, 0, 0, 0, 0)
+    let kind = __number32(info + 24) / 4096
+    if code == 0 && kind == 4 { code = -21 }
+    if code != 0 {
+        __close(fd)
+        return __pathError(path, code)
+    }
+    let size = __word(info + 48)
+    // A pipe, a device and some files of the system do not tell their size.
+    if (kind != 8 || size == 0) && start == 0 && count < 0 { return __readStream(path, fd, 1073741824) }
+    if kind != 8 {
+        __close(fd)
+        return __error(__join("only a file has parts that can be read, not a pipe: ", path))
+    }
+    var n = 0
+    if start < size { n = size - start }
+    if count >= 0 { n = __min(n, count) }
+    // The optimizer relies on no length above 2^60, and a file with holes can say that it is longer.
+    if n > 1152921504606846976 {
+        __close(fd)
+        return __error(__join("more than 1 EiB of one file, read it in parts: ", path))
+    }
+    if n == 0 {
+        __close(fd)
+        __drop(path)
+        return __success("", 1)
+    }
+    let v = __view(n, 24)
+    __store(v + 16, -6)
+    __keepsFile(fd)
+    __store(v + 32, fd + 1)
+    __store(v + 40, start)
+    __store(v + 48, path)
+    return __success(v, 1)
+}
+
+// Slot __LAST_VIEW has the largest descriptor that such a view has ever had.
+fn __keepsFile(fd: Int) { __store(__LAST_VIEW, __max(__word(__LAST_VIEW), fd)) }
+
+// A part of such a view also stays in its file. An empty one needs no file.
+fn __filePart(v: Int, from: Int, n: Int) -> Int {
+    if n == 0 {
+        __drop(v)
+        return ""
+    }
+    var part = v
+    if __word(v + 8) != 1 {
+        let fd = __copyFile(__word(v + 32) - 1)
+        if fd < 0 { __end(__join(__join(__reason(fd), ": "), __word(v + 48))) }
+        part = __view(n, 24)
+        __store(part + 16, -6)
+        __keepsFile(fd)
+        __store(part + 32, fd + 1)
+        __store(part + 40, __word(v + 40))
+        __store(part + 48, __dup(__word(v + 48)))
+        __drop(v)
+    }
+    __store(part, n)
+    __store(part + 40, __word(part + 40) + from)
+    return part
+}
+
+// Read the bytes of such a view to an address. The result is 0 or what went wrong.
+fn __filled(v: Int, to: Int) -> Int {
+    let n = __word(v)
+    var done = 0
+    while done < n {
+        let got = __sys(17, __word(v + 32) - 1, to + done, n - done, __word(v + 40) + done, 0, 0)
+        if got > 0 { done += got } else if got == 0 { return __shorter(v) } else if got != -4 { return __field(__pathError(__dup(__word(v + 48)), got), 1) }
+    }
+    return 0
+}
+
+fn __shorter(v: Int) -> Int { return __join("the file became shorter while it was read: ", __dup(__word(v + 48))) }
+
+// Something needs the bytes themselves. From now on they are an ordinary buffer.
+fn __fetch(v: Int) {
+    let n = __word(v)
+    if n > 1073741824 { __end(__join("a file above 1 GiB can only be the body of an answer, or be read in parts with readRange: ", __word(v + 48))) }
+    let size = (n + 4095) / 4096 * 4096
+    let data = __room(size)
+    let problem = __filled(v, data)
+    if problem != 0 { __end(problem) }
+    __close(__word(v + 32) - 1)
+    __drop(__word(v + 48))
+    __store(v + 16, data)
+    __store(v + 32, size)
+    __account(n)
+}
+
+fn __readStream(path: Int, fd: Int, limit: Int) -> Int {
+    let buffer = __map(65536)
+    var data = ""
+    var running = true
+    var code = 0
+    while running {
+        // Wait for data or the end. The descriptor is nonblocking.
+        __store(__POLL, 4294967296 + fd)
+        __sys(7, __POLL, 1, -1, 0, 0, 0)
+        let n = __sys(0, fd, buffer, __min(65536, limit - __word(data) + 1), 0, 0, 0)
+        if n > 0 {
+            if __word(data) + n > limit {
+                code = 1
+                running = false
+            } else {
+                data = __join(data, __span(buffer, n))
+            }
+        } else if n != -4 && n != -11 {
+            code = n
+            running = false
+        }
+    }
+    __close(fd)
+    __free(buffer, 65536)
+    if code != 0 {
+        __drop(data)
+        if code == 1 { return __tooLong(path, limit) }
+        return __pathError(path, code)
+    }
+    __drop(path)
+    return __success(data, 1)
+}
+
+fn __writeBytes(v: Int) {
+    __writeImage(1, v)
+    __drop(v)
+}
+
+// One call to the kernel for all of the data, so that lines of several processes
+// do not mix.
+fn __appendFile(path: Int, data: Int) -> Int {
+    let fd = __open(__dup(path), 134209)
+    if fd < 0 {
+        __drop(data)
+        return __createError(path, fd)
+    }
+    let whole = __solid(data)
+    var code = __writeWhole(fd, __addr(whole, 0), __word(whole))
+    __drop(whole)
+    if code == 0 { code = __sys(74, fd, 0, 0, 0, 0, 0) }
+    if __close(fd) != 0 && code == 0 { code = -5 }
+    if code != 0 { return __pathError(path, code) }
+    return __confirmed(path)
+}
+
+// Write everything. The result is 0 or the code of the failure.
+fn __writeWhole(fd: Int, p: Int, n: Int) -> Int {
+    var done = 0
+    while done < n {
+        let part = __sys(1, fd, p + done, n - done, 0, 0, 0)
+        if part > 0 { done += part } else if part == 0 { return -5 } else if part != -4 { return part }
+    }
+    return 0
+}
+
+// The last step of a change: bring the entry in the folder to the disk.
+fn __confirmed(path: Int) -> Int {
+    if !__syncParent(path) { return __error(__join("the change is done, but the system does not confirm that it is on the disk: ", path)) }
+    __drop(path)
+    return __success(1, 0)
+}
+
+fn __deleteFile(path: Int) -> Int {
+    let p = __SCRATCH
+    var code = -22
+    if __pathAt(p, path) { code = __sys(87, p, 0, 0, 0, 0, 0) }
+    if code != 0 { return __pathError(path, code) }
+    return __confirmed(path)
+}
+
+// One consistent look at a path: size in bytes, modification time in
+// milliseconds and kind. Files are 0, directories 1 and all others 2.
+fn __fileInfo(path: Int) -> Int {
+    let n = __word(path)
+    let p = __SCRATCH
+    if n < 1 || n > 4095 { return __pathError(path, -22) }
+    __flatten(p, path)
+    __writeByte(p + n, 0)
+    if __find(p, p + n, 0) != p + n { return __pathError(path, -22) }
+    let info = __FILE_INFO
+    let code = __sys(4, p, info, 0, 0, 0, 0)
+    if code != 0 { return __pathError(path, code) }
+    __drop(path)
+    let mode = __number32(info + 24) / 4096
+    var kind = 2
+    if mode == 8 { kind = 0 }
+    if mode == 4 { kind = 1 }
+    let values = __packed(3)
+    __store(values, 3)
+    __store(values + 32, __word(info + 48))
+    __store(values + 40, __word(info + 88) * 1000 + __word(info + 96) / 1000000)
+    __store(values + 48, kind)
+    return __success(values, 1)
+}
+
+// Lock a file for everybody who asks for the same one. A lock for writing is
+// alone, locks for reading share. The word at __FILE_LOCK holds the descriptor
+// plus one. The end of the process or of a pool worker frees the lock, and so
+// does the end of a request. While this process waited, somebody can have given
+// the name to another file. Then that one is locked.
+fn __lockFile(path: Int, write: Bool) -> Int { return __lockAs(path, write, 0) }
+fn __tryLockFile(path: Int, write: Bool) -> Int { return __lockAs(path, write, 4) }
+
+// With 4 as the last value it says false in place of waiting for the lock of somebody else.
+fn __lockAs(path: Int, write: Bool, now: Int) -> Int {
+    if __word(__FILE_LOCK) != 0 { return __error(__join("this process holds a lock already, so it cannot lock ", path)) }
+    var kind = 1
+    var flags = 524352
+    if write { kind = 2 flags = 524354 }
+    let name = __SCRATCH
+    while true {
+        let fd = __open(__dup(path), flags)
+        if fd < 0 { return __createError(path, fd) }
+        if now == 0 { __handlerWaits() }
+        var locked = __sys(73, fd, kind + now, 0, 0, 0, 0)
+        while locked == -4 { locked = __sys(73, fd, kind + now, 0, 0, 0, 0) }
+        __handlerGoesOn()
+        if locked != 0 {
+            __close(fd)
+            if locked == -11 {
+                __drop(path)
+                return __success(0, 0)
+            }
+            return __pathError(path, locked)
+        }
+        __pathAt(name, path)
+        if __leadsTo(name, fd) {
+            __drop(path)
+            __store(__FILE_LOCK, fd + 1)
+            return __success(1, 0)
+        }
+        __close(fd)
+    }
+}
+
+// Whether a name still leads to an open file.
+fn __leadsTo(name: Int, fd: Int) -> Bool {
+    let info = __NAME_INFO
+    if __sys(5, fd, info, 0, 0, 0, 0) != 0 || __sys(4, name, info + 160, 0, 0, 0, 0) != 0 { return false }
+    return __word(info) == __word(info + 160) && __word(info + 8) == __word(info + 168)
+}
+
+// A lock belongs to the name. When the process that holds it puts another file in
+// this place, the new one has to be locked before. Otherwise somebody else could
+// read and change it while the holder still works.
+fn __holdsLock(name: Int) -> Bool {
+    let fd = __word(__FILE_LOCK) - 1
+    return fd >= 0 && __leadsTo(name, fd)
+}
+
+fn __passLock(fd: Int) {
+    __close(__word(__FILE_LOCK) - 1)
+    __store(__FILE_LOCK, fd + 1)
+}
+
+fn __unlockFile() {
+    let fd = __word(__FILE_LOCK) - 1
+    __store(__FILE_LOCK, 0)
+    if fd >= 0 { __close(fd) }
+}
+
+// Files that stay open. The program knows them by a number from 1. The words from
+// __DISKS hold their descriptors + 1, so no number reaches a descriptor of the
+// server or of anything else. The workers of a server share one table of
+// descriptors, so only what runs before serveHttp opens and closes files.
+fn __openDisk(path: Int, write: Bool) -> Int {
+    if __word(__WORKER) != 0 { return __error(__join("open this file before serveHttp, then all workers can use it: ", path)) }
+    var file = 0
+    while file < 32 && __word(__DISKS + 8 * file) != 0 { file += 1 }
+    if file == 32 { return __error(__join("32 files are open already, close one before ", path)) }
+    // Without waiting for somebody at the other end of a pipe
+    var flags = 526336
+    if write { flags = 526402 }
+    let fd = __open(__dup(path), flags)
+    if fd < 0 {
+        if write { return __createError(path, fd) }
+        return __pathError(path, fd)
+    }
+    // A folder can be opened for reading, and a pipe has no places.
+    let length = __sys(8, fd, 0, 2, 0, 0, 0)
+    if length < 0 || length == 9223372036854775807 {
+        __close(fd)
+        return __error(__join("expected a file with places that can be read, not a pipe or a folder: ", path))
+    }
+    __store(__DISKS + 8 * file, fd + 1)
+    __store(__DISKS_FAILED, __and(__word(__DISKS_FAILED), -1 - __shiftLeft(1, file)))
+    if write { return __diskCreated(path, file) }
+    __drop(path)
+    return __success(file + 1, 0)
+}
+
+// A new file must still be in its folder after a crash of the machine.
+fn __diskCreated(path: Int, file: Int) -> Int {
+    if !__syncParent(path) { return __diskEnd(file, __join("the system does not confirm that this file is on the disk: ", path)) }
+    __drop(path)
+    return __success(file + 1, 0)
+}
+
+fn __diskEnd(file: Int, reason: Int) -> Int {
+    __close(__word(__DISKS + 8 * file) - 1)
+    __store(__DISKS + 8 * file, 0)
+    return __error(reason)
+}
+
+// The descriptor of an open file, or -1.
+fn __diskOf(file: Int) -> Int {
+    if file < 1 || file > 32 { return -1 }
+    return __word(__DISKS - 8 + 8 * file) - 1
+}
+
+fn __diskError(file: Int, code: Int) -> Int {
+    if code == -9 && __diskOf(file) < 0 { return __error(__join("no file is open with the number ", __intText(file))) }
+    if code == -9 { return __error(__join("this file is open for reading only, number ", __intText(file))) }
+    if code == -22 { return __error(__join("the system does not know this place or cannot do this with open file ", __intText(file))) }
+    return __error(__join(__join(__reason(code), ": open file "), __intText(file)))
+}
+
+fn __diskRead(file: Int, start: Int, count: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    if start < 0 || count < 0 || count > 1073741824 { return __error("expected a start from 0 and a length of 0 to 1 GiB") }
+    let v = __bytes(count, 0)
+    var n = 0
+    while n < count {
+        let got = __sys(17, fd, __addr(v, n), count - n, start + n, 0, 0)
+        if got > 0 { n += got } else if got == 0 { return __success(__take(v, n), 1) } else if got != -4 {
+            __drop(v)
+            return __diskError(file, got)
+        }
+    }
+    return __success(v, 1)
+}
+
+fn __diskWrite(file: Int, start: Int, data: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 || start < 0 {
+        __drop(data)
+        if fd < 0 { return __diskError(file, -9) }
+        return __error("expected a place from 0")
+    }
+    let whole = __solid(data)
+    let n = __word(whole)
+    var done = 0
+    var code = 0
+    while done < n && code == 0 {
+        let part = __sys(18, fd, __addr(whole, done), n - done, start + done, 0, 0)
+        if part > 0 { done += part } else if part == 0 { code = -5 } else if part != -4 { code = part }
+    }
+    __drop(whole)
+    if code != 0 { return __diskError(file, code) }
+    return __success(1, 0)
+}
+
+// After a failure the system may have forgotten what it could not write. It tells that
+// only once, and only one of the processes that share the file, so its next answer would
+// be yes to lost data. The word at __DISKS_FAILED has a bit for each file that failed in this
+// process or in the one that started it, and the word at +104 of the shared region the
+// same for all workers. It counts from then on, whatever the system says.
+fn __diskSync(file: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    var code = __sys(75, fd, 0, 0, 0, 0, 0)
+    while code == -4 { code = __sys(75, fd, 0, 0, 0, 0, 0) }
+    let bit = __shiftLeft(1, file - 1)
+    if code != 0 {
+        __store(__DISKS_FAILED, __or(__word(__DISKS_FAILED), bit))
+        if __word(__POOL) != 0 {
+            let all = __word(__POOL) + 104
+            var old = __word(all)
+            while !__cas(all, old, __or(old, bit)) { old = __word(all) }
+        }
+        return __diskError(file, code)
+    }
+    var failed = __word(__DISKS_FAILED)
+    if __word(__POOL) != 0 { failed = __or(failed, __word(__word(__POOL) + 104)) }
+    if __and(failed, bit) != 0 { return __error(__join("an earlier syncFile failed, so data can be missing on the disk: end the program and read the file again, open file ", __intText(file))) }
+    return __success(1, 0)
+}
+
+fn __diskSize(file: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    let n = __sys(8, fd, 0, 2, 0, 0, 0)
+    if n < 0 { return __diskError(file, n) }
+    return __success(n, 0)
+}
+
+fn __diskResize(file: Int, size: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    if size < 0 { return __error("expected a size from 0") }
+    var code = __sys(77, fd, size, 0, 0, 0, 0)
+    while code == -4 { code = __sys(77, fd, size, 0, 0, 0, 0) }
+    // The system calls a file without the right to write an invalid one.
+    if code == -22 { code = -9 }
+    if code != 0 { return __diskError(file, code) }
+    return __success(1, 0)
+}
+
+// Take room on the disk now, so that a later write into this part does not find it full.
+fn __diskReserve(file: Int, size: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    if size < 1 { return __error("expected a size from 1") }
+    var code = __sys(285, fd, 0, 0, size, 0, 0)
+    while code == -4 { code = __sys(285, fd, 0, 0, size, 0, 0) }
+    if code != 0 { return __diskError(file, code) }
+    return __success(1, 0)
+}
+
+fn __diskClose(file: Int) -> Int {
+    let fd = __diskOf(file)
+    if fd < 0 { return __diskError(file, -9) }
+    if __word(__WORKER) != 0 { return __error("the other workers still use this file, so it stays open until the server ends") }
+    __store(__DISKS - 8 + 8 * file, 0)
+    let code = __close(fd)
+    if code != 0 { return __diskError(file, code) }
+    return __success(1, 0)
+}
+
+// Copy a path into one of the buffers for system calls. False when no file can
+// have this name.
+fn __pathAt(p: Int, path: Int) -> Bool {
+    let n = __word(path)
+    if n < 1 || n > 4095 { return false }
+    __flatten(p, path)
+    __writeByte(p + n, 0)
+    return __find(p, p + n, 0) == p + n
+}
+
+// Create a folder, and the ones above it where they are missing. The answer is
+// false for one that was there already.
+fn __createDir(path: Int) -> Int {
+    let p = __SCRATCH
+    if !__pathAt(p, path) { return __pathError(path, -22) }
+    var code = __sys(83, p, 493, 0, 0, 0, 0)
+    if code == -2 {
+        var end = __word(path)
+        while end > 0 && __byte(p + end - 1) == 47 { end -= 1 }
+        while end > 0 && __byte(p + end - 1) != 47 { end -= 1 }
+        if end == 0 { return __pathError(path, code) }
+        let above = __createDir(__span(p, end))
+        if __word(above + 32) == 0 {
+            __drop(path)
+            return above
+        }
+        __drop(above)
+        __pathAt(p, path)
+        code = __sys(83, p, 493, 0, 0, 0, 0)
+    }
+    if code == -17 && __sys(4, p, __FILE_INFO, 0, 0, 0, 0) == 0 && __number32(__FILE_INFO + 24) / 4096 == 4 {
+        __drop(path)
+        return __success(0, 0)
+    }
+    if code != 0 { return __pathError(path, code) }
+    return __confirmed(path)
+}
+
+fn __deleteDir(path: Int) -> Int {
+    let p = __SCRATCH
+    var code = -22
+    if __pathAt(p, path) { code = __sys(84, p, 0, 0, 0, 0, 0) }
+    if code != 0 { return __pathError(path, code) }
+    return __confirmed(path)
+}
+
+// Give a file or a folder another name on the same file system. A file that has
+// the name already is replaced.
+fn __renameFile(from: Int, to: Int) -> Int {
+    let a = __SCRATCH
+    let b = a + 4096
+    if !__pathAt(a, from) {
+        __drop(to)
+        return __pathError(from, -22)
+    }
+    if !__pathAt(b, to) {
+        __drop(from)
+        return __pathError(to, -22)
+    }
+    var next = -1
+    if __holdsLock(b) {
+        next = __openNamed(524288)
+        if next >= 0 { __sys(73, next, 6, 0, 0, 0, 0) }
+    }
+    let code = __sys(82, a, b, 0, 0, 0, 0)
+    if next >= 0 { if code == 0 { __passLock(next) } else { __close(next) } }
+    if code != 0 {
+        // Without the first one there is nothing to rename. Everything else can
+        // lie at both of them.
+        if __sys(6, a, __FILE_INFO, 0, 0, 0, 0) != 0 {
+            __drop(to)
+            return __pathError(from, -2)
+        }
+        if code == -22 { return __error(__join(__join(from, " cannot move into itself: "), to)) }
+        return __createError(__join(__join(from, " to "), to), code)
+    }
+    let ok = __syncParent(from)
+    __drop(from)
+    if !ok { return __error(__join("the change is done, but the system does not confirm that it is on the disk: ", to)) }
+    return __confirmed(to)
+}
+
+// Replace a file as a whole or create it. The contents are complete and on the
+// disk under a name of their own before they take the right one. So readers and
+// a crash of the machine leave the old file or the new one. The new file keeps
+// the access rights of the old one and, where the system allows it, the owner
+// and the group.
+fn __writeFile(path: Int, data: Int) -> Int {
+    let a = __SCRATCH
+    let b = a + 4096
+    let info = __FILE_INFO
+    var code = 0
+    var mode = -1
+    if !__pathAt(b, path) { code = -22 }
+    if code == 0 { code = __sys(6, b, info, 0, 0, 0, 0) }
+    if code == 0 {
+        mode = __number32(info + 24)
+        if mode / 4096 != 8 { code = -1000 }
+        if mode / 4096 == 4 { code = -21 }
+        if mode / 4096 == 10 { code = -40 }
+        // The new file takes the place of the old one, but nobody should lose a
+        // file that they have protected against changes.
+        if code == 0 { code = __sys(21, b, 2, 0, 0, 0, 0) }
+    }
+    if code == -2 { code = 0 }
+    if code != 0 {
+        __drop(data)
+        return __pathError(path, code)
+    }
+    let owner = __number32(info + 28)
+    let group = __number32(info + 32)
+    var end = __word(path)
+    while end > 0 && __byte(b + end - 1) != 47 { end -= 1 }
+    let own = __join(__join(".duoryn-", __intText(__sys(39, 0, 0, 0, 0, 0, 0))), __join("-", __intText(__nanos())))
+    let fd = __open(__join(__span(b, end), own), 524481)
+    if fd < 0 {
+        __drop(data)
+        return __createError(path, fd)
+    }
+    var done = 0
+    while done < __word(data) && code == 0 {
+        let n = __sys(1, fd, __addr(data, done), __chunk(data, done), 0, 0, 0)
+        if n > 0 { done += n } else if n != -4 { code = n }
+        if n == 0 { code = -5 }
+    }
+    __drop(data)
+    if mode >= 0 && code == 0 {
+        // The owner first, since a change of it takes rights away.
+        if __sys(93, fd, owner, group, 0, 0, 0) != 0 { __sys(93, fd, -1, group, 0, 0, 0) }
+        code = __sys(91, fd, mode % 512, 0, 0, 0, 0)
+    }
+    if code == 0 { code = __sys(74, fd, 0, 0, 0, 0, 0) }
+    let passes = code == 0 && mode >= 0 && __holdsLock(b)
+    if passes { __sys(73, fd, 6, 0, 0, 0, 0) } else if __close(fd) != 0 && code == 0 { code = -5 }
+    if code == 0 { code = __sys(82, a, b, 0, 0, 0, 0) }
+    if code != 0 {
+        if passes { __close(fd) }
+        __sys(87, a, 0, 0, 0, 0, 0)
+        return __pathError(path, code)
+    }
+    if passes { __passLock(fd) }
+    return __confirmed(path)
+}
+
+// The reason why the system refused something, and the path. Its number helps
+// with the rare ones.
+fn __pathError(path: Int, code: Int) -> Int {
+    return __error(__join(__join(__reason(code), ": "), path))
+}
+
+fn __reason(code: Int) -> Int {
+    var reason = 0
+    if code == -1 || code == -13 { reason = "permission denied" }
+    if code == -2 { reason = "no such file or folder" }
+    if code == -5 { reason = "the disk or device reports an error" }
+    if code == -12 { reason = "the system has no memory left" }
+    if code == -16 { reason = "the system uses it, for example as a mount point" }
+    if code == -17 { reason = "it exists already" }
+    if code == -18 { reason = "the new name is on another file system" }
+    if code == -20 { reason = "a file stands where a folder should be" }
+    if code == -21 { reason = "expected a file, found a folder" }
+    if code == -22 { reason = "invalid file name" }
+    if code == -23 || code == -24 { reason = "too many open files" }
+    if code == -26 { reason = "a running program cannot be changed" }
+    if code == -27 { reason = "the file would be too large" }
+    if code == -28 { reason = "no space left on the disk" }
+    if code == -30 { reason = "read-only file system" }
+    if code == -32 { reason = "nobody reads it any more" }
+    if code == -36 { reason = "the name is too long" }
+    if code == -37 { reason = "no more locks" }
+    if code == -39 { reason = "the folder is not empty" }
+    if code == -40 { reason = "expected a file, found a link" }
+    if code == -122 { reason = "the disk quota is used up" }
+    if code == -1000 { reason = "expected a file, found a device or pipe" }
+    if reason != 0 { return reason }
+    return __join("the system refused with error ", __intText(-code))
+}
+
+// The same for something new. What does not exist then is its folder.
+fn __createError(path: Int, code: Int) -> Int {
+    if code == -2 { return __error(__join("its folder does not exist: ", path)) }
+    return __pathError(path, code)
+}
+
+// Linux getdents64. Copy each name before reusing the kernel buffer.
+// The filesystem decides the order, and "." and ".." are omitted.
+// A name that is no text, for a message, such as "caf\xe9".
+fn __oddName(name: Int) -> Int {
+    let digits = "0123456789abcdef"
+    var out = "\""
+    for i in 0..__word(name) {
+        let c = __byte(__addr(name, i))
+        if c > 31 && c < 127 { out = __join(out, __span(__addr(name, i), 1)) } else {
+            out = __join(__join(__join(out, "\\x"), __span(__addr(digits, c / 16), 1)), __span(__addr(digits, c % 16), 1))
+        }
+    }
+    __drop(name)
+    return __join(out, "\"")
+}
+
+fn __listDir(path: Int) -> Int {
+    let fd = __open(__dup(path), 198656)
+    if fd < 0 { return __pathError(path, fd) }
+    let buf = __map(32768)
+    var names = __references(8)
+    var more = true
+    var problem = 0
+    while more && problem == 0 {
+        let n = __sys(217, fd, buf, 32768, 0, 0, 0)
+        if n == 0 { more = false }
+        if n < 0 && n != -4 { problem = "cannot read the folder " }
+        var pos = 0
+        while pos < n && problem == 0 {
+            let p = buf + pos
+            if n - pos < 20 {
+                problem = "incomplete directory entry "
+            } else {
+                let length = __byte(p + 16) + 256 * __byte(p + 17)
+                if length < 20 || length > n - pos {
+                    problem = "invalid directory entry "
+                } else {
+                    let name = p + 19
+                    let end = __find(name, p + length, 0)
+                    if end == name || end == p + length {
+                        problem = "invalid directory name "
+                    } else if !(__byte(name) == 46 && (end == name + 1 || end == name + 2 && __byte(name + 1) == 46)) {
+                        let text = __span(name, end - name)
+                        if !__valid(text) {
+                            problem = __join(__join("the name ", __oddName(text)), " is not valid UTF-8, rename this file in ")
+                        } else if __word(names) >= 1048576 {
+                            problem = "more than 1048576 names in "
+                            __drop(text)
+                        } else {
+                            names = __listPush(names, text)
+                        }
+                    }
+                }
+                pos += length
+            }
+        }
+    }
+    __free(buf, 32768)
+    __close(fd)
+    if problem != 0 { __drop(names) return __error(__join(problem, path)) }
+    __drop(path)
+    return __success(names, 1)
+}
+
+fn __open(path: Int, flags: Int) -> Int {
+    let p = __SCRATCH
+    let n = __word(path)
+    if n == 0 || n > 4095 {
+        __drop(path)
+        return -22
+    }
+    for i in 0..n {
+        let b = __byte(__addr(path, i))
+        if b == 0 {
+            __drop(path)
+            return -22
+        }
+        __writeByte(p + i, b)
+    }
+    __writeByte(p + n, 0)
+    __drop(path)
+    return __openNamed(flags)
+}
+
+// Open the zero-terminated name in the path buffer.
+fn __openNamed(flags: Int) -> Int { return __openAt(__SCRATCH, flags) }
+
+fn __openAt(name: Int, flags: Int) -> Int {
+    __httpMark()
+    let fd = __ownFile(__sys(2, name, flags, 384, 0, 0, 0), flags != 2048)
+    __httpMark()
+    return fd
+}
+
+// Another descriptor for the same open file.
+fn __copyFile(file: Int) -> Int {
+    __httpMark()
+    let fd = __ownFile(__sys(72, file, 1030, 0, 0, 0, 0), false)
+    __httpMark()
+    return fd
+}
+
+// The workers of a pool share one descriptor table, and nothing is closed when one of
+// them dies. So behind the pages of the shared region stands a word for each number. It
+// says to whom the file belongs: 0 for nobody or a connection, 1 + i for worker i and
+// 16383 for what was open before serveHttp. 16384 more says that the worker writes it or
+// locks it. From 65536 on it counts how often this has changed. The word at +1120 of the
+// region has the highest number that a worker has had.
+//
+// Who opens, passes on or closes a file does it between two calls of __httpMark. The
+// count goes up after the file has its new place and before it is closed.
+fn __fileUse(fd: Int) -> Int {
+    let pool = __word(__POOL)
+    return pool + __fileUses(__word(pool + 40)) + 8 * fd
+}
+
+fn __fileBelongs(fd: Int, owner: Int) {
+    if fd >= __word(__word(__POOL) + 40) { return }
+    let use = __fileUse(fd)
+    __store(use, (__word(use) / 65536 + 1) * 65536 + owner)
+}
+
+// The result of opening a file. From now on it belongs to this worker.
+fn __ownFile(fd: Int, writes: Bool) -> Int {
+    if __word(__WORKER) == 0 || fd < 0 { return fd }
+    let pool = __word(__POOL)
+    if fd >= __word(pool + 40) {
+        __sys(3, fd, 0, 0, 0, 0, 0)
+        return -24
+    }
+    var top = __word(pool + 1120)
+    while fd > top && !__cas(pool + 1120, top, fd) { top = __word(pool + 1120) }
+    var owner = __word(__OWNER) / 2
+    if writes { owner += 16384 }
+    __fileBelongs(fd, owner)
+    return fd
+}
+
+// Close the file that a connection has in this place.
+fn __leaveFile(place: Int) {
+    let fd = __word(place) - 1
+    if fd < 0 { return }
+    __httpMark()
+    __store(place, 0)
+    __fileBelongs(fd, 0)
+    __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+}
+
+// Every file that is open now belongs to the program. One question to the system is
+// enough for the first 1024 numbers. When it gives no answer, they all count as open.
+// Above them, __httpMissing leaves alone what no worker has ever had.
+fn __filesBefore(capacity: Int) {
+    let list = __SCRATCH
+    let n = __min(1024, capacity)
+    for fd in 0..n { __store(list + 8 * fd, fd) }
+    __sys(7, list, n, 0, 0, 0, 0)
+    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), 16383) } }
+}
+
+fn __close(fd: Int) -> Int {
+    if __word(__WORKER) == 0 || fd < 0 { return __sys(3, fd, 0, 0, 0, 0, 0) }
+    // Unlock first. Ending between the next steps must not block others.
+    __sys(73, fd, 8, 0, 0, 0, 0)
+    __httpMark()
+    __fileBelongs(fd, 0)
+    let code = __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+    return code
+}
+
+fn __readText(path: Int, limit: Int) -> Int {
+    let name = __dup(path)
+    let data = __readFile(path, limit)
+    if __word(data + 32) == 0 {
+        __drop(name)
+        return data
+    }
+    let text = __tryText(__field(data, 1))
+    if __word(text + 32) == 0 { return __error(__join(__join(__field(text, 1), ": "), name)) }
+    __drop(name)
+    return text
+}
+
+fn __readFile(path: Int, limit: Int) -> Int {
+    if limit < 0 || limit > 1073741824 { return __error(__join("expected a read limit of 0 to 1 GiB for ", path)) }
+    let fd = __open(__dup(path), 2048)
+    if fd < 0 { return __pathError(path, fd) }
+    let info = __FILE_INFO
+    if __sys(5, fd, info, 0, 0, 0, 0) == 0 && __word(info + 24) / 4096 % 16 == 4 {
+        __close(fd)
+        return __pathError(path, -21)
+    }
+    let n = __sys(8, fd, 0, 2, 0, 0, 0)
+    if n > limit {
+        __close(fd)
+        return __tooLong(path, limit)
+    }
+    if n <= 0 { return __readStream(path, fd, limit) }
+    __sys(8, fd, 0, 0, 0, 0, 0)
+    let v = __bytes(n, 0)
+    var i = 0
+    var code = 0
+    // Some files of the system are shorter than it says, and others can cut a
+    // file while it is read.
+    while i < n && code == 0 {
+        let got = __sys(0, fd, __addr(v, i), n - i, 0, 0, 0)
+        if got > 0 { i += got } else if got == 0 { code = 1 } else if got != -4 { code = got }
+    }
+    __close(fd)
+    if code < 0 {
+        __drop(v)
+        return __pathError(path, code)
+    }
+    __drop(path)
+    if i < n { return __success(__take(v, i), 1) }
+    return __success(v, 1)
+}
+
+fn __tooLong(path: Int, limit: Int) -> Int {
+    return __error(__join(__join(__join("longer than the limit of ", __intText(limit)), " bytes: "), path))
+}
+
+// The permissions that the user keeps from new files. Only setting them tells them.
+// Where a sandbox refuses the question, others may read and start the file, not change it.
+fn __fileMask() -> Int {
+    let mask = __sys(95, 63, 0, 0, 0, 0, 0)
+    if mask < 0 { return 18 }
+    __sys(95, mask, 0, 0, 0, 0, 0)
+    return mask
+}
+
+// Write a program. It becomes executable only when it is complete, and nothing
+// stays of one that does not fit on the disk.
+fn __writeExecutable(path: Int, v: Int) -> Int {
+    let whole = __solid(v)
+    let fd = __open(__dup(path), 193)
+    var code = fd
+    if fd >= 0 {
+        __rememberCreated(fd)
+        code = __writeWhole(fd, __addr(whole, 0), __word(whole))
+        if code == 0 { code = __sys(91, fd, 511 - __and(511, __fileMask()), 0, 0, 0, 0) }
+        if __close(fd) != 0 && code == 0 { code = -5 }
+        if code != 0 {
+            __pathAt(__SCRATCH, path)
+            __discardCreated(__SCRATCH)
+        }
+    }
+    __drop(whole)
+    if code != 0 { return __createError(path, code) }
+    __drop(path)
+    return __success(1, 0)
+}

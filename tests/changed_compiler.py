@@ -22,7 +22,7 @@ def build(folder, changes):
     subprocess.run([sys.executable, "-B", "scripts/machine.py"], cwd=folder, check=True, stdout=subprocess.DEVNULL)
     compiler = folder / "duoryn"
     for _ in range(4):
-        subprocess.run([compiler, "bootstrap", "src/compiler.duo", "src/core.duo", "-o", "next"], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([compiler, "bootstrap", "src/compiler.duo", "src/core", "-o", "next"], cwd=folder, check=True, stdout=subprocess.DEVNULL)
         same = compiler.read_bytes() == (folder / "next").read_bytes()
         (folder / "next").replace(compiler)
         if same: return

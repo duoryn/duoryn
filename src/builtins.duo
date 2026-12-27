@@ -2,7 +2,7 @@
 fn printsHere(id: Int) -> Bool uses workspace { return (named(id, "print") || named(id, "eprint")) && called(id) == 0 && !internal() }
 
 // print and eprint with the values on the stack. Several of them make one line, which
-// goes out in one write. A Decimal is a Text already, see callWith.
+// goes out in one write. A Decimal is a Text already, see readValue.
 fn printed(id: Int, args: Int, count: Int) -> Int uses workspace, console {
     effect(1)
     var kinds = 0
@@ -66,945 +66,169 @@ fn argumentWay(callee: Int, i: Int, t: Int) -> Text uses workspace {
 
 fn shownCall(call: Text, value: Text, count: Int) -> Text { return if count == 1 { call + "(" + value + ")" } else { value } }
 
-fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, console {
-    if internal() {
-        return primitive(id, sig)
-    }
-    if sig == 44 && named(id, "dot32Rows") {
+// Options and Results: made of a value, and the question which one it is. -1 means none of them.
+fn choiceCall(id: Int, args: Int, count: Int, wanted: Int) -> Int uses workspace, console {
+    if count != 1 { return -1 }
+    let t = workGet(args)
+    if named(id, "Ok") || named(id, "Some") {
         effect(64)
-        runtime("__dotRows")
-        return typeOf(1, 5)
+        makeChoice(1, managed(t))
+        return typeOf(if named(id, "Some") { 5 } else { 2 }, t)
     }
-    if sig == 44 && named(id, "dot32") {
+    if t == 3 && named(id, "Err") {
+        let result = if kind(wanted) == 2 { wanted } else { resultAsked(active()) }
+        if kind(result) != 2 { stop("E209 use Err<T>(message) outside a Result function") }
         effect(64)
-        runtime("__dotBytes")
-        return 5
+        makeChoice(0, true)
+        return result
     }
-    if sig == 414 && named(id, "dot32At") {
-        effect(64)
-        runtime("__dotAt")
-        return 5
-    }
-    if sig == 11 && (named(id, "bitAnd") || named(id, "bitOr") || named(id, "bitXor")) {
-        emit("59 58")
-        if named(id, "bitAnd") { emit("48 21 c8") } else if named(id, "bitOr") { emit("48 09 c8") } else { emit("48 31 c8") }
-        return 1
-    }
-    // Shift the 64-bit pattern. Every count outside 0..63 gives zero.
-    if sig == 11 && (named(id, "shiftLeft") || named(id, "shiftRight")) {
-        emit("59 58")
-        if named(id, "shiftLeft") { emit("48 d3 e0") } else { emit("48 d3 e8") }
-        emit("48 83 f9 40 48 19 d2 48 21 d0")
-        return 1
-    }
-    // The same with the sign in the free places. Such a count becomes 63.
-    if sig == 11 && named(id, "shiftRightSigned") {
-        emit("59 58 48 83 f9 40 48 19 d2 48 83 f2 ff 48 09 d1 48 83 e1 3f 48 d3 f8")
-        return 1
-    }
-    // The lower and the upper 64 bits of a result, without a check.
-    if sig == 11 && (named(id, "wrapAdd") || named(id, "wrapSub") || named(id, "wrapMul") || named(id, "mulHigh")) {
-        emit("59 58")
-        if named(id, "wrapAdd") { emit("48 01 c8") }
-        else if named(id, "wrapSub") { emit("48 29 c8") }
-        else if named(id, "wrapMul") { emit("48 0f af c1") }
-        else { emit("48 f7 e9 48 89 d0") }
-        return 1
-    }
-    if named(id, "swapBytes") && sig == 1 {
-        emit("58 48 0f c8")
-        return 1
-    }
-    if named(id, "bytes") && (sig == 1 || sig == 11) {
-        effect(64)
-        if sig == 1 {
-            emit("6a 00")
-        }
-        runtime("__bytes")
-        return 4
-    }
-    if named(id, "take") && sig == 41 {
-        effect(64)
-        runtime("__take")
-        return 4
-    }
-    if named(id, "slice") && sig == 411 {
-        effect(64)
-        runtime("__slice")
-        return 4
-    }
-    if named(id, "len") && (sig == 3 || sig == 4) {
-        runtime("__len")
-        return 1
-    }
-    if named(id, "asText") && sig == 4 {
-        runtime("__utf8")
-        return 3
-    }
-    if named(id, "asBytes") && sig == 3 {
-        out(88)
-        return 4
-    }
-    if named(id, "requestQuery") && sig == 0 {
-        effect(128)
-        runtime("__query")
-        return 3
-    }
-    if named(id, "requestTarget") && sig == 0 {
-        effect(128)
-        runtime("__requestTarget")
-        return 3
-    }
-    if named(id, "listenOn") && sig == 31 {
-        effect(128)
-        runtime("__listenOn")
-        return typeOf(2, 1)
-    }
-    if named(id, "openListener") && sig == 31 {
-        effect(128)
-        runtime("__openListener")
-        return typeOf(2, 1)
-    }
-    if named(id, "openDatagrams") && sig == 31 {
-        effect(128)
-        runtime("__openDatagrams")
-        return typeOf(2, 1)
-    }
-    if named(id, "receiveDatagram") && sig == 11 {
-        effect(4096)
-        runtime("__receiveDatagram")
-        return typeOf(2, typeOf(1, 4))
-    }
-    if named(id, "sendDatagram") && sig == 144 {
-        effect(4096)
-        runtime("__sendDatagram")
-        return typeOf(2, 2)
-    }
-    if named(id, "numericAddress") && sig == 31 {
-        runtime("__numericAddress")
-        return 4
-    }
-    if named(id, "addressText") && sig == 4 {
-        runtime("__addressText")
-        return 3
-    }
-    if named(id, "listenerPort") && sig == 1 {
-        effect(128)
-        runtime("__listenerPort")
-        return 1
-    }
-    if named(id, "acceptConnection") && sig == 1 {
-        effect(128)
-        runtime("__acceptConnection")
-        return typeOf(2, typeOf(5, 1))
-    }
-    if named(id, "requestAddress") && sig == 0 {
-        effect(128)
-        runtime("__requestAddress")
-        return 3
-    }
-    if named(id, "poolState") && sig == 0 {
-        effect(128)
-        runtime("__poolState")
-        return typeOf(1, 1)
-    }
-    if named(id, "requestHeaders") && sig == 3 {
-        effect(128)
-        runtime("__requestHeaders")
-        return typeOf(1, 4)
-    }
-    if named(id, "requestSecure") && sig == 0 {
-        effect(128)
-        runtime("__requestSecure")
+    if kind(t) == 5 && (named(id, "isSome") || named(id, "isNone")) || kind(t) == 2 && (named(id, "isOk") || named(id, "isErr")) {
+        emit("58")
+        onlyPart(32, false)
+        if named(id, "isNone") || named(id, "isErr") { emit("48 83 f0 01") }
         return 2
     }
-    if named(id, "requestHeaderLines") && sig == 0 {
-        effect(128)
-        runtime("__requestHeaderLines")
-        return typeOf(1, 4)
-    }
-    if named(id, "joinConnection") && sig == 14 {
-        effect(128)
-        effect(4096)
-        runtime("__joinConnection")
-        return 2
-    }
-    if named(id, "requestHeader") && sig == 3 {
-        effect(128)
-        runtime("__requestHeader")
-        return 3
-    }
-    if (sig == 33 || sig == 34) && (named(id, "responseHeader") || named(id, "tryResponseHeader")) {
-        effect(128)
-        if sig == 33 { emit("6a 00") } else { emit("6a 01") }
-        if named(id, "tryResponseHeader") {
-            runtime("__tryResponseHeader")
-            return typeOf(2, 2)
-        }
-        runtime("__responseHeader")
-        return 0
-    }
-    if named(id, "startStream") && sig == 131 {
-        effect(128)
-        runtime("__startSized")
-        return 2
-    }
-    if named(id, "startStream") && sig == 13 {
-        effect(128)
-        runtime("__startStream")
-        return 2
-    }
-    if named(id, "sendPart") && sig == 4 {
-        effect(128)
-        runtime("__sendPart")
-        return 2
-    }
-    if named(id, "addCounter") && sig == 31 {
-        effect(128)
-        runtime("__addCounter")
-        return 2
-    }
-    if named(id, "readCounters") && sig == 0 {
-        effect(128)
-        runtime("__readCounters")
-        return typeOf(1, 3)
-    }
-    if named(id, "startSocket") && sig == 33 {
-        effect(128)
-        runtime("__startSocket")
-        return 2
-    }
-    if named(id, "sendSocket") && (sig == 13 || sig == 14) {
-        effect(128)
-        if sig == 13 { emit("6a 01") } else { emit("6a 02") }
-        runtime("__socketSend")
-        return 2
-    }
-    if named(id, "socketBacklog") && sig == 1 {
-        effect(128)
-        runtime("__socketBacklog")
-        return 1
-    }
-    if named(id, "closeSocket") && sig == 11 {
-        effect(128)
-        runtime("__closeSocket")
-        return 2
-    }
-    if named(id, "sockets") && sig == 3 {
-        effect(128)
-        runtime("__sockets")
-        return typeOf(1, 1)
-    }
-    if named(id, "openConnection") && sig == 4231 {
-        effect(4096)
-        runtime("__openConnection")
-        return typeOf(2, 1)
-    }
-    if named(id, "keptConnection") && sig == 311 {
-        effect(4096)
-        runtime("__keptConnection")
-        return typeOf(2, 1)
-    }
-    if named(id, "keepConnection") && sig == 1 {
-        effect(4096)
-        runtime("__keepConnection")
-        return 2
-    }
-    if named(id, "markConnection") && sig == 111 {
-        effect(4096)
-        runtime("__markConnection")
-        return 2
-    }
-    if named(id, "connectionMark") && sig == 11 {
-        effect(4096)
-        runtime("__connectionMark")
-        return 1
-    }
-    if named(id, "closeConnection") && sig == 1 {
-        effect(4096)
-        runtime("__closeConnection")
-        return 2
-    }
-    if named(id, "sendData") && sig == 141 {
-        effect(4096)
-        runtime("__sendData")
-        return typeOf(2, 2)
-    }
-    if named(id, "sendSome") && sig == 141 {
-        effect(4096)
-        runtime("__sendSome")
-        return typeOf(2, 1)
-    }
-    if named(id, "receiveData") && sig == 111 {
-        effect(4096)
-        runtime("__receiveData")
-        return typeOf(2, 4)
-    }
-    if named(id, "clientGone") && sig == 0 {
-        effect(128)
-        runtime("__clientGone")
-        return 2
-    }
-    if named(id, "bodyLimit") && (sig == 1 || sig == 12) {
-        // Without the second argument the pool answers larger requests itself.
-        if sig == 1 { emit("6a 00") }
-        effect(128)
-        runtime("__bodyLimit")
-        return 0
-    }
-    if named(id, "waitLimit") && sig == 1 {
-        effect(128)
-        runtime("__waitLimit")
-        return 0
-    }
-    if named(id, "bufferLimit") && sig == 1 {
-        effect(128)
-        runtime("__bufferLimit")
-        return 0
-    }
-    if named(id, "bodyTooLarge") && sig == 0 {
-        effect(128)
-        runtime("__bodyTooLarge")
-        return 2
-    }
-    if named(id, "fileInfo") && sig == 3 {
-        effect(4)
-        runtime("__fileInfo")
-        return typeOf(2, typeOf(1, 1))
-    }
-    if named(id, "openFile") && sig == 32 {
-        effect(4)
-        runtime("__openDisk")
-        return typeOf(2, 1)
-    }
-    if named(id, "readAt") && sig == 111 {
-        effect(4)
-        effect(64)
-        runtime("__diskRead")
-        return typeOf(2, 4)
-    }
-    if named(id, "writeAt") && sig == 114 {
-        effect(4)
-        runtime("__diskWrite")
-        return typeOf(2, 2)
-    }
-    if named(id, "syncFile") && sig == 1 {
-        effect(4)
-        runtime("__diskSync")
-        return typeOf(2, 2)
-    }
-    if named(id, "openSize") && sig == 1 {
-        effect(4)
-        runtime("__diskSize")
-        return typeOf(2, 1)
-    }
-    if named(id, "resizeFile") && sig == 11 {
-        effect(4)
-        runtime("__diskResize")
-        return typeOf(2, 2)
-    }
-    if named(id, "reserveFile") && sig == 11 {
-        effect(4)
-        runtime("__diskReserve")
-        return typeOf(2, 2)
-    }
-    if named(id, "closeFile") && sig == 1 {
-        effect(4)
-        runtime("__diskClose")
-        return typeOf(2, 2)
-    }
-    if named(id, "lockFile") && sig == 32 {
-        effect(4)
-        runtime("__lockFile")
-        return typeOf(2, 2)
-    }
-    if named(id, "tryLockFile") && sig == 32 {
-        effect(4)
-        runtime("__tryLockFile")
-        return typeOf(2, 2)
-    }
-    if named(id, "unlockFile") && sig == 0 {
-        effect(4)
-        runtime("__unlockFile")
-        return 0
-    }
-    if named(id, "listen") && sig == 1 {
-        effect(128)
-        runtime("__listen")
-        return typeOf(2, 1)
-    }
-    if named(id, "intText") && sig == 1 {
-        effect(64)
-        runtime("__intText")
-        return 3
-    }
-    if named(id, "createFile") && sig == 34 {
-        effect(4)
-        runtime("__createFile")
-        return typeOf(2, 2)
-    }
-    if named(id, "writeFile") && sig == 34 {
-        effect(4)
-        runtime("__writeFile")
-        return typeOf(2, 2)
-    }
-    if named(id, "appendFile") && sig == 34 {
-        effect(4)
-        runtime("__appendFile")
-        return typeOf(2, 2)
-    }
-    if named(id, "renameFile") && sig == 33 {
-        effect(4)
-        runtime("__renameFile")
-        return typeOf(2, 2)
-    }
-    if (sig == 3 || sig == 31) && (named(id, "readFile") || named(id, "readText")) {
-        effect(4)
-        if sig == 3 {
-            immediate(1073741824)
-            pushValue()
-        }
-        if named(id, "readText") {
-            runtime("__readText")
-            return typeOf(2, 3)
-        }
-        runtime("__readFile")
-        return typeOf(2, 4)
-    }
-    if named(id, "workingDirectory") && sig == 0 {
-        effect(4)
-        runtime("__workingDir")
-        return 3
-    }
-    if named(id, "appDirectory") && sig == 0 {
-        effect(4)
-        runtime("__appDir")
-        return 3
-    }
-    if named(id, "testFolder") && sig == 0 {
-        effect(4)
-        effect(64)
-        runtime("__testFolder")
-        return 3
-    }
-    if named(id, "testClock") && sig == 1 {
-        effect(2048)
-        runtime("__testClock")
-        return 0
-    }
-    if named(id, "testRandom") && sig == 1 {
-        effect(1024)
-        runtime("__testRandom")
-        return 0
-    }
-    if named(id, "exitProgram") && sig == 1 {
-        effect(1)
-        if workGet(24) > 0 {
-            immediate(workGet(21))
-            pushValue()
-            runtime("__report")
-        }
-        runtime("__status")
-        return 0
-    }
-    if named(id, "activateSlot") && sig == 33 {
-        effect(4)
-        runtime("__activateSlot")
-        return typeOf(2, 2)
-    }
-    if named(id, "createDir") && sig == 3 {
-        effect(4)
-        runtime("__createDir")
-        return typeOf(2, 2)
-    }
-    if named(id, "environment") && sig == 3 {
-        effect(512)
-        runtime("__environment")
-        return typeOf(2, 3)
-    }
-    if named(id, "randomBytes") && sig == 1 {
-        effect(1024)
-        if workGet(17) == 1 { runtime("__testBytes") } else { runtime("__randomBytes") }
-        return typeOf(2, 4)
-    }
-    if named(id, "unixMillis") && sig == 0 {
-        effect(2048)
-        if workGet(17) == 1 { runtime("__testMillis") } else { runtime("__unixMillis") }
-        return 1
-    }
-    if named(id, "sleepMillis") && sig == 1 {
-        effect(2048)
-        if workGet(17) == 1 { runtime("__testSleep") } else { runtime("__sleepMillis") }
-        return 0
-    }
-    if named(id, "stopping") && sig == 0 {
-        effect(2048)
-        runtime("__stopping")
-        return 2
-    }
-    if named(id, "wakeOn") && sig == 3 {
-        effect(2048)
-        runtime("__wakeOn")
-        return 0
-    }
-    if named(id, "wake") && sig == 3 {
-        effect(2048)
-        runtime("__wake")
-        return 2
-    }
-    if named(id, "timeLimit") && sig == 1 {
-        effect(2048)
-        runtime("__timeLimit")
-        return 0
-    }
-    if named(id, "monotonicNanos") && sig == 0 {
-        effect(2048)
-        if workGet(17) == 1 { runtime("__testNanos") } else { runtime("__nanos") }
-        return 1
-    }
-    if named(id, "tryPut") && sig == 411 {
-        effect(64)
-        runtime("__tryPut")
-        return typeOf(2, 4)
-    }
-    if named(id, "tryBytes") && (sig == 1 || sig == 11) {
-        effect(64)
-        if sig == 1 { emit("6a 00") }
-        runtime("__tryBytes")
-        return typeOf(2, 4)
-    }
-    if sig == 11 && (named(id, "tryDiv") || named(id, "tryRem")) {
-        effect(64)
-        if named(id, "tryDiv") { emit("6a 00") } else { emit("6a 01") }
-        runtime("__checkedDivision")
-        return typeOf(2, 1)
-    }
-    if sig == 11 && (named(id, "tryAdd") || named(id, "trySub") || named(id, "tryMul")) {
-        effect(64)
-        emit("59 58")
-        if named(id, "tryAdd") { emit("48 01 c8") }
-        else if named(id, "trySub") { emit("48 29 c8") }
-        else { emit("48 0f af c1") }
-        emit("0f 80")
-        let failed = reserve()
+    return -1
+}
+
+// The operations whose names a program may also give to its functions. The type of the first
+// value tells which ones there are.
+fn typeCall(id: Int, args: Int, count: Int, sig: Int) -> Int uses workspace, console {
+    if count == 0 { return -1 }
+    let first = workGet(args)
+    if count == 1 && named(id, "toJson") {
+        jsonSchema(first, false)
         pushValue()
-        makeChoice(1, false)
-        let done = jump()
-        bind(failed)
-        runtime("__arithmeticError")
-        bind(done)
-        return typeOf(2, 1)
-    }
-    if named(id, "readLine") && sig == 0 {
-        effect(8)
-        runtime("__readLine")
-        return typeOf(2, typeOf(5, 3))
-    }
-    if named(id, "writeBytes") && sig == 4 {
-        effect(1)
-        runtime("__writeBytes")
-        return 0
-    }
-    if named(id, "tryArg") && sig == 1 {
-        effect(2)
-        runtime("__tryArg")
-        return typeOf(2, 3)
-    }
-    if named(id, "trySlice") && sig == 411 {
         effect(64)
-        runtime("__trySlice")
-        return typeOf(2, 4)
-    }
-    if named(id, "trySlice") && sig == 311 {
-        effect(64)
-        runtime("__tryTextPart")
-        return typeOf(2, 3)
-    }
-    if named(id, "intAt") && sig == 41 {
-        runtime("__intAt")
-        return 1
-    }
-    if named(id, "numberAt") && sig == 411 {
-        runtime("__numberAt")
-        return 1
-    }
-    if named(id, "put") && sig == 414 {
-        effect(64)
-        runtime("__putPart")
-        return 4
-    }
-    if named(id, "putInt") && sig == 411 {
-        effect(64)
-        runtime("__putInt")
-        return 4
-    }
-    if named(id, "putNumber") && sig == 4111 {
-        effect(64)
-        runtime("__putNumber")
-        return 4
-    }
-    if named(id, "tryByte") && sig == 41 {
-        effect(64)
-        runtime("__tryByte")
-        return typeOf(2, 1)
-    }
-    if named(id, "readRange") && sig == 311 {
-        effect(4)
-        runtime("__readRange")
-        return typeOf(2, 4)
-    }
-    if named(id, "fileBytes") && (sig == 3 || sig == 311) {
-        if sig == 3 { emit("6a 00 6a ff") }
-        effect(4)
-        effect(64)
-        runtime("__fileBytes")
-        return typeOf(2, 4)
-    }
-    if named(id, "readRangeInto") && sig == 314 {
-        effect(4)
-        runtime("__readRangeInto")
-        return typeOf(2, 4)
-    }
-    if named(id, "slice") && sig == 311 {
-        effect(64)
-        runtime("__textPart")
+        runtime("__toJson")
         return 3
     }
-    if named(id, "indexOf") && (sig == 331 || sig == 441) {
-        runtime("__findPart")
-        return 1
+    if isMap(first) {
+        let t = mapCall(id, args, count)
+        if t < 0 { noMapCall(id, args, count) }
+        return t
     }
-    if named(id, "indexOf") && sig == 411 {
-        runtime("__indexOf")
-        return 1
+    if kind(first) == 1 {
+        let t = listCall(id, args, count)
+        return if t < 0 { itemCall(id, args, count) } else { t }
     }
-    if named(id, "listDir") && sig == 3 {
-        effect(4)
-        runtime("__listDir")
-        return typeOf(2, typeOf(1, 3))
-    }
-    if named(id, "deleteDir") && sig == 3 {
-        effect(4)
-        runtime("__deleteDir")
-        return typeOf(2, 2)
-    }
-    if named(id, "deleteFile") && sig == 3 {
-        effect(4)
-        runtime("__deleteFile")
-        return typeOf(2, 2)
-    }
-    if named(id, "inputWaiting") && sig == 0 {
-        effect(8)
-        runtime("__inputWaiting")
-        return 2
-    }
-    if named(id, "readUpTo") && sig == 1 {
-        effect(8)
-        runtime("__readUpTo")
-        return typeOf(2, 4)
-    }
-    if named(id, "readExact") && sig == 1 {
-        effect(8)
-        runtime("__readExact")
-        return typeOf(2, 4)
-    }
-    if named(id, "jsonRaw") && sig == 33 {
+    if internal() { return -1 }
+    if first == 3 { return textCall(id, sig) }
+    let t = numberCall(id, sig)
+    if t >= 0 { workSet(16, -1) }
+    return t
+}
+
+// Operations with lists and other values that have no digit in a signature.
+fn listArguments(id: Int, args: Int, count: Int) -> Int uses workspace, console {
+    if count == 2 && named(id, "filledList") {
+        checkType(workGet(args), 1)
         effect(64)
-        runtime("__jsonRaw")
-        return typeOf(2, 3)
+        let item = workGet(args + 1)
+        let words = rowWords(item)
+        emit("6a")
+        out(if words > 0 { words } else if managed(item) { 1 } else { 0 })
+        runtime(if words > 0 { "__filledRows" } else { "__filledList" })
+        return typeOf(1, item)
     }
-    if named(id, "jsonGet") && sig == 33 {
-        effect(64)
-        runtime("__jsonGet")
-        return typeOf(2, 3)
-    }
-    if named(id, "jsonQuote") && sig == 3 {
-        effect(64)
-        runtime("__quote")
-        return 3
-    }
-    if named(id, "quoted") && sig == 3 {
-        effect(64)
-        runtime("__quoted")
-        return 3
-    }
-    if named(id, "dbBackup") && sig == 3 {
-        effect(256)
-        runtime("__dbBackup")
-        return typeOf(2, 4)
-    }
-    if named(id, "dbRecover") && sig == 3 {
-        effect(256)
-        runtime("__dbRecover")
-        return typeOf(2, typeOf(1, 4))
-    }
-    if named(id, "dbGet") && sig == 33 {
-        effect(256)
-        runtime("__dbGet")
-        return typeOf(2, typeOf(5, 3))
-    }
-    if named(id, "dbKeys") && sig == 3331 {
-        effect(256)
-        runtime("__dbKeys")
-        return typeOf(2, typeOf(1, 3))
-    }
-    if named(id, "dbReplace") && sig == 3333 {
-        effect(256)
-        runtime("__dbReplace")
-        return typeOf(2, 2)
-    }
-    if named(id, "dbDelete") && sig == 33 {
-        effect(256)
-        runtime("__dbDelete")
-        return typeOf(2, 2)
-    }
-    if named(id, "dbPut") && sig == 333 {
-        effect(256)
-        runtime("__dbPut")
-        return typeOf(2, 2)
-    }
-    if named(id, "parseFloat") && sig == 3 {
-        effect(64)
-        runtime("__parseFloat")
-        return typeOf(2, 5)
-    }
-    if named(id, "floatText") && sig == 5 {
-        effect(64)
-        runtime("__floatText")
-        return 3
-    }
-    if named(id, "toFloat") && sig == 1 {
-        emit("58 f2 48 0f 2a c0 66 48 0f 7e c0")
+    if count == 2 && named(id, "packedDot") {
+        checkArguments(args, [typeOf(1, 5), typeOf(1, 5)])
+        runtime("__dotLists")
         return 5
     }
-    if named(id, "tryToInt") && sig == 5 {
-        effect(64)
-        runtime("__tryToInt")
-        return typeOf(2, 1)
+    if count == 3 && named(id, "dbBatch") {
+        checkArguments(args, [3, typeOf(1, 3), typeOf(1, 3)])
+        effect(256)
+        runtime("__dbBatch")
+        return typeOf(2, 2)
     }
-    if named(id, "parseInt") && sig == 3 {
-        effect(64)
-        runtime("__parseInt")
-        return typeOf(2, 1)
+    if count == 5 && named(id, "dbChange") {
+        let several = kind(workGet(args + 1)) == 1
+        let old = typeOf(5, 3)
+        checkArguments(args, [3, if several { typeOf(1, 3) } else { 3 }, if several { typeOf(1, old) } else { old }, typeOf(1, 3), typeOf(1, old)])
+        effect(256)
+        runtime(if several { "__dbChangeAll" } else { "__dbChange" })
+        return typeOf(2, 2)
     }
-    if named(id, "tryText") && sig == 4 {
-        effect(64)
-        runtime("__tryText")
-        return typeOf(2, 3)
-    }
-    if named(id, "argCount") && sig == 0 {
+    if count == 1 && named(id, "testArgs") {
+        checkArguments(args, [typeOf(1, 3)])
         effect(2)
-        runtime("__argc")
-        return 1
-    }
-    if named(id, "arg") && sig == 1 {
-        effect(2)
-        runtime("__arg")
-        return 3
-    }
-    if named(id, "forkWait") && sig == 0 {
-        effect(32)
-        runtime("__forkWait")
-        return 1
-    }
-    if named(id, "testImage") && sig == 4 {
-        effect(32)
-        runtime("__testImage")
-        return 1
-    }
-    if named(id, "launchBuild") && sig == 41 {
-        effect(32)
-        runtime("__launch")
+        runtime("__testArgs")
         return 0
     }
-    if named(id, "writeExecutable") && sig == 34 {
-        effect(32)
-        runtime("__writeExecutable")
+    if count == 1 && named(id, "testEnvironment") {
+        checkArguments(args, [typeOf(1, 3)])
+        effect(512)
+        runtime("__testEnvironment")
+        return 0
+    }
+    if count == 3 && named(id, "waitConnections") {
+        checkArguments(args, [typeOf(1, 1), typeOf(1, 1), 1])
+        effect(4096)
+        runtime("__waitConnections")
+        return typeOf(1, 1)
+    }
+    if count == 1 && named(id, "responseHeaderLines") {
+        checkArguments(args, [typeOf(1, 4)])
+        effect(128)
+        runtime("__responseHeaderLines")
         return typeOf(2, 2)
     }
-    if named(id, "workGet") && sig == 1 {
-        effect(16)
-        inlineWorkspace(false)
-        return 1
-    }
-    if named(id, "workSet") && sig == 11 {
-        effect(16)
-        inlineWorkspace(true)
+    if count == 1 && named(id, "keepCertificates") {
+        checkArguments(args, [typeOf(1, 4)])
+        effect(128)
+        runtime("__keepCertificates")
         return 0
     }
-    if named(id, "shareWork") && sig == 11 {
-        effect(16)
-        workSet(SHARES, 1)
-        runtime("__shareWork")
-        return 0
-    }
-    if named(id, "workAdd") && sig == 11 {
-        effect(16)
-        runtime("__workAdd")
-        return 1
-    }
-    if named(id, "workSwap") && sig == 111 {
-        effect(16)
-        runtime("__workSwap")
-        return 2
-    }
-    if named(id, "shareMemory") && sig == 1 {
-        effect(16)
-        workSet(SHARES, 1)
-        runtime("__shareMemory")
-        return typeOf(2, 2)
-    }
-    if named(id, "sealMemory") && sig == 11 {
-        effect(16)
-        runtime("__sealMemory")
-        return 0
-    }
-    if named(id, "sharedInt") && sig == 1 {
-        effect(16)
-        inlineShared(8)
-        return 1
-    }
-    if named(id, "largePages") && sig == 11 {
-        effect(16)
-        runtime("__largePages")
-        return 2
-    }
-    if named(id, "setSharedInt") && sig == 11 {
-        effect(16)
-        inlineSharedWrite()
-        return 0
-    }
-    if named(id, "sharedNumber") && sig == 11 {
-        effect(16)
-        // A size that stands there as a number, in front of the closing parenthesis
-        let at = cursor() - 2
-        let size = if token(at) == 128 && token(at - 1) == 44 && token(at + 1) == 41 { literalAt(at) } else { 0 }
-        if size < 1 || size > 7 { runtime("__sharedNumber") } else {
-            emit("58")
-            inlineShared(size)
-        }
-        return 1
-    }
-    if named(id, "setSharedNumber") && sig == 111 {
-        effect(16)
-        runtime("__setSharedNumber")
-        return 0
-    }
-    if named(id, "sharedBytes") && sig == 11 {
-        effect(16)
+    if count == 6 && named(id, "runProgram") {
+        checkArguments(args, [typeOf(1, 3), typeOf(1, 3), 3, 4, 1, 1])
+        effect(8192)
         effect(64)
-        runtime("__sharedBytes")
-        return 4
+        runtime("__runProgram")
+        return typeOf(2, typeOf(1, 4))
     }
-    if named(id, "setSharedBytes") && sig == 14 {
-        effect(16)
-        runtime("__setSharedBytes")
-        return 0
-    }
-    if named(id, "moveShared") && sig == 111 {
-        effect(16)
-        runtime("__moveShared")
-        return 0
-    }
-    if named(id, "crc32c") && sig == 4 {
-        runtime("__crcFirst")
-        return 1
-    }
-    if named(id, "crc32c") && sig == 41 {
-        runtime("__crcOf")
-        return 1
-    }
-    if named(id, "sharedCrc32c") && sig == 11 {
-        effect(16)
-        runtime("__crcShared")
-        return 1
-    }
-    if named(id, "sharedCrc32c") && sig == 111 {
-        effect(16)
-        runtime("__crcSharedOn")
-        return 1
-    }
-    if named(id, "clearShared") && sig == 11 {
-        effect(16)
-        runtime("__clearShared")
-        return 0
-    }
-    if named(id, "dropShared") && sig == 11 {
-        effect(16)
-        runtime("__dropShared")
-        return 0
-    }
-    if named(id, "compareShared") && sig == 114 {
-        effect(16)
-        runtime("__compareShared")
-        return 1
-    }
-    if named(id, "readShared") && sig == 1111 {
-        effect(4)
-        effect(16)
-        runtime("__readShared")
-        return typeOf(2, 1)
-    }
-    if named(id, "writeShared") && sig == 1111 {
-        effect(4)
-        effect(16)
-        runtime("__writeShared")
-        return typeOf(2, 2)
-    }
-    if named(id, "workWait") && sig == 111 {
-        effect(16)
-        runtime("__workWait")
-        return 2
-    }
-    if named(id, "workWake") && sig == 1 {
-        effect(16)
-        runtime("__workWake")
-        return 0
-    }
-    if named(id, "workBytes") && sig == 11 {
-        effect(16)
-        effect(64)
-        runtime("__workBytes")
-        return 4
-    }
-    if named(id, "workStore") && sig == 14 {
-        effect(16)
-        runtime("__workStore")
-        return 0
-    }
-    if named(id, "bundledCode") && sig == 0 {
-        effect(16)
-        emitRuntime()
-        return 4
-    }
-    if named(id, "bundledCore") && sig == 0 {
-        effect(16)
-        embedCore()
-        return 4
-    }
-    if named(id, "memoryLive") && sig == 0 {
-        runtime("__live")
-        return 1
-    }
-    if named(id, "memoryPeak") && sig == 0 {
-        runtime("__peak")
-        return 1
-    }
-    if named(id, "memoryCopied") && sig == 0 {
-        runtime("__copied")
-        return 1
-    }
-    if named(id, "memoryShared") && sig == 0 {
-        runtime("__shared")
-        return 1
-    }
-    return cipherCall(id, sig)
+    return -1
+}
+
+fn checkArguments(args: Int, types: List<Int>) uses workspace, console {
+    for i in 0..types.len { checkType(workGet(args + i), types[i]) }
+}
+
+// The operation with this name for arguments of exactly these types. Each digit of sig is
+// the type of an argument. The answer is the type of the result, or -1 when there is none.
+// Each pair of a name and a signature stands in one topic only, so their order is free.
+fn dispatch(id: Int, sig: Int) -> Int uses workspace, console {
+    if internal() { return primitive(id, sig) }
+    var t = workCall(id, sig)
+    if t < 0 { t = textPartCall(id, sig) }
+    if t < 0 { t = bytesCall(id, sig) }
+    if t < 0 { t = bufferCall(id, sig) }
+    if t < 0 { t = wordCall(id, sig) }
+    if t < 0 { t = checkedCall(id, sig) }
+    if t < 0 { t = convertCall(id, sig) }
+    if t < 0 { t = jsonCall(id, sig) }
+    if t < 0 { t = sharedCall(id, sig) }
+    if t < 0 { t = rangeCall(id, sig) }
+    if t < 0 { t = buildCall(id, sig) }
+    if t < 0 { t = fileCall(id, sig) }
+    if t < 0 { t = folderCall(id, sig) }
+    if t < 0 { t = openFileCall(id, sig) }
+    if t < 0 { t = storeCall(id, sig) }
+    if t < 0 { t = programCall(id, sig) }
+    if t < 0 { t = timeCall(id, sig) }
+    if t < 0 { t = testCall(id, sig) }
+    if t < 0 { t = requestCall(id, sig) }
+    if t < 0 { t = answerCall(id, sig) }
+    if t < 0 { t = serverCall(id, sig) }
+    if t < 0 { t = connectionCall(id, sig) }
+    if t < 0 { t = cipherCall(id, sig) }
+    return t
 }
 
 // An operation of the language. A Text also stands for Bytes, but not in front
 // of the dot, where its type tells what the call means.
 fn operation(id: Int, sig: Int, args: Int, count: Int, receiver: Bool) -> Int uses workspace, console {
-    let exact = dispatch(id, sig, args, count)
+    let exact = dispatch(id, sig)
     if exact >= 0 { return exact }
     var places = emptyList<Int>()
     var place = 1
@@ -1016,7 +240,7 @@ fn operation(id: Int, sig: Int, args: Int, count: Int, receiver: Bool) -> Int us
         for choice in 1..shiftLeft(1, places.len) {
             var other = sig
             for i in 0..places.len { if bitAnd(choice, shiftLeft(1, i)) != 0 { other += places[i] } }
-            let t = dispatch(id, other, args, count)
+            let t = dispatch(id, other)
             if t >= 0 { return t }
         }
     }

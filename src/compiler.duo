@@ -13,6 +13,7 @@ use constants
 use native
 use machine
 use maps
+use each
 use choices
 use waiting
 use assertions
@@ -20,6 +21,11 @@ use numbers
 use enums
 use schema
 use builtins
+use bytes
+use memory
+use network
+use files
+use system
 use ciphers
 use locals
 use arithmetic
@@ -33,11 +39,14 @@ use moves
 use places
 use unused
 use hints
+use calls
+use workers
 use parser
 use given
 use linker
 use aggregates
 use modules
+use runtime
 use names
 use manual
 use guide
@@ -240,7 +249,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
     if action == "profile" { workSet(24, 2) }
     if boot {
         workSet(36, 1)
-        compile(path, contentsOf(second), true)
+        compile(path, runtimeSource(second), true)
     } else {
         if workGet(83) == 1 { checkAll(path, standardCore()) }
         if library { compileLibrary(path) } else { compileWith(path, standardCore(), !inspect, "", if testing { second } else { "" }) }

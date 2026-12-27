@@ -124,9 +124,9 @@ def build(tag, output, preview=False):
         web = work / (stem + "-playground")
         web.mkdir()
         shutil.copyfile(ROOT / "LICENSE", web / "LICENSE")
-        for name in ("docs", "std", "examples", "src"):
+        for name in ("docs", "std", "examples", "src", "src/core"):
             for file in (source / name).glob("*.md" if name == "docs" else "*.duo"):
-                (web / name).mkdir(exist_ok=True)
+                (web / name).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(file, web / name / file.name)
         for name in ("host.ts", "translate.ts", "ciphers.ts"):
             shutil.copyfile(ROOT / "portable" / name, web / name)
