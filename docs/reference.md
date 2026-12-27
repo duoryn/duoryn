@@ -238,6 +238,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `stopping() -> Bool uses clock` | Whether the server has been asked to stop. A long run of `runEvery` then comes to its end. |
 | `requestHeader(name: Text) -> Text uses net` | A header of the current request in any letter case, or an empty Text |
 | `requestHeaders(name: Text) -> List<Bytes> uses net` | All headers of this name |
+| `requestHeaderLines() -> List<Bytes> uses net` | All headers in their order, each as `name: value` with the name in lower case |
 | `requestQuery() -> Text uses net` | The query without its question mark. The module `web` has `queryValue(name)`. |
 | `requestTarget() -> Text uses net` | The path and the query exactly as sent |
 | `requestAddress() -> Text uses net` | The address of the other end of the connection, such as `192.0.2.7` or `2001:db8::7`, and empty for a local socket. Whoever counts requests by IPv6 address should take only its first four groups, because a visitor usually has all addresses that begin with them. |
@@ -256,7 +257,9 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `startSocket(key: Text, tag: Text) -> Bool uses net` | The last step of `openSocket`, which checks the request first |
 | `addCounter(name: Text, n: Int) -> Bool uses net` | Adds to a total that all workers share. Up to 16,384 names of up to 240 bytes stay until the end, so no part of a name should come from a request. `false` for a name that found no place. |
 | `readCounters() -> List<Text> uses net` | Lines of the form `name total` |
-| `poolState() -> List<Int> uses net` | Fifteen numbers: workers, busy workers, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping, and TLS handshakes that were finished and that failed |
+| `waitLimit(requests: Int) uses net` | Before `serveHttp`: how many requests may wait at the same time beside the workers, 1,024 without this call and up to 8,192. With 0 a request that waits keeps its worker. See [requests that wait](language.md#requests-that-wait). |
+| `joinConnection(id: Int, first: Bytes) -> Bool uses connect, net` | Sends `first` to the visitor and then copies between the visitor and an open connection without TLS until one of them ends, without the time limit of the handler. For protocols that begin with an HTTP request, such as WebSocket. The handler returns any Response afterwards, which nobody gets. False means that the visitor or the connection has failed. `passOn` in the module `proxy` does all of it. |
+| `poolState() -> List<Int> uses net` | Sixteen numbers: workers with those that stand in for waiting ones, workers with a request, open connections, workers that died, what the server itself has answered with 400, 408, 413, 500, 503 and 504, clients that lost their connection because they took nothing for ten seconds, because too much waited for slow clients, or because they did not answer a WebSocket ping, TLS handshakes that were finished and that failed, and requests that wait at this moment |
 
 ## Connections
 

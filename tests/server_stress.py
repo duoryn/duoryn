@@ -263,7 +263,7 @@ class Http(Client):
         self.count["requests"] += 1
         method, path, query, key = rng.choice(METHODS), "/" + "".join(rng.choice("abcXYZ019-._~!$&'()*+,;=:@/") for _ in range(rng.randrange(12))), "", None
         want, choice, program = None, rng.random(), False
-        if path in ("/ws", "/crash", "/big", "/store", "/load", "/program", "/ticks"):
+        if path in ("/ws", "/crash", "/big", "/store", "/load", "/program", "/ticks", "/late"):
             path = "/x"
         if choice < .1:
             size = rng.choice([0, 1, 100, 20000, 32768, 40000, 70000, 300000, rng.randrange(3000000)])
@@ -276,6 +276,9 @@ class Http(Client):
         elif choice < .52:
             method, path, program = "POST", "/program", True
             self.count["other programs"] += 1
+        elif choice < .6:
+            path, query = "/late", str(rng.choice([0, 1, 20, 300, 900]))
+            self.count["requests that wait"] += 1
         headers = [rng.choice(["Host", "host", "HOST"]) + ": x" + " " * rng.randrange(3)]
         headers += [f"X-{rng.randrange(99)}:{rng.choice(['', ' ', chr(9)])}{'v' * rng.randrange(60)}" for _ in range(rng.randrange(6))]
         if rng.random() < .03:
@@ -665,8 +668,8 @@ class Run:
                         table = at(268438912, 1)[0]
                         head = at(table, 14)
                         capacity = head[5]
-                        return (f"{known}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * capacity + 128 * fd, 16)}, "
-                                f"lock {at(table + 135168 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(table + 4096 + 256 * i, 5) for i in range(head[10])]}")
+                        return (f"{known}, record {at(table + 2232320 + 128 * fd, 16)}, outbox {at(table + 2232320 + 512 * capacity + 128 * fd, 16)}, "
+                                f"lock {at(table + 2232320 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(table + 4096 + 256 * i, 5) for i in range(head[10])]}")
         return ", unknown to the server"
 
     def left(self):
@@ -677,8 +680,8 @@ class Run:
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = at(268438912, 1)[0]
             head = at(table, 6)
-            found = [fd for fd in range(head[4] + 1) if at(table + 135168 + 128 * fd, 1)[0]]
-            return "".join(f"\n  descriptor {fd}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
+            found = [fd for fd in range(head[4] + 1) if at(table + 2232320 + 128 * fd, 1)[0]]
+            return "".join(f"\n  descriptor {fd}, record {at(table + 2232320 + 128 * fd, 16)}, outbox {at(table + 2232320 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
 
     def standing(self):
         """Which system call each process of the server is in, for a server that hangs."""
@@ -740,9 +743,9 @@ class Run:
                 memory.seek(place)
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = words(268438912, 1)[0]
-            head = words(table, 135168 // 8)
-            stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(512))
-            return sum(owner != 0 for owner in words(table + 135168, 16 * (head[4] + 1))[::16]), stored
+            head = words(table, 2232320 // 8)
+            stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(8704))
+            return sum(owner != 0 for owner in words(table + 2232320, 16 * (head[4] + 1))[::16]), stored
 
     def cut(self):
         """How many clients the server has dropped for which reason. Those that take nothing are among them."""

@@ -209,7 +209,7 @@ private fn errandFor(r: FetchRequest, place: Int) -> Result<Errand> uses clock {
 private fn errandStarts(errand: Errand, fresh: Bool) -> Errand uses connect, files, clock, random {
     var e = errand
     if !fresh {
-        match keptConnection(e.way.name, 1024, 0) {
+        match keptConnection(e.way.name, 65536, 0) {
             Ok(id) {
                 if id != 0 {
                     e.id = id

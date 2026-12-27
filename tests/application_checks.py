@@ -3187,7 +3187,7 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
             memory.write(struct.pack("<q", now))
             end = time.monotonic() + 10
             while time.monotonic() < end:
-                entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
+                entries = words(table + 2232320, 16 * (words(table + 32, 1)[0] + 1))
                 if all(entries[i] == 0 or entries[i] == 1 and entries[i + 2] > now for i in range(0, len(entries), 16)):
                     return
                 time.sleep(.01)
@@ -3498,6 +3498,247 @@ fn main() uses net, files, database, console { print(listen(0)?) serveHttp(handl
             self.assertTrue(ask("/").endswith(b"true"))
             self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith(".duoryn-")], [])
 
+    def test_waiting_requests_hold_no_worker(self):
+        """A request that waits for the clock, another server or a slow reader leaves its worker to others."""
+        code = '''use http
+use client
+fn handle(req: Request) -> Response uses net, clock, connect, files, random {
+    if req.path == "/state" { return Response { body: toJson(poolState()) } }
+    if req.path == "/sleep" { sleepMillis(1000) return Response { body: requestQuery() } }
+    if req.path == "/stream" && startStream(200, "") {
+        let part = bytes(65536)
+        while sendPart(part) {}
+        return Response {}
+    }
+    if req.path == "/late" { waitLimit(5) }
+    match fetch(FetchRequest { url: "http://127.0.0.1:" + req.path.slice(1) + "/sleep?" + requestQuery() }) { Ok(a) { return Response { body: a.body } } Err(why) { return Response { status: 502, body: why } } }
+}
+fn main() uses net, args, console, clock, connect, files, random {
+    print(listen(parseInt(arg(0))?)?)
+    if argCount() > 1 { waitLimit(parseInt(arg(1))?) }
+    serveHttp(handle, 2, 5)
+}'''
+        def ask(port, path):
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+                client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                head, _, body = client.makefile("rb").read().partition(b"\r\n\r\n")
+                return int(head[9:12] or 0), body.decode()
+        def many(count, path):
+            start = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(count) as pool:
+                return list(pool.map(lambda i: ask(port, path + str(i)), range(count))), time.monotonic() - start
+        state = lambda: json.loads(ask(port, "/state")[1])
+        with self.serving(code) as (port, proc):
+            for path in "/sleep?", f"/{port}?":
+                answers, took = many(150, path)
+                self.assertEqual([status for status, _ in answers], [200] * 150)
+                self.assertEqual([text for _, text in answers], [str(i) for i in range(150)])
+                self.assertLess(took, 8)
+            # Slow readers of streams keep nobody waiting, and nobody cuts them off.
+            with contextlib.ExitStack() as clients:
+                for _ in range(20):
+                    client = clients.enter_context(socket.create_connection(("127.0.0.1", port)))
+                    client.sendall(b"GET /stream HTTP/1.1\r\nHost: a\r\n\r\n")
+                time.sleep(1)
+                now = state()
+                self.assertEqual((now[1], now[15], now[10]), (21, 20, 0))
+            # Those that are too many leave after a while.
+            end = time.monotonic() + 20
+            while time.monotonic() < end and len(self.workers(proc)) > 2: time.sleep(.1)
+            self.assertEqual(len(self.workers(proc)), 2)
+            self.assertEqual((state()[0], state()[3], state()[15]), (2, 0, 0))
+            self.assertEqual(ask(port, "/late")[0], 500)
+        with self.serving(code, "3") as (port, proc):
+            answers, took = many(15, "/sleep?")
+            self.assertEqual([status for status, _ in answers], [200] * 15)
+            self.assertTrue(2.9 < took < 8, took)
+            self.assertLessEqual(len(self.workers(proc)), 5)
+        app = self.build(code)
+        for limit in "-1", "8193":
+            self.assertIn(f"expected a wait limit of 0 to 8192 requests, found {limit}", subprocess.run([app, "0", limit], capture_output=True, text=True, timeout=10).stderr)
+
+    def test_waiting_requests_end_one_by_one(self):
+        """A process that dies or takes too long while its request waits takes no other request with it."""
+        code = '''use http
+fn handle(req: Request) -> Response uses net, clock {
+    if req.path == "/state" { return Response { body: toJson(poolState()) } }
+    sleepMillis(if req.path == "/long" { 60000 } else { 1500 })
+    return Response { body: "done" }
+}
+fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2, 3) }'''
+        def ask(path):
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+                client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                return client.makefile("rb").read()
+        with self.serving(code) as (port, proc), concurrent.futures.ThreadPoolExecutor(70) as pool:
+            before = self.descriptors(proc)
+            long = [pool.submit(ask, "/long") for _ in range(4)]
+            answers = [pool.submit(ask, "/a") for _ in range(60)]
+            time.sleep(.7)
+            killed = random.sample(self.workers(proc), 20)
+            for pid in killed: os.kill(pid, signal.SIGKILL)
+            kinds = collections.Counter(a.result()[9:12] for a in answers)
+            self.assertEqual(kinds[b"200"] + kinds[b"500"], 60)
+            self.assertLessEqual(kinds[b"500"], 20)
+            self.assertGreaterEqual(kinds[b"500"], 5)
+            self.assertLessEqual({a.result()[9:12] for a in long}, {b"504", b"500"})
+            state = json.loads(ask("/state").split(b"\r\n\r\n")[1])
+            self.assertEqual((state[1], state[15]), (1, 0))
+            self.assertLessEqual(self.descriptors(proc), before + 3)
+            # Those that wait when the server stops get their answers.
+            last = [pool.submit(ask, "/a") for _ in range(30)]
+            time.sleep(.5)
+            proc.terminate()
+            self.assertEqual([a.result()[9:12] for a in last], [b"200"] * 30)
+
+    def test_requests_go_on_to_another_server(self):
+        """passOn hands over headers, bodies, streams and WebSockets, and nothing that belongs to one connection."""
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        code = '''use http
+use https
+use proxy
+fn handle(req: Request) -> Response uses net, connect, files, clock, random {
+    if req.path == "/state" { return Response { body: toJson(poolState()) } }
+    return match passOn(req, PassTo { server: "unix:back.sock", headers: ["X-Secret: gate"], timeoutMillis: 3000 }) { Ok(r) { r } Err(why) { Response { status: 502, body: why } } }
+}
+fn main() uses net, args, console, connect, files, clock, random {
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    print(listen(0)?)
+    serveHttp(handle, 2, 5)
+}'''
+        seen, more = queue.Queue(), threading.Event()
+        def answer(client):
+            with client, client.makefile("rwb") as both, contextlib.suppress(OSError, ValueError):
+                while line := both.readline():
+                    method, target, _ = line.decode().split(" ")
+                    lines = list(iter(both.readline, b"\r\n"))
+                    headers = [tuple(l.decode("latin-1").rstrip("\r\n").split(": ", 1)) for l in lines]
+                    body = both.read(int(dict(headers).get("content-length", 0)))
+                    seen.put((method, target, headers, body))
+                    say = lambda data: (both.write(data), both.flush())
+                    if target == "/plain?a=%20b": say(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\nX-One:  caf\xe9 \r\nKeep-Alive: 5\r\nConnection: keep-alive\r\nContent-Type: text/x\r\nContent-Length: 5\r\n\r\nhello"[:None if method == "GET" else -5])
+                    elif target == "/early": say(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                    elif target == "/none": say(b"HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n")
+                    elif target == "/large": say(b"HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n" + b"0123456789" * 500000)
+                    elif target == "/events":
+                        say(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n7;x=y\r\nfirst\n\n\r\n")
+                        more.wait(20)
+                        say(b"8\r\nsecond\n\n\r\n0\r\n\r\n")
+                    elif target == "/end":
+                        say(b"HTTP/1.0 200 OK\r\n\r\nuntil the end")
+                        return
+                    elif target == "/cut":
+                        say(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n9\r\nha")
+                        return
+                    elif target == "/two": say(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+                    elif target == "/both": say(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n")
+                    elif target == "/odd": say(b"HTTP/1.1 999 Odd\r\n\r\n")
+                    elif target == "/switch": say(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n")
+                    elif target == "/late":
+                        time.sleep(4)
+                        return
+                    elif target == "/ws":
+                        say(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nwelcome")
+                        while data := client.recv(65536): client.sendall(data)
+                        return
+                    else: return
+        back = socket.socket(socket.AF_UNIX)
+        self.addCleanup(back.close)
+        back.bind(str(self.dir / "back.sock"))
+        back.listen(64)
+        def accept():
+            with contextlib.suppress(OSError):
+                while True: threading.Thread(target=answer, args=(back.accept()[0],), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+        context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        for secure in False, True:
+            with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, proc):
+                more.clear()
+                def open_one():
+                    client = socket.create_connection(("127.0.0.1", port), timeout=10)
+                    if secure: client = context.wrap_socket(client, server_hostname="localhost")
+                    self.addCleanup(client.close)
+                    return client
+                def ask(head, body=b""):
+                    client = open_one()
+                    client.sendall(head.encode("latin-1") + b"\r\nHost: shop.example\r\nConnection: close\r\n\r\n" + body)
+                    head, _, body = client.makefile("rb").read().partition(b"\r\n\r\n")
+                    return int(head[9:12] or 0), head.split(b"\r\n")[1:], body
+                status, lines, body = ask("GET /plain?a=%20b HTTP/1.1\r\nCookie: a=b\r\nX-Two: 1\r\nX-two: 2\r\nx-secret: mine\r\nX_Secret: mine\r\nX-Forwarded-For: 1.2.3.4\r\nX-Caf: \xe9\r\nTE: trailers\r\nUpgrade: h2c")
+                self.assertEqual((status, body), (200, b"hello"))
+                kept = [line for line in lines if not line.lower().startswith((b"date", b"connection"))]
+                self.assertEqual(kept, [b"Content-Type: text/x", b"Content-Length: 5", b"Set-Cookie: a=1", b"set-cookie: b=2", b"X-One: caf\xe9"], lines)
+                method, target, headers, body = seen.get()
+                self.assertEqual((method, target, body), ("GET", "/plain?a=%20b", b""))
+                self.assertEqual(headers, [("cookie", "a=b"), ("x-two", "1"), ("x-two", "2"), ("x-caf", "\xe9"), ("host", "shop.example"), ("X-Secret", "gate"), ("x-forwarded-for", "127.0.0.1"), ("x-forwarded-host", "shop.example")])
+                self.assertEqual(ask("HEAD /plain?a=%20b HTTP/1.1")[::2], (200, b""))
+                self.assertEqual(ask("POST /early HTTP/1.1\r\nContent-Length: 900000", b"x" * 900000)[::2], (201, b"x" * 900000))
+                self.assertEqual(ask("GET /none HTTP/1.1")[::2], (304, b""))
+                status, lines, body = ask("GET /large HTTP/1.0")
+                self.assertEqual((status, body), (200, b"0123456789" * 500000))
+                self.assertEqual(ask("GET /end HTTP/1.0")[::2], (200, b"until the end"))
+                for path, why in ("/two", "a wrong Content-Length"), ("/odd", "does not speak HTTP"), ("/switch", "nobody has asked"), ("/late", "not answered in time"), ("/gone", "closed before the answer"):
+                    status, _, body = ask(f"GET {path} HTTP/1.1")
+                    self.assertEqual(status, 502, path)
+                    self.assertIn(why, body.decode(), path)
+                self.assertEqual(ask("GET /both HTTP/1.0")[::2], (200, b"ab"))
+                # A part never looks like the whole: the last chunk is missing.
+                status, _, body = ask("GET /cut HTTP/1.1")
+                self.assertTrue(status == 200 and body.startswith(b"5\r\nhello\r\n") and not body.endswith(b"0\r\n\r\n"), body)
+                # An event arrives before the next one is written.
+                events = open_one()
+                events.sendall(b"GET /events HTTP/1.1\r\nHost: a\r\n\r\n")
+                got = b""
+                while b"first" not in got: got += events.recv(4096)
+                self.assertNotIn(b"second", got)
+                more.set()
+                while not got.endswith(b"0\r\n\r\n"): got += events.recv(4096)
+                self.assertIn(b"second", got)
+                # A WebSocket lives longer than the five seconds of the handler. Both sides send much at once.
+                client = open_one()
+                client.sendall(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: abc\r\n\r\nearly")
+                got = b""
+                while not got.endswith(b"early"): got += client.recv(4096)
+                self.assertTrue(got.startswith(b"HTTP/1.1 101 ") and got.endswith(b"\r\n\r\nwelcomeearly"), got)
+                data = random.randbytes(3000000)
+                def send():
+                    for i in range(0, len(data), 100000): client.sendall(data[i:i + 100000])
+                if secure:
+                    for i in range(0, 1000000, 100000):
+                        client.sendall(data[i:i + 100000])
+                        part = b""
+                        while len(part) < 100000: part += client.recv(65536)
+                        self.assertTrue(part == data[i:i + 100000])
+                else:
+                    sender, got = threading.Thread(target=send), bytearray()
+                    sender.start()
+                    while len(got) < len(data): got += client.recv(65536)
+                    sender.join()
+                    self.assertTrue(got == data)
+                time.sleep(6)
+                client.sendall(b"still here")
+                self.assertEqual(client.recv(100), b"still here")
+                self.assertEqual(json.loads(ask("GET /state HTTP/1.1")[2])[1], 2)
+                client.close()
+                end = time.monotonic() + 5
+                while time.monotonic() < end and json.loads(ask("GET /state HTTP/1.1")[2])[1] > 1: time.sleep(.05)
+                self.assertEqual(json.loads(ask("GET /state HTTP/1.1")[2])[1], 1)
+                # A WebSocket that is open does not hold up the end of the server.
+                last = open_one()
+                last.sendall(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+                self.assertTrue(last.recv(100).startswith(b"HTTP/1.1 101 "))
+                while not seen.empty(): seen.get()
+
+    def test_time_limit_of_a_request(self):
+        """A handler with a time limit of its own is answered with 504, like one past that of the server."""
+        with self.serving('''use http
+fn handle(_req: Request) -> Response uses net, clock { timeLimit(200) sleepMillis(5000) return Response { body: "late" } }
+fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2) }''') as (port, _), socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+            client.sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            self.assertTrue(client.makefile("rb").read().startswith(b"HTTP/1.1 504 "))
+
     def test_slow_readers_make_room(self):
         """Readers that take next to nothing keep neither the descriptors nor the workers."""
         (self.dir / "big").mkdir()
@@ -3514,7 +3755,7 @@ fn handle(req: Request) -> Response uses net, files {
     if req.path == "/a" { return Response { body: "a" } }
     return staticFile("big", req).getOr(Response { status: 404 })
 }
-fn main() uses net, files, console { print(listen(0)?) serveHttp(handle, 3) }'''
+fn main() uses net, files, console { print(listen(0)?) waitLimit(0) serveHttp(handle, 3) }'''
         app = self.build(code)
         for path, count in ((b"/f.bin", 400), (b"/stream", 3)):
             with self.subTest(path), contextlib.ExitStack() as clients, subprocess.Popen(
@@ -4807,7 +5048,7 @@ fn main() uses net, files, console { print(listen(0)?) bufferLimit(1048576) serv
                     self.assertTrue(last == big[1000000:10000000])
                 self.assertTrue(twice.result().split(b"\r\n\r\n", 1)[1] == big[1:5000001])
             state = json.loads(ask("GET /state HTTP/1.1").split(b"\r\n\r\n")[1])
-            self.assertEqual(state[4:], [0] * 11)
+            self.assertEqual(state[4:], [0] * 12)
             self.assertIn(b"Content-Length: 3221225472\r\n", ask("HEAD /huge.bin HTTP/1.1"))
             self.assertTrue(ask("GET /huge.bin HTTP/1.1\r\nRange: bytes=-5").endswith(b"\r\n\r\nends!"))
             # Somebody cuts the file while a client takes it. The answer ends, and the server goes on.
@@ -4843,7 +5084,7 @@ fn main() uses net, clock, console { print(listen(0)?) bufferLimit(2000000) serv
                     return client.makefile("rb").read()
             with concurrent.futures.ThreadPoolExecutor(2) as pool:
                 answers = list(pool.map(ask, ["/slow", "/status", "/kind", "/twice", "/early", "/limit"]))
-            self.assertEqual([answer[9:12] for answer in answers], [b"504", b"500", b"500", b"200", b"500", b"500"])
+            self.assertEqual([answer[9:12] for answer in answers], [b"504", b"500", b"500", b"200", b"500", b"504"])
             silent = []
             for _ in range(2):
                 client = socket.socket()
@@ -4854,7 +5095,7 @@ fn main() uses net, clock, console { print(listen(0)?) bufferLimit(2000000) serv
                 silent.append(client)
                 time.sleep(.2)
             state = json.loads(ask("/state").split(b"\r\n\r\n")[1])
-            self.assertEqual((state[0], state[3:10], state[11]), (3, [4, 0, 0, 0, 4, 0, 1], 1))
+            self.assertEqual((state[3:10], state[11]), ([4, 0, 0, 0, 3, 0, 2], 1))
             os.kill(self.workers(proc)[0], signal.SIGKILL)
             time.sleep(.2)
             proc.terminate()
@@ -4940,7 +5181,7 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
                 """Wait until both clients wait, so many of them for the answer to a ping."""
                 end = time.monotonic() + 10
                 while time.monotonic() < end:
-                    entries = words(table + 135168, 16 * (words(table + 32, 1)[0] + 1))
+                    entries = words(table + 2232320, 16 * (words(table + 32, 1)[0] + 1))
                     if [entries[i + 9] != 0 for i in range(0, len(entries), 16) if entries[i] == 1 and entries[i + 3] == 6].count(True) == asked and entries[::16].count(1) == 2:
                         return
                     time.sleep(.01)
@@ -5346,10 +5587,12 @@ fn main() uses net, console, connect, clock { print(listen(0)?) serveHttp(handle
                 if workers := self.workers(proc):
                     with contextlib.suppress(ProcessLookupError): os.kill(chance.choice(workers), signal.SIGKILL)
             over.set()
-            end = time.monotonic() + 15
+            # Right after a kill the number can be right for a moment while requests still wait for a worker.
+            for thread in threads[1:]: thread.join()
+            end = time.monotonic() + 40
             while self.descriptors(proc) != before and time.monotonic() < end: time.sleep(.1)
             quiet.set()
-            for thread in threads: thread.join()
+            threads[0].join()
             self.assertEqual(self.descriptors(proc), before)
 
     def test_messages_give_no_orders_to_a_terminal(self):
@@ -5442,7 +5685,7 @@ fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 30, message
             # The first one has taken nothing for more than ten seconds.
             time.sleep(max(0, start + 14 - time.monotonic()))
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as answer: state = json.loads(answer.read())
-            self.assertEqual((state[0], state[2], state[3:]), (3, 3, [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]))
+            self.assertEqual((state[0], state[2], state[3:]), (3, 3, [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]))
             for client, stream, _ in [*slow, *quick]:
                 stream.close()
                 client.close()
@@ -5578,7 +5821,7 @@ fn handle(req: Request) -> Response uses net, connect, files, clock, random {
         Err(e) { return Response { status: 502, contentType: "", body: e } }
     }
 }
-fn main() uses net, args, console, connect, files, clock, random { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 4) }'''
+fn main() uses net, args, console, connect, files, clock, random { print(listen(parseInt(arg(0))?)?) waitLimit(0) serveHttp(handle, 4) }'''
             with self.serving(code) as (port, proc):
                 def ask(path, body=b""):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -7199,7 +7442,7 @@ fn handle(req: Request) -> Response uses net, connect, files, clock, random {
         Err(e) { return Response { status: 502, contentType: "", body: e } }
     }
 }
-fn main() uses net, args, console, connect, files, clock, random { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 4) }'''
+fn main() uses net, args, console, connect, files, clock, random { print(listen(parseInt(arg(0))?)?) waitLimit(0) serveHttp(handle, 4) }'''
         with self.listening(self.secure_talk(context, opened, data)) as peer, self.serving(code) as (port, proc):
             before = self.descriptors(proc)
             def ask(size):
@@ -13378,6 +13621,10 @@ fn main() {
         # This one asks which kind of thing an open descriptor is, to find files that a killed worker has left.
         self.assertEqual(systems["__httpIsFile"], {5})
         systems["__httpIsFile"] = set()
+        # This one wakes the supervisor of its own server, when a handler begins to wait.
+        self.assertEqual(re.findall(r"__sys\(62, .*?, 23, .*?\)", core), ["__sys(62, __word(pool + 56), 23, 0, 0, 0, 0)"])
+        self.assertEqual(systems["__httpCalls"], {62})
+        systems["__httpCalls"] = set()
         # The timer of duoryn profile. Other programs never have its table of functions.
         self.assertEqual(systems["__sampleEach"], {38})
         systems["__sampleEach"] = set()

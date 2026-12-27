@@ -29,10 +29,12 @@ fn tick() uses net {
     addCounter("ticks", 1)
 }
 
-fn handle(req: Request) -> Response uses net, args, database, process {
+fn handle(req: Request) -> Response uses net, args, database, process, clock {
     if req.path == "/ws" && openSocket(req, requestQuery()) { return plain(200, "hi " + requestQuery()) }
     if req.path == "/crash" { assert(false) }
     if req.path == "/program" { return copied(req.body) }
+    // Others answer while this one waits, and it gives the usual answer then.
+    if req.path == "/late" { sleepMillis(parseInt(requestQuery()).getOr(0)) }
     if req.path == "/ticks" { return plain(200, readCounters().join("\n")) }
     if req.path == "/big" { return plain(200, bytes(parseInt(requestQuery()).getOr(0), 97)) }
     if req.path == "/store" {

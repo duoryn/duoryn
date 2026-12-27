@@ -1,12 +1,12 @@
-# Production readiness of 0.13.0
+# Production readiness of 0.14.0
 
 Checked on 27 December 2026 with the compiler of the release, SHA-256 `0ea5e05dcff44864b6f8290e7e46817531bec3f92bf0c7dcdebb81e27bdc0b1e`, on Linux x86-64 with 4 KiB pages.
 
 ## Decision
 
-**Duoryn 0.13.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
+**Duoryn 0.14.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
 
-| Use | With 0.13.0 |
+| Use | With 0.14.0 |
 | --- | --- |
 | Command-line tools and jobs on Linux x86-64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |

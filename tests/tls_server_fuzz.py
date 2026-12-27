@@ -742,7 +742,7 @@ def part_records(pool, seconds):
     changes, number, last = client.changes, client.receiving[3], 4194304
     table = pool.words(268438912, 1)[0]
     capacity, highest = pool.words(table + 40, 1)[0], pool.words(table + 32, 1)[0]
-    vaults = [place for fd in range(highest + 1) if pool.words(place := table + 135168 + 256 * (capacity + fd), 4)[1:] == (number, client.sending[3], 2)]
+    vaults = [place for fd in range(highest + 1) if pool.words(place := table + 2232320 + 256 * (capacity + fd), 4)[1:] == (number, client.sending[3], 2)]
     assert len(vaults) == 1, vaults
     with open(f"/proc/{pool.server.pid}/mem", "r+b", 0) as memory:
         memory.seek(vaults[0] + 8)
@@ -925,7 +925,7 @@ def part_patience(pool, seconds):
 
 def unfinished(pool):
     table = pool.words(268438912, 1)[0]
-    return pool.words(table + 1080, 1)[0] + sum(pool.words(table + 4096 + 256 * i + 224, 1)[0] for i in range(512))
+    return pool.words(table + 1080, 1)[0] + sum(pool.words(table + 4096 + 256 * i + 224, 1)[0] for i in range(pool.words(table + 1168, 1)[0]))
 
 
 def part_memory(pool, seconds):
@@ -1221,7 +1221,7 @@ def part_deaths(pool, seconds):
     table = pool.words(268438912, 1)[0]
     capacity, highest = pool.words(table + 40, 1)[0], pool.words(table + 32, 1)[0]
     start = time.monotonic()
-    while left := [(fd, record) for fd in range(highest + 1) if (record := pool.words(table + 135168 + 128 * fd, 16))[0]]:
+    while left := [(fd, record) for fd in range(highest + 1) if (record := pool.words(table + 2232320 + 128 * fd, 16))[0]]:
         if time.monotonic() - start > 5:
             pool.wrong("deaths", "a connection stays in the table", left[:2], "time", pool.words(table + 16, 1)[0])
             break

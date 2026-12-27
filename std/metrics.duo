@@ -47,6 +47,7 @@ fn metricsText() -> Text uses net {
     if state[0] > 0 {
         out += metricPart("http_workers", "gauge") + "http_workers " + intText(state[0]) + "\n"
         out += metricPart("http_workers_busy", "gauge") + "http_workers_busy " + intText(state[1]) + "\n"
+        out += metricPart("http_workers_waiting", "gauge") + "http_workers_waiting " + intText(state[15]) + "\n"
         out += metricPart("open_connections", "gauge") + "open_connections " + intText(state[2]) + "\n"
         out += metricPart("http_workers_failed_total", "counter") + "http_workers_failed_total " + intText(state[3]) + "\n"
         out += metricPart("http_pool_answers_total", "counter")
