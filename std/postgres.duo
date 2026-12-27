@@ -425,7 +425,7 @@ private fn pgFirstWord(sql: Bytes) -> Text {
         } else if depth > 0 || sql[i] <= 32 || sql[i] == 59 { i += 1 } else if two == "--" { i = sql.indexOf(10, i) } else { from = i }
     }
     while i < sql.len && (sql[i] >= 65 && sql[i] <= 90 || sql[i] >= 97 && sql[i] <= 122) { i += 1 }
-    return if from < 0 { "" } else { sql.slice(from, i).asText().lower() }
+    return if from < 0 { "" } else { sql.slice(from, i).asText().asciiLower() }
 }
 
 // A statement with values is prepared at its first use on a connection and

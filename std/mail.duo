@@ -343,7 +343,7 @@ private fn mailShown(server: MailServer, words: Text) -> Text {
 // The rest of the line in which the server offers something.
 private fn mailOffer(offers: List<Text>, name: Text) -> Option<Text> {
     for i in 1..offers.len {
-        let line = offers[i].upper()
+        let line = offers[i].asciiUpper()
         if line == name { return Some("") }
         if line.startsWith(name + " ") { return Some(line.slice(name.len + 1).trim()) }
     }
@@ -402,7 +402,7 @@ private fn mailLetter(m: MailMessage) -> Result<MailLetter> uses clock, random {
     for i in 0..lists.len {
         var shown = emptyList<Text>()
         for value in lists[i] {
-            let person = mailAddress(names[i].lower(), value)?
+            let person = mailAddress(names[i].asciiLower(), value)?
             shown.push(mailPerson(person))
             all.push(person)
             if i > 0 && !to.contains(person.address) { to.push(person.address) }
@@ -459,7 +459,7 @@ private fn mailAddress(what: Text, value: Text) -> Result<MailAddress> {
     for c in parts[0].asBytes() { if signs.indexOf(c) < signs.len { return Err(mailWrong(what, value)) } }
     for label in parts[1].split(".") {
         if label == "" || label.len > 63 { return Err(mailWrong(what, value)) }
-        for c in label.lower().asBytes() { if c < 128 && c != 45 && c != 95 && (c < 48 || c > 57) && (c < 97 || c > 122) { return Err(mailWrong(what, value)) } }
+        for c in label.asciiLower().asBytes() { if c < 128 && c != 45 && c != 95 && (c < 48 || c > 57) && (c < 97 || c > 122) { return Err(mailWrong(what, value)) } }
     }
     return Ok(MailAddress { name: name, address: address })
 }
@@ -526,7 +526,7 @@ private fn mailExtra(line: Text) -> Result<Text> {
     let name = line.slice(0, colon)
     if colon == 0 || colon == line.len || name.len > 76 || mailOdd(name) < name.len || name.contains(" ") { return Err("expected a header such as \"List-Id: news.example.org\", found " + if colon == line.len { "a line without a colon" } else { "the name " + quoted(name) }) }
     let value = line.slice(colon + 1).trim()
-    if MAIL_OWN.contains(name.lower()) || name.lower().startsWith("content-") { return Err("sendMail() writes the header " + name + " from the fields of the message, leave it out of headers") }
+    if MAIL_OWN.contains(name.asciiLower()) || name.asciiLower().startsWith("content-") { return Err("sendMail() writes the header " + name + " from the fields of the message, leave it out of headers") }
     if mailOdd(value) < value.len { return mailHeader(name, value) }
     if value.split(" ").any(w => w.len > 900) { return Err("the header " + name + " has a word of more than 900 bytes") }
     return Ok(mailFolded(name, value))
@@ -624,7 +624,7 @@ private fn mailFile(file: MailFile) -> Result<Text> {
     let kind = file.contentType.trim()
     let slash = kind.indexOf("/")
     if slash == 0 || slash + 1 >= kind.len || kind.len > 900 || mailOdd(kind) < kind.len || kind.slice(0, slash).contains(" ") { return Err("expected a contentType such as \"application/pdf\" for the file " + quoted(file.name) + ", found " + quoted(kind)) }
-    if kind.lower().startsWith("multipart/") || kind.lower().startsWith("message/") { return Err("a file in a mail cannot have the type " + quoted(kind) + ", use application/octet-stream") }
+    if kind.asciiLower().startsWith("multipart/") || kind.asciiLower().startsWith("message/") { return Err("a file in a mail cannot have the type " + quoted(kind) + ", use application/octet-stream") }
     if file.name == "" || file.name.len > 255 || mailControl(file.name) < file.name.len { return Err("expected a file name of 1 to 255 bytes without control characters for the mail, found " + quoted(file.name)) }
     // Many programs decode encoded words within quotes, or get backslashes wrong.
     let hard = mailOdd(file.name) < file.name.len || file.name.contains("=?") || file.name.contains("\"") || file.name.contains("\\")

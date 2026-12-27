@@ -1,12 +1,12 @@
-# Open points after 0.14.0
+# Open points after 0.15.0
 
-Duoryn 0.14.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.15.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 
 | Point | State | Done when |
 | --- | --- | --- |
-| A full day under load with the newest version | Both servers of 0.6.0, 0.8.0, 0.9.0 and 0.10.0 ran for 24 hours without a problem. The same test of 0.11.1, 0.12.0 and 0.13.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
+| A full day under load with the newest version | Both servers of 0.6.0, 0.8.0, 0.9.0 and 0.10.0 ran for 24 hours without a problem. The same test of 0.11.1, 0.12.0 and 0.13.0 is running. That of 0.14.0 ended early through a fault of the test itself, and 0.15.0 takes its place right after the release. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
 | A review from outside | Only the project itself has attacked TLS, the cryptography, the HTTP server, the clients and the stores, most thoroughly before 0.12.0. The [changelog](CHANGELOG.md) names what it found. | Somebody independent has reviewed `std/tls.duo`, `std/https.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
 | Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
 
@@ -15,6 +15,8 @@ Duoryn 0.14.0 is experimental. This page says what is missing before a version c
 | Point | Now | Done when |
 | --- | --- | --- |
 | Linux on ARM64 | The portable edition runs console programs. | The compiler and all its tests run natively on ARM64. |
+| Long calculations in a server | As many requests that compute at the same time as there are `workers` hold up all others until they are done. `timeLimit` ends them, and more `workers` help. | A request that computes for long gives its place to others, like one that waits. |
+| The end of a server | WebSockets that `passOn` has handed to another server end at once when the server stops. | They have a moment to say goodbye. |
 | HTTP/2 and gRPC | Server and clients speak HTTP/1.1. A proxy translates for browsers. | `fetch` and `serveHttp` speak HTTP/2, and a service can answer and call gRPC. |
 | More databases and queues | There are clients for PostgreSQL, MySQL, MariaDB and Redis. | Clients for MQTT and Kafka pass the same tests against real and hostile servers. |
 | Signatures of certificates | The TLS client accepts RSA, P-256 and P-384. | It accepts Ed25519 and ML-DSA as well, once public authorities use them. |

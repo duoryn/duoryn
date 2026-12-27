@@ -111,11 +111,11 @@ fn s3PutFile(bucket: S3Bucket, key: Text, path: Text, headers: List<Text>) -> Re
     var query = emptyMap<Text, Text>()
     query["uploads"] = ""
     // A condition such as If-None-Match belongs to the last step, which makes the object.
-    let begun = s3Steps(bucket, "", key, [S3Step { method: "POST", query: query, headers: headers.filter(h => !h.lower().startsWith("if-")) }], 1)?[0]
+    let begun = s3Steps(bucket, "", key, [S3Step { method: "POST", query: query, headers: headers.filter(h => !h.asciiLower().startsWith("if-")) }], 1)?[0]
     let upload = s3Field(s3Page(begun), "UploadId")
     if upload == "" { return Err("the store has not started an upload in parts: " + s3Place(bucket)) }
     let own = emptyMap<Text, Text>().put("uploadId", upload)
-    match s3Parts(bucket, key, path, info, own, headers.filter(h => h.lower().startsWith("if-"))) {
+    match s3Parts(bucket, key, path, info, own, headers.filter(h => h.asciiLower().startsWith("if-"))) {
         Ok(etag) { return Ok(etag) }
         Err(reason) {
             // The parts would stay and cost money.
@@ -359,7 +359,7 @@ fn s3Request(bucket: S3Bucket, method: Text, key: Text, query: Map<Text, Text>, 
     values["host"] = place.host
     for line in own + headers {
         let colon = line.indexOf(":")
-        let name = line.slice(0, colon).lower()
+        let name = line.slice(0, colon).asciiLower()
         if colon == 0 || colon == line.len { return Err("expected a header such as \"Content-Type: image/png\", found a line without a name and a colon") }
         if values.has(name) || name == "authorization" { return Err("the header " + name + " stands there twice, or this module writes it") }
         // Some stores sign a tab as a blank and others as it is.
@@ -388,7 +388,7 @@ private fn s3At(bucket: S3Bucket, key: Text) -> Result<S3Place> {
     if host.endsWith("/") { host = host.slice(0, host.len - 1) }
     // Browsers send the host in small letters and without the usual port, and the
     // signature of a link has to fit.
-    host = host.lower()
+    host = host.asciiLower()
     let usual = if start == "https://" { ":443" } else { ":80" }
     if host.endsWith(usual) { host = host.slice(0, host.len - usual.len) }
     if !s3Plain(host, ".-_:[]") { return Err("expected an endpoint such as \"https://s3.example.org\" without a path, a user and a password") }
@@ -404,7 +404,7 @@ private fn s3At(bucket: S3Bucket, key: Text) -> Result<S3Place> {
 
 // Whether a text has only letters, digits and these signs.
 private fn s3Plain(text: Text, signs: Text) -> Bool {
-    for c in text.lower().asBytes() { if (c < 97 || c > 122) && (c < 48 || c > 57) && signs.asBytes().indexOf(c) == signs.len { return false } }
+    for c in text.asciiLower().asBytes() { if (c < 97 || c > 122) && (c < 48 || c > 57) && signs.asBytes().indexOf(c) == signs.len { return false } }
     return text != ""
 }
 

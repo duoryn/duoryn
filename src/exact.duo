@@ -11,6 +11,9 @@
 const EXACT = 977
 const EXACT_FILE = 978
 
+// The type Json of the module json, or 0.
+const ANY_JSON = 980
+
 // The token where a right side starts that has been read already, or 0. Behind it stand
 // its type, the token behind it and its bound.
 const READ_AHEAD = 979
@@ -28,6 +31,7 @@ fn findExact() uses workspace {
             workSet(EXACT_FILE, file)
             workSet(EXACT, knownType(3, workGet(declaredIn(file, symbol("Decimal")) + 1)))
         }
+        if standardFile(file) && pathOf(file) == "std/json.duo" { workSet(ANY_JSON, knownType(8, workGet(declaredIn(file, symbol("Json")) + 1))) }
         file = nextFile(file)
     }
 }

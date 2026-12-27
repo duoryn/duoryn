@@ -724,7 +724,7 @@ fn encodingFor(accept: Text) -> Text {
     var gzip = -1
     var other = -1
     var plain = 0
-    for part in split(accept.lower(), ",") {
+    for part in split(accept.asciiLower(), ",") {
         let fields = split(part, ";")
         let name = trim(fields[0])
         var weight = 1000

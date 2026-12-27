@@ -444,7 +444,7 @@ private fn mysqlFirstWord(sql: Text) -> Text {
     }
     var to = from
     while to < data.len && (data[to] >= 65 && data[to] <= 90 || data[to] >= 97 && data[to] <= 122) { to += 1 }
-    return sql.slice(from, to).lower()
+    return sql.slice(from, to).asciiLower()
 }
 
 // A statement is prepared at its first use on a connection. Afterwards only

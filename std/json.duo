@@ -1,0 +1,60 @@
+/// JSON whose form nobody knows before, such as the settings of a user or the answer
+/// of a service that changes. `fromJson<Json>(text)` reads it and `toJson(value)`
+/// writes it. A field of a record can have this type too. When you know the form, use a
+/// record: it checks everything and is faster.
+///
+/// As with every type, a name that stands twice in one Map, a number beyond a Float,
+/// half of a character and more than 128 levels are refused. A value that has all 128
+/// levels does not fit into another one, and toJson then ends the program.
+/// The names in a Map keep their order. A whole number that fits is an Int and every
+/// other number a Float, so 1.0 becomes Float(1), which toJson writes as 1.
+enum Json {
+    Null
+    Bool(value: Bool)
+    Int(value: Int)
+    Float(value: Float)
+    Text(value: Text)
+    List(items: List<Json>)
+    Map(fields: Map<Text, Json>)
+}
+
+/// The value at a place such as `"/users/0/name"`, a JSON Pointer. In a name `~1`
+/// stands for `/` and `~0` for `~`. An empty place is the whole value. The error names
+/// the first part of the place that does not exist.
+fn jsonAt(value: Json, place: Text) -> Result<Json> {
+    if place == "" { return Ok(value) }
+    if !place.startsWith("/") { return Err("a place in JSON starts with /, found " + quoted(place)) }
+    var found = value
+    var way = ""
+    for step in place.slice(1).split("/") {
+        way += "/" + step
+        let next = match found {
+            Map(fields) { fields.get(step.replace("~1", "/").replace("~0", "~")) }
+            List(items) { jsonItem(items, step) }
+            else { None }
+        }
+        match next {
+            Some(part) { found = part }
+            None { return Err("there is nothing at " + quoted(way)) }
+        }
+    }
+    return Ok(found)
+}
+
+private fn jsonItem(items: List<Json>, step: Text) -> Option<Json> {
+    let i = parseInt(step).getOr(-1)
+    // No +1 and no 01, as the rules of these places say.
+    return if i >= 0 && i < items.len && intText(i) == step { Some(items[i]) } else { None }
+}
+
+/// The text of a value, or an error for anything else.
+fn jsonText(value: Json) -> Result<Text> { return match value { Text(text) { Ok(text) } else { Err("expected Text, found " + value.name) } } }
+
+/// The whole number of a value, or an error for anything else.
+fn jsonInt(value: Json) -> Result<Int> { return match value { Int(n) { Ok(n) } else { Err("expected Int, found " + value.name) } } }
+
+/// The number of a value, whole or not, or an error for anything else.
+fn jsonFloat(value: Json) -> Result<Float> { return match value { Int(n) { Ok(toFloat(n)) } Float(x) { Ok(x) } else { Err("expected Float, found " + value.name) } } }
+
+/// Whether a value is true, or an error when it is neither true nor false.
+fn jsonBool(value: Json) -> Result<Bool> { return match value { Bool(fact) { Ok(fact) } else { Err("expected Bool, found " + value.name) } } }

@@ -806,6 +806,11 @@ fn floatLiteral() uses workspace, console {
 // An operation on the Floats on the stack and in RAX
 fn floating(op: Int) -> Int uses workspace, console {
     let rank = precedence(op)
+    if op == 37 {
+        pushValue()
+        runtime("__floatRest")
+        return 5
+    }
     emit("66 48 0f 6e c8 58 66 48 0f 6e c0")
     if rank == 4 {
         if op == 60 || op == 60 * 256 + 61 { emit("66 0f 2e c8") } else { emit("66 0f 2e c1") }
@@ -819,7 +824,7 @@ fn floating(op: Int) -> Int uses workspace, console {
         return 2
     }
     emit("f2 0f")
-    if op == 43 { out(88) } else if op == 45 { out(92) } else if op == 42 { out(89) } else if op == 47 { out(94) } else { stop("E206 Float has the operators +, -, * and / and the comparisons") }
+    if op == 43 { out(88) } else if op == 45 { out(92) } else if op == 42 { out(89) } else { out(94) }
     emit("c1 66 48 0f 7e c0")
     return 5
 }

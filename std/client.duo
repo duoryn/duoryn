@@ -1013,7 +1013,7 @@ private fn lookupStarts(host: Text, port: Int, end: Int) -> Result<Lookup> uses 
     if !dnsName(data) { return Err("neither a host name nor a numeric address") }
     l.found = dnsHosts(host, port)
     // This name is always the own machine, whatever a server for names says (RFC 6761).
-    if l.found.len == 0 && ("." + host.lower()).endsWith(".localhost") { l.found = [numericAddress("127.0.0.1", port), numericAddress("::1", port)] }
+    if l.found.len == 0 && ("." + host.asciiLower()).endsWith(".localhost") { l.found = [numericAddress("127.0.0.1", port), numericAddress("::1", port)] }
     if l.found.len > 0 { return Ok(l) }
     // The names to try come from the search list of resolv.conf.
     var search = emptyList<Text>()

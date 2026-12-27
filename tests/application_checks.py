@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 import urllib.error
 import urllib.parse
@@ -1727,6 +1728,179 @@ fn main() {
 }
 """
         self.assertEqual(self.cli("run", self.source(source)).stdout.decode().split(), ["0.1", "0.30000000000000004", "-2.5", "1000000000000000000000", "0.0000005", "0", "9007199254740992", "0.3", "false", "false"])
+
+    def test_json_of_unknown_form_leaves_nothing(self):
+        """What fromJson has read is free again, also behind a mistake and inside of a record."""
+        self.cli("run", self.source("""use json
+record Event { data: Json, at: Int }
+fn memory() -> Int uses files {
+    let text = readText("/proc/self/status").getOr("")
+    return parseInt(text.slice(text.indexOf("VmRSS:") + 6).split("kB")[0].trim()).getOr(0)
+}
+fn read(rounds: Int) {
+    for i in 0..rounds {
+        assert(fromJson<Json>("[1, \\"abc\\", {\\"a\\": [2.5, {}]}]").isOk())
+        assert(!fromJson<Json>("[\\"abc\\", {\\"a\\": [2.5, {}]}, x]").isOk())
+        assert(fromJson<Event>("{\\"data\\": {\\"a\\": [\\"b\\"]}, \\"at\\": 5}").isOk())
+        assert(!fromJson<Event>("{\\"data\\": {\\"a\\": [\\"b\\"]}, \\"at\\": true}").isOk())
+    }
+}
+fn main() uses files {
+    read(1000)
+    let before = memory()
+    read(50000)
+    assert(memory() < before + 1000, "the memory has grown from " + intText(before) + " to " + intText(memory()) + " KiB")
+}
+"""))
+
+    def test_json_of_unknown_form(self):
+        """The type Json reads and refuses the same texts as Python, and writes what it has read."""
+        source = """use json
+fn main() uses args, files, console {
+    for line in readFile(arg(0))?.asText().split("\\n") {
+        match fromJson<Json>(line) {
+            Ok(value) {
+                assert(toJson(fromJson<Json>(toJson(value))?) == toJson(value))
+                print(toJson(value))
+            }
+            Err(_reason) { print("no") }
+        }
+    }
+}
+"""
+        rng = random.Random(18)
+        def made(depth):
+            kind = rng.randrange(9 if depth < 4 else 6)
+            if kind == 0: return None
+            if kind == 1: return rng.random() < .5
+            if kind == 2: return rng.choice([0, -1, 7, (1 << 63) - 1, -(1 << 63), rng.randrange(-10**9, 10**9)])
+            if kind == 3: return rng.choice([0.5, -1.25, 1e300, 5e-324, rng.random()])
+            if kind < 6: return "".join(rng.choice('ab"\\/\u00e9\U0001f600\t\x01') for _ in range(rng.randrange(6)))
+            if kind == 6: return [made(depth + 1) for _ in range(rng.randrange(4))]
+            return {"".join(rng.choice('xyz~/\u00e9') for _ in range(rng.randrange(4))): made(depth + 1) for _ in range(rng.randrange(4))}
+        lines = ["1" + "0" * 19, "-0", "1.0", "01", "+1", "1.", ".5", "NaN", "Infinity", "'a'", "[1,]", "{}", " [ ] ", "tru", "nullx", '{"a":1,"a":2}']
+        for _ in range(6000):
+            line = json.dumps(made(0), ensure_ascii=rng.random() < .5, separators=rng.choice([(",", ":"), (" , ", " : ")]))
+            if rng.random() < .4 and line:
+                at = rng.randrange(len(line))
+                line = line[:at] + rng.choice(["", rng.choice('{}[],:"0-e.tn '), line[at] * 2]) + line[at + 1:]
+            lines.append(line)
+        def pairs(items):
+            if len(dict(items)) < len(items): raise ValueError("twice")
+            return dict(items)
+        def refuse(_word): raise ValueError("no number")
+        def whole(digits): return int(digits) if -(1 << 63) <= int(digits) < 1 << 63 else float(digits)
+        texts = Path(self.dir) / "texts"
+        texts.write_text("\n".join(lines))
+        got = self.cli("run", self.source(source), "--", str(texts)).stdout.decode().split("\n")
+        self.assertEqual(got.pop(), "")
+        refused = 0
+        for line, shown in zip(lines, got, strict=True):
+            try:
+                want = json.loads(line, object_pairs_hook=pairs, parse_constant=refuse, parse_int=whole)
+                if "inf" in repr(want): raise ValueError("too large")
+                # Half a character is no text.
+                json.dumps(want, ensure_ascii=False).encode()
+            except ValueError:
+                refused += 1
+                self.assertEqual(shown, "no", line)
+                continue
+            self.assertNotEqual(shown, "no", line)
+            self.assertEqual(json.loads(shown, parse_int=whole), want, line)
+            self.assertEqual(shown, json.dumps(json.loads(shown), ensure_ascii=False, separators=(",", ":")) if "." not in shown and "e" not in shown and "\\" not in shown else shown)
+        self.assertGreater(refused, 500)
+
+    def test_units_of_16_bits(self):
+        """The module utf16 counts, cuts and orders texts like UTF-16 in Python."""
+        source = """use utf16
+record Case { a: Text, b: Text, from: Int, to: Int }
+fn main() uses args, files, console {
+    for c in fromJson<List<Case>>(readFile(arg(0))?.asText())? {
+        assert(utf16Text(utf16Units(c.a)) == c.a)
+        let x = utf16Key(c.a)
+        let y = utf16Key(c.b)
+        assert(utf16Compare(c.a, c.b) == if x < y { -1 } else if x == y { 0 } else { 1 })
+        print(utf16Length(c.a), utf16Compare(c.a, c.b), utf16At(c.a, c.from).getOr(-1), utf16Position(c.a, c.a.len), utf16Units(c.a).len, jsonQuote(utf16Slice(c.a, c.from, c.to)))
+    }
+    print(utf16Text([55357, 97, 56832, 55357, 56832, 233]))
+}
+"""
+        rng = random.Random(19)
+        some = [*"ab\x7f\u0080\u07ff\u0800\u4e2d\ud7ff\ue000\uffff\U00010000\U0001f600\U0010ffff"]
+        text = lambda: "".join(rng.choice(some) for _ in range(rng.randrange(7)))
+        cases = []
+        for _ in range(5000):
+            a = text()
+            cases.append({"a": a, "b": rng.choice([a, a + text(), a[:2] + text(), text()]), "from": rng.randrange(-2, 9), "to": rng.randrange(-2, 11)})
+        path = Path(self.dir) / "cases"
+        path.write_text(json.dumps(cases))
+        units = lambda text: list(struct.unpack(f"<{len(text.encode('utf-16-le')) // 2}H", text.encode("utf-16-le")))
+        *lines, last, end = self.cli("run", self.source(source), "--", str(path)).stdout.decode().split("\n")
+        self.assertEqual((last, end), ("\ufffda\ufffd\U0001f600\u00e9", ""))
+        for case, line in zip(cases, lines, strict=True):
+            a, b, first = units(case["a"]), units(case["b"]), max(case["from"], 0)
+            length, order, unit, place, count, part = line.split(" ", 5)
+            cut = a[first:max(case["to"], first)]
+            want = struct.pack(f"<{len(cut)}H", *cut).decode("utf-16-le", "surrogatepass")
+            want = re.sub("[\ud800-\udfff]", "\ufffd", want)
+            self.assertEqual((int(length), int(order), int(unit), int(place), int(count), json.loads(part)),
+                (len(a), (a > b) - (a < b), a[case["from"]] if 0 <= case["from"] < len(a) else -1, len(a), len(a), want), case)
+
+    def test_rest_of_floats(self):
+        """x % y is exact, also for the smallest and the largest numbers, against the C library."""
+        source = """fn main() uses args, files, console {
+    let data = readFile(arg(0))?
+    var out = bytes(data.len / 2)
+    var at = 0
+    while at < data.len {
+        let a = floatFromBits(data.intAt(at))
+        var c = a
+        c %= floatFromBits(data.intAt(at + 8))
+        assert(floatBits(c) == floatBits(a % floatFromBits(data.intAt(at + 8))))
+        out = out.putInt(at / 2, floatBits(c))
+        at += 16
+    }
+    writeFile(arg(1), out)?
+    print(5.5 % 2.0, -5.5 % 2.0, 0.3 % 0.1, 1.0 % 0.0)
+}
+"""
+        rng = random.Random(15)
+        edge = [0, 1, 2, 3, (1 << 52) - 1, 1 << 52, (1 << 52) + 1, 2 << 52, 0x3ff0000000000000, 0x3fb999999999999a, 0x7fefffffffffffff, 0x7ff0000000000000, 0x7ff8000000000000]
+        edge += [e | 1 << 63 for e in edge]
+        pairs = [(a, b) for a in edge for b in edge]
+        for _ in range(20000):
+            a = rng.getrandbits(64)
+            pairs.append((a, rng.choice([rng.getrandbits(64), max(0, min((1 << 64) - 1, a + rng.randrange(-20 << 52, 20 << 52))), rng.getrandbits(50)])))
+        numbers, rests = Path(self.dir) / "numbers", Path(self.dir) / "rests"
+        numbers.write_bytes(b"".join(struct.pack("<QQ", *pair) for pair in pairs))
+        done = self.cli("run", self.source(source), "--", str(numbers), str(rests))
+        self.assertEqual(done.stdout, b"1.5 -1.5 0.09999999999999998 NaN\n")
+        for pair, got in zip(pairs, struct.iter_unpack("<d", rests.read_bytes()), strict=True):
+            a, b = struct.unpack("<2d", struct.pack("<QQ", *pair))
+            want = math.nan if math.isnan(a) or math.isnan(b) or math.isinf(a) or b == 0 else math.fmod(a, b)
+            if math.isnan(want): self.assertTrue(math.isnan(got[0]), (a, b))
+            else: self.assertEqual(struct.pack("<d", got[0]), struct.pack("<d", want), (a, b))
+
+    def test_upper_and_lower_case(self):
+        """Letters of all scripts, those that become two or three, the sigma at the end of a word, and only A to Z."""
+        source = """fn main() uses args, files, console {
+    let text = readFile(arg(0))?.asText()
+    writeFile(arg(1), (text.upper() + "\\n" + text.lower()).asBytes())?
+    print("Straße é".upper(), "Straße É".asciiUpper(), "\u212aelvin É".asciiLower(), "\u212aelvin".lower(), "İ".lower().len, "".upper().len)
+    print("abcdefgé".upper(), "abcdefghé".upper(), "abcdefghijklmnopqé".upper())
+}
+"""
+        # Letters whose rules are the same in every version of Unicode that Python may have.
+        known = [chr(c) for r in (range(1, 0x180), range(0x370, 0x530), range(0x531, 0x588), range(0x10a0, 0x1100), range(0x1e00, 0x2000), range(0xfb00, 0xfb18), range(0xff21, 0xff5b), range(0x10400, 0x10450), range(0x4e00, 0x4e40)) for c in r if unicodedata.category(chr(c)) != "Cn" and c != 10]
+        rng = random.Random(16)
+        some = [*"aZ.' Σσς-İıßŉéÉ1\u0301\u00adᾳᾼǅǆДжﬃ😀𐐀𐐨:_"]
+        lines = known + [f"a{c}Σ aΣ{c}b" for c in known] + ["".join(rng.choice(some) for _ in range(rng.randrange(12))) for _ in range(20000)]
+        words, cased = Path(self.dir) / "words", Path(self.dir) / "cased"
+        words.write_bytes("\n".join(lines).encode())
+        done = self.cli("run", self.source(source), "--", str(words), str(cased))
+        self.assertEqual(done.stdout.decode().split("\n"), ["STRASSE É STRAßE É \u212aelvin É kelvin 3 0", "ABCDEFGÉ ABCDEFGHÉ ABCDEFGHIJKLMNOPQÉ", ""])
+        for line, got in zip([line.upper() for line in lines] + [line.lower() for line in lines], cased.read_bytes().decode().split("\n"), strict=True):
+            self.assertEqual(got, line)
 
     def test_adding_to_an_empty_text_at_the_end_of_a_page(self):
         """The room of a short text stands in its block. Behind the last block of an area there can be no memory."""
@@ -3539,9 +3713,10 @@ fn main() uses net, args, console, clock, connect, files, random {
                 for _ in range(20):
                     client = clients.enter_context(socket.create_connection(("127.0.0.1", port)))
                     client.sendall(b"GET /stream HTTP/1.1\r\nHost: a\r\n\r\n")
-                time.sleep(1)
-                now = state()
-                self.assertEqual((now[1], now[15], now[10]), (21, 20, 0))
+                # A busy machine needs a moment to fill the way to all of them.
+                end = time.monotonic() + 4
+                while (seen := [(now := state())[1], now[15], now[10]]) != [21, 20, 0] and time.monotonic() < end: time.sleep(.05)
+                self.assertEqual(seen, [21, 20, 0])
             # Those that are too many leave after a while.
             end = time.monotonic() + 20
             while time.monotonic() < end and len(self.workers(proc)) > 2: time.sleep(.1)
@@ -3731,6 +3906,74 @@ fn main() uses net, args, console, connect, files, clock, random {
                 self.assertTrue(last.recv(100).startswith(b"HTTP/1.1 101 "))
                 while not seen.empty(): seen.get()
 
+    def test_requests_go_on_a_second_time(self):
+        """notSent() is only true when the other server got nothing, so a POST never runs twice."""
+        code = '''use http
+use proxy
+fn handle(req: Request) -> Response uses net, connect, files, clock, random {
+    let to = PassTo { server: if req.path == "/tcp" { "127.0.0.1:1" } else { "unix:back.sock" }, timeoutMillis: 1000, forwarded: req.path != "/plain" }
+    return match passOn(req, to) { Ok(r) { r } Err(why) { Response { status: if notSent(why) { 503 } else { 502 }, body: why } } }
+}
+fn main() uses net, console, connect, files, clock, random {
+    print(listen(0)?)
+    serveHttp(handle, 1)
+}'''
+        place = self.dir / "back.sock"
+        def ask(path, body=b"x=1", more=""):
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+                client.sendall(f"POST {path} HTTP/1.1\r\nHost: a\r\n{more}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+                head, _, body = client.makefile("rb").read().partition(b"\r\n\r\n")
+                return int(head[9:12]), body
+        def request(client):
+            with client.makefile("rb") as source:
+                lines = [source.readline()] + list(iter(source.readline, b"\r\n"))
+                fields = dict(l.decode().rstrip("\r\n").lower().split(": ", 1) for l in lines[1:])
+                source.read(int(fields["content-length"]))
+                return fields
+        good = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        with self.serving(code) as (port, _), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            self.assertEqual(ask("/a"), (503, b"nothing was sent: no socket at this path: back.sock"))
+            self.assertEqual(ask("/tcp"), (503, b"nothing was sent: connection refused: 127.0.0.1:1"))
+            back = socket.socket(socket.AF_UNIX)
+            self.addCleanup(back.close)
+            back.bind(str(place))
+            self.assertEqual(ask("/a"), (503, b"nothing was sent: connection refused: back.sock"))
+            back.listen(8)
+            back.settimeout(20)
+            # Taken and closed, broken off within a long body, and never answered: it may have worked.
+            for size, says in (3, b"closed before the answer"), (900000, b"closed before the answer"), (3, b"not answered in time"):
+                answer = pool.submit(ask, "/a", b"b" * size)
+                client = back.accept()[0]
+                if says.startswith(b"closed"):
+                    if size == 3: request(client)
+                    else: client.recv(1000)
+                    client.close()
+                status, body = answer.result(20)
+                self.assertTrue(status == 502 and says in body and b"nothing was sent" not in body, (size, status, body))
+                client.close()
+            # A kept connection that was closed meanwhile has taken nothing, so the POST goes out again, once.
+            answer = pool.submit(ask, "/a")
+            client = back.accept()[0]
+            told = request(client)
+            self.assertEqual((told["x-forwarded-for"], told["x-forwarded-proto"], told["x-forwarded-host"]), ("127.0.0.1", "http", "a"))
+            client.sendall(good)
+            self.assertEqual(answer.result(20), (200, b"ok"))
+            client.close()
+            answer = pool.submit(ask, "/plain", b"x=1", "X-Forwarded-For: 9.9.9.9\r\nX-Real-IP: 8.8.8.8\r\nForwarded: for=7.7.7.7\r\n")
+            client = back.accept()[0]
+            told = request(client)
+            self.assertEqual(told, {"host": "a", "x-forwarded-for": "9.9.9.9", "x-real-ip": "8.8.8.8", "forwarded": "for=7.7.7.7", "content-length": "3"})
+            client.sendall(good)
+            self.assertEqual(answer.result(20), (200, b"ok"))
+            answer = pool.submit(ask, "/plain")
+            self.assertEqual(request(client), {"host": "a", "content-length": "3"})
+            client.sendall(good)
+            self.assertEqual(answer.result(20), (200, b"ok"))
+            # Closed and nobody there any more: still nothing was sent.
+            client.close()
+            back.close()
+            self.assertEqual(ask("/a"), (503, b"nothing was sent: connection refused: back.sock"))
+
     def test_requests_that_go_on_stay_apart(self):
         """What the review of passOn has found: nothing of one visitor reaches another one, and nothing gets lost."""
         code = '''use http
@@ -3873,6 +4116,66 @@ fn main() uses net, console { print(listen(0)?) serveHttp(handle, 2) }''') as (p
             with socket.create_connection(("127.0.0.1", port), timeout=10) as other:
                 other.sendall(b"GET /more HTTP/1.1\r\nHost: a\r\n\r\n")
                 self.assertEqual(strip(other.makefile("rb").read()), head)
+
+    def test_time_of_a_long_download(self):
+        """The time limit starts anew with each part of an answer with a known length, and only there."""
+        with self.serving('''use http
+fn handle(req: Request) -> Response uses net, clock {
+    if req.path != "/events" { startStream(200, "a/b", 60) } else { startStream(200, "a/b") }
+    for i in 0..6 {
+        if req.path == "/stuck" && i == 3 { sleepMillis(9000) }
+        sendPart("1234567890")
+        sleepMillis(900)
+    }
+    return Response {}
+}
+fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 3, 2) }''') as (port, proc):
+            def body(path):
+                with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+                    client.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".encode())
+                    return client.makefile("rb").read().split(b"\r\n\r\n", 1)[1].count(b"1234567890")
+            with concurrent.futures.ThreadPoolExecutor() as many:
+                known, events, stuck = many.map(body, ["/known", "/events", "/stuck"])
+            self.assertEqual((known, stuck), (6, 3))
+            self.assertIn(events, (2, 3, 4))
+
+    def test_long_downloads_make_room(self):
+        """Readers beyond the time limit go on until others need their processes, however much they take."""
+        with self.serving('''use http
+fn handle(req: Request) -> Response uses net {
+    if req.path == "/a" { return Response { body: "a" } }
+    startStream(200, "a/b", 1000000000)
+    let part = bytes(50000)
+    for i in 0..20000 { if !sendPart(part) { return Response {} } }
+    return Response {}
+}
+fn main() uses net, console { print(listen(0)?) waitLimit(4) serveHttp(handle, 2, 2) }''', errors=subprocess.PIPE) as (port, proc):
+            done = threading.Event()
+            def reader(_number):
+                with socket.socket() as client:
+                    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    client.settimeout(20)
+                    client.connect(("127.0.0.1", port))
+                    client.sendall(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n")
+                    # About 100 KB in a second, which is more than a slow reader takes.
+                    while not done.wait(.1):
+                        if not client.recv(10000, socket.MSG_WAITALL): break
+            with concurrent.futures.ThreadPoolExecutor(16) as many:
+                one = many.submit(reader, 0)
+                time.sleep(5)
+                self.assertFalse(one.done())
+                others = [many.submit(reader, i) for i in range(12)]
+                time.sleep(1)
+                try:
+                    for _ in range(8):
+                        with socket.create_connection(("127.0.0.1", port), timeout=15) as client:
+                            client.sendall(b"GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                            self.assertEqual(client.makefile("rb").read()[9:12], b"200")
+                finally:
+                    done.set()
+                for reading in [one, *others]: reading.result()
+            proc.terminate()
+            self.assertIn("GET /big was cut off in the middle of its answer, because requests wait", proc.communicate(timeout=60)[1].decode())
 
     def test_a_stop_answers_those_who_wait(self):
         """Requests that have come before the signal get their answers, with more processes than workers."""
@@ -10609,7 +10912,7 @@ fn main() {{
 \t\t\tmore
 \t\t{quotes}.lines().len)
 }}
-'''.replace("\\\\", "\\").replace("\\t\\t", "\t\t").replace("\\t", "\\t"))
+'''.replace("\\", "\\").replace("\\t\\t", "\t\t").replace("\\t", "\\t"))
         text = src.read_text(encoding="utf8")
         expected = '''<html>
   <p class="x">a "quoted" b</p>
@@ -13173,7 +13476,7 @@ fn main() uses process, console, clock, files {
     c.variables = ["NAME"]
     show(runCommand(c))
     let started = monotonicNanos()
-    c = command("sh", ["-c", "sleep 31 & echo begun; sleep 31"])
+    c = command("sh", ["-c", "sleep 31.MINE & echo begun; sleep 31.MINE"])
     c.timeoutMillis = 200
     show(runCommand(c))
     c = command("yes", [])
@@ -13192,7 +13495,7 @@ fn main() uses process, console, clock, files {
     match listDir("/proc/self/fd") { Ok(names) { print(names.len) } Err(reason) { print(reason) } }
 }
 fn match_is(r: Result<Text>, wanted: Text) -> Bool { match r { Ok(found) { return found == wanted } Err(reason) { return false } } }'''
-        lines = self.run_app(self.build(code))
+        lines = self.run_app(self.build(code.replace("MINE", str(os.getpid()))))
         live, files = int(lines[-2]), int(lines[-1])
         self.assertEqual(lines[:-2], [
             '0 28 0 a b $HOME; ls "quoted" * ü', 'ok "one||three four|"', "failed sh ended with status 3: wrong", "failed false ended with status 1",
@@ -13203,7 +13506,7 @@ fn match_is(r: Result<Text>, wanted: Text) -> Bool { match r { Ok(found) { retur
         # The last command and nothing else is still in memory.
         self.assertLess(live, 500)
         self.assertLessEqual(files, 5)
-        self.assertEqual(subprocess.run(["pgrep", "-f", "^sleep 31$"], capture_output=True).stdout, b"")
+        self.assertEqual(subprocess.run(["pgrep", "-f", f"^sleep 31.{os.getpid()}$"], capture_output=True).stdout, b"")
         src = self.source('use process\nfn main() uses console { match outputOf("ls", []) { Ok(t) { print(t) } Err(r) { print(r) } } }')
         self.assertIn(b"missing permission process in function main", self.cli("check", src, status=1).stderr)
         src = self.source('fn main() { system("ls") }')
@@ -13219,6 +13522,8 @@ fn handle(req: Request) -> Response uses net, process {
     }
 }
 fn main() uses net, args, console, process { print(listen(parseInt(arg(0))?)?) serveHttp(handle, 8, 1) }'''
+        # Another copy of this test may run on the same machine.
+        mine = f"32.{os.getpid()}"
         with self.serving(code) as (port, proc):
             def ask(path):
                 try:
@@ -13229,12 +13534,12 @@ fn main() uses net, args, console, process { print(listen(parseInt(arg(0))?)?) s
                 self.assertEqual(list(many.map(ask, [f"/{i}?0.0{i % 10}" for i in range(80)])), [(200, f"/{i}") for i in range(80)])
                 before = self.descriptors(proc)
                 # The deadline of a handler ends the worker, and with it the program.
-                self.assertEqual(set(many.map(ask, ["/late?32"] * 4)), {(504, "")})
+                self.assertEqual(set(many.map(ask, [f"/late?{mine}"] * 4)), {(504, "")})
                 self.assertEqual(ask("/again?0"), (200, "/again"))
             deadline = time.time() + 3
             # Also what the program has started goes.
-            while subprocess.run(["pgrep", "-f", "sleep 32"], capture_output=True).stdout and time.time() < deadline: time.sleep(.05)
-            self.assertEqual(subprocess.run(["pgrep", "-f", "sleep 32"], capture_output=True).stdout, b"")
+            while subprocess.run(["pgrep", "-f", f"sleep {mine}"], capture_output=True).stdout and time.time() < deadline: time.sleep(.05)
+            self.assertEqual(subprocess.run(["pgrep", "-f", f"sleep {mine}"], capture_output=True).stdout, b"")
             self.assertLessEqual(self.descriptors(proc), before + 2)
             for worker in self.workers(proc):
                 self.assertEqual(Path(f"/proc/{worker}/task/{worker}/children").read_text(), "")

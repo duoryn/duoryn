@@ -126,7 +126,7 @@ class Program:
             a = self.word() or ","
             L.append(f"s = t.split({quote(a)})"); v["s"] = v["t"].split(a)
         elif k == 23:
-            for op, f in (("lower()", lambda t: "".join(c.lower() if c.isascii() else c for c in t)), ("upper()", lambda t: "".join(c.upper() if c.isascii() else c for c in t)), ("trim()", lambda t: t.strip(" \t\n\r\v\f"))):
+            for op, f in (("lower()", str.lower), ("upper()", str.upper), ("asciiLower()", lambda t: "".join(c.lower() if c.isascii() else c for c in t)), ("asciiUpper()", lambda t: "".join(c.upper() if c.isascii() else c for c in t)), ("trim()", lambda t: t.strip(" \t\n\r\v\f"))):
                 self.say(f'"<" + t.{op} + ">"', "<" + f(v["t"]) + ">")
         elif k == 24:
             n, side = r.randrange(12), r.random() < .5

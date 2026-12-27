@@ -24,7 +24,7 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [places.duo](../src/places.duo) | Updates of variables, fields and elements in place |
 | [maps.duo](../src/maps.duo) | Types and calls of maps, list and text operations |
 | [enums.duo](../src/enums.duo) | Enums, and `match` for enums, Int and Text |
-| [json.duo](../src/json.duo) | Descriptions of types for `toJson` and `fromJson` |
+| [schema.duo](../src/schema.duo) | Descriptions of types for `toJson` and `fromJson` |
 | [machine.s](../src/machine.s) and [machine.duo](../src/machine.duo) | Hand-written routines for copying, comparing, hashing, sorting, decimal conversion and the allocator |
 | [hints.duo](../src/hints.duo) | Advice in error messages for names and forms of other languages |
 | [guide.duo](../src/guide.duo) and [manual.duo](../src/manual.duo) | `duoryn guide`, with the page for AI assistants and the [reference](reference.md) as embedded texts |

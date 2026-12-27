@@ -56,7 +56,7 @@ fn publicPath(path: Text) -> Option<Text> {
 
 /// Content type by file extension.
 fn mimeType(name: Text) -> Text {
-    let lower = name.lower()
+    let lower = name.asciiLower()
     let types = ["html", "text/html; charset=utf-8", "js", "text/javascript; charset=utf-8", "mjs", "text/javascript; charset=utf-8", "css", "text/css; charset=utf-8", "json", "application/json; charset=utf-8", "txt", "text/plain; charset=utf-8", "xml", "application/xml; charset=utf-8", "svg", "image/svg+xml", "png", "image/png", "jpg", "image/jpeg", "jpeg", "image/jpeg", "gif", "image/gif", "webp", "image/webp", "avif", "image/avif", "ico", "image/x-icon", "woff2", "font/woff2", "woff", "font/woff", "wasm", "application/wasm", "pdf", "application/pdf", "mp4", "video/mp4", "webm", "video/webm", "mp3", "audio/mpeg", "webmanifest", "application/manifest+json", "htm", "text/html; charset=utf-8", "csv", "text/csv; charset=utf-8", "md", "text/markdown; charset=utf-8", "ics", "text/calendar; charset=utf-8", "map", "application/json; charset=utf-8", "zip", "application/zip", "gz", "application/gzip", "tar", "application/x-tar", "ttf", "font/ttf", "otf", "font/otf", "bmp", "image/bmp", "wav", "audio/wav", "ogg", "audio/ogg", "m4a", "audio/mp4", "mov", "video/quicktime", "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"]
     for i in 0..types.len / 2 {
         if lower.endsWith("." + types[2 * i]) { return types[2 * i + 1] }
@@ -122,8 +122,8 @@ fn headerList(name: Text) -> Text uses net {
 /// Whether a comma-separated header contains this word in any letter case. No
 /// header contains an empty word.
 fn headerHas(name: Text, word: Text) -> Bool uses net {
-    let wanted = word.lower()
-    return wanted != "" && headerList(name).lower().split(",").any(item => item.trim() == wanted)
+    let wanted = word.asciiLower()
+    return wanted != "" && headerList(name).asciiLower().split(",").any(item => item.trim() == wanted)
 }
 
 /// Whether the request comes from a page of this host, from the address line of
@@ -136,8 +136,8 @@ fn sameOrigin() -> Bool uses net {
     let site = headerList("Sec-Fetch-Site")
     if site != "" { return site == "same-origin" || site == "none" }
     if requestHeaders("Origin").len == 0 { return true }
-    let origin = headerList("Origin").lower()
-    let host = requestHeader("Host").lower()
+    let origin = headerList("Origin").asciiLower()
+    let host = requestHeader("Host").asciiLower()
     return origin == "https://" + host || origin == "http://" + host
 }
 
@@ -221,8 +221,8 @@ private fn webCookieProblem(c: Cookie) -> Text {
     if at < c.domain.len { return webForbidden("the domain of the cookie " + c.name, c.domain, at) }
     if !c.path.startsWith("/") { return "the path of the cookie " + c.name + " begins with a slash, found " + quoted(c.path) }
     if c.name.len + c.value.len > 4096 { return "browsers take up to 4096 bytes as name and value of a cookie, found " + intText(c.name.len + c.value.len) + ", so store the data and send its key" }
-    let host = c.name.lower().startsWith("__host-")
-    if !c.secure && (host || c.sameSite == "None" || c.name.lower().startsWith("__secure-")) { return "browsers ignore the cookie " + c.name + " unless it is secure" }
+    let host = c.name.asciiLower().startsWith("__host-")
+    if !c.secure && (host || c.sameSite == "None" || c.name.asciiLower().startsWith("__secure-")) { return "browsers ignore the cookie " + c.name + " unless it is secure" }
     if host && (c.domain != "" || c.path != "/") { return "browsers ignore the cookie " + c.name + " unless it has the path / and no domain" }
     return ""
 }
@@ -422,7 +422,7 @@ record FormPart {
 /// browsers send for forms with files. See bodyLimit for large files.
 fn formParts(req: Request) -> Result<List<FormPart>> uses net {
     let kind = requestHeader("Content-Type")
-    if !kind.lower().startsWith("multipart/form-data") { return Err("expected the content type multipart/form-data, found " + quoted(kind)) }
+    if !kind.asciiLower().startsWith("multipart/form-data") { return Err("expected the content type multipart/form-data, found " + quoted(kind)) }
     let boundary = webParameter(kind, "boundary").getOr("")
     if boundary == "" || boundary.len > 200 { return Err("expected a boundary of up to 200 bytes in the content type, found " + quoted(kind)) }
     let data = req.body
@@ -452,7 +452,7 @@ private fn webPart(head: Text, data: Bytes) -> Result<FormPart> {
     var named = false
     for line in head.split("\r\n") {
         let colon = line.indexOf(":", 0)
-        let field = line.slice(0, colon).lower()
+        let field = line.slice(0, colon).asciiLower()
         if field == "content-type" { part.contentType = line.slice(colon + 1, line.len).trim() }
         if field == "content-disposition" {
             match webParameter(line, "name") {
@@ -482,7 +482,7 @@ private fn webParameter(line: Text, name: Text) -> Option<Text> {
         while i < data.len && data[i] == 32 { i += 1 }
         let equals = data.indexOf(61, i)
         if equals == data.len { return None }
-        let key = line.slice(i, equals).trim().lower()
+        let key = line.slice(i, equals).trim().asciiLower()
         i = equals + 1
         var value = bytes(0)
         if i < data.len && data[i] == 34 {
@@ -512,7 +512,7 @@ private fn webLastName(path: Text) -> Text {
 
 /// Whether compression usually helps this content type.
 private fn webCompressible(kind: Text) -> Bool {
-    let name = kind.split(";")[0].trim().lower()
+    let name = kind.split(";")[0].trim().asciiLower()
     if name.len > 5 && name.startsWith("text/") || name.endsWith("+json") || name.endsWith("+xml") { return true }
     return ["application/json", "application/javascript", "application/xml", "application/wasm", "application/x-ndjson"].contains(name)
 }
