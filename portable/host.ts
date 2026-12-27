@@ -279,6 +279,15 @@ export function prepare(
 			handles.set(fd, { bytes: found, pos: 0 });
 			return fd++;
 		}
+		if (op === 4) {
+			const found = files.read(readName(a));
+			if (found === undefined) return -2;
+			const about = new DataView(pages.memory.buffer, b & mask, 144);
+			for (let i = 0; i < 144; i += 8) about.setBigUint64(i, 0n, true);
+			about.setUint32(24, found ? 0x8000 : 0x4000, true);
+			about.setBigUint64(48, BigInt(found?.length ?? 0), true);
+			return 0;
+		}
 		if (op === 3) {
 			handles.delete(a);
 			return 0;
