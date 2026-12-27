@@ -95,11 +95,14 @@ jobs:
           python3 -B tests/token_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/sign_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/quantum_fuzz.py --seconds 30 --seed "$SEED"
+          sudo apt-get install --yes python3-argon2
+          python3 -B tests/password_fuzz.py --seconds 30 --seed "$SEED"
           python3 -B tests/secret_steps.py --seed "$SEED"
       - name: Send many requests at once to servers that misbehave
         run: |
           python3 -B tests/client_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/postgres_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/mysql_fuzz.py --seconds 40 --seed "$SEED"
       - name: Talk to servers of Redis, WebSocket, mail and object stores, real ones and hostile ones
         run: |
           sudo apt-get update --quiet
@@ -125,6 +128,7 @@ jobs:
           python3 -B tests/zone_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/decimal_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/cron_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/parallel_fuzz.py --seconds 40 --seed "$SEED"
       - name: Fail and kill the cleaning of a store at every system call, and cut the power
         run: |
           command -v strace || sudo apt-get install --yes strace

@@ -236,7 +236,7 @@ with tempfile.TemporaryDirectory() as folder:
             count["p right" if right else "p refused"] += 1
             same("p-check", "yes" if right else "no", k, m, z)
         bad = rng.choice([0, ORDER, ORDER + 1, 2**256 - 1]).to_bytes(32, "big")
-        same("p-sign", "no invalid key", bad, text)
+        same("p-sign", "no this number is outside of the secrets of P-256, take 32 random bytes", bad, text)
         # Key files of every kind and form.
         kind = rng.choice(["rsa", "ec", "ed"])
         own = {"rsa": rng.choice(rsa_keys), "ec": own, "ed": ed25519.Ed25519PrivateKey.from_private_bytes(secret)}[kind]
@@ -279,7 +279,7 @@ with tempfile.TemporaryDirectory() as folder:
         odd = rng.choice([rng.choice(ODD_KEYS), rng.randbytes(31) + b"\xff", (2**255 - 19 + rng.randrange(19)).to_bytes(32, "little"), (2**256 - 1 - rng.randrange(19)).to_bytes(32, "little"),
                           bytes.fromhex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"), bytes.fromhex("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")])
         try: want = mine.exchange(x25519.X25519PublicKey.from_public_bytes(odd))
-        except ValueError: want = "no invalid key"
+        except ValueError: want = "no this public key gives everybody the same secret, so it is no real one"
         count["x refused"] += isinstance(want, str)
         same("x-shared", want, raw, odd)
         salt, info, size = rng.randbytes(rng.choice([0, 1, 64, 65, 200])), "".join(rng.choice("abc é") for _ in range(rng.randrange(40))), rng.choice([1, 31, 32, 33, 64, 8160, rng.randrange(1, 8161)])

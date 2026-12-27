@@ -92,12 +92,194 @@ fn s3GetRange(bucket: S3Bucket, key: Text, from: Int, to: Int) -> Result<Option<
     return Ok(Some(found))
 }
 
+// A large object goes in parts, four at a time. Stores take 10,000 of them, and only the
+// last one may have less than 5 MiB.
+private const S3_PART: Int = 8388608
+
+/// Store a file of any size and return the ETag of the object. The headers are those of
+/// s3Put(). Above 8 MiB the file goes in parts, four at a time, so it takes about 40 MiB of
+/// memory. The time limit of the bucket then counts for each part, and a part that fails gets
+/// three more tries. The object is there when all parts are, never half of it. When the last
+/// answer of the store gets lost, the reason starts with "unclear whether the object is stored".
+/// Then ask with s3Head() or store the file again. When the
+/// program is killed in between, the parts stay in the store. A rule of the bucket can
+/// delete such unfinished uploads after some days.
+fn s3PutFile(bucket: S3Bucket, key: Text, path: Text, headers: List<Text>) -> Result<Text> uses connect, files, clock, random {
+    let info = fileInfo(path)?
+    if info[2] != 0 { return Err("expected a file to store, found something else: " + path) }
+    if info[0] <= S3_PART { return s3Put(bucket, key, readFile(path, S3_PART)?, headers) }
+    var query = emptyMap<Text, Text>()
+    query["uploads"] = ""
+    // A condition such as If-None-Match belongs to the last step, which makes the object.
+    let begun = s3Steps(bucket, "", key, [S3Step { method: "POST", query: query, headers: headers.filter(h => !h.lower().startsWith("if-")) }], 1)?[0]
+    let upload = s3Field(s3Page(begun), "UploadId")
+    if upload == "" { return Err("the store has not started an upload in parts: " + s3Place(bucket)) }
+    let own = emptyMap<Text, Text>().put("uploadId", upload)
+    match s3Parts(bucket, key, path, info, own, headers.filter(h => h.lower().startsWith("if-"))) {
+        Ok(etag) { return Ok(etag) }
+        Err(reason) {
+            // The parts would stay and cost money.
+            let _ = s3Steps(bucket, "", key, [S3Step { method: "DELETE", query: own }], 4)
+            return Err(reason)
+        }
+    }
+}
+
+private fn s3Parts(bucket: S3Bucket, key: Text, path: Text, info: List<Int>, own: Map<Text, Text>, conditions: List<Text>) -> Result<Text> uses connect, files, clock, random {
+    let size = info[0]
+    let part = max(S3_PART, (size + 9999) / 10000)
+    var list = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    var at = 0
+    var n = 0
+    while at < size {
+        var steps = emptyList<S3Step>()
+        while at < size && steps.len < 4 {
+            steps.push(S3Step { method: "PUT", query: own.put("partNumber", intText(n + steps.len + 1)), from: at, to: min(at + part, size) })
+            at = min(at + part, size)
+        }
+        for answer in s3Steps(bucket, path, key, steps, 4)? {
+            n += 1
+            let etag = s3Tag(fetchedHeader(answer, "etag"))
+            if etag == "" || etag.contains("<") || etag.contains("&") { return Err("the store has given no ETag for a part: " + s3Place(bucket)) }
+            list += "<Part><PartNumber>" + intText(n) + "</PartNumber><ETag>&quot;" + etag + "&quot;</ETag></Part>"
+        }
+    }
+    let now = fileInfo(path)?
+    if now[0] != size || now[1] != info[1] { return Err("the file has changed while it was stored: " + path) }
+    let done = s3Steps(bucket, "", key, [S3Step { method: "POST", query: own, headers: conditions, body: list + "</CompleteMultipartUpload>" }], 4)?[0]
+    return Ok(s3Tag(s3Field(s3Page(done), "ETag")))
+}
+
+/// Read an object of any size into a file, or return None if there is none with this key.
+/// It comes in parts of 8 MiB, four at a time, and takes about 40 MiB of memory. The time
+/// limit counts for each part, and one that fails gets three more tries. The file is new and
+/// readable for its owner only, and it appears or replaces an old one when all of it is
+/// there. An object that changes meanwhile is an error. The result has no `data`. The store
+/// decides how large the file gets, so ask s3Head() before when you do not trust it. A program
+/// that is killed in between leaves a file behind whose name starts with ".duoryn-".
+fn s3GetFile(bucket: S3Bucket, key: Text, path: Text) -> Result<Option<S3Object>> uses connect, files, clock, random {
+    match s3Head(bucket, key)? {
+        Some(object) {
+            let names = path.split("/")
+            let unfinished = path.slice(0, path.len - names[names.len - 1].len) + ".duoryn-" + hexText(randomBytes(8)?)
+            createFile(unfinished, "")?
+            match s3Fill(bucket, key, object, unfinished) {
+                Ok(_) {
+                    match renameFile(unfinished, path) {
+                        Ok(_) { return Ok(Some(object)) }
+                        Err(reason) {
+                            let _ = deleteFile(unfinished)
+                            return Err(reason)
+                        }
+                    }
+                }
+                Err(reason) {
+                    let _ = deleteFile(unfinished)
+                    return Err(reason)
+                }
+            }
+        }
+        None { return Ok(None) }
+    }
+}
+
+private fn s3Fill(bucket: S3Bucket, key: Text, object: S3Object, path: Text) -> Result<Bool> uses connect, files, clock, random {
+    let file = openFile(path, true)?
+    let result = s3Pieces(bucket, key, object, file)
+    let _ = closeFile(file)
+    return result
+}
+
+private fn s3Pieces(bucket: S3Bucket, key: Text, object: S3Object, file: Int) -> Result<Bool> uses connect, files, clock, random {
+    if object.etag == "" && object.size > S3_PART { return Err("the store gives no ETag, so parts of two versions could mix: " + s3Place(bucket)) }
+    // Only a strong ETag can be a condition. Not every store looks at it, so each answer is compared too.
+    let condition = if object.etag == "" || object.etag.startsWith("W/") { emptyList<Text>() } else { ["If-Match: \"" + object.etag + "\""] }
+    var at = 0
+    while at < object.size {
+        var steps = emptyList<S3Step>()
+        var next = at
+        while next < object.size && steps.len < 4 {
+            let to = min(next + S3_PART, object.size)
+            steps.push(S3Step { method: "GET", headers: ["Range: bytes=" + intText(next) + "-" + intText(to - 1)] + condition })
+            next = to
+        }
+        for answer in s3Steps(bucket, "", key, steps, 4)? {
+            let to = min(at + S3_PART, object.size)
+            let range = "bytes " + intText(at) + "-" + intText(to - 1) + "/" + intText(object.size)
+            if answer.status != 206 || fetchedHeader(answer, "content-range") != range || answer.body.len != to - at { return Err("the store has sent another part of the object than " + range + ": " + s3Place(bucket)) }
+            if object.etag != "" && s3Tag(fetchedHeader(answer, "etag")) != object.etag { return Err("the object has changed while it was read: " + s3Place(bucket)) }
+            writeAt(file, at, answer.body)?
+            at = to
+        }
+    }
+    return syncFile(file)
+}
+
+// A request for one object. From `from` to `to`, the body comes from a file.
+private record S3Step {
+    method: Text
+    query: Map<Text, Text> = emptyMap()
+    headers: List<Text> = []
+    body: Text = ""
+    from: Int = 0
+    to: Int = 0
+}
+
+// The answers to several requests at once. Those that fail without a fault of the request
+// go out again after a pause, up to so many times in all. Only the last step of an upload has
+// a body as a text. When an answer to it is missing, the object can be there already.
+private fn s3Steps(bucket: S3Bucket, path: Text, key: Text, steps: List<S3Step>, tries: Int) -> Result<List<FetchResponse>> uses connect, files, clock, random {
+    if key == "" { return Err("expected the key of an object, found an empty text") }
+    var answers = emptyMap<Int, FetchResponse>()
+    var reason = ""
+    for round in 0..tries {
+        if round > 0 { sleepMillis(shiftLeft(250, round) + randomBytes(1)?[0]) }
+        var open = emptyList<Int>()
+        var requests = emptyList<FetchRequest>()
+        for i in 0..steps.len {
+            if !answers.has(i) {
+                let step = steps[i]
+                var body = step.body.asBytes()
+                if step.to > 0 { body = readRange(path, step.from, step.to - step.from)? }
+                if body.len < step.to - step.from { return Err("the file has changed while it was stored: " + path) }
+                var request = s3Request(bucket, step.method, key, step.query, step.headers, body, unixMillis())?
+                request.maxBytes = S3_PART
+                requests.push(request)
+                open.push(i)
+            }
+        }
+        let results = fetchAll(requests)
+        for k in 0..results.len {
+            match results[k] {
+                Ok(answer) {
+                    // A store can also begin a long answer with 200 and then tell of a fault.
+                    let late = answer.status == 200 && s3Page(answer).contains("<Error>")
+                    if answer.status < 300 && !late { answers[open[k]] = answer } else {
+                        reason = s3Fault(bucket, answer)
+                        if answer.status < 500 && answer.status != 429 && answer.status != 408 && !late { return Err(if round > 0 && steps[0].body != "" { S3_UNCLEAR + reason } else { reason }) }
+                    }
+                }
+                Err(problem) { reason = problem }
+            }
+        }
+        if answers.len == steps.len {
+            var all = emptyList<FetchResponse>()
+            for i in 0..steps.len { all.push(answers[i]) }
+            return Ok(all)
+        }
+    }
+    return Err(if steps[0].body != "" { S3_UNCLEAR + reason } else { reason })
+}
+
+private const S3_UNCLEAR = "unclear whether the object is stored: "
+
 /// What s3Get() returns, without the data. A store cannot say more here, so None
 /// can also mean that the bucket is missing.
 fn s3Head(bucket: S3Bucket, key: Text) -> Result<Option<S3Object>> uses connect, files, clock, random {
     let answer = s3Ask(bucket, "HEAD", key, [], bytes(0))?
     if answer.status == 404 { return Ok(None) }
     if answer.status != 200 { return Err(s3Fault(bucket, answer)) }
+    if parseInt(fetchedHeader(answer, "content-length")).getOr(-1) < 0 { return Err("the store has not told the size of the object: " + s3Place(bucket)) }
     return Ok(Some(s3Object(answer)))
 }
 

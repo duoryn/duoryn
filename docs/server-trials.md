@@ -153,6 +153,11 @@ the gateway without TLS.
   with random tables and damages many of these answers and logins. It compares
   each whole answer with a model, and no damage may stop the program or hold it
   up beyond its time limit.
+- `python3 -B tests/mysql_fuzz.py --seconds 60` does the same for the MySQL
+  client, with every way to log in and with servers that ask for the password
+  itself or for a file. With `--server /` it runs an installed MySQL or MariaDB
+  server instead, compares values of all types with the client of that server,
+  and kills connections and the server under transactions with deadlocks.
 - `python3 -B tests/jobs_fuzz.py --seconds 60` checks every step of random
   queues of jobs against their rules. `tests/jobs_kill.py` kills the processes
   that work on jobs, and the whole server, and proves from a log that no job

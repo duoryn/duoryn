@@ -7,46 +7,332 @@ fn pbkdf2Sha256(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
     return stretchedKey(password, salt, rounds)
 }
 
-/// A text to store instead of a password. It holds a random salt and the
-/// result of 600,000 rounds, so an attacker who steals it pays as much for
-/// each guess as this call takes: about 65 milliseconds.
+/// A text to store instead of a password. It holds a random salt and the result of
+/// Argon2id with 19 MiB and two rounds. So an attacker who steals it needs this memory
+/// and about 80 milliseconds for each guess.
 fn passwordHash(password: Text) -> Result<Text> uses random {
     let salt = randomBytes(16)?
-    let key = stretchedKey(password, salt, 600000)
-    return Ok("$pbkdf2-sha256$i=600000$" + base64Bare(salt) + "$" + base64Bare(key))
+    return Ok(ARGON_USUAL + base64Bare(salt) + "$" + base64Bare(argon2id(password, salt, 19456, 2, 1, 32)))
 }
 
-/// Whether a password belongs to a text from passwordHash(). Another number
-/// of rounds is fine. A damaged or empty text never matches, but takes as
-/// long. So pass an empty one for an unknown user, and nobody learns from
-/// the time which users exist.
+private const ARGON_USUAL = "$argon2id$v=19$m=19456,t=2,p=1$"
+
+/// Whether a password belongs to a text from passwordHash(). Texts of other programs with
+/// Argon2id or PBKDF2 and SHA-256 are fine too. A damaged or empty text never matches, but
+/// takes as long as one from passwordHash(). So pass an empty one for an unknown user, and
+/// nobody learns from the time which users exist. Texts of other programs take their own
+/// time. For those of PBKDF2 a wrong password takes about as long.
 fn passwordMatches(password: Text, stored: Text) -> Bool {
-    match pbkdfParts(stored) {
-        Ok(parts) { return sameSecret(stretchedKey(password, parts.salt, parts.rounds), parts.key) }
-        Err(reason) { return stretchedKey(password, bytes(16), 600000).len == 0 }
+    match passwordParts(stored) {
+        Ok(parts) {
+            let key = if parts.memory == 0 { stretchedKey(password, parts.salt, parts.rounds) } else { argon2id(password, parts.salt, parts.memory, parts.rounds, parts.lanes, parts.key.len) }
+            // PBKDF2 with 600,000 rounds takes less time, and this is about what is missing.
+            return sameSecret(key, parts.key) || parts.memory == 0 && argon2id(password, bytes(16), 6912, 2, 1, 32).len == 0
+        }
+        Err(_reason) { return argon2id(password, bytes(16), 19456, 2, 1, 32).len == 0 }
     }
 }
 
-private record PbkdfText {
+/// Whether a stored text is older or weaker than what passwordHash() makes now. Then make a
+/// new one after the next login, when the password is there.
+fn passwordOutdated(stored: Text) -> Bool { return !stored.startsWith(ARGON_USUAL) }
+
+// Without memory it is PBKDF2.
+private record PasswordParts {
+    memory: Int
     rounds: Int
+    lanes: Int
     salt: Bytes
     key: Bytes
 }
 
-// "$pbkdf2-sha256$i=600000$SALT$KEY". Other programs add the size of the key
-// as ",l=32".
-private fn pbkdfParts(stored: Text) -> Result<PbkdfText> {
+// "$argon2id$v=19$m=19456,t=2,p=1$SALT$KEY" or "$pbkdf2-sha256$i=600000$SALT$KEY".
+// Other programs add the size of the key as ",l=32" to the second one.
+private fn passwordParts(stored: Text) -> Result<PasswordParts> {
     let parts = stored.split("$")
-    if parts.len != 5 || parts[0] != "" || parts[1] != "pbkdf2-sha256" || !parts[2].startsWith("i=") { return Err("unknown form") }
-    if (parts[3] + parts[4]).contains("=") || (parts[3] + parts[4]).contains("-") || (parts[3] + parts[4]).contains("_") { return Err("invalid base64") }
-    var number = parts[2].slice(2, parts[2].len)
-    if number.endsWith(",l=32") { number = number.slice(0, number.len - 5) }
-    let rounds = parseInt(number)?
-    if rounds < 1 || rounds > 10000000 || intText(rounds) != number { return Err("invalid number of rounds") }
-    let salt = fromBase64(parts[3])?
-    let key = fromBase64(parts[4])?
-    if salt.len < 8 || salt.len > 64 || key.len != 32 { return Err("invalid size") }
-    return Ok(PbkdfText { rounds: rounds, salt: salt, key: key })
+    let argon = parts.len == 6 && parts[1] == "argon2id" && parts[2] == "v=19"
+    if parts[0] != "" || !argon && (parts.len != 5 || parts[1] != "pbkdf2-sha256") { return Err("unknown form") }
+    let texts = parts[parts.len - 2] + parts[parts.len - 1]
+    if texts.contains("=") || texts.contains("-") || texts.contains("_") { return Err("invalid base64") }
+    let salt = fromBase64(parts[parts.len - 2])?
+    let key = fromBase64(parts[parts.len - 1])?
+    if salt.len < 8 || salt.len > 64 || key.len != 32 && (!argon || key.len < 16 || key.len > 64) { return Err("invalid size") }
+    let numbers = parts[parts.len - 3].split(",")
+    if !argon {
+        if numbers.len > 2 || numbers.len == 2 && numbers[1] != "l=32" { return Err("unknown form") }
+        return Ok(PasswordParts { memory: 0, rounds: passwordNumber(numbers[0], "i=", 10000000)?, lanes: 1, salt: salt, key: key })
+    }
+    if numbers.len != 3 { return Err("unknown form") }
+    let memory = passwordNumber(numbers[0], "m=", 1048576)?
+    let rounds = passwordNumber(numbers[1], "t=", 1000)?
+    let lanes = passwordNumber(numbers[2], "p=", 255)?
+    // Together at most what 4 GiB in one round take.
+    if memory < 8 * lanes || memory * rounds > 4194304 { return Err("invalid numbers") }
+    return Ok(PasswordParts { memory: memory, rounds: rounds, lanes: lanes, salt: salt, key: key })
+}
+
+private fn passwordNumber(text: Text, name: Text, most: Int) -> Result<Int> {
+    if !text.startsWith(name) { return Err("unknown form") }
+    let n = parseInt(text.slice(name.len, text.len))?
+    if n < 1 || n > most || name + intText(n) != text { return Err("invalid number") }
+    return Ok(n)
+}
+
+// BLAKE2b and Argon2id, RFC 7693 and RFC 9106.
+private const BLAKE_START: List<Int> = [7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935, 5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809]
+private const BLAKE_ORDER: List<Int> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3, 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4, 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8, 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13, 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9, 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11, 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10, 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5, 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
+
+private fn argonTurn(x: Int, n: Int) -> Int { return bitOr(shiftRight(x, n), shiftLeft(x, 64 - n)) }
+
+/// BLAKE2b digest of 1 to 64 bytes.
+fn blake2b(data: Bytes, size: Int) -> Bytes {
+    assert(size >= 1 && size <= 64, "expected a digest of 1 to 64 bytes")
+    var h = BLAKE_START
+    h[0] = bitXor(h[0], 16842752 + size)
+    let blocks = max(1, (data.len + 127) / 128)
+    var last = data.slice(128 * (blocks - 1), data.len) + bytes(128 * blocks - data.len)
+    for block in 0..blocks {
+        var m = emptyList<Int>()
+        for i in 0..16 { m.push(if block == blocks - 1 { last.intAt(8 * i) } else { data.intAt(128 * block + 8 * i) }) }
+        var v = h + BLAKE_START
+        v[12] = bitXor(v[12], min(data.len, 128 * (block + 1)))
+        if block == blocks - 1 { v[14] = bitXor(v[14], -1) }
+        for round in 0..12 {
+            for i in 0..8 {
+                // Four columns, then four diagonals.
+                let turn = i / 4
+                let a = i % 4
+                let b = 4 + (i + turn) % 4
+                let c = 8 + (i + 2 * turn) % 4
+                let d = 12 + (i + 3 * turn) % 4
+                v[a] = wrapAdd(wrapAdd(v[a], v[b]), m[BLAKE_ORDER[16 * (round % 10) + 2 * i]])
+                v[d] = argonTurn(bitXor(v[d], v[a]), 32)
+                v[c] = wrapAdd(v[c], v[d])
+                v[b] = argonTurn(bitXor(v[b], v[c]), 24)
+                v[a] = wrapAdd(wrapAdd(v[a], v[b]), m[BLAKE_ORDER[16 * (round % 10) + 2 * i + 1]])
+                v[d] = argonTurn(bitXor(v[d], v[a]), 16)
+                v[c] = wrapAdd(v[c], v[d])
+                v[b] = argonTurn(bitXor(v[b], v[c]), 63)
+            }
+        }
+        for i in 0..8 { h[i] = bitXor(h[i], bitXor(v[i], v[8 + i])) }
+    }
+    var out = bytes(64)
+    for i in 0..8 { out.putInt(8 * i, h[i]) }
+    return out.slice(0, size)
+}
+
+// The number with 32 bits and the lowest byte first.
+private fn argonNumber(n: Int) -> Bytes {
+    var out = bytes(8)
+    out.putInt(0, n)
+    return out.slice(0, 4)
+}
+
+private fn argonSized(data: Bytes) -> Bytes { return argonNumber(data.len) + data }
+
+// A digest of any size.
+private fn argonLong(data: Bytes, size: Int) -> Bytes {
+    var part = blake2b(argonNumber(size) + data, min(size, 64))
+    if size <= 64 { return part }
+    var out = part.slice(0, 32)
+    while size - out.len > 64 {
+        part = blake2b(part, 64)
+        out += part.slice(0, 32)
+    }
+    return out + blake2b(part, size - out.len)
+}
+
+private fn argonMix(a: Int, b: Int) -> Int {
+    return wrapAdd(wrapAdd(a, b), shiftLeft(wrapMul(bitAnd(a, 4294967295), bitAnd(b, 4294967295)), 1))
+}
+
+// Mixes the 128 numbers of a block, first its rows and then its columns.
+private fn argonBlock(given: List<Int>) -> List<Int> {
+    var z = given
+    for half in 0..2 {
+        let step = if half == 0 { 2 } else { 16 }
+        for i in 0..8 {
+            let at = if half == 0 { 16 * i } else { 2 * i }
+            var v0 = z[at + 0 * step]
+            var v1 = z[at + 0 * step + 1]
+            var v2 = z[at + 1 * step]
+            var v3 = z[at + 1 * step + 1]
+            var v4 = z[at + 2 * step]
+            var v5 = z[at + 2 * step + 1]
+            var v6 = z[at + 3 * step]
+            var v7 = z[at + 3 * step + 1]
+            var v8 = z[at + 4 * step]
+            var v9 = z[at + 4 * step + 1]
+            var v10 = z[at + 5 * step]
+            var v11 = z[at + 5 * step + 1]
+            var v12 = z[at + 6 * step]
+            var v13 = z[at + 6 * step + 1]
+            var v14 = z[at + 7 * step]
+            var v15 = z[at + 7 * step + 1]
+            v0 = argonMix(v0, v4)
+            v12 = argonTurn(bitXor(v12, v0), 32)
+            v8 = argonMix(v8, v12)
+            v4 = argonTurn(bitXor(v4, v8), 24)
+            v0 = argonMix(v0, v4)
+            v12 = argonTurn(bitXor(v12, v0), 16)
+            v8 = argonMix(v8, v12)
+            v4 = argonTurn(bitXor(v4, v8), 63)
+            v1 = argonMix(v1, v5)
+            v13 = argonTurn(bitXor(v13, v1), 32)
+            v9 = argonMix(v9, v13)
+            v5 = argonTurn(bitXor(v5, v9), 24)
+            v1 = argonMix(v1, v5)
+            v13 = argonTurn(bitXor(v13, v1), 16)
+            v9 = argonMix(v9, v13)
+            v5 = argonTurn(bitXor(v5, v9), 63)
+            v2 = argonMix(v2, v6)
+            v14 = argonTurn(bitXor(v14, v2), 32)
+            v10 = argonMix(v10, v14)
+            v6 = argonTurn(bitXor(v6, v10), 24)
+            v2 = argonMix(v2, v6)
+            v14 = argonTurn(bitXor(v14, v2), 16)
+            v10 = argonMix(v10, v14)
+            v6 = argonTurn(bitXor(v6, v10), 63)
+            v3 = argonMix(v3, v7)
+            v15 = argonTurn(bitXor(v15, v3), 32)
+            v11 = argonMix(v11, v15)
+            v7 = argonTurn(bitXor(v7, v11), 24)
+            v3 = argonMix(v3, v7)
+            v15 = argonTurn(bitXor(v15, v3), 16)
+            v11 = argonMix(v11, v15)
+            v7 = argonTurn(bitXor(v7, v11), 63)
+            v0 = argonMix(v0, v5)
+            v15 = argonTurn(bitXor(v15, v0), 32)
+            v10 = argonMix(v10, v15)
+            v5 = argonTurn(bitXor(v5, v10), 24)
+            v0 = argonMix(v0, v5)
+            v15 = argonTurn(bitXor(v15, v0), 16)
+            v10 = argonMix(v10, v15)
+            v5 = argonTurn(bitXor(v5, v10), 63)
+            v1 = argonMix(v1, v6)
+            v12 = argonTurn(bitXor(v12, v1), 32)
+            v11 = argonMix(v11, v12)
+            v6 = argonTurn(bitXor(v6, v11), 24)
+            v1 = argonMix(v1, v6)
+            v12 = argonTurn(bitXor(v12, v1), 16)
+            v11 = argonMix(v11, v12)
+            v6 = argonTurn(bitXor(v6, v11), 63)
+            v2 = argonMix(v2, v7)
+            v13 = argonTurn(bitXor(v13, v2), 32)
+            v8 = argonMix(v8, v13)
+            v7 = argonTurn(bitXor(v7, v8), 24)
+            v2 = argonMix(v2, v7)
+            v13 = argonTurn(bitXor(v13, v2), 16)
+            v8 = argonMix(v8, v13)
+            v7 = argonTurn(bitXor(v7, v8), 63)
+            v3 = argonMix(v3, v4)
+            v14 = argonTurn(bitXor(v14, v3), 32)
+            v9 = argonMix(v9, v14)
+            v4 = argonTurn(bitXor(v4, v9), 24)
+            v3 = argonMix(v3, v4)
+            v14 = argonTurn(bitXor(v14, v3), 16)
+            v9 = argonMix(v9, v14)
+            v4 = argonTurn(bitXor(v4, v9), 63)
+            z[at + 0 * step] = v0
+            z[at + 0 * step + 1] = v1
+            z[at + 1 * step] = v2
+            z[at + 1 * step + 1] = v3
+            z[at + 2 * step] = v4
+            z[at + 2 * step + 1] = v5
+            z[at + 3 * step] = v6
+            z[at + 3 * step + 1] = v7
+            z[at + 4 * step] = v8
+            z[at + 4 * step + 1] = v9
+            z[at + 5 * step] = v10
+            z[at + 5 * step + 1] = v11
+            z[at + 6 * step] = v12
+            z[at + 6 * step + 1] = v13
+            z[at + 7 * step] = v14
+            z[at + 7 * step + 1] = v15
+        }
+    }
+    return z
+}
+
+// The places that do not depend on the password: the counter and what the block is for,
+// mixed twice.
+private fn argonPlaces(input: List<Int>) -> List<Int> {
+    var out = input
+    for _twice in 0..2 {
+        let mixed = argonBlock(out)
+        for i in 0..128 { out[i] = bitXor(out[i], mixed[i]) }
+    }
+    return out
+}
+
+/// Derive `size` bytes from a password with Argon2id, RFC 9106. Each guess costs an attacker
+/// `memory` KiB, which are filled `rounds` times. The `lanes` are worked out one after the other
+/// here. For passwords use passwordHash, which chooses good values and stores them.
+fn argon2id(password: Bytes, salt: Bytes, memory: Int, rounds: Int, lanes: Int, size: Int) -> Bytes {
+    assert(salt.len >= 8, "expected a salt of at least 8 bytes")
+    assert(lanes >= 1 && lanes <= 255 && rounds >= 1 && rounds <= 1000000, "expected 1 to 255 lanes and 1 to 1000000 rounds")
+    assert(memory >= 8 * lanes && memory <= 4194304, "expected at least 8 KiB for each lane and at most 4194304 KiB")
+    assert(size >= 4 && size <= 1048576, "expected a result of 4 to 1048576 bytes")
+    let start = blake2b(argonNumber(lanes) + argonNumber(size) + argonNumber(memory) + argonNumber(rounds) + argonNumber(19) + argonNumber(2) + argonSized(password) + argonSized(salt) + bytes(8), 64)
+    let part = memory / (4 * lanes)
+    let width = 4 * part
+    var m = filledList(128 * lanes * width, 0)
+    for lane in 0..lanes {
+        for i in 0..2 {
+            let first = argonLong(start + argonNumber(i) + argonNumber(lane), 1024)
+            for k in 0..128 { m[128 * (lane * width + i) + k] = first.intAt(8 * k) }
+        }
+    }
+    var z = filledList(128, 0)
+    for round in 0..rounds {
+        for slice in 0..4 {
+            let fixed = round == 0 && slice < 2
+            for lane in 0..lanes {
+                var input = filledList(128, 0)
+                input[0] = round
+                input[1] = lane
+                input[2] = slice
+                input[3] = lanes * width
+                input[4] = rounds
+                input[5] = 2
+                var places = emptyList<Int>()
+                for i in (if round == 0 && slice == 0 { 2 } else { 0 })..part {
+                    let column = slice * part + i
+                    let before = 128 * (lane * width + (column + width - 1) % width)
+                    if fixed && (i % 128 == 0 || places.len == 0) {
+                        input[6] += 1
+                        places = argonPlaces(input)
+                    }
+                    let chance = if fixed { places[i % 128] } else { m[before] }
+                    var from = shiftRight(chance, 32) % lanes
+                    if round == 0 && slice == 0 { from = lane }
+                    // How many blocks are ready, without the one in front of this.
+                    var ready = if round == 0 { slice * part } else { width - part }
+                    if from == lane { ready += i - 1 } else if i == 0 { ready -= 1 }
+                    let low = bitAnd(chance, 4294967295)
+                    let far = ready - 1 - shiftRight(wrapMul(ready, shiftRight(wrapMul(low, low), 32)), 32)
+                    let begin = if round == 0 { 0 } else { (slice + 1) % 4 * part }
+                    let other = 128 * (from * width + (begin + far) % width)
+                    let here = 128 * (lane * width + column)
+                    for k in 0..128 {
+                        let x = bitXor(m[before + k], m[other + k])
+                        z[k] = x
+                        m[here + k] = bitXor(m[here + k], x)
+                    }
+                    z = argonBlock(z)
+                    for k in 0..128 { m[here + k] = bitXor(m[here + k], z[k]) }
+                }
+            }
+        }
+    }
+    var last = bytes(1024)
+    for k in 0..128 {
+        var sum = 0
+        for lane in 0..lanes { sum = bitXor(sum, m[128 * (lane * width + width - 1) + k]) }
+        last.putInt(8 * k, sum)
+    }
+    return argonLong(last, size)
 }
 
 private fn shaTurn(x: Int, n: Int) -> Int {
@@ -519,7 +805,10 @@ fn exchangeKey(secret: Bytes) -> Result<Bytes> {
 /// other side is, so their key has to come from a source that you trust.
 fn sharedSecret(secret: Bytes, theirs: Bytes) -> Result<Bytes> {
     if secret.len != 32 || theirs.len != 32 { return Err("the keys of X25519 have 32 bytes, found " + intText(secret.len) + " and " + intText(theirs.len)) }
-    return curveShared(25519, secret, theirs)
+    match curveShared(25519, secret, theirs) {
+        Ok(common) { return Ok(common) }
+        Err(_) { return Err("this public key gives everybody the same secret, so it is no real one") }
+    }
 }
 
 /// The public Ed25519 key for a secret of 32 random bytes.
@@ -530,12 +819,17 @@ fn ed25519Key(secret: Bytes) -> Result<Bytes> {
 
 /// A signature of 64 bytes that everybody can check with the public key.
 fn ed25519Sign(secret: Bytes, message: Bytes) -> Result<Bytes> {
-    let key = ed25519Key(secret)?
+    if secret.len != 32 { return Err("a secret for Ed25519 has 32 bytes, found " + intText(secret.len)) }
+    return Ok(ed25519Proof(secret, message))
+}
+
+/// For the module mysql: the same with a secret of any length, such as a password.
+fn ed25519Proof(secret: Bytes, message: Bytes) -> Bytes {
     let both = digest(512, secret)
     let number = ed25519Number(both)
     let once = digest(512, both.slice(32, 64) + message)
     let point = edwardsKey(once)
-    return Ok(point + edwardsSum(once, digest(512, point + key + message), number))
+    return point + edwardsSum(once, digest(512, point + edwardsKey(number) + message), number)
 }
 
 /// Whether the owner of this public key has signed the message.
@@ -554,7 +848,10 @@ private fn ed25519Number(both: Bytes) -> Bytes {
 /// bytes that start with 4.
 fn p256Key(secret: Bytes) -> Result<Bytes> {
     if secret.len != 32 { return Err("a secret for P-256 has 32 bytes, found " + intText(secret.len)) }
-    return curveKey(256, secret)
+    match curveKey(256, secret) {
+        Ok(key) { return Ok(key) }
+        Err(_) { return Err("this number is outside of the secrets of P-256, take 32 random bytes") }
+    }
 }
 
 /// Sign the SHA-256 digest of a message with ECDSA. The 64 bytes hold the two
@@ -630,10 +927,12 @@ fn signWith(key: PrivateKey, message: Bytes) -> Result<Bytes> {
     if key.algorithm == "ES256" { return p256Sign(key.secret, message) }
     if key.algorithm != "RS256" { return Err("expected the algorithm RS256, ES256 or EdDSA, found " + quoted(key.algorithm)) }
     let hash = sha256(message)
-    let seal = rsaSecretPower(key.modulus, key.secret, rsaBlock(max(key.modulus.len, 62), hash))?
-    // A fault of the processor in this step could give the key away.
-    if !rsaSigned(key.modulus, key.exponent, hash, seal) { return Err("the numbers of this RSA key do not belong together") }
-    return Ok(seal)
+    match rsaSecretPower(key.modulus, key.secret, rsaBlock(max(key.modulus.len, 62), hash)) {
+        // A fault of the processor in this step could give the key away.
+        Ok(seal) { if rsaSigned(key.modulus, key.exponent, hash, seal) { return Ok(seal) } }
+        Err(_) { }
+    }
+    return Err("the numbers of this RSA key do not belong together")
 }
 
 /// The public half as a JSON web key, for the list of keys that others read. An

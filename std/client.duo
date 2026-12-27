@@ -904,57 +904,6 @@ private fn clientAddress(ip: Bytes, port: Int) -> Bytes {
     return out
 }
 
-/// The socket address of a numeric IPv4 or IPv6 address and a port from 0 to 65535,
-/// or empty bytes.
-fn numericAddress(host: Text, port: Int) -> Bytes {
-    if port < 0 || port > 65535 { return bytes(0) }
-    let parts = split(host, ".")
-    if parts.len == 4 && host.asBytes().indexOf(58, 0) == host.len {
-        var ip = bytes(4)
-        for i in 0..4 {
-            match parseInt(parts[i]) {
-                Ok(n) {
-                    if n < 0 || n > 255 || intText(n) != parts[i] { return bytes(0) }
-                    ip[i] = n
-                }
-                Err(reason) { return bytes(0) }
-            }
-        }
-        return clientAddress(ip, port)
-    }
-    let groups = split(host, ":")
-    if groups.len < 3 || groups.len > 9 || host.contains(";") || host.contains(" ") { return bytes(0) }
-    var ip = bytes(16)
-    var gap = -1
-    var count = 0
-    for i in 0..groups.len {
-        if groups[i] == "" {
-            // Only "::" leaves an empty group, at an end two of them.
-            if i == 0 { if groups[1] != "" { return bytes(0) } } else if i == groups.len - 1 { if groups[i - 1] != "" { return bytes(0) } } else {
-                if gap >= 0 { return bytes(0) }
-                gap = count
-            }
-        } else {
-            let value = clientHex(groups[i])
-            if value < 0 || groups[i].len > 4 || count == 8 { return bytes(0) }
-            ip[2 * count] = value / 256
-            ip[2 * count + 1] = value % 256
-            count += 1
-        }
-    }
-    if gap < 0 && count != 8 || gap >= 0 && count > 7 { return bytes(0) }
-    if gap >= 0 {
-        let moved = 2 * (count - gap)
-        for i in 0..moved {
-            let from = 2 * count - 1 - i
-            let value = ip[from]
-            ip[from] = 0
-            ip[15 - i] = value
-        }
-    }
-    return clientAddress(ip, port)
-}
-
 private fn dnsName(data: Bytes) -> Bool {
     var label = 0
     for i in 0..data.len {
@@ -1063,6 +1012,8 @@ private fn lookupStarts(host: Text, port: Int, end: Int) -> Result<Lookup> uses 
     }
     if !dnsName(data) { return Err("neither a host name nor a numeric address") }
     l.found = dnsHosts(host, port)
+    // This name is always the own machine, whatever a server for names says (RFC 6761).
+    if l.found.len == 0 && ("." + host.lower()).endsWith(".localhost") { l.found = [numericAddress("127.0.0.1", port), numericAddress("::1", port)] }
     if l.found.len > 0 { return Ok(l) }
     // The names to try come from the search list of resolv.conf.
     var search = emptyList<Text>()

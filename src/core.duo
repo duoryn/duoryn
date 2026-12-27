@@ -3691,8 +3691,16 @@ fn __followParent(parent: Int) {
 //            works on, or -1 at its end
 //     +8192  the answers, as 8 bytes or as place and length of a text, and behind
 //            them the texts. This room takes memory only where somebody writes.
-// The items are rows of so many words, or with 0 single words.
-fn __parallel(items: Int, callback: Int, timeoutMs: Int, texts: Int, words: Int) -> Int {
+// The items are rows of so many words, or with 0 single words. The answers are plain words
+// with the form 0, texts with 1, and otherwise it is the description of the whole list.
+fn __parallel(items: Int, callback: Int, timeoutMs: Int, form: Int, words: Int) -> Int {
+    let texts = __min(form, 1)
+    var item = 0
+    var fields = 0
+    if form > 1 {
+        item = form + 24 + __word(form + 32)
+        fields = __word(form + 40) - 1
+    }
     if timeoutMs < 1 || timeoutMs > 86400000 {
         __drop(items)
         return __error(__found("expected a time limit of 1 to 86400000 ms", timeoutMs))
@@ -3700,7 +3708,7 @@ fn __parallel(items: Int, callback: Int, timeoutMs: Int, texts: Int, words: Int)
     let deadline = __nanos() + 1000000 * timeoutMs
     let n = __word(items)
     var out = 0
-    if texts == 1 { out = __references(n) } else { out = __packed(n) }
+    if fields > 0 { out = __rows(n, fields) } else if texts == 1 { out = __references(n) } else { out = __packed(n) }
     if n == 0 {
         __drop(items)
         return __success(out, 1)
@@ -3724,7 +3732,7 @@ fn __parallel(items: Int, callback: Int, timeoutMs: Int, texts: Int, words: Int)
         pid = __sys(57, 0, 0, 0, 0, 0, 0)
         if pid == 0 {
             __followParent(parent)
-            __parallelWork(shared, items, callback, started, workers, size, room, words)
+            __parallelWork(shared, items, callback, started, workers, size, room, words, item)
         }
         if pid > 0 {
             __store(shared + 2944 + 8 * started, pid)
@@ -3751,7 +3759,18 @@ fn __parallel(items: Int, callback: Int, timeoutMs: Int, texts: Int, words: Int)
             __copy(out + 32, shared + 8192, 8 * n)
             __store(out, n)
         } else {
-            for i in 0..n { out = __listPush(out, __span(shared + size + __word(shared + 8192 + 16 * i), __word(shared + 8200 + 16 * i))) }
+            for i in 0..n {
+                let place = shared + size + __word(shared + 8192 + 16 * i)
+                if form == 1 { out = __listPush(out, __span(place, __word(shared + 8200 + 16 * i))) } else {
+                    __unpackValue(item, place)
+                    let value = __word(268499832)
+                    if fields > 0 {
+                        __copyWords(out + 32 + 8 * fields * i, value + 32, fields)
+                        __store(out, i + 1)
+                        __drop(value)
+                    } else { out = __listPush(out, value) }
+                }
+            }
         }
     }
     for i in 0..started {
@@ -3809,7 +3828,7 @@ fn __parallelLoss(shared: Int, started: Int) -> Int {
 
 // One of the processes. It takes a share of the items that are left, and one
 // at a time in the end, so that all come to their end together.
-fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: Int, size: Int, room: Int, words: Int) {
+fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: Int, size: Int, room: Int, words: Int, answers: Int) {
     let mine = shared + 4096 + 64 * number
     let n = __word(items)
     __store(268435512, mine)
@@ -3831,13 +3850,14 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
                 __store(mine, i + 1)
                 var item = 0
                 if words > 0 { item = __rowRecord(items + 32 + 8 * words * i, words) } else { item = __child(items, i) }
-                let answer = __apply(callback, item)
+                var answer = __apply(callback, item)
+                if answers != 0 { answer = __written(answer, answers - 24, true) }
                 if room == 0 { __store(shared + 8192 + 8 * i, answer) } else {
                     let length = __word(answer)
                     if length > left {
                         left = __max(length, 65536)
                         place = __take64(shared + 40, left)
-                        if place + left > room { __fail("the texts of all items are too large together\n") }
+                        if place + left > room { __fail("the results of all items are too large together\n") }
                     }
                     __flatten(shared + size + place, answer)
                     __store(shared + 8192 + 16 * i, place)
@@ -5399,9 +5419,9 @@ fn __quoteTo(start: Int, end: Int, out: Int) -> Int {
 // plus 1, and the one at 268435528 that of the request in work.
 fn __listen(port: Int) -> Int { return __listenOn("127.0.0.1", port) }
 
-// The four numbers of an IPv4 address, or false.
-fn __hostAt(p: Int, host: Int) -> Bool {
-    var cursor = 0
+// The four numbers of an IPv4 address, or false. It stands behind the first bytes of the text.
+fn __hostAt(p: Int, host: Int, from: Int) -> Bool {
+    var cursor = from
     for i in 0..4 {
         let start = cursor
         var octet = 0
@@ -5416,6 +5436,124 @@ fn __hostAt(p: Int, host: Int) -> Bool {
         if i < 3 { cursor += 1 }
     }
     return cursor == __word(host)
+}
+
+// The socket address of a numeric IPv4 or IPv6 address. The result is its size, or 0 for
+// any other text.
+fn __addressAt(p: Int, host: Int, port: Int) -> Int {
+    __fill(p, 0, 32)
+    __writeByte(p + 2, port / 256)
+    __writeByte(p + 3, port % 256)
+    __writeByte(p, 2)
+    if __hostAt(p + 4, host, 0) { return 16 }
+    __store(p + 4, 0)
+    __writeByte(p, 10)
+    let n = __word(host)
+    let ip = p + 8
+    var size = 0
+    var gap = -1
+    var i = 0
+    if n > 1 && __byte(__addr(host, 0)) == 58 && __byte(__addr(host, 1)) == 58 {
+        gap = 0
+        i = 2
+    }
+    while i < n {
+        let start = i
+        var value = 0
+        while i < n && __hexValue(__byte(__addr(host, i))) >= 0 {
+            value = 16 * value + __hexValue(__byte(__addr(host, i)))
+            i += 1
+            if i > start + 4 { return 0 }
+        }
+        if i < n && __byte(__addr(host, i)) == 46 {
+            if size > 12 || !__hostAt(ip + size, host, start) { return 0 }
+            size += 4
+            i = n
+        } else {
+            if i == start || size == 16 { return 0 }
+            __writeByte(ip + size, value / 256)
+            __writeByte(ip + size + 1, value % 256)
+            size += 2
+        }
+        if i < n {
+            if __byte(__addr(host, i)) != 58 || i + 1 == n { return 0 }
+            i += 1
+            if __byte(__addr(host, i)) == 58 {
+                if gap >= 0 { return 0 }
+                gap = size
+                i += 1
+            }
+        }
+    }
+    // Two colons stand for one group of zeros or more.
+    if gap < 0 && size != 16 || gap >= 0 && size > 14 { return 0 }
+    if gap >= 0 {
+        for k in 1..size - gap + 1 { __writeByte(ip + 16 - k, __byte(ip + size - k)) }
+        for k in gap..gap + 16 - size { __writeByte(ip + k, 0) }
+    }
+    return 28
+}
+
+fn __hexValue(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+// The numeric form of a socket address without its port, as RFC 5952 writes it. An IPv4
+// address inside of an IPv6 one stands alone. Empty for a local socket.
+fn __addressName(p: Int) -> Int {
+    let family = __byte(p) + 256 * __byte(p + 1)
+    if family != 2 && family != 10 { return "" }
+    let ip = p + 8
+    let inside = family == 10 && __word(ip) == 0 && __number32(ip + 8) == 4294901760
+    if family == 2 || inside {
+        var four = p + 4
+        if inside { four = ip + 12 }
+        var out = __intText(__byte(four))
+        for i in 1..4 { out = __join(__join(out, "."), __intText(__byte(four + i))) }
+        return out
+    }
+    // The longest run of at least two groups of zeros becomes two colons.
+    var gap = 8
+    var most = 1
+    for i in 0..8 {
+        var k = i
+        while k < 8 && __byte(ip + 2 * k) + __byte(ip + 2 * k + 1) == 0 { k += 1 }
+        if k - i > most {
+            most = k - i
+            gap = i
+        }
+    }
+    let digits = "0123456789abcdef" + 24
+    let place = 268439552 + 1024
+    var at = place
+    var i = 0
+    while i < 8 {
+        if i == gap {
+            __writeByte(at, 58)
+            __writeByte(at + 1, 58)
+            at += 2
+            i += most
+        } else {
+            if i > 0 && i != gap + most {
+                __writeByte(at, 58)
+                at += 1
+            }
+            let value = 256 * __byte(ip + 2 * i) + __byte(ip + 2 * i + 1)
+            var unit = 4096
+            while unit > 0 {
+                if value >= unit || unit == 1 {
+                    __writeByte(at, __byte(digits + value / unit % 16))
+                    at += 1
+                }
+                unit /= 16
+            }
+            i += 1
+        }
+    }
+    return __span(place, at - place)
 }
 
 // A local socket is a file that other programs on this machine connect to. A server
@@ -5486,45 +5624,61 @@ fn __listenAt(host: Int, port: Int) -> Int {
 // place in use gets a second to become free, and a server can start again at once.
 fn __listenOn(host: Int, port: Int) -> Int {
     if __same(__take(__dup(host), 5), "unix:") { return __listenAt(host, port) }
-    let addr = 268435968
-    __store(addr, 2)
+    return __bindOn(host, port, 1)
+}
+
+// The kind is 1 for connections and 2 for packets.
+fn __bindOn(host: Int, port: Int, kind: Int) -> Int {
+    let addr = 268439552
+    let option = addr + 64
+    let size = __addressAt(addr, host, port)
     var problem = 0
-    if !__hostAt(addr + 4, host) { problem = __join("expected an IPv4 address such as 127.0.0.1 or 0.0.0.0, or unix:/path, found ", __quote(__excerpt(__dup(host), 0))) }
+    if size == 0 {
+        problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, found "
+        if kind == 1 { problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, or unix:/path, found " }
+        problem = __join(problem, __quote(__excerpt(__dup(host), 0)))
+    }
     else if port < 0 || port > 65535 { problem = __found("expected a port from 0 to 65535", port) }
     else if __word(268435520) != 0 { problem = "this program listens already" }
     if problem != 0 {
         __drop(host)
         return __error(problem)
     }
-    __writeByte(addr + 2, port / 256)
-    __writeByte(addr + 3, port % 256)
-    __store(addr + 16, 16)
-    __store(addr + 24, 1)
-    let fd = __sys(41, 2, 1, 0, 0, 0, 0)
+    let fd = __sys(41, __byte(addr), kind, 0, 0, 0, 0)
     var code = fd
-    if fd >= 0 { code = __sys(54, fd, 1, 2, addr + 24, 4, 0) }
+    // Several programs could take the same port for packets this way.
+    __store(option, 1)
+    if fd >= 0 && kind == 1 { code = __sys(54, fd, 1, 2, option, 4, 0) }
+    // The address :: takes visitors with IPv4 as well, whatever the system usually does.
+    __store(option, 0)
+    if code >= 0 && size == 28 { code = __sys(54, fd, 41, 26, option, 4, 0) }
+    if code > 0 { code = 0 }
     var bound = false
     var tries = 0
     while code == 0 {
-        if !bound { code = __sys(49, fd, addr, 16, 0, 0, 0) }
+        if !bound { code = __sys(49, fd, addr, size, 0, 0, 0) }
         if code == 0 {
             bound = true
-            code = __sys(50, fd, 512, 0, 0, 0, 0)
+            if kind == 1 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
         }
         if code != -98 || tries == 100 { break }
         tries += 1
         code = 0
         __pause(10000000)
     }
-    if code == 0 { code = __sys(51, fd, addr, addr + 16, 0, 0, 0) }
+    __store(option, size)
+    if code == 0 { code = __sys(51, fd, addr, option, 0, 0, 0) }
     if code != 0 {
         var reason = 0
         if code == -98 { reason = "another program uses this port" }
         if code == -99 { reason = "this machine does not have this address" }
+        if code == -97 { reason = "this machine has no IPv6" }
         if code == -13 { reason = "permission denied, ports below 1024 need the right to use them" }
         if reason == 0 { reason = __reason(code) }
         if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
-        return __error(__join(__join(__join("cannot listen on ", host), __join(":", __intText(port))), __join(": ", reason)))
+        var place = host
+        if size == 28 { place = __join(__join("[", host), "]") }
+        return __error(__join(__join(__join("cannot listen on ", place), __join(":", __intText(port))), __join(": ", reason)))
     }
     __drop(host)
     __store(268435520, fd + 1)
@@ -8189,12 +8343,28 @@ fn __poolCount(place: Int) -> Int {
 
 // The address of the client at the other end, or an empty text.
 fn __requestAddress() -> Int {
-    let place = 268438256
-    __store(place + 16, 16)
-    if __word(268435528) == 0 || __sys(52, __word(268435528) - 1, place, place + 16, 0, 0, 0) != 0 || __byte(place) != 2 { return "" }
-    var out = __intText(__byte(place + 4))
-    for i in 5..8 { out = __join(__join(out, "."), __intText(__byte(place + i))) }
-    return out
+    let place = 268439552
+    __store(place + 64, 28)
+    if __word(268435528) == 0 || __sys(52, __word(268435528) - 1, place, place + 64, 0, 0, 0) != 0 { return "" }
+    return __addressName(place)
+}
+
+// The other way round. Empty for a text that is no numeric address.
+fn __numericAddress(host: Int, port: Int) -> Int {
+    var size = 0
+    if port >= 0 && port < 65536 { size = __addressAt(268439552, host, port) }
+    __drop(host)
+    return __span(268439552, size)
+}
+
+// The same for an address that receiveDatagram has given.
+fn __addressText(address: Int) -> Int {
+    let n = __word(address)
+    let place = 268439552
+    __fill(place, 0, 32)
+    if n == 16 || n == 28 { __flatten(place, address) }
+    __drop(address)
+    return __addressName(place)
 }
 
 // WebSocket connections are phase 6. Any worker can handle the next complete
@@ -9093,6 +9263,12 @@ fn __linkProblem(code: Int) -> Int {
     return __error("cannot connect")
 }
 
+// Why an operation of a connection cannot wait this long, or 0.
+fn __badWait(wait: Int, least: Int) -> Int {
+    if wait >= least && wait <= 3600000 { return 0 }
+    return __found(__join(__join("expected a time limit of ", __intText(least)), " to 3600000 ms"), wait)
+}
+
 // The address is a complete socket address for IPv4, IPv6 or a local socket.
 // Without a time the connection may still be on its way. Then it is ready for
 // sending as soon as it stands or has failed.
@@ -9101,15 +9277,19 @@ fn __openConnection(address: Int, datagram: Int, name: Int, wait: Int) -> Int {
     let n = __word(address)
     let m = __word(name)
     var family = 0
-    if n > 2 && n <= 110 && m <= 112 && wait >= 0 && wait <= 3600000 {
+    if n > 2 && n <= 110 {
         __flatten(place, address)
         family = __byte(place) + 256 * __byte(place + 1)
     }
     __drop(address)
     let table = __linkTable()
-    if table == 0 || family != 1 && family != 2 && family != 10 {
+    var problem = __badWait(wait, 0)
+    if problem == 0 {
+        if family != 1 && family != 2 && family != 10 { problem = "expected an address from numericAddress or addresses" } else if m > 112 { problem = __found("expected a name of at most 112 bytes", m) } else if table == 0 { problem = "no memory for connections" }
+    }
+    if problem != 0 {
         __drop(name)
-        return __error("invalid address, name or time limit")
+        return __error(problem)
     }
     let end = __nanos() + wait * 1000000
     __httpMark()
@@ -9165,11 +9345,17 @@ fn __openConnection(address: Int, datagram: Int, name: Int, wait: Int) -> Int {
 
 // A listener for a protocol of the program's own stands in the same table as the
 // connections, and waitConnections names it when somebody waits there.
-fn __openListener(host: Int, port: Int) -> Int {
+fn __openListener(host: Int, port: Int) -> Int { return __openDoor(host, port, 1) }
+
+// Packets that anybody can send there and that it can send to anybody.
+fn __openDatagrams(host: Int, port: Int) -> Int { return __openDoor(host, port, 2) }
+
+fn __openDoor(host: Int, port: Int, kind: Int) -> Int {
     let own = __word(268435520)
     __store(268435520, 0)
     __httpMark()
-    let result = __listenOn(host, port)
+    var result = 0
+    if kind == 1 { result = __listenOn(host, port) } else { result = __bindOn(host, port, 2) }
     let fd = __word(268435520) - 1
     __store(268435520, own)
     if fd < 0 {
@@ -9197,8 +9383,71 @@ fn __listenerPort(id: Int) -> Int {
     let addr = 268435968
     __store(addr, 0)
     __store(addr + 16, 16)
-    if __sys(51, id % 4294967296, addr, addr + 16, 0, 0, 0) != 0 || __byte(addr) != 2 { return 0 }
+    if __sys(51, id % 4294967296, addr, addr + 16, 0, 0, 0) != 0 || __byte(addr) != 2 && __byte(addr) != 10 { return 0 }
     return __byte(addr + 2) * 256 + __byte(addr + 3)
+}
+
+// The address of the sender and the contents of the next packet, or an empty list when the
+// time is over. A packet may be empty.
+fn __receiveDatagram(id: Int, wait: Int) -> Int {
+    let late = __badWait(wait, 0)
+    if late != 0 { return __error(late) }
+    if __linkEntry(id) == 0 { return __error("connection is not open") }
+    let fd = id % 4294967296
+    let end = __nanos() + wait * 1000000
+    let addr = 268439552
+    let data = __room(65536)
+    var found = __references(0)
+    var problem = 0
+    while problem == 0 {
+        __store(addr + 64, 28)
+        let n = __sys(45, fd, data, 65536, 64, addr, addr + 64)
+        let size = __word(addr + 64) % 4294967296
+        if n >= 0 && (size == 16 || size == 28) {
+            found = __listPush(__listPush(found, __span(addr, size)), __span(data, n))
+            break
+        }
+        if n >= 0 || n == -107 || n == -22 { problem = "this connection takes no packets, open one with openDatagrams" } else if n == -11 {
+            if wait == 0 || !__linkReady(fd, 1, end) { break }
+        } else if n != -4 { problem = __join("cannot receive a packet: ", __reason(n)) }
+    }
+    __free(data, 65536)
+    if problem == 0 { return __success(found, 1) }
+    __drop(found)
+    return __error(problem)
+}
+
+fn __sendDatagram(id: Int, address: Int, data: Int) -> Int {
+    let n = __word(data)
+    let size = __word(address)
+    let addr = 268439552
+    __fill(addr, 0, 32)
+    if size == 16 || size == 28 { __flatten(addr, address) }
+    __drop(address)
+    var problem = 0
+    if __byte(addr) != 2 && __byte(addr) != 10 || __byte(addr + 1) != 0 { problem = "expected the address of a packet or one from numericAddress" }
+    else if __byte(addr + 2) == 0 && __byte(addr + 3) == 0 { problem = "no packet can go to port 0" }
+    else if n > 65507 { problem = __found("a packet has at most 65507 bytes", n) }
+    else if __linkEntry(id) == 0 { problem = "connection is not open" }
+    var code = -11
+    if problem == 0 {
+        let fd = id % 4294967296
+        let end = __nanos() + 1000000000
+        let room = __room(n + 1)
+        __flatten(room, data)
+        // While the queue of the system is full, it waits for up to a second.
+        while code == -4 || code == -11 {
+            code = __sys(44, fd, room, n, 16448, addr, size)
+            if code == -11 && !__linkReady(fd, 4, end) { break }
+        }
+        __free(room, n + 1)
+    }
+    __drop(data)
+    if problem != 0 { return __error(problem) }
+    if code >= 0 { return __success(1, 0) }
+    if code == -90 { return __error("the packet is too large for the way there") }
+    if code == -32 || code == -107 || code == -106 || code == -22 { return __error("this connection sends no packets there, open one with openDatagrams") }
+    return __linkProblem(code)
 }
 
 fn __acceptConnection(id: Int) -> Int {
@@ -9231,9 +9480,13 @@ fn __acceptConnection(id: Int) -> Int {
 fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
     let table = __linkTable()
     let n = __word(name)
-    if table == 0 || n < 1 || n > 112 || limit < 1 || wait < 0 || wait > 3600000 {
+    var problem = __badWait(wait, 0)
+    if problem == 0 {
+        if n < 1 || n > 112 { problem = __found("expected a name of 1 to 112 bytes", n) } else if limit < 1 { problem = __found("expected a limit of at least 1 connection", limit) } else if table == 0 { problem = "no memory for connections" }
+    }
+    if problem != 0 {
         __drop(name)
-        return __error("invalid name, limit or time limit")
+        return __error(problem)
     }
     let text = 268439552
     __flatten(text, name)
@@ -9353,8 +9606,8 @@ fn __closeConnection(id: Int) -> Bool {
 }
 
 fn __sendData(id: Int, data: Int, wait: Int) -> Int {
-    var problem = 0
-    if wait < 1 || wait > 3600000 { problem = "invalid time limit" } else if __linkEntry(id) == 0 { problem = "connection is not open" }
+    var problem = __badWait(wait, 1)
+    if problem == 0 && __linkEntry(id) == 0 { problem = "connection is not open" }
     if problem == 0 {
         let fd = id % 4294967296
         let end = __nanos() + wait * 1000000
@@ -9393,7 +9646,7 @@ fn __sendSome(id: Int, data: Int, from: Int) -> Int {
     let fd = id % 4294967296
     var at = from
     var problem = 0
-    if e == 0 { problem = "connection is not open" } else if from < 0 || from > n { problem = "invalid position" } else {
+    if e == 0 { problem = "connection is not open" } else if from < 0 || from > n { problem = __found(__join("expected a position from 0 to ", __intText(n)), from) } else {
         var open = true
         if __word(e + 40) != 0 {
             at = __secureSend(fd, e, data, from, 0)
@@ -9466,7 +9719,9 @@ fn __waitConnections(receiving: Int, sending: Int, wait: Int) -> Int {
 // Return what has arrived, up to a limit. Empty bytes mark the end. Without a
 // time only what is there already counts.
 fn __receiveData(id: Int, most: Int, wait: Int) -> Int {
-    if most < 1 || most > 16777216 || wait < 0 || wait > 3600000 { return __error("invalid size or time limit") }
+    let late = __badWait(wait, 0)
+    if late != 0 { return __error(late) }
+    if most < 1 || most > 16777216 { return __error(__found("expected a size of 1 to 16777216 bytes", most)) }
     if __linkEntry(id) == 0 { return __error("connection is not open") }
     let fd = id % 4294967296
     let end = __nanos() + wait * 1000000
@@ -10409,10 +10664,11 @@ fn __testServer(callback: Int, receive: Int) -> Int {
     let page = __testPage("testServer")
     let own = __word(268435520)
     __store(268435520, 0)
-    __drop(__listen(0))
+    let made = __listen(0)
     let listener = __word(268435520) - 1
     if listener < 0 { __fail("testServer finds no free port\n") }
-    let port = __byte(268435970) * 256 + __byte(268435971)
+    let port = __word(made + 40)
+    __drop(made)
     let parent = __sys(39, 0, 0, 0, 0, 0, 0)
     let group = __word(page + 48)
     let pid = __sys(57, 0, 0, 0, 0, 0, 0)
@@ -11282,13 +11538,16 @@ fn __jsonOwned(node: Int) -> Bool {
     return shape == 3 || shape == 4 || shape > 5 && shape != 11
 }
 
-fn __toJson(value: Int, schema: Int) -> Int {
+fn __toJson(value: Int, schema: Int) -> Int { return __written(value, schema, false) }
+
+fn __written(value: Int, schema: Int, whole: Bool) -> Int {
     let node = schema + 24
     let v = __blank(0, 2016)
     let start = __word(v + 16)
     __store(268499832, v)
     __store(268499840, start + 2016)
-    let end = __writeJson(node, value, start, 0)
+    var end = 0
+    if whole { end = __packValue(node, value, start, 0) } else { end = __writeJson(node, value, start, 0) }
     if __jsonOwned(node) { __drop(value) }
     let n = end - __word(v + 16)
     if __word(v + 16) == v + 32 {
@@ -11321,6 +11580,174 @@ fn __jsonSpace(to: Int, need: Int) -> Int {
     __store(v + 16, start)
     __store(268499840, start + __word(v + 32))
     return start + used
+}
+
+// The results of parallelMap on their way to another process, as words: plain values as
+// they are, texts and lists behind their length, an Option or a variant behind its number.
+fn __packValue(node: Int, value: Int, to: Int, depth: Int) -> Int {
+    if depth > 1000 { __fail("a result of parallelMap nests deeper than 1000 levels\n") }
+    let shape = __word(node)
+    var at = to
+    if shape == 3 || shape == 13 {
+        at = __jsonSpace(at, __word(value) + 80)
+        __store(at, __word(value))
+        __flatten(at + 8, value)
+        return at + 8 + __word(value)
+    }
+    if shape < 6 && shape != 4 || shape == 11 {
+        __store(at, value)
+        return __jsonSpace(at + 8, 64)
+    }
+    if shape == 8 {
+        if __word(node + 8) == 1 && __word(node + 24) / 4 % 2 == 1 { return __packValue(node + __word(node + 16), value, at, depth + 1) }
+        return __packFields(node, value, 0, at, depth)
+    }
+    if shape == 12 {
+        let v = __word(value + 32)
+        __store(at, v)
+        return __packFields(node + __word(node + 16 + 32 * v), value, 1, __jsonSpace(at + 8, 64), depth)
+    }
+    if shape == 7 || shape == 14 {
+        let fine = __word(value + 32)
+        __store(at, fine)
+        at = __jsonSpace(at + 8, 64)
+        if fine == 1 { return __packValue(node + __word(node + 8), __word(value + 40), at, depth + 1) }
+        if shape == 7 { return at }
+        let reason = __word(value + 40)
+        at = __jsonSpace(at, __word(reason) + 80)
+        __store(at, __word(reason))
+        __flatten(at + 8, reason)
+        return at + 8 + __word(reason)
+    }
+    if shape == 4 || shape == 6 {
+        let n = __word(value)
+        __store(at, n)
+        at = __jsonSpace(at + 8, 64)
+        var words = 1
+        if shape == 6 { words = __word(node + 16) }
+        if shape == 4 || words != 1 {
+            let size = 8 * n * __max(words - 1, 1)
+            at = __jsonSpace(at, size + 80)
+            __copy(at, value + 32, size)
+            return at + size
+        }
+        for i in 0..n { at = __packValue(node + __word(node + 8), __word(value + 32 + 8 * i), at, depth + 1) }
+        return at
+    }
+    let keys = __word(value + 32)
+    __store(at, __mapLeft(value))
+    at = __jsonSpace(at + 8, 64)
+    for i in 0..__word(keys) {
+        if !__mapGone(value, i) {
+            let key = __word(keys + 32 + 8 * i)
+            if shape == 9 {
+                at = __jsonSpace(at, __word(key) + 80)
+                __store(at, __word(key))
+                __flatten(at + 8, key)
+                at = at + 8 + __word(key)
+            } else {
+                __store(at, key)
+                at = __jsonSpace(at + 8, 64)
+            }
+            at = __packValue(node + __word(node + 8), __word(__word(value + 40) + 32 + 8 * i), at, depth + 1)
+        }
+    }
+    return at
+}
+
+fn __packFields(node: Int, object: Int, first: Int, to: Int, depth: Int) -> Int {
+    var at = to
+    for i in 0..__word(node + 8) { at = __packValue(node + __word(node + 16 + 32 * i), __word(__fieldAt(object, first + i)), at, depth + 1) }
+    return at
+}
+
+// The other way round. It leaves the value at 268499832 and returns the place behind it.
+fn __unpackValue(node: Int, from: Int) -> Int {
+    let shape = __word(node)
+    let cell = 268499832
+    let n = __word(from)
+    var at = from + 8
+    if shape == 3 || shape == 13 {
+        __store(cell, __span(at, n))
+        return at + n
+    }
+    if shape < 6 && shape != 4 || shape == 11 {
+        __store(cell, n)
+        return at
+    }
+    if shape == 8 {
+        if __word(node + 8) == 1 && __word(node + 24) / 4 % 2 == 1 { return __unpackValue(node + __word(node + 16), from) }
+        let object = __group(__word(node + 8))
+        return __unpackFields(node, object, 0, from)
+    }
+    if shape == 12 {
+        let object = __group(__word(node + 24 + 32 * n))
+        __store(object + 32, n)
+        let inside = node + __word(node + 16 + 32 * n)
+        for i in 1 + __word(inside + 8)..__word(node + 24 + 32 * n) { __store(object + 32 + 8 * i, 0) }
+        return __unpackFields(inside, object, 1, at)
+    }
+    if shape == 7 || shape == 14 {
+        if n == 1 {
+            at = __unpackValue(node + __word(node + 8), at)
+            __store(cell, __success(__word(cell), __word(node + 16)))
+            return at
+        }
+        if shape == 7 {
+            __store(cell, __none())
+            return at
+        }
+        let size = __word(at)
+        __store(cell, __error(__span(at + 8, size)))
+        return at + 8 + size
+    }
+    if shape == 4 || shape == 6 {
+        var words = 1
+        if shape == 6 { words = __word(node + 16) }
+        if shape == 4 || words != 1 {
+            let width = __max(words - 1, 1)
+            let list = __rows(n, width)
+            if n > 0 {
+                __copy(list + 32, at, 8 * n * width)
+                __store(list, n)
+            }
+            __store(cell, list)
+            return at + 8 * n * width
+        }
+        var list = __references(n)
+        for _i in 0..n {
+            at = __unpackValue(node + __word(node + 8), at)
+            list = __add(list, __word(cell))
+        }
+        __store(cell, list)
+        return at
+    }
+    var m = __emptyMap(__flag(shape == 9) + 2 * __word(node + 16))
+    for _i in 0..n {
+        var key = __word(at)
+        at += 8
+        if shape == 9 {
+            let size = key
+            key = __span(at, size)
+            at += size
+        }
+        at = __unpackValue(node + __word(node + 8), at)
+        m = __mapPut(m, key, __word(cell))
+    }
+    __store(cell, m)
+    return at
+}
+
+fn __unpackFields(node: Int, object: Int, first: Int, from: Int) -> Int {
+    let count = __word(node + 8)
+    var at = from
+    for i in 0..count {
+        at = __unpackValue(node + __word(node + 16 + 32 * i), at)
+        __store(__fieldAt(object, first + i), __word(268499832))
+    }
+    for i in 0..(first + count + 63) / 64 { __store(object + 24 + 520 * i, __word(node + 16 + 32 * count + 8 * i)) }
+    __store(268499832, object)
+    return at
 }
 
 // About 60 bytes are free at every call, so that short values and the signs
@@ -13448,7 +13875,7 @@ fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: 
     let b = __plainSize(variables, 61)
     let c = __plainLength(folder, 0)
     var result = 0
-    if timeoutMs < 1 || timeoutMs > 86400000 { result = __error("expected a time limit of 1..86400000 ms") } else if limit < 0 || limit > 1073741824 { result = __error("expected an output limit of 0..1 GiB") } else if b < 0 { result = __error("expected NAME=value for every variable of a program") } else if a < 0 || c < 0 { result = __error("zero byte in an argument or folder of a program") } else if count == 0 || __word(__word(words + 32)) == 0 { result = __error("expected the name of a program") } else {
+    if timeoutMs < 1 || timeoutMs > 86400000 { result = __error(__found("expected a time limit of 1 to 86400000 ms", timeoutMs)) } else if limit < 0 || limit > 1073741824 { result = __error(__found("expected an output limit of 0 to 1073741824 bytes", limit)) } else if b < 0 { result = __error("expected NAME=value for every variable of a program") } else if a < 0 || c < 0 { result = __error("zero byte in an argument or folder of a program") } else if count == 0 || __word(__word(words + 32)) == 0 { result = __error("expected the name of a program") } else {
         let size = 224 + 8 * (count + extra + own + 2) + a + b + c + 4160 + 65536
         let room = __map(size)
         let envp = room + 232 + 8 * count

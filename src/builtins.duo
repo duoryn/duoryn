@@ -165,6 +165,29 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         runtime("__openListener")
         return typeOf(2, 1)
     }
+    if named(id, "openDatagrams") && sig == 31 {
+        effect(128)
+        runtime("__openDatagrams")
+        return typeOf(2, 1)
+    }
+    if named(id, "receiveDatagram") && sig == 11 {
+        effect(4096)
+        runtime("__receiveDatagram")
+        return typeOf(2, typeOf(1, 4))
+    }
+    if named(id, "sendDatagram") && sig == 144 {
+        effect(4096)
+        runtime("__sendDatagram")
+        return typeOf(2, 2)
+    }
+    if named(id, "numericAddress") && sig == 31 {
+        runtime("__numericAddress")
+        return 4
+    }
+    if named(id, "addressText") && sig == 4 {
+        runtime("__addressText")
+        return 3
+    }
     if named(id, "listenerPort") && sig == 1 {
         effect(128)
         runtime("__listenerPort")

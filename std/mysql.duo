@@ -1,0 +1,952 @@
+use client
+use crypto
+use math
+use tls
+
+/// How to reach a MySQL or MariaDB server. mysqlAt() reads it from a URL. At
+/// most `connections` are open at once in all workers together, and a request
+/// waits for a free one. The time limit covers one whole call. `security` is
+/// "auto" for TLS to every host but this machine, "verify-full" for TLS in any
+/// case, "verify-ca" for TLS without a check of the name, or "disable". `roots`
+/// is a PEM file with the authorities to trust, or empty for those of the
+/// system. A result has up to `maxRows` rows and `maxBytes` bytes, where each
+/// value counts 16 bytes more.
+record MySql {
+    host: Text
+    port: Int = 3306
+    user: Text
+    password: Text = ""
+    database: Text = ""
+    connections: Int = 16
+    timeoutMillis: Int = 10000
+    security: Text = "auto"
+    roots: Text = ""
+    maxRows: Int = 1000000
+    maxBytes: Int = 67108864
+}
+
+/// The result of one statement. None stands for NULL. `affected` counts the
+/// rows that the statement selected, or that it added, deleted or found for an
+/// update. `lastId` is the first number that AUTO_INCREMENT has given to its rows,
+/// or 0. `open` tells whether a transaction is in progress.
+record MySqlRows {
+    columns: List<Text> = []
+    rows: List<List<Option<Text>>> = []
+    affected: Int = 0
+    lastId: Int = 0
+    open: Bool = false
+}
+
+/// Read "mysql://user:password@host:3306/database", also with "mariadb://". The
+/// connection uses TLS 1.3 unless the host is this machine, and the server has to
+/// prove its name with a certificate. `?security=verify-ca` leaves out the name,
+/// `security=verify-full` asks for TLS on this machine too, and
+/// `security=disable` encrypts nothing. `roots=/path/ca.pem` names the authority to
+/// trust instead of those of the system. A local socket is
+/// "mysql://user@/database?socket=/run/mysqld/mysqld.sock". Write other characters
+/// than letters and digits in a password as `%2F`. The remaining fields are
+/// changed afterwards, such as `db.timeoutMillis = 500`.
+fn mysqlAt(url: Text) -> Result<MySql> {
+    let data = url.asBytes()
+    let from = if url.startsWith("mysql://") { 8 } else { 10 }
+    if from == 10 && !url.startsWith("mariadb://") { return Err("expected a URL that starts with mysql:// or mariadb://, found " + urlStart(url)) }
+    let mark = data.indexOf(63, from)
+    let stop = min(data.indexOf(47, from), mark)
+    var at = from - 1
+    for i in from..stop { if data[i] == 64 { at = i } }
+    if at < from {
+        if data.indexOf(64, stop) < data.len { return Err("the mysql URL has a / or a ? in front of its @, write them as %2F and %3F in a password") }
+        return Err(MYSQL_NO_USER)
+    }
+    let colon = data.slice(0, at).indexOf(58, from)
+    var db = MySql { host: data.slice(at + 1, stop).asText(), user: clientDecoded(data.slice(from, colon), "mysql")? }
+    if colon < at { db.password = clientDecoded(data.slice(colon + 1, at), "mysql")? }
+    if db.host != "" {
+        let place = hostAndPort(db.host, 3306)?
+        db.host = place.host
+        db.port = place.port
+    }
+    if stop + 1 < mark { db.database = clientDecoded(data.slice(stop + 1, mark), "mysql")? }
+    if mark < data.len {
+        for part in url.slice(mark + 1).split("&") {
+            let equal = part.indexOf("=")
+            if equal == part.len { return Err("the option " + quoted(part) + " of the mysql URL has no value, expected name=value") }
+            let value = clientDecoded(part.slice(equal + 1), "mysql")?
+            match part.slice(0, equal) {
+                "socket" { db.host = "unix:" + value }
+                "security" { db.security = value }
+                "roots" { db.roots = value }
+                else { return Err("unknown option " + quoted(part.slice(0, equal)) + " in the mysql URL, there are socket, security and roots") }
+            }
+        }
+    }
+    if db.user == "" { return Err(MYSQL_NO_USER) }
+    if db.host == "" { return Err("the mysql URL names no host, expected mysql://user:password@host:3306/database or ?socket=/run/mysqld/mysqld.sock") }
+    let fault = mysqlFault(db)
+    return if fault == "" { Ok(db) } else { Err(fault) }
+}
+
+private const MYSQL_NO_USER = "the mysql URL names no user, expected mysql://user:password@host:3306/database"
+
+private const MYSQL_SECURITY: List<Text> = ["auto", "verify-full", "verify-ca", "disable"]
+
+// What is wrong with a record, or "".
+private fn mysqlFault(db: MySql) -> Text {
+    if !MYSQL_SECURITY.contains(db.security) { return "expected the security auto, verify-full, verify-ca or disable, found " + quoted(db.security) }
+    if db.host.startsWith("unix:") && db.security.startsWith("verify") { return "a local socket has no TLS, leave out security=" + db.security }
+    if db.connections < 1 { return "expected at least 1 in connections, found " + intText(db.connections) }
+    if (db.user + db.password + db.database).contains("\u0000") { return "the user, the password and the database have no character with the code 0" }
+    return ""
+}
+
+/// Run one statement on a pooled connection. Values replace the question marks.
+/// They travel apart from the statement, so they cannot change it. An error of
+/// the server starts with its number and its five-character code, such as
+/// "1062 23000". Any other ends with the host and the port.
+fn mysqlQuery(db: MySql, sql: Text, values: List<Option<Text>>) -> Result<MySqlRows> uses connect, files, clock, random {
+    let end = clientEnd(db.timeoutMillis)?
+    let id = mysqlBorrow(db, end)?
+    let result = mysqlTexts(id, db, sql, values, end)
+    if !mysqlKept(id, db, end) && result.isOk() { return Err(MYSQL_LEFT_OPEN) }
+    return result
+}
+
+/// Run one statement on a pooled connection and return its rows as records.
+/// Each field takes the column of its name, or of the name behind its `as`,
+/// and an Option takes NULL as None. Columns with integers fit Int and Float,
+/// and those with only 0 and 1 also Bool. FLOAT and DOUBLE fit Float, and JSON
+/// of MySQL fits whatever fromJson() would read from it. Everything else is a
+/// Text, also dates and DECIMAL, which fits a Decimal too.
+fn mysqlSelect<T>(db: MySql, sql: Text, values: List<Option<Text>>) -> Result<List<T>> uses connect, files, clock, random {
+    let end = clientEnd(db.timeoutMillis)?
+    let id = mysqlBorrow(db, end)?
+    let result = mysqlTyped<T>(id, db, sql, values, end)
+    if !mysqlKept(id, db, end) && result.isOk() { return Err(MYSQL_LEFT_OPEN) }
+    return result
+}
+
+/// Borrow one connection for several statements, for example a transaction.
+/// Return it with mysqlFinish(). A handler that ends early closes it, and the
+/// server then rolls back.
+fn mysqlBegin(db: MySql) -> Result<Int> uses connect, files, clock, random { return mysqlBorrow(db, clientEnd(db.timeoutMillis)?) }
+
+/// Run one statement on a borrowed connection, such as "begin" and "commit". An
+/// error of the server starts with its number and leaves the connection open.
+/// Any other error closes it, and a time-out also stops the statement. When an
+/// error has ended the transaction, as a deadlock does, every statement but
+/// "rollback" fails, so that nothing runs outside of it by mistake.
+fn mysqlQueryOn(id: Int, db: MySql, sql: Text, values: List<Option<Text>>) -> Result<MySqlRows> uses connect, files, clock, random {
+    return mysqlTexts(id, db, sql, values, clientEnd(db.timeoutMillis)?)
+}
+
+/// The same with the rows as records, see mysqlSelect().
+fn mysqlSelectOn<T>(id: Int, db: MySql, sql: Text, values: List<Option<Text>>) -> Result<List<T>> uses connect, files, clock, random {
+    return mysqlTyped<T>(id, db, sql, values, clientEnd(db.timeoutMillis)?)
+}
+
+/// Return a borrowed connection after "commit" or "rollback". A transaction
+/// that is still open ends here with a rollback. False means that the connection
+/// was closed.
+fn mysqlFinish(id: Int, db: MySql) -> Bool uses connect, clock {
+    match clientEnd(db.timeoutMillis) {
+        Ok(end) { return mysqlReturned(id, db, end) }
+        Err(_reason) {
+            closeConnection(id)
+            return false
+        }
+    }
+}
+
+/// One value by row and column name, or None for NULL and unknown names.
+fn mysqlValue(r: MySqlRows, row: Int, column: Text) -> Option<Text> {
+    let i = r.columns.indexOf(column)
+    return if row < 0 || row >= r.rows.len || i == r.columns.len { None } else { r.rows[row][i] }
+}
+
+// The numbers of a connection: the one of its session at the server, its
+// state, two for each prepared statement, and whether it differs from others.
+// The state is 0 when nobody knows it, then 1 without a transaction, 2 inside of
+// one, and 3 when an error has ended the transaction of the program.
+private const MYSQL_SESSION = 0
+
+private const MYSQL_STATE = 1
+
+private const MYSQL_STATEMENTS = 2
+
+private const MYSQL_PLACES = 64
+
+private const MYSQL_CHANGED = 130
+
+private const MYSQL_LEFT_OPEN = "a transaction needs mysqlBegin and mysqlQueryOn"
+
+private const MYSQL_ENDED = "an earlier error has ended this transaction on the server, so nothing else runs in it. Send rollback, then begin again"
+
+private const MYSQL_INVALID = "invalid message from the server"
+
+private const MYSQL_GONE = "connection closed by the server"
+
+private const MYSQL_LATE = "timed out"
+
+private fn mysqlBorrow(db: MySql, end: Int) -> Result<Int> uses connect, files, clock, random {
+    let fault = mysqlFault(db)
+    if fault != "" { return Err(fault) }
+    // The password stays out of the shared table.
+    let name = "mysql " + hexText(sha256(toJson([db.host, intText(db.port), db.user, db.password, db.database, db.security, db.roots])).take(16))
+    match keptConnection(name, db.connections, clientTime(end)) {
+        Ok(kept) { if kept > 0 { return Ok(kept) } }
+        Err(_none) { return Err(mysqlReason(db, "no free connection within " + intText(db.timeoutMillis) + " ms, " + intText(db.connections) + " in use")) }
+    }
+    let id = mysqlOpen(db, name, end)?
+    // Texts in UTF-8 whatever the server prefers, and times that no change of
+    // the clocks makes ambiguous.
+    match mysqlExchange(id, db, "\u0003set names utf8mb4, time_zone = '+00:00', autocommit = 1", false, false, end) {
+        Ok(answer) {
+            if answer.problem == "" { return Ok(id) }
+            closeConnection(id)
+            return Err(answer.problem)
+        }
+        Err(reason) {
+            closeConnection(id)
+            return Err(mysqlReason(db, reason))
+        }
+    }
+}
+
+// A reason with the server that it is about.
+private fn mysqlReason(db: MySql, reason: Text) -> Text {
+    let what = if reason == MYSQL_LATE { "timed out after " + intText(db.timeoutMillis) + " ms" } else { reason }
+    return what + ": " + placeText(db.host, db.port)
+}
+
+// A new connection behind its login.
+private fn mysqlOpen(db: MySql, name: Text, end: Int) -> Result<Int> uses connect, files, clock, random {
+    let id = dial(db.host, db.port, name, end)?
+    match mysqlLogin(id, db, end) {
+        Ok(problem) {
+            if problem == "" { return Ok(id) }
+            closeConnection(id)
+            return Err(clientHidden(problem, [db.password]))
+        }
+        Err(reason) {
+            closeConnection(id)
+            return Err(mysqlReason(db, reason))
+        }
+    }
+}
+
+// Whether nobody on a network can listen.
+private fn mysqlLocal(host: Text) -> Bool {
+    let address = addressText(numericAddress(host, 1))
+    return host == "localhost" || host.startsWith("unix:") || address.startsWith("127.") || address == "::1"
+}
+
+// Start a session, and give what the server has against it, or "". Everything
+// before TLS can come from somebody in the middle, so every packet is
+// read alone and nothing that follows it is ever taken for a part of the session.
+private fn mysqlLogin(id: Int, db: MySql, end: Int) -> Result<Text> uses connect, files, clock, random {
+    let hello = mysqlPacket(id, 0, end)?
+    if hello[0] == 255 { return Ok(mysqlProblem(hello)) }
+    // The version as a text, the number of the session, 8 bytes of the challenge
+    // and a zero, abilities, character set, state, more abilities, the length of
+    // the challenge, 10 free bytes, its other 12 bytes and a zero, the method.
+    let at = hello.indexOf(0) + 1
+    if hello[0] != 10 || at + 44 > hello.len { return Err("expected the greeting of a MySQL server, found another one") }
+    let abilities = hello.numberAt(at + 13, 2) + 65536 * hello.numberAt(at + 18, 2)
+    // The protocol of version 4.1, its logins, and names for their methods.
+    if bitAnd(abilities, 557568) != 557568 { return Err("the server is too old, expected MySQL 5.7, MariaDB 10.2 or a later one") }
+    let secure = if db.security == "auto" { !mysqlLocal(db.host) } else { db.security != "disable" }
+    // Long flags, rows that an update has found, states with their transaction.
+    var wishes = 557568 + 8192 + 7
+    if db.database != "" { wishes += 8 }
+    if secure { wishes += 2048 }
+    var turn = 1
+    // The largest packet, UTF-8 and 23 free bytes.
+    let start = bytes(8).putNumber(0, 4, wishes).putNumber(4, 4, 1073741824) + bytes(1, 45) + bytes(23)
+    if secure {
+        if bitAnd(abilities, 2048) == 0 { return Err("the server does not offer TLS, which security=" + db.security + " needs for this host") }
+        sendData(id, mysqlFramed(start, turn), clientTime(end))?
+        if db.security == "verify-ca" { tlsStartUnnamed(id, db.host, "", db.roots, end)? } else { tlsStart(id, db.host, "", db.roots, end)? }
+        turn += 1
+    }
+    var method = mysqlWord(hello, at + 44)
+    if method != "mysql_native_password" { method = "caching_sha2_password" }
+    let proof = mysqlProof(method, db.password, hello.slice(at + 4, at + 12) + hello.slice(at + 31, at + 43))?
+    var reply = start + db.user + bytes(1) + bytes(1, proof.len) + proof
+    if db.database != "" { reply += db.database + bytes(1) }
+    reply += method + bytes(1)
+    var switched = false
+    var told = false
+    while true {
+        sendData(id, mysqlFramed(reply, turn), clientTime(end))?
+        var packet = mysqlPacket(id, turn + 1, end)?
+        turn += 2
+        if method == "caching_sha2_password" && packet == bytes(1, 1) + bytes(1, 3) {
+            // The server knows the password and says so before it agrees.
+            packet = mysqlPacket(id, turn, end)?
+            turn += 1
+        }
+        if packet[0] == 255 { return Ok(mysqlProblem(packet)) }
+        if packet[0] == 0 {
+            if markConnection(id, MYSQL_SESSION, hello.numberAt(at, 4)) && markConnection(id, MYSQL_STATE, 1) { return Ok("") }
+            return Err("no memory for the state of another connection")
+        }
+        if packet[0] == 254 && !switched && !told {
+            switched = true
+            method = mysqlWord(packet, 1)
+            reply = mysqlProof(method, db.password, packet.slice(min(packet.len, method.len + 2)))?
+        } else if method == "caching_sha2_password" && packet == bytes(1, 1) + bytes(1, 4) && !told {
+            if !secure && !db.host.startsWith("unix:") { return Err(MYSQL_UNSEEN) }
+            told = true
+            reply = db.password + bytes(1)
+        } else { return Err(MYSQL_INVALID) }
+    }
+}
+
+private const MYSQL_UNSEEN = "the password is wrong, or the server has to see it once after its start, which needs an encrypted connection. Add security=verify-ca&roots=ca.pem with the ca.pem from the data folder of the server, or use a local socket"
+
+// The answer to a challenge. Whoever listens can only guess passwords and try them.
+private fn mysqlProof(method: Text, password: Text, challenge: Bytes) -> Result<Bytes> {
+    let size = match method {
+        "caching_sha2_password", "mysql_native_password" { 20 }
+        "client_ed25519" { 32 }
+        else { return Err("the server asks for the login method " + quoted(method) + ", expected caching_sha2_password, mysql_native_password or client_ed25519") }
+    }
+    // Most servers add a zero.
+    if challenge.len != size && (challenge.len != size + 1 || challenge[size] != 0) { return Err(MYSQL_INVALID) }
+    let salt = challenge.take(size)
+    if size == 32 { return Ok(ed25519Proof(password, salt)) }
+    if password == "" { return Ok(bytes(0)) }
+    var proof = if method == "mysql_native_password" { sha1(password) } else { sha256(password) }
+    let mask = if method == "mysql_native_password" { sha1(salt + sha1(proof)) } else { sha256(sha256(proof) + salt) }
+    for i in 0..proof.len { proof[i] = bitXor(proof[i], mask[i]) }
+    return Ok(proof)
+}
+
+// A name up to its zero or to the end.
+private fn mysqlWord(data: Bytes, from: Int) -> Text { return if from >= data.len { "" } else { mysqlShown(data.slice(from, data.indexOf(0, from))) } }
+
+// One packet of the login, and no byte behind it.
+private fn mysqlPacket(id: Int, turn: Int, end: Int) -> Result<Bytes> uses connect, clock {
+    let head = mysqlTake(id, 4, end)?
+    let size = head.numberAt(0, 3)
+    if head[3] != turn || size < 1 || size > 65536 { return Err(MYSQL_INVALID) }
+    return mysqlTake(id, size, end)
+}
+
+private fn mysqlTake(id: Int, size: Int, end: Int) -> Result<Bytes> uses connect, clock {
+    var data = bytes(0)
+    while data.len < size {
+        if monotonicNanos() >= end { return Err(MYSQL_LATE) }
+        let part = receiveData(id, size - data.len, clientTime(end))?
+        if part.len == 0 { return Err(MYSQL_GONE) }
+        data += part
+    }
+    return Ok(data)
+}
+
+// Packets for a message. One of the largest size says that another one follows.
+private fn mysqlFramed(message: Bytes, turn: Int) -> Bytes {
+    var out = bytes(0)
+    for i in 0..message.len / 16777215 + 1 {
+        let part = message.slice(16777215 * i, min(16777215 * (i + 1), message.len))
+        out += bytes(4).putNumber(0, 3, part.len).putNumber(3, 1, (turn + i) % 256)
+        out += part
+    }
+    return out
+}
+
+// Give a connection back, and tell whether no transaction was left open.
+private fn mysqlKept(id: Int, db: MySql, end: Int) -> Bool uses connect, clock {
+    let state = connectionMark(id, MYSQL_STATE)
+    mysqlReturned(id, db, end)
+    return state != 2
+}
+
+private fn mysqlReturned(id: Int, db: MySql, end: Int) -> Bool uses connect, clock {
+    var state = if connectionMark(id, MYSQL_CHANGED) == 0 { connectionMark(id, MYSQL_STATE) } else { 0 }
+    if state == 2 {
+        state = 0
+        match mysqlExchange(id, db, "\u0003rollback", false, false, end) {
+            Ok(answer) { if answer.problem == "" && !answer.open { state = 1 } }
+            Err(_reason) {}
+        }
+    }
+    if state != 0 && markConnection(id, MYSQL_STATE, 1) { return keepConnection(id) }
+    closeConnection(id)
+    return false
+}
+
+// The server would go on with a statement whose client has left.
+private fn mysqlAbandon(id: Int, db: MySql, reason: Text) uses connect, files, clock, random {
+    let session = connectionMark(id, MYSQL_SESSION)
+    closeConnection(id)
+    if reason != MYSQL_LATE || session == 0 { return }
+    let end = monotonicNanos() + 1000000000
+    match mysqlOpen(db, "", end) {
+        Ok(other) {
+            let _ = mysqlExchange(other, db, "\u0003kill " + intText(session), false, false, end)
+            closeConnection(other)
+        }
+        Err(_reason) {}
+    }
+}
+
+private fn mysqlTexts(id: Int, db: MySql, sql: Text, values: List<Option<Text>>, end: Int) -> Result<MySqlRows> uses connect, files, clock, random {
+    let answer = mysqlRun(id, db, sql, values, end)?
+    return Ok(MySqlRows { columns: answer.columns.map(c => c.name), rows: answer.rows, affected: answer.affected, lastId: answer.lastId, open: answer.open })
+}
+
+// Statements that the server does not prepare, or that are too short to gain from it.
+private const MYSQL_PLAIN: List<Text> = ["begin", "start", "commit", "rollback", "savepoint", "release", "set", "use", "lock", "unlock", "flush", "xa"]
+
+// Those of them after which a connection differs from the others, so it is closed at its end.
+private const MYSQL_CHANGES: List<Text> = ["set", "use", "lock", "flush", "xa"]
+
+private fn mysqlRun(id: Int, db: MySql, sql: Text, values: List<Option<Text>>, end: Int) -> Result<MySqlAnswer> uses connect, files, clock, random {
+    if values.len > 65535 { return Err("a statement takes up to 65535 values, found " + intText(values.len)) }
+    let word = mysqlFirstWord(sql)
+    let before = connectionMark(id, MYSQL_STATE)
+    if before == 3 && word != "rollback" { return Err(MYSQL_ENDED) }
+    if MYSQL_CHANGES.contains(word) { markConnection(id, MYSQL_CHANGED, 1) }
+    match mysqlSent(id, db, sql, values, MYSQL_PLAIN.contains(word), end) {
+        Ok(answer) {
+            if answer.problem == "" {
+                markConnection(id, MYSQL_STATE, if answer.open { 2 } else { 1 })
+                return Ok(answer)
+            }
+            // An error does not tell whether the transaction goes on. Without
+            // this question the next statements could run outside of it.
+            match mysqlExchange(id, db, bytes(1, 14), false, false, end) {
+                Ok(state) { if state.problem != "" { closeConnection(id) } else { markConnection(id, MYSQL_STATE, if state.open { 2 } else if before == 2 || before == 3 { 3 } else { 1 }) } }
+                Err(_reason) { closeConnection(id) }
+            }
+            return Err(answer.problem)
+        }
+        Err(reason) {
+            mysqlAbandon(id, db, reason)
+            return Err(mysqlReason(db, reason))
+        }
+    }
+}
+
+// The first word behind blanks and comments. The server runs what is in a comment
+// such as /*!50000 set ... */ or /*M! set ... */, so that counts as a change.
+private fn mysqlFirstWord(sql: Text) -> Text {
+    let data = sql.asBytes()
+    var from = 0
+    var more = true
+    while more {
+        while from < data.len && data[from] <= 32 { from += 1 }
+        let two = data.slice(from, min(from + 2, data.len))
+        let next = data.slice(min(from + 2, data.len), min(from + 4, data.len))
+        if two == "/*" && (next.take(1) == "!" || next == "M!") { return "set" }
+        if two == "/*" { from = min(data.indexOf("*/", from + 2) + 2, data.len) } else if two == "--" || two.take(1) == "#" { from = data.indexOf(10, from) } else { more = false }
+    }
+    var to = from
+    while to < data.len && (data[to] >= 65 && data[to] <= 90 || data[to] >= 97 && data[to] <= 122) { to += 1 }
+    return sql.slice(from, to).lower()
+}
+
+// A statement is prepared at its first use on a connection. Afterwards only
+// its number and the values travel. The place that keeps it has 95 bits of the
+// digest of its text and of the number of values, and its number.
+private fn mysqlSent(id: Int, db: MySql, sql: Text, values: List<Option<Text>>, plain: Bool, end: Int) -> Result<MySqlAnswer> uses connect, clock {
+    if plain && values.len == 0 { return mysqlExchange(id, db, "\u0003" + sql, false, false, end) }
+    let hash = sha256(intText(values.len) + " " + sql)
+    let first = bitOr(hash.intAt(0), 1)
+    let second = shiftLeft(hash.numberAt(8, 4), 32)
+    let place = mysqlPlace(id, first, second)
+    let held = connectionMark(id, place + 1)
+    var statement = bitAnd(held, 4294967295)
+    var kept = connectionMark(id, place) == first && held - statement == second
+    if !kept {
+        let made = mysqlExchange(id, db, "\u0016" + sql, true, false, end)?
+        if made.problem.startsWith("1295 ") && values.len == 0 { return mysqlExchange(id, db, "\u0003" + sql, false, false, end) }
+        if made.problem != "" { return Ok(made) }
+        if made.parameters != values.len {
+            mysqlForget(id, made.statement, end)?
+            var wrong = made
+            wrong.problem = "the statement has " + intText(made.parameters) + " question marks for values, found " + intText(values.len) + " values"
+            return Ok(wrong)
+        }
+        if sql.len <= 16384 {
+            if connectionMark(id, place) != 0 { mysqlForget(id, statement, end)? }
+            kept = markConnection(id, place + 1, second + made.statement) && markConnection(id, place, first)
+        }
+        statement = made.statement
+    }
+    let answer = mysqlExchange(id, db, mysqlExecution(statement, values), false, true, end)?
+    if !kept { mysqlForget(id, statement, end)? }
+    return Ok(answer)
+}
+
+// Where a statement stands or may stand. When all places of its window are
+// taken, one of them has to make room.
+private fn mysqlPlace(id: Int, first: Int, second: Int) -> Int uses connect, clock {
+    let home = shiftRight(first, 1) % MYSQL_PLACES
+    for i in home..home + 16 {
+        let place = MYSQL_STATEMENTS + 2 * (i % MYSQL_PLACES)
+        let held = connectionMark(id, place)
+        if held == 0 || held == first && shiftRight(connectionMark(id, place + 1), 32) == shiftRight(second, 32) { return place }
+    }
+    return MYSQL_STATEMENTS + 2 * ((home + monotonicNanos() % 16) % MYSQL_PLACES)
+}
+
+// The server gives no answer to this.
+private fn mysqlForget(id: Int, statement: Int, end: Int) -> Result<Bool> uses connect, clock { return sendData(id, mysqlFramed(bytes(5, 25).putNumber(1, 4, statement), 0), clientTime(end)) }
+
+// The number of a statement, one run, a bit for each NULL, and the type of each
+// value, which is always a text, in front of the values.
+private fn mysqlExecution(statement: Int, values: List<Option<Text>>) -> Bytes {
+    var out = bytes(10).putNumber(0, 1, 23).putNumber(1, 4, statement).putNumber(6, 4, 1)
+    if values.len == 0 { return out }
+    var nulls = bytes((values.len + 7) / 8)
+    for i in 0..values.len { if values[i] == None { nulls[i / 8] = nulls[i / 8] + shiftLeft(1, i % 8) } }
+    out += nulls + bytes(1, 1)
+    for _ in values { out += MYSQL_TEXT }
+    for value in values {
+        match value {
+            Some(text) {
+                if text.len < 251 { out += bytes(1, text.len) } else { out += bytes(9, 254).putInt(1, text.len) }
+                out += text
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+private const MYSQL_TEXT: Bytes = bytes(2).putNumber(0, 1, 253)
+
+private record MySqlColumn {
+    name: Text
+    type: Int
+    unsigned: Bool
+    binary: Bool
+    decimals: Int
+}
+
+// What one exchange brought. A problem is an error of the server. The last two
+// are for a statement that was prepared.
+private record MySqlAnswer {
+    columns: List<MySqlColumn> = []
+    rows: List<List<Option<Text>>> = []
+    affected: Int = 0
+    lastId: Int = 0
+    open: Bool = false
+    problem: Text = ""
+    statement: Int = 0
+    parameters: Int = 0
+}
+
+// Send a command and take its whole answer. That is an error, a short agreement,
+// a prepared statement with a description of its values and columns, or a table:
+// the number of columns, each of them, a mark, the rows and another mark.
+private fn mysqlExchange(id: Int, db: MySql, command: Bytes, preparing: Bool, binary: Bool, end: Int) -> Result<MySqlAnswer> uses connect, clock {
+    var lost = ""
+    match sendData(id, mysqlFramed(command, 0), clientTime(end)) {
+        Ok(_sent) {}
+        // A server that has refused a large packet may have said why.
+        Err(reason) { lost = reason }
+    }
+    var turn = command.len / 16777215 + 1
+    var answer = MySqlAnswer {}
+    // How many columns the table has, and how many packets of a prepared statement follow.
+    var width = 0
+    var skip = 0
+    var marked = false
+    var raw = bytes(0)
+    var at = 0
+    var whole = bytes(0)
+    var total = 0
+    while true {
+        // Handle every complete packet, then wait for more.
+        while raw.len - at >= 4 && raw.len - at - 4 >= raw.numberAt(at, 3) {
+            let next = at + 4 + raw.numberAt(at, 3)
+            if raw[at + 3] != turn % 256 { return Err(MYSQL_INVALID) }
+            turn += 1
+            whole = if whole.len == 0 { raw.slice(at + 4, next) } else { whole + raw.slice(at + 4, next) }
+            let split = next - at == 16777219
+            at = next
+            if !split {
+                let packet = whole
+                whole = bytes(0)
+                if packet.len == 0 { return Err(MYSQL_INVALID) }
+                let kind = packet[0]
+                var done = false
+                if kind == 255 {
+                    answer.problem = mysqlProblem(packet)
+                    done = true
+                } else if skip > 0 {
+                    skip -= 1
+                    done = skip == 0
+                } else if width == 0 && preparing {
+                    if kind != 0 || packet.len < 12 { return Err(MYSQL_INVALID) }
+                    answer.statement = packet.numberAt(1, 4)
+                    answer.parameters = packet.numberAt(7, 2)
+                    let columns = packet.numberAt(5, 2)
+                    // Each of the two lists ends with a mark, and an empty one is left out.
+                    if answer.parameters > 0 { skip += answer.parameters + 1 }
+                    if columns > 0 { skip += columns + 1 }
+                    done = skip == 0
+                } else if width == 0 && kind == 0 {
+                    let affected = mysqlCount(packet, 1)
+                    let last = mysqlCount(packet, affected.next)
+                    if last.next + 2 > packet.len { return Err(MYSQL_INVALID) }
+                    answer.affected = affected.value
+                    answer.lastId = last.value
+                    answer.open = mysqlOpened(packet.numberAt(last.next, 2))?
+                    done = true
+                } else if width == 0 {
+                    if kind == 251 { return Err("the server asks for a file of this machine, which it never gets. LOAD DATA LOCAL is not supported") }
+                    let count = mysqlCount(packet, 0)
+                    if count.next != packet.len || count.value < 1 || count.value > 4096 { return Err(MYSQL_INVALID) }
+                    width = count.value
+                } else if answer.columns.len < width { answer.columns.push(mysqlColumn(packet)?) } else if kind == 254 && packet.len == 5 {
+                    if marked {
+                        answer.open = mysqlOpened(packet.numberAt(3, 2))?
+                        answer.affected = answer.rows.len
+                        done = true
+                    }
+                    marked = true
+                } else {
+                    if !marked { return Err(MYSQL_INVALID) }
+                    if answer.rows.len >= db.maxRows { return Err("the result has more than " + intText(db.maxRows) + " rows, which maxRows allows. Ask for fewer with LIMIT") }
+                    total += 16 * width
+                    answer.rows.push(mysqlRow(answer.columns, packet, binary)?)
+                }
+                if done {
+                    if at < raw.len { return Err(MYSQL_INVALID) }
+                    return Ok(answer)
+                }
+            }
+        }
+        if at > 0 {
+            raw = raw.slice(at)
+            at = 0
+        }
+        if total > db.maxBytes { return Err("the result is larger than " + intText(db.maxBytes) + " bytes, which maxBytes allows. Ask for fewer rows with LIMIT") }
+        if monotonicNanos() >= end { return Err(MYSQL_LATE) }
+        match receiveData(id, 1048576, clientTime(end)) {
+            Ok(part) {
+                if part.len == 0 { return Err(if lost == "" { MYSQL_GONE } else { lost }) }
+                total += part.len
+                raw += part
+            }
+            Err(reason) { return Err(if lost == "" { reason } else { lost }) }
+        }
+    }
+}
+
+// Whether a transaction is open, by the state behind an answer.
+private fn mysqlOpened(state: Int) -> Result<Bool> {
+    if bitAnd(state, 8) != 0 { return Err("the server sends several results for one statement, expected one") }
+    return Ok(bitAnd(state, 1) == 1)
+}
+
+// A number that takes 1, 3, 4 or 9 bytes, and where the next value begins. A
+// missing one lies behind the end.
+private record MySqlCount {
+    value: Int
+    next: Int
+}
+
+private fn mysqlCount(data: Bytes, at: Int) -> MySqlCount {
+    let first = if at < data.len { data[at] } else { 255 }
+    let size = match first { 252 { 2 } 253 { 3 } 254 { 8 } 251, 255 { data.len } else { 0 } }
+    let next = at + 1 + size
+    if next > data.len { return MySqlCount { value: -1, next: data.len + 1 } }
+    return MySqlCount { value: if size == 0 { first } else if size == 8 { data.intAt(at + 1) } else { data.numberAt(at + 1, size) }, next: next }
+}
+
+// Where a value begins and ends. Beyond the end it is not whole.
+private record MySqlSpan {
+    from: Int
+    to: Int
+}
+
+private fn mysqlSpan(data: Bytes, at: Int) -> MySqlSpan {
+    let size = mysqlCount(data, at)
+    if size.value < 0 || size.value > data.len - size.next { return MySqlSpan { from: at, to: data.len + 1 } }
+    return MySqlSpan { from: size.next, to: size.next + size.value }
+}
+
+private fn mysqlColumn(packet: Bytes) -> Result<MySqlColumn> {
+    // Catalog, schema, two names of the table, the name, and the one in the table.
+    var at = 0
+    var name = ""
+    for i in 0..6 {
+        let span = mysqlSpan(packet, at)
+        if span.to > packet.len { return Err(MYSQL_INVALID) }
+        if i == 4 { name = tryText(packet.slice(span.from, span.to))? }
+        at = span.to
+    }
+    if at + 13 > packet.len { return Err(MYSQL_INVALID) }
+    let type = packet[at + 7]
+    // The character set 63 stands for bytes. Numbers, dates and JSON have it as well.
+    let c = MySqlColumn { name: name, type: type, unsigned: bitAnd(packet[at + 8], 32) != 0, binary: packet.numberAt(at + 1, 2) == 63 && (type == 15 || type == 242 || type > 248), decimals: packet[at + 10] }
+    if mysqlTypeName(c) == "" { return Err("the column " + quoted(name) + " has the unknown type " + intText(type) + ", cast it to char") }
+    return Ok(c)
+}
+
+private fn mysqlRow(columns: List<MySqlColumn>, packet: Bytes, binary: Bool) -> Result<List<Option<Text>>> {
+    var row = emptyList<Option<Text>>()
+    // A prepared statement has a zero and a bit for each NULL in front, from the third on.
+    var at = if binary { 1 + (columns.len + 9) / 8 } else { 0 }
+    if at > packet.len || binary && packet[0] != 0 { return Err(MYSQL_INVALID) }
+    for i in 0..columns.len {
+        if if binary { bitAnd(packet[1 + (i + 2) / 8], shiftLeft(1, (i + 2) % 8)) != 0 } else { at < packet.len && packet[at] == 251 } {
+            row.push(None)
+            if !binary { at += 1 }
+        } else {
+            let type = columns[i].type
+            let size = if binary { mysqlSize(type) } else { 0 }
+            var span = MySqlSpan { from: at, to: at + size }
+            if size == 0 { span = mysqlSpan(packet, at) }
+            if span.to > packet.len { return Err(MYSQL_INVALID) }
+            let value = packet.slice(span.from, span.to)
+            row.push(Some(if binary { mysqlText(columns[i], value)? } else { mysqlString(columns[i], value)? }))
+            at = span.to
+        }
+    }
+    if at != packet.len { return Err(MYSQL_INVALID) }
+    return Ok(row)
+}
+
+// How many bytes a value of this type has, or 0 if they stand in front of it.
+private fn mysqlSize(type: Int) -> Int {
+    return match type {
+        1 { 1 }
+        2, 13 { 2 }
+        3, 4, 9 { 4 }
+        5, 8 { 8 }
+        else { 0 }
+    }
+}
+
+private fn mysqlText(c: MySqlColumn, v: Bytes) -> Result<Text> {
+    match c.type {
+        1, 2, 3, 8, 9, 13 {
+            let n = if v.len == 8 { v.intAt(0) } else { v.numberAt(0, v.len) }
+            let free = 64 - 8 * v.len
+            return Ok(if c.unsigned { mysqlWhole(n) } else { intText(shiftRightSigned(shiftLeft(n, free), free)) })
+        }
+        4 { return Ok(mysqlSingle(v.numberAt(0, 4))) }
+        5 { return Ok(floatText(floatFromBits(v.intAt(0)))) }
+        7, 10, 12 {
+            // Zeros at the end are left out.
+            if v.len != 0 && v.len != 4 && v.len != 7 && v.len != 11 { return Err(MYSQL_INVALID) }
+            let all = v + bytes(11 - v.len)
+            if all.numberAt(0, 2) > 9999 || all[2] > 12 || all[3] > 31 || all[4] > 23 { return Err(MYSQL_INVALID) }
+            let date = intText(all.numberAt(0, 2)).padStart(4, "0") + "-" + intText(all[2]).padStart(2, "0") + "-" + intText(all[3]).padStart(2, "0")
+            return if c.type == 10 { Ok(date) } else { Ok(date + " " + mysqlClock(all[4], all.slice(5), c.decimals)?) }
+        }
+        11 {
+            // A sign, days, and the time.
+            if v.len != 0 && v.len != 8 && v.len != 12 { return Err(MYSQL_INVALID) }
+            let all = v + bytes(12 - v.len)
+            let hours = 24 * all.numberAt(1, 4) + all[5]
+            if hours > 838 { return Err(MYSQL_INVALID) }
+            return Ok(if all[0] == 0 { "" } else { "-" } + mysqlClock(hours, all.slice(6), c.decimals)?)
+        }
+        else { return mysqlString(c, v) }
+    }
+}
+
+// Hours with minutes, seconds and as many decimals as the column has.
+private fn mysqlClock(hours: Int, rest: Bytes, decimals: Int) -> Result<Text> {
+    let micros = rest.numberAt(2, 4)
+    if rest[0] > 59 || rest[1] > 59 || micros > 999999 { return Err(MYSQL_INVALID) }
+    let time = intText(hours).padStart(2, "0") + ":" + intText(rest[0]).padStart(2, "0") + ":" + intText(rest[1]).padStart(2, "0")
+    // An expression may have no fixed number of them.
+    let count = if decimals > 0 && decimals < 7 { decimals } else if micros == 0 { 0 } else { 6 }
+    return Ok(if count == 0 { time } else { time + "." + intText(micros).padStart(6, "0").slice(0, count) })
+}
+
+// Everything that the server sends as a text or as bytes.
+private fn mysqlString(c: MySqlColumn, v: Bytes) -> Result<Text> {
+    if c.type == 16 {
+        if v.len > 8 { return Err(MYSQL_INVALID) }
+        var n = 0
+        for i in 0..v.len { n = bitOr(shiftLeft(n, 8), v[i]) }
+        return Ok(mysqlWhole(n))
+    }
+    return if c.binary { Ok(base64(v)) } else { tryText(v) }
+}
+
+// 64 bits without a sign.
+private fn mysqlWhole(n: Int) -> Text {
+    if n >= 0 { return intText(n) }
+    let tenth = shiftRight(n, 1) / 5
+    return intText(tenth) + intText(wrapSub(n, wrapMul(tenth, 10)))
+}
+
+// The shortest decimal number that reads back as the same 32 bits. The server
+// itself writes only six digits, which is not always the same number.
+private fn mysqlSingle(bits: Int) -> Text {
+    let exponent = bitAnd(shiftRight(bits, 23), 255)
+    let part = bitAnd(bits, 8388607)
+    let sign = if bits > 2147483647 { "-" } else { "" }
+    if exponent == 255 || exponent == 0 && part == 0 { return sign + if exponent == 0 { "0" } else if part == 0 { "inf" } else { "NaN" } }
+    let x = if exponent == 0 { toFloat(part) * floatFromBits(shiftLeft(874, 52)) } else { floatFromBits(shiftLeft(exponent + 896, 52) + shiftLeft(part, 29)) }
+    // Half of the way to the neighbours. Below a power of two they stand closer.
+    let above = floatFromBits(shiftLeft(max(exponent, 1) + 872, 52))
+    let below = if part == 0 { above / 2.0 } else { above }
+    let place = log10(x).floor().toInt()
+    // The smallest numbers have fewer bits, and so they need fewer digits.
+    for digits in if exponent == 0 { 0 } else { 5 }..8 {
+        let whole = (x * parseFloat("1e" + intText(digits - place)).getOr(1.0)).round().toInt()
+        let short = parseFloat(intText(whole) + "e" + intText(place - digits)).getOr(x)
+        if short - x < above && x - short < below { return sign + floatText(short) }
+    }
+    return sign + floatText(parseFloat(intText((x * parseFloat("1e" + intText(8 - place)).getOr(1.0)).round().toInt()) + "e" + intText(place - 8)).getOr(x))
+}
+
+// "1062 23000 Duplicate entry 'ada' for key 'users.name'". A message can repeat
+// a value, so its control characters become spaces, or a value could add lines
+// to a log.
+private fn mysqlProblem(packet: Bytes) -> Text {
+    if packet.len < 3 { return "0 HY000 unknown error" }
+    // Before the login there is no code.
+    let coded = packet.len > 8 && packet[3] == 35
+    let code = if coded { mysqlShown(packet.slice(4, 9)) } else { "HY000" }
+    return intText(packet.numberAt(1, 2)) + " " + code + " " + mysqlShown(packet.slice(if coded { 9 } else { 3 }).take(2000))
+}
+
+// Any bytes as a text for a message.
+private fn mysqlShown(data: Bytes) -> Text {
+    let valid = tryText(data).isOk()
+    var out = data
+    for i in 0..out.len {
+        if out[i] < 32 || out[i] == 127 { out[i] = 32 }
+        if out[i] > 127 && !valid { out[i] = 63 }
+    }
+    return out.asText()
+}
+
+// Rows become JSON and then records. An integer fits an Int and a Bool, and only
+// fromJson() knows what the field is. So a column is written as true and false
+// once it has said that it expects this. The first row finds most of them.
+private fn mysqlTyped<T>(id: Int, db: MySql, sql: Text, values: List<Option<Text>>, end: Int) -> Result<List<T>> uses connect, files, clock, random {
+    let answer = mysqlRun(id, db, sql, values, end)?
+    let leads = answer.columns.map(c => jsonQuote(c.name) + ":")
+    var bools = answer.columns.map(_c => false)
+    var count = min(answer.rows.len, 1)
+    while true {
+        let json = mysqlJson(answer, leads, bools, count)
+        match fromJson<List<T>>(json) {
+            Ok(rows) {
+                if count == answer.rows.len { return Ok(rows) }
+                count = answer.rows.len
+            }
+            Err(reason) {
+                let spot = mysqlSpot(answer.columns, reason)
+                if spot.column == bools.len || spot.problem != "expected Bool" || spot.inner != "" || bools[spot.column] || !mysqlInteger(answer.columns[spot.column].type) { return Err(mysqlMisfit(answer, spot)) }
+                bools[spot.column] = true
+            }
+        }
+    }
+}
+
+private fn mysqlInteger(type: Int) -> Bool { return type < 4 && type > 0 || type == 8 || type == 9 || type == 13 || type == 16 }
+
+private fn mysqlJson(answer: MySqlAnswer, leads: List<Text>, bools: List<Bool>, count: Int) -> Text {
+    var json = "["
+    for r in 0..count {
+        json += if r == 0 { "{" } else { ",{" }
+        for i in 0..leads.len {
+            if i > 0 { json += "," }
+            json += leads[i]
+            match answer.rows[r][i] {
+                Some(text) {
+                    let type = answer.columns[i].type
+                    // JSON has neither NaN nor Infinity, which only a strange server sends.
+                    if bools[i] && text == "0" { json += "false" } else if bools[i] && text == "1" { json += "true" } else if mysqlInteger(type) || type == 245 || (type == 4 || type == 5) && !text.endsWith("N") && !text.endsWith("f") { json += text } else { json += jsonQuote(text) }
+                }
+                None { json += "null" }
+            }
+        }
+        json += "}"
+    }
+    return json + "]"
+}
+
+// A reason of fromJson() such as "expected Int at /7/price, found a text" taken
+// apart: the problem, the row, the column or how many there are, and the place
+// inside of a JSON value.
+private record MySqlSpot {
+    problem: Text
+    row: Int
+    column: Int
+    name: Text
+    inner: Text
+}
+
+private fn mysqlSpot(columns: List<MySqlColumn>, answer: Text) -> MySqlSpot {
+    let cut = answer.indexOf(" at /")
+    if cut == answer.len { return MySqlSpot { problem: answer, row: 0, column: columns.len, name: "", inner: "" } }
+    let place = answer.slice(cut + 5)
+    // What was found stands behind the last comma of this kind, since names can have one too.
+    let parts = place.split(", found ")
+    let path = (if parts.len > 1 { place.slice(0, place.len - parts[parts.len - 1].len - 8) } else { place }).split("/")
+    let name = if path.len > 1 { path[1].replace("~1", "/").replace("~0", "~") } else { "" }
+    return MySqlSpot { problem: answer.slice(0, cut), row: parseInt(path[0]).getOr(0), column: columns.map(c => c.name).indexOf(name), name: name, inner: path.slice(min(path.len, 2)).join("/") }
+}
+
+// The same in the words of the result: which column, of which type and in which row.
+private fn mysqlMisfit(answer: MySqlAnswer, spot: MySqlSpot) -> Text {
+    let names = answer.columns.map(c => c.name)
+    if spot.name == "" { return spot.problem + ", but each row is a record with the columns " + names.join(", ") }
+    if spot.column == names.len { return "the result has no column " + spot.name }
+    let column = "column " + spot.name
+    let row = " in row " + intText(spot.row + 1)
+    if spot.inner != "" { return column + ": " + spot.problem + " at /" + spot.inner + row }
+    if spot.problem == "name occurs twice" { return "the result has two columns " + spot.name }
+    let c = answer.columns[spot.column]
+    match answer.rows[spot.row][spot.column] {
+        None { return column + " is NULL" + row + ", so its field has to be an Option" }
+        Some(text) {
+            if mysqlInteger(c.type) && spot.problem == "expected Bool" { return column + ": expected 0 or 1 for a Bool, found " + text + row }
+            if spot.problem == "Int outside 64 bits" { return column + ": " + text + row + " is larger than any Int, use cast(" + spot.name + " as char)" }
+        }
+    }
+    let hint = match spot.problem {
+        "expected Int", "expected Bool" { ", use cast(" + spot.name + " as signed)" }
+        "expected Float" { ", use cast(" + spot.name + " as double)" }
+        "expected Text" { ", use cast(" + spot.name + " as char)" }
+        "expected a list", "expected an object" { ", take it as a Text for fromJson()" }
+        else { "" }
+    }
+    return column + ": " + spot.problem + ", found " + mysqlTypeName(c) + row + hint
+}
+
+// The name of a type, or "" for one that this module does not know.
+private fn mysqlTypeName(c: MySqlColumn) -> Text {
+    let name = match c.type {
+        0, 246 { "decimal" }
+        1 { "tinyint" }
+        2 { "smallint" }
+        3 { "int" }
+        4 { "float" }
+        5 { "double" }
+        6 { "null" }
+        7 { "timestamp" }
+        8 { "bigint" }
+        9 { "mediumint" }
+        10 { "date" }
+        11 { "time" }
+        12 { "datetime" }
+        13 { "year" }
+        15, 253 { if c.binary { "varbinary" } else { "varchar" } }
+        16 { "bit" }
+        242 { "vector" }
+        245 { "json" }
+        247 { "enum" }
+        248 { "set" }
+        249, 250, 251, 252 { if c.binary { "blob" } else { "text" } }
+        254 { if c.binary { "binary" } else { "char" } }
+        255 { "geometry" }
+        else { "" }
+    }
+    return name
+}

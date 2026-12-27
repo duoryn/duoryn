@@ -1,0 +1,30 @@
+/// Packets over UDP. A packet arrives whole or not at all, perhaps twice or in another
+/// order, and nobody tells the sender. Anybody can write a wrong sender on it, so never
+/// answer a stranger with much more than what came in.
+///
+/// Whoever has sent a packet, and what was in it.
+record Packet {
+    sender: Bytes
+    data: Bytes
+}
+
+/// Take packets at an address of this machine, such as "127.0.0.1", or "::" for all of
+/// them. Port 0 takes a free one, and listenerPort(id) tells which.
+fn openUdp(host: Text, port: Int) -> Result<Int> uses net { return openDatagrams(host, port) }
+
+/// The next packet, or None when the time is over.
+fn nextPacket(id: Int, timeoutMillis: Int) -> Result<Option<Packet>> uses connect {
+    let found = receiveDatagram(id, timeoutMillis)?
+    return Ok(if found.len == 0 { None } else { Some(Packet { sender: found[0], data: found[1] }) })
+}
+
+/// Send a packet to the sender of another one, or to an address of packetAddress. It holds
+/// up to 65,507 bytes, but only about 1,200 surely fit through every network.
+fn sendPacket(id: Int, to: Bytes, data: Bytes) -> Result<Bool> uses connect { return sendDatagram(id, to, data) }
+
+/// The host of an address with its port, such as "192.0.2.7:53" or "[2001:db8::7]:53".
+fn packetPlace(address: Bytes) -> Text {
+    let host = addressText(address)
+    if host == "" { return "" }
+    return (if host.contains(":") { "[" + host + "]" } else { host }) + ":" + intText(256 * address[2] + address[3])
+}

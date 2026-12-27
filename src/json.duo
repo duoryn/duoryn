@@ -14,6 +14,9 @@
 //         each of them the node of its values, the number of words of its record or 0,
 //         the place of ,"name": and its length. Behind them, with values, the place of {"type": and its length
 //         and then a node like that of a record for each variant.
+// The results of parallelMap use the same description, with two types more:
+//   Bytes: 13
+//   Result: 14, item node, managed item
 fn jsonShape(t: Int) -> Int uses workspace {
     if t == 1 || t == 2 || t == 3 || t == 5 { return t }
     if isExact(t) { return 4 }
@@ -29,6 +32,8 @@ fn jsonShape(t: Int) -> Int uses workspace {
     if k == 4 { return 1 }
     return 0
 }
+
+fn wholeShape(t: Int) -> Int uses workspace { return if t == 4 { 13 } else if kind(t) == 2 { 14 } else { jsonShape(t) } }
 
 fn position(items: List<Int>, item: Int) -> Int {
     var i = 0
@@ -73,16 +78,16 @@ fn jsonName(field: Int) -> Text uses workspace, console {
     return spelling(token(field))
 }
 
-// Those of n fields. The name and type of each stand at p, in the order of the
+// Those of n fields. For parallelMap they need not differ. The name and type of each stand at p, in the order of the
 // declaration that starts at a token.
-fn jsonNames(p: Int, n: Int, start: Int, what: Text) -> List<Text> uses workspace, console {
+fn jsonNames(p: Int, n: Int, start: Int, what: Text, whole: Bool) -> List<Text> uses workspace, console {
     var names = emptyList<Text>()
     var seen = emptyMap<Text, Bool>()
     var at = start
     for i in 0..n {
         at = fieldBehind(workGet(p + 2 * i), at, min(i, 1))
         let own = jsonName(at)
-        if seen.has(own) { stop("E206 two fields of " + what + " have the JSON name " + own) }
+        if !whole && seen.has(own) { stop("E206 two fields of " + what + " have the JSON name " + own) }
         seen[own] = true
         names.push(own)
     }
@@ -121,15 +126,15 @@ fn withFields(known: List<Int>, p: Int, n: Int) -> List<Int> uses workspace {
 }
 
 // All types inside a type, itself first.
-fn typesWithin(root: Int) -> List<Int> uses workspace {
+fn typesWithin(root: Int, whole: Bool) -> List<Int> uses workspace {
     var types = [root]
     var i = 0
     while i < types.len {
         let t = types[i]
-        let shape = jsonShape(t)
+        let shape = if whole { wholeShape(t) } else { jsonShape(t) }
         if shape == 8 { types = withFields(types, workGet(t + 3), workGet(t + 2)) } else if shape == 12 {
             for v in 0..workGet(enumOf(t) + 2) { types = withFields(types, variantValues(enumOf(t), v) + 1, workGet(variantValues(enumOf(t), v))) }
-        } else if shape > 5 && shape < 11 { types = withType(types, workGet(t + 1)) }
+        } else if shape > 5 && shape < 11 || shape == 14 { types = withType(types, workGet(t + 1)) }
         i += 1
     }
     return types
@@ -151,8 +156,8 @@ fn fieldsSize(n: Int, before: Int) -> Int { return 32 * n + 8 * fieldGroups(befo
 // The node of a record or of the values of a variant, which stand behind the number of
 // the variant. Its n fields, name and type of each, are at p, and the default values of
 // a record at more. Returns the names so far with the new ones.
-fn describeFields(p: Int, n: Int, before: Int, more: Int, start: Int, node: Int, size: Int, known: Text, places: Map<Int, Int>, makers: Map<Int, Int>, only: Bool, what: Text) -> Text uses workspace, console {
-    let own = jsonNames(p, n, start, what)
+fn describeFields(p: Int, n: Int, before: Int, more: Int, start: Int, node: Int, size: Int, known: Text, places: Map<Int, Int>, makers: Map<Int, Int>, only: Bool, what: Text, whole: Bool) -> Text uses workspace, console {
+    let own = jsonNames(p, n, start, what, whole)
     var names = known
     bits(8, 8)
     bits(n, 8)
@@ -176,7 +181,7 @@ fn describeFields(p: Int, n: Int, before: Int, more: Int, start: Int, node: Int,
     return names
 }
 
-fn describeVariants(t: Int, node: Int, size: Int, known: Text, places: Map<Int, Int>) -> Text uses workspace, console {
+fn describeVariants(t: Int, node: Int, size: Int, known: Text, places: Map<Int, Int>, whole: Bool) -> Text uses workspace, console {
     let e = enumOf(t)
     let count = workGet(e + 2)
     var names = known
@@ -186,7 +191,7 @@ fn describeVariants(t: Int, node: Int, size: Int, known: Text, places: Map<Int, 
     bits(count, 8)
     for v in 0..count {
         let own = variantJsonName(e, v)
-        if seen.has(own) { stop("E206 two variants of " + describeType(t) + " have the JSON name " + own) }
+        if !whole && seen.has(own) { stop("E206 two variants of " + describeType(t) + " have the JSON name " + own) }
         seen[own] = true
         bits(inside, 8)
         bits(if managed(t) { wordsOfVariant(e, v) } else { 0 }, 8)
@@ -205,47 +210,50 @@ fn describeVariants(t: Int, node: Int, size: Int, known: Text, places: Map<Int, 
         let p = variantValues(e, v) + 1
         let n = workGet(p - 1)
         let start = workGet(workGet(e + 3) + 3 * v + 2)
-        if jsonNames(p, n, start, variantText(e, v)).contains(tag) { stop("E206 " + variantText(e, v) + " uses the JSON name " + tag + " that tells the variant, write enum " + describeType(t) + " as \"kind\" for another one") }
-        names = describeFields(p, n, 1, 0, start, node + inside, size, names, places, emptyMap(), false, variantText(e, v))
+        if !whole && jsonNames(p, n, start, variantText(e, v), false).contains(tag) { stop("E206 " + variantText(e, v) + " uses the JSON name " + tag + " that tells the variant, write enum " + describeType(t) + " as \"kind\" for another one") }
+        names = describeFields(p, n, 1, 0, start, node + inside, size, names, places, emptyMap(), false, variantText(e, v), whole)
         inside += 16 + fieldsSize(n, 1)
     }
     return names
 }
 
 // Leave the address of the description of a type in RAX. Returns the
-// functions that make default values.
-fn jsonSchema(root: Int) -> List<Int> uses workspace, console {
-    let types = typesWithin(root)
+// functions that make default values. The whole description is that of parallelMap.
+fn jsonSchema(root: Int, whole: Bool) -> List<Int> uses workspace, console {
+    let types = typesWithin(root, whole)
     let makers = makersOf(types)
     var numbers = emptyMap<Int, Int>()
     for maker in makers { numbers[maker] = numbers.len }
     var places = emptyMap<Int, Int>()
     var size = 0
     for t in types {
-        let shape = jsonShape(t)
-        if shape == 0 { noJson(t, root) }
+        let shape = if whole { wholeShape(t) } else { jsonShape(t) }
+        if shape == 0 {
+            if whole { stop("E206 parallelMap cannot bring back " + describeType(root) + ", because of the " + describeType(t) + " in it") }
+            noJson(t, root)
+        }
         places[t] = size
         size += 8
-        if shape == 8 { size += 8 + fieldsSize(workGet(t + 2), 0) } else if shape > 10 {
+        if shape == 8 { size += 8 + fieldsSize(workGet(t + 2), 0) } else if shape == 11 || shape == 12 {
             let e = enumOf(t)
             size += 8 + 32 * workGet(e + 2)
             if shape == 12 {
                 size += 16
                 for v in 0..workGet(e + 2) { size += 16 + fieldsSize(workGet(variantValues(e, v)), 1) }
             }
-        } else if shape > 5 { size += 16 }
+        } else if shape > 5 && shape != 13 { size += 16 }
     }
     let header = beginData()
     var names = ""
     for t in types {
-        let shape = jsonShape(t)
+        let shape = if whole { wholeShape(t) } else { jsonShape(t) }
         if shape == 8 {
-            names = describeFields(workGet(t + 3), workGet(t + 2), 0, workGet(t + 3) + 2 * workGet(t + 2), workGet(workGet(t + 3) - 1), places[t], size, names, places, numbers, transparentRecord(t), describeType(t))
-        } else if shape > 10 {
-            names = describeVariants(t, places[t], size, names, places)
+            names = describeFields(workGet(t + 3), workGet(t + 2), 0, workGet(t + 3) + 2 * workGet(t + 2), workGet(workGet(t + 3) - 1), places[t], size, names, places, numbers, transparentRecord(t), describeType(t), whole)
+        } else if shape == 11 || shape == 12 {
+            names = describeVariants(t, places[t], size, names, places, whole)
         } else {
             bits(shape, 8)
-            if shape > 5 {
+            if shape > 5 && shape != 13 {
                 let item = workGet(t + 1)
                 bits(places[item] - places[t], 8)
                 // 1 for items with owners, and for rows their fields come on top.
@@ -279,7 +287,7 @@ fn testInputs(f: Int) uses workspace, console {
         let name = workGet(f + 16 + 2 * i)
         let t = workGet(f + 17 + 2 * i)
         workSet(2, fieldToken(name, workGet(f + 15)) + 2)
-        jsonSchema(t)
+        jsonSchema(t, false)
         pushValue()
         let header = beginData()
         for b in spelling(name).asBytes() { out(b) }
@@ -295,7 +303,7 @@ fn testInputs(f: Int) uses workspace, console {
 
 // The same for a text that waits on the stack.
 fn readAs(t: Int) -> Int uses workspace, console {
-    let makers = jsonSchema(t)
+    let makers = jsonSchema(t, false)
     pushValue()
     effect(64)
     if makers.len == 0 { runtime("__fromJson") } else {

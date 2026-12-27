@@ -63,13 +63,15 @@ fn found(result: Result<Option<S3Object>>) -> Text {
 }
 
 fn run(c: Command) -> Text uses connect, files, clock, random {
-    let data = fromBase64(c.data).getOr(bytes(0))
+    let data = if c.op.endsWith("file") { bytes(0) } else { fromBase64(c.data).getOr(bytes(0)) }
     match c.op {
         "put" { return say(s3Put(c.bucket, c.key, data, c.headers)) }
         "get" { return found(s3Get(c.bucket, c.key)) }
         "range" { return found(s3GetRange(c.bucket, c.key, c.from, c.to)) }
         "head" { return found(s3Head(c.bucket, c.key)) }
         "delete" { return say(s3Delete(c.bucket, c.key)) }
+        "store file" { return say(s3PutFile(c.bucket, c.key, c.data, c.headers)) }
+        "load file" { return found(s3GetFile(c.bucket, c.key, c.data)) }
         "list" { return say(s3List(c.bucket, c.key, c.data)) }
         "link" { return say(s3Link(c.bucket, c.method, c.key, c.to, c.now)) }
         "sign" { return match s3Request(c.bucket, c.method, c.key, c.query, c.headers, data, c.now) { Ok(r) { good(toJson([r.url] + r.headers)) } Err(reason) { bad(reason) } } }
@@ -131,6 +133,8 @@ class Store(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.objects, self.plan, self.problem, self.session, self.style, self.spaces, self.page = {}, None, "", "", False, "+", 3
         self.region, self.seen = "eu-central-1", 0
+        # Unfinished uploads, and what to do wrong with the requests that follow.
+        self.uploads, self.faults, self.lock, self.most = {}, [], threading.Lock(), 0
         if context:
             self.socket = context.wrap_socket(self.socket, server_side=True)
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -211,6 +215,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if bucket != "fuzz-bucket":
                 return self.refuse(404, "NoSuchBucket")
         key = unquote(key, errors="strict")
+        with store.lock:
+            fault = store.faults.pop(0) if store.faults else None
+        if fault in ("slow down", "empty", "gone", "html"):
+            return self.misbehave(fault)
+        fields = {name: unquote(value) for name, _, value in (part.partition("=") for part in query.split("&"))}
+        if "uploads" in fields or "uploadId" in fields:
+            return self.in_parts(key, fields, body, fault)
         if not key:
             if self.command != "GET":
                 store.problem = f"{self.command} of the whole bucket"
@@ -230,14 +241,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
         headers = [*item["headers"], ("ETag", f'"{item["etag"]}"'), ("Last-Modified", email.utils.formatdate(item["time"], usegmt=True))]
         data, size = item["data"], len(item["data"])
         if self.command == "HEAD":
+            if fault == "no size":
+                self.send_response_only(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("ETag", f'"{item["etag"]}"')
+                return self.end_headers()
+            if fault == "no etag":
+                headers = [(name, value) for name, value in headers if name != "ETag"]
             return self.answer(200, b"", [*headers, ("Content-Length", str(size))])
         if wish := self.headers["Range"]:
             first, last = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", wish).groups())
             if first >= size:
                 return self.refuse(416, "InvalidRange")
+            if (match := self.headers["If-Match"]) and not item.get("blind") and match != f'"{item["etag"]}"':
+                return self.refuse(412, "PreconditionFailed")
             part = data[first:last + 1]
+            if fault in ("changed", "changed unseen"):
+                # Not every store looks at If-Match.
+                other = data[:-1] + bytes([data[-1] ^ 1])
+                store.objects[key] = item | {"data": other, "etag": hashlib.md5(other).hexdigest(), "blind": fault == "changed unseen"}
+            if fault == "other part":
+                part = part[:-1]
             return self.answer(206, part, [*headers, ("Content-Range", f"bytes {first}-{first + len(part) - 1}/{size}")])
         self.answer(200, data, headers)
+
+    def in_parts(self, key, fields, body, fault):
+        """An upload in parts: begin, store a part, finish, give up."""
+        store = self.server
+        kept = [(name, value) for name, value in self.headers.items() if name.lower().startswith("x-amz-meta-") or name.lower() in ("content-type", "cache-control")]
+        if self.command == "POST" and "uploads" in fields:
+            if self.headers["If-None-Match"]:
+                store.problem = "a condition at the start of an upload"
+            name = f"id+/{len(store.uploads)}=&{random.random()}"
+            store.uploads[name] = {"key": key, "headers": kept, "parts": {}}
+            return self.answer(200, f"<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>{escape(name)}</UploadId></InitiateMultipartUploadResult>".encode())
+        upload = store.uploads.get(fields["uploadId"])
+        if not upload or upload["key"] != key:
+            return self.refuse(404, "NoSuchUpload")
+        if self.command == "DELETE":
+            del store.uploads[fields["uploadId"]]
+            return self.answer(204)
+        if self.command == "PUT":
+            etag = hashlib.md5(body).hexdigest()
+            upload["parts"][int(fields["partNumber"])] = (etag, body)
+            return self.answer(200, b"", [("ETag", f'"{etag}"')] if fault != "no tag" else [])
+        if fault == "late":
+            return self.answer(200, b'<?xml version="1.0" encoding="UTF-8"?>\n   \n<Error><Code>InternalError</Code><Message>We are sorry</Message></Error>')
+        if self.headers["If-None-Match"] == "*" and key in store.objects:
+            return self.refuse(412, "PreconditionFailed")
+        named = re.findall(r"<Part><PartNumber>(\d+)</PartNumber><ETag>&quot;(\w+)&quot;</ETag></Part>", body.decode())
+        parts = upload["parts"]
+        if [int(n) for n, _ in named] != list(range(1, len(parts) + 1)) or any(parts[int(n)][0] != etag for n, etag in named) or any(len(parts[n][1]) < 5242880 for n in range(1, len(parts))):
+            store.problem = f"wrong parts {named}"
+            return self.refuse(400, "InvalidPart")
+        data = b"".join(parts[n][1] for n in sorted(parts))
+        etag = hashlib.md5(b"".join(bytes.fromhex(parts[n][0]) for n in sorted(parts))).hexdigest() + f"-{len(parts)}"
+        store.objects[key] = {"data": data, "headers": upload["headers"], "time": int(time.time()), "etag": etag}
+        del store.uploads[fields["uploadId"]]
+        if fault == "lost":
+            self.close_connection = True
+            return
+        self.answer(200, f"<CompleteMultipartUploadResult><ETag>&quot;{etag}&quot;</ETag></CompleteMultipartUploadResult>".encode())
 
     do_GET = do_PUT = do_HEAD = do_DELETE = do_POST = handle_any
 
@@ -325,6 +389,69 @@ def bucket_for(store, roots, secure):
     host = f"localhost:{store.server_address[1]}"
     return {"endpoint": f"http{'s' if secure else ''}://{host}", "region": store.region, "name": "fuzz-bucket", "keyId": KEY, "secret": SECRET, "sessionToken": store.session,
             "hostStyle": store.style, "timeoutMillis": 8000, "maxBytes": 4000000, "roots": roots if secure else ""}
+
+
+def file_round(client, rng, store, bucket, folder):
+    """Files of all sizes go to the store and come back, while some requests fail."""
+    part, key, path, back = 8388608, some_key(rng), folder / "file", folder / "back"
+    size = rng.choice([0, 1, 5000, part - 1, part, part + 1, 2 * part, 4 * part, 4 * part + 1, rng.randrange(3 * part), rng.randrange(5 * part)])
+    data = rng.randbytes(1000003) * (size // 1000003 + 1)
+    data = data[:size]
+    path.write_bytes(data)
+    store.problem, store.faults = "", []
+    large = size > part
+    odds = rng.random()
+    broken = large and odds < .15
+    if broken:
+        store.faults = ["slow down"] * 40 if odds < .05 else [None] * rng.randrange(1, 3) + ["slow down"] * 40
+    elif large and odds < .6:
+        store.faults = [None] + [rng.choice([None, None, "slow down", "empty", "gone", "html", "late"]) for _ in range(rng.randrange(4))]
+    elif large and odds < .65:
+        store.faults, broken = [None, "no tag"], True
+    elif large and odds < .75:
+        store.faults = [None] * (1 + -(-size // part)) + ["lost"]
+    before = store.objects.get(key)
+    headers = ["Content-Type: video/mp4", "x-amz-meta-a: 1"] + (["If-None-Match: *"] if rng.random() < .3 else [])
+    answer = client.ask("store file", bucket, key=key, data=str(path), headers=headers)
+    what = f"file of {size} bytes, {odds}, {str(answer)[:400]}, {store.problem}"
+    need(not store.problem, what)
+    store.faults = []
+    if broken or before and len(headers) == 3:
+        need("err" in answer and store.objects.get(key) is before, what)
+        # Whoever refuses 40 requests also refuses to clean up.
+        need(not store.uploads or "SlowDown" in answer["err"], f"an upload is left, {what}")
+        store.uploads.clear()
+        counts["files refused"] += 1
+        return
+    if large and .65 <= odds < .75:
+        # The object is there, and nobody claims that it is not.
+        need(answer.get("err", "").startswith("unclear whether the object is stored: "), what)
+        answer = {"ok": store.objects[key]["etag"]}
+        counts["lost answers"] += 1
+    need(answer.get("ok") == store.objects[key]["etag"] and store.objects[key]["data"] == data and not store.uploads, what)
+    counts["files stored"] += 1
+    odds, old = rng.random(), rng.choice([None, b"old"])
+    back.unlink(missing_ok=True)
+    if old:
+        back.write_bytes(old)
+    if odds < .3:
+        store.faults = [None] + [rng.choice([None, "slow down", "empty", "gone", "html"]) for _ in range(rng.randrange(4))]
+    if .3 < odds < .4:
+        store.faults = rng.choice([["no size"], *[["no etag"]] * (size > part), [None, "other part"], *[[None, "changed"], [None, "changed unseen"]] * (size > 4 * part)])
+    wrong = .3 < odds < .4 and (size > 0 or store.faults == ["no size"])
+    answer = client.ask("load file", bucket, key=key, data=str(back))
+    what = f"file of {size} bytes back, {odds}, {str(answer)[:400]}, {store.problem}"
+    need(not store.problem and sorted(p.name for p in folder.iterdir()) in (["back", "file"], ["file"]), f"{what} {list(folder.iterdir())}")
+    if wrong:
+        need("err" in answer and (back.read_bytes() if old else back.exists()) == (old or False), what)
+        counts["files refused"] += 1
+    else:
+        need("ok" in answer and answer["ok"]["size"] == size and answer["ok"]["data"] == "" and back.read_bytes() == data and back.stat().st_mode & 0o777 == 0o600, what)
+        counts["files read"] += 1
+    store.faults = []
+    store.objects.pop(key, None)
+    need(client.ask("load file", bucket, key=key, data=str(back)) == {"ok": None}, "a file without an object")
+    need(client.memory() < 120000, f"{client.memory()} KiB")
 
 
 def one_round(client, rng, store, bucket, secure, context):
@@ -540,7 +667,7 @@ def fixed(client, bucket, store):
     counts["fixed cases"] += 1
 
 
-def real_rounds(client, url, args):
+def real_rounds(client, url, args, folder):
     """Objects in a store of somebody else, which has to agree with a model."""
     number, model = 0, {}
     bucket = {"endpoint": url, "region": os.environ.get("S3_REGION", "us-east-1"), "name": f"duoryn-fuzz-{time.time_ns():x}", "keyId": os.environ["S3_KEY_ID"], "secret": os.environ["S3_SECRET"], "sessionToken": "",
@@ -562,6 +689,19 @@ def real_rounds(client, url, args):
     need(keys == wanted and pages == 3, f"{len(keys)} keys in {pages} pages")
     for key in wanted:
         client.ask("delete", bucket, key=key)
+    for size in (0, 1, 8388608, 8388609, 41943045):
+        data = random.Random(size).randbytes(size)
+        (folder / "file").write_bytes(data)
+        headers = ["Content-Type: video/mp4", "x-amz-meta-own: 1", "If-None-Match: *"]
+        stored = client.ask("store file", bucket, key="large file", data=str(folder / "file"), headers=headers)
+        found = client.ask("load file", bucket, key="large file", data=str(folder / "back")).get("ok")
+        need(found and found["etag"] == stored.get("ok") and found["size"] == size and found["contentType"] == "video/mp4" and (folder / "back").read_bytes() == data, f"{size} bytes: {str(stored)[:300]} {str(found)[:300]}")
+        again = client.ask("store file", bucket, key="large file", data=str(folder / "file"), headers=headers)
+        need(again.get("err", "").startswith("PreconditionFailed"), f"{size} bytes a second time: {again}")
+        url, *lines = client.ask("sign", bucket, query={"uploads": ""}, now=int(time.time() * 1000))["ok"]
+        with urllib.request.urlopen(urllib.request.Request(url, headers=dict(line.split(": ", 1) for line in lines))) as answer:
+            need(b"<UploadId>" not in answer.read(), "an unfinished upload is left")
+        client.ask("delete", bucket, key="large file")
     # What the servers refuse or keep as folders: empty parts, dots, and a file where a folder is.
     word = lambda rng: "x" + "".join(rng.choice("ab z09-_~+&=?#%$@!*'(),;:<>\"^`{|}[]\u00fc\u6f22\U0001f389") for _ in range(rng.randrange(1, 9))) + "x"
     missing = lambda answer: "ok" in answer and answer["ok"] is None
@@ -648,9 +788,11 @@ def main():
         trusting = ssl.create_default_context(cafile=roots)
         stores = [(Store(), False), (Store(context), True)]
         client = Client(folder / "store")
+        files = folder / "files"
+        files.mkdir()
         try:
             if args.store:
-                number = real_rounds(client, args.store, args)
+                number = real_rounds(client, args.store, args, files)
                 args.seconds = 0
             fixed(client, bucket_for(stores[0][0], roots, False), stores[0][0])
             # Whether the name server knows the names below localhost, as systemd-resolved does.
@@ -664,6 +806,8 @@ def main():
                 store.session, store.region = rng.choice(["", SESSION]), rng.choice(["eu-central-1", "us-east-1"])
                 store.style = named and rng.random() < .3
                 counts["in the host name"] += store.style
+                if number % 25 == 1:
+                    file_round(client, rng, store, bucket_for(store, roots, secure), files)
                 one_round(client, rng, store, bucket_for(store, roots, secure), secure, trusting)
                 if len(store.objects) > 40:
                     for key in rng.sample(sorted(store.objects), 25):

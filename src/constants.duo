@@ -35,7 +35,7 @@ fn nameEntry(f: Int, name: Int) uses workspace, console {
         workSet(2, cursor() - 1)
         var what = "function "
         if workGet(f + 48) == 2 || workGet(previous + 48) == 2 { what = "name " }
-        stop("E211 duplicate " + what + spelling(name))
+        stop("E211 the " + what + spelling(name) + " stands twice, also in line " + intText(line(workGet(previous + 15))))
     }
     workSet(name + 4, f)
     if workGet(name + 5) != 0 { workSet(workGet(name + 5) + 4, f) }

@@ -183,6 +183,31 @@ fn calleeAround(at: Int) -> Int uses workspace {
     return j
 }
 
+// A value of a wrong type inside of a call often only means that another one is missing in
+// front of it. Then say this, except where types with a comma of their own stand between.
+fn blameCount(at: Int) uses workspace, console {
+    let callee = calleeAround(at)
+    if callee == 0 || !canName(token(callee)) || token(callee + 1) != 40 { return }
+    let f = called(token(callee))
+    if f == 0 { return }
+    var count = if token(callee + 2) == 41 { 0 } else { 1 }
+    if token(callee - 1) == 46 { count += 1 }
+    var depth = 1
+    var i = callee + 2
+    while depth > 0 && token(i) != 0 {
+        let sign = token(i)
+        if sign == 60 { return }
+        if sign == 40 || sign == 91 || sign == 123 { depth += 1 }
+        if sign == 41 || sign == 93 || sign == 125 { depth -= 1 }
+        if sign == 44 && depth == 1 && token(i + 1) != 41 { count += 1 }
+        i += 1
+    }
+    let wanted = openParameters(f)
+    if count == wanted { return }
+    workSet(2, callee)
+    stop("E206 " + fullName(workGet(f)) + " takes " + intText(wanted) + if wanted == 1 { " value" } else { " values" } + ", found " + intText(count) + ", it is declared as " + signatureText(f))
+}
+
 // What is wrong in the arguments of an unknown function says less than its name.
 fn blameCallee(at: Int) uses workspace, console {
     let callee = calleeAround(at)

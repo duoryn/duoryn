@@ -136,7 +136,10 @@ fn emptyValue(k: Int, at: Int) -> Int uses workspace, console {
     let alone = current() != 46 && current() != 91
     if t == 0 { blameCallee(at) }
     workSet(2, at)
-    if t != 0 && alone { stop("E206 type mismatch: expected " + describeType(t) + ", got " + what) }
+    if t != 0 && alone {
+        blameCount(at)
+        stop("E206 type mismatch: expected " + describeType(t) + ", got " + what)
+    }
     if k == 5 { stop("E206 None needs its type here, such as None<Int>()") }
     if k == 6 { stop("E206 an empty map needs its types here, such as emptyMap<Text, Int>()") }
     stop("E206 an empty list needs its type here, such as emptyList<Int>()")

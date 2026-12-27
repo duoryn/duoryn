@@ -230,7 +230,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | Operation | Meaning |
 | --- | --- |
 | `listen(port: Int) -> Result<Int> uses net` | Listens on this port of 127.0.0.1 and gives it back. 0 takes a free one. |
-| `listenOn(host: Text, port: Int) -> Result<Int> uses net` | The same on another IPv4 address, such as `"0.0.0.0"` for all. `listenOn("unix:/run/app.sock", 0)` takes a local socket that only programs on this machine reach. |
+| `listenOn(host: Text, port: Int) -> Result<Int> uses net` | The same on another address. `"::"` takes visitors on all addresses with IPv6 and IPv4, `"0.0.0.0"` only those with IPv4. `listenOn("unix:/run/app.sock", 0)` takes a local socket that only programs on this machine reach. |
 | `serveHttp(handler, workers: Int) uses net`, `serveHttp(handler, workers: Int, seconds: Int) uses net`, `serveHttp(handler, workers: Int, seconds: Int, messages) uses net` | Answers requests with 1 to 512 processes until SIGTERM. A request may take 30 seconds or the given time. `messages` is the name of a function `(Message)` for WebSocket. |
 | `runEvery(millis: Int, job) uses net` | Before `serveHttp`: runs the function `job` in a process of its own, at once and then every so many milliseconds. Runs never overlap. |
 | `wakeOn(name: Text) uses clock` | In a function of `runEvery`: the next run starts as soon as somebody calls `wake` with this name. Call it before you look for work, for up to seven names in a run. |
@@ -240,7 +240,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `requestHeaders(name: Text) -> List<Bytes> uses net` | All headers of this name |
 | `requestQuery() -> Text uses net` | The query without its question mark. The module `web` has `queryValue(name)`. |
 | `requestTarget() -> Text uses net` | The path and the query exactly as sent |
-| `requestAddress() -> Text uses net` | The IPv4 address of the other end of the connection |
+| `requestAddress() -> Text uses net` | The address of the other end of the connection, such as `192.0.2.7` or `2001:db8::7`, and empty for a local socket. Whoever counts requests by IPv6 address should take only its first four groups, because a visitor usually has all addresses that begin with them. |
 | `responseHeader(name: Text, value: Text) uses net`, `responseHeader(name: Text, value: Bytes) uses net` | Adds a header to the response. A name or a value that HTTP does not allow stops the request with the reason. Given as Bytes, the value may also have bytes from 128 on. |
 | `tryResponseHeader(name: Text, value: Text) -> Result<Bool> uses net`, `tryResponseHeader(name: Text, value: Bytes) -> Result<Bool> uses net` | The same with an error, for a value that comes from outside |
 | `bodyLimit(bytes: Int) uses net`, `bodyLimit(bytes: Int, answered: Bool) uses net` | Before `serveHttp`: the largest body of a request, 1 MiB without this call and up to 256 MiB. The pool answers a larger one with 413. With `true` the handler gets the request without its body. |
@@ -267,6 +267,10 @@ Applications use `fetch` from the module `client`, `pgSelect` and `pgQuery` from
 | `openConnection(address: Bytes, datagram: Bool, name: Text, timeoutMillis: Int) -> Result<Int> uses connect` | Connects to a socket address. The name groups connections that are used again. With a time limit of 0 it does not wait until the connection stands. |
 | `openListener(host: Text, port: Int) -> Result<Int> uses net` | Listens for a protocol of your own, on an address and port or on `unix:/path` with port 0. See [servers with their own protocol](language.md#servers-with-their-own-protocol). |
 | `acceptConnection(id: Int) -> Result<Option<Int>> uses net`, `listenerPort(id: Int) -> Int uses net` | The connection of the next one who waits at a listener, or None, and the port of the listener |
+| `openDatagrams(host: Text, port: Int) -> Result<Int> uses net` | Takes UDP packets at this address and port. The module `udp` has easier names for these three. |
+| `receiveDatagram(id: Int, timeoutMillis: Int) -> Result<List<Bytes>> uses connect` | The address of the sender and the contents of the next packet, or no items when the time is over |
+| `sendDatagram(id: Int, address: Bytes, data: Bytes) -> Result<Bool> uses connect` | Sends a packet of up to 65,507 bytes. Nobody tells whether it arrives. |
+| `numericAddress(host: Text, port: Int) -> Bytes`, `addressText(address: Bytes) -> Text` | The socket address of `192.0.2.7` or `2001:db8::7` with a port, empty for a name or anything else, and the text of such an address without the port |
 | `keptConnection(name: Text, limit: Int, timeoutMillis: Int) -> Result<Int> uses connect` | An open connection of this name that nobody uses. With `limit` open ones it waits for the next, and 0 tells to open a new one. |
 | `keepConnection(id: Int) -> Bool uses connect`, `closeConnection(id: Int) -> Bool uses connect` | Hands a connection back for the next use, or closes it |
 | `sendData(id: Int, data: Bytes, timeoutMillis: Int) -> Result<Bool> uses connect` | Sends all of it |
@@ -280,7 +284,7 @@ Applications use `fetch` from the module `client`, `pgSelect` and `pgQuery` from
 | Operation | Meaning |
 | --- | --- |
 | `runProgram(words: List<Text>, variables: List<Text>, folder: Text, input: Bytes, timeoutMillis: Int, limit: Int) -> Result<List<Bytes>> uses process` | Runs a program without a shell. The module `process` has the simpler `outputOf` and `runCommand`. |
-| `items.parallelMap(work) -> Result<List<V>>`, `items.parallelMap(work, timeoutMillis: Int) -> Result<List<V>>` | The results of the function `work` for all items, [worked out on all processors](language.md#parallel-work). The function has one parameter, uses no permission and gives an Int, Bool, Float, Text or Bytes. The default limit is 30,000 ms. |
+| `items.parallelMap(work) -> Result<List<V>>`, `items.parallelMap(work, timeoutMillis: Int) -> Result<List<V>>` | The results of the function `work` for all items, [worked out on all processors](language.md#parallel-work). The function has one parameter, uses no permission and may give a value of any type. The default limit is 30,000 ms. |
 
 ## Digests and keys
 
@@ -305,7 +309,7 @@ The module `crypto` has easier names for these, such as `sha256`, `passwordHash`
 
 | Operation | Meaning |
 | --- | --- |
-| `memoryLive() -> Int`, `memoryPeak() -> Int` | The bytes of all values now, and the most so far |
+| `memoryLive() -> Int`, `memoryPeak() -> Int` | The bytes that all Bytes and texts hold now, and the most so far. Lists, records and maps do not count. |
 | `memoryCopied() -> Int`, `memoryShared() -> Int` | How many bytes were copied so far, and how many slices share |
 
 ## Tools for compilers
