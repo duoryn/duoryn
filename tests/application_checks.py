@@ -3713,9 +3713,10 @@ fn main() uses net, args, console, clock, connect, files, random {
                 for _ in range(20):
                     client = clients.enter_context(socket.create_connection(("127.0.0.1", port)))
                     client.sendall(b"GET /stream HTTP/1.1\r\nHost: a\r\n\r\n")
-                time.sleep(1)
-                now = state()
-                self.assertEqual((now[1], now[15], now[10]), (21, 20, 0))
+                # A busy machine needs a moment to fill the way to all of them.
+                end = time.monotonic() + 4
+                while (seen := [(now := state())[1], now[15], now[10]]) != [21, 20, 0] and time.monotonic() < end: time.sleep(.05)
+                self.assertEqual(seen, [21, 20, 0])
             # Those that are too many leave after a while.
             end = time.monotonic() + 20
             while time.monotonic() < end and len(self.workers(proc)) > 2: time.sleep(.1)

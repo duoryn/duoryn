@@ -68,7 +68,7 @@ class Secure:
         self.come, self.go = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.inner = run.context.wrap_bio(self.come, self.go, server_hostname="localhost")
         self.pulled = time.monotonic()
-        self.setblocking, self.setsockopt, self.getsockname = plain.setblocking, plain.setsockopt, plain.getsockname
+        self.setblocking, self.setsockopt, self.getsockname, self.getsockopt = plain.setblocking, plain.setsockopt, plain.getsockname, plain.getsockopt
 
     def flush(self):
         """Send what is ready. True when nothing waits any more."""
@@ -148,7 +148,7 @@ class Client:
 
     def __init__(self, run, receive_buffer=None):
         self.run, self.rng, self.count = run, run.rng, run.count
-        self.received, self.done, self.end = b"", False, ""
+        self.received, self.done, self.end, self.went = b"", False, "", 0
         self.socket = socket.socket(run.family)
         if receive_buffer:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
@@ -184,9 +184,17 @@ class Client:
 
     def fail(self, why):
         now = time.monotonic()
+        with contextlib.suppress(OSError):
+            # What the system knows: resent in a row, lost, and for how long nothing has come.
+            told = self.socket.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104) if self.run.port else bytes(104)
+            why += f", {len(getattr(self, 'wanted', []))} answers missing, {len(self.received)} bytes of the next one here, nothing has come for {struct.unpack_from('<I', told, 52)[0]} ms, the system {self.run.system()}"
         why += f", {now - self.born:.1f} s old, sent its last bytes {now - self.sent:.1f} s ago, the test looked away for up to {self.run.longest:.1f} s"
         self.run.problems.append(f"{type(self).__name__} {self.kind}: {why}{self.run.record(self.socket.getsockname()[1] if self.run.port else -1)}, {self.run.cut()}, the server says {self.run.told()[:9]}")
         self.finish()
+
+    def may_send(self):
+        """How many bytes may go out now."""
+        return 1 << 40
 
     def write(self):
         if not self.out:
@@ -195,12 +203,16 @@ class Client:
             # A request has to be complete in time, also when the rounds are slow.
             self.out = [b"".join(self.out)]
         try:
-            sent = self.socket.send(self.out[0])
+            room = self.may_send()
+            if room <= 0:
+                return False
+            sent = self.socket.send(self.out[0][:room])
         except BlockingIOError:
             return False
         except OSError:
             self.out = []
             return False
+        self.went += sent
         self.out[0] = self.out[0][sent:]
         if not self.out[0]:
             self.out.pop(0)
@@ -239,7 +251,7 @@ class Http(Client):
     def __init__(self, run):
         kind = run.rng.choices(["valid", "vanish", "invalid", "crash", "slow"], [80, 6, 5, 4, 5])[0]
         super().__init__(run, 4096 if kind == "slow" else None)
-        self.kind, self.wanted, self.closes = kind, [], False
+        self.kind, self.wanted, self.closes, self.ends = kind, [], False, []
         self.count["HTTP connections"] += 1
         data = b""
         if kind == "invalid":
@@ -253,6 +265,7 @@ class Http(Client):
             for i in range(1 if kind == "slow" else many):
                 self.closes = i == many-1 and self.rng.random() < .5
                 data += self.request(self.closes)
+                self.ends.append(len(data))
         self.out = self.pieces(data)
         if kind == "vanish":
             self.out = self.out[:self.rng.randrange(len(self.out)+1)]
@@ -309,6 +322,15 @@ class Http(Client):
         self.wanted.append((200, method == "HEAD", want, key))
         target = path + ("?" + query if query or rng.random() < .2 else "")
         return "\r\n".join([f"{method} {target} HTTP/1.1", *headers, "", ""]).encode() + sent
+
+    def may_send(self):
+        """Further requests go out early, but only 50,000 bytes of them. When a client sends megabytes
+        while the server only sends as well, Linux can throw away what tells that the client has room
+        again, together with data that finds none. Then both wait for ever, also with plain sockets."""
+        if not self.wanted or not self.ends or self.went >= self.ends[-1]:
+            return super().may_send()
+        first = self.ends[len(self.ends) - len(self.wanted)]
+        return max(end for end in self.ends if end <= first + 50000) - self.went
 
     def leave(self):
         if self.kind == "vanish" and not self.out:
@@ -760,6 +782,13 @@ class Run:
             head = words(table, 2232320 // 8)
             stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(8704))
             return sum(owner != 0 for owner in words(table + 2232320, 16 * (head[4] + 1))[::16]), stored
+
+    def system(self):
+        """What the kernel has counted since the start of this test, in a network of its own or not."""
+        lines = Path("/proc/net/netstat").read_text().splitlines()
+        found = {}
+        for names, values in zip(lines[::2], lines[1::2]): found.update(zip(names.split()[1:], values.split()[1:]))
+        return ", ".join(f"{name} {found.get(name)}" for name in ("TCPTimeouts", "RcvPruned", "TCPRcvQDrop", "TCPMemoryPressures"))
 
     def cut(self):
         """How many clients the server has dropped for which reason. Those that take nothing are among them."""
