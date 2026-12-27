@@ -9,7 +9,6 @@ Duoryn 0.12.0 is experimental. This page says what is missing before a version c
 | A full day under load with the newest version | Both servers of 0.6.0, 0.8.0 and 0.9.0 ran for 24 hours without a problem. The same test of 0.10.0, 0.11.1 and 0.12.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
 | A review from outside | Only the project itself has attacked TLS, the cryptography, the HTTP server, the clients and the stores, most thoroughly before 0.12.0. The [changelog](CHANGELOG.md) names what it found. | Somebody independent has reviewed `std/tls.duo`, `std/https.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
 | Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
-| Versions and support | A new version may still change the language. | A page says what may change between versions and how long an old one gets fixes. |
 
 ## For everyday work
 

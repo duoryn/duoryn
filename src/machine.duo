@@ -517,5 +517,15 @@ fn machineCode(id: Int, signature: Int) -> Int uses workspace, console {
         emit("5b 48 98")
         return 1
     }
+    // __guardCode: cell -> the cell, which gets the address of a handler for the signal SIGBUS
+    if named(id, "__guardCode") {
+        checkType(signature, 1)
+        emit("59 0f 1f 84 00 97 00 02 80 0f 1f 84 00 c7 0f 00 00 e9 7d 00 00 00 48 8b 7e 10 48 81 e7 00 f0 ff")
+        emit("ff 48 89 f8 48 2b 04 25 e0 03 01 10 48 3b 04 25 e8 03 01 10 73 34 be 00 10 00 00 ba 01 00 00 00")
+        emit("41 ba 32 00 00 00 49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05 48 39 f8 75 0e 48 c7 04 25")
+        emit("f0 03 01 10 01 00 00 00 eb 21 31 c0 50 50 50 50 bf 07 00 00 00 48 89 e6 31 d2 41 ba 08 00 00 00")
+        emit("b8 0d 00 00 00 0f 05 48 83 c4 20 58 b8 0f 00 00 00 0f 05 48 8d 05 7c ff ff ff 48 89 01 48 89 c8")
+        return 1
+    }
     return -1
 }

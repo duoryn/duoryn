@@ -2050,6 +2050,18 @@ fn main() uses args, database, console {
         self.assertIn(b"this file is no store", self.cli("db", "verify", self.dir / "text", status=1).stderr)
         self.assertIn(b"no such file", self.cli("db", "verify", self.dir / "missing", status=1).stderr)
 
+    def test_store_of_an_old_version(self):
+        """docs/versions.md promises that the format has stayed the same since 0.5.0. This store comes from 0.5.2."""
+        (self.dir / "t.db").write_bytes(zlib.decompress(base64.b64decode("eNpzCfUPivRzcWJjgIA9UFr6TdSas0bPGabOF05gGAWjYBSMglEwCkbBKBgFo2AUjIJRMApGwZAGLtD+PyuUPxut/++xfBL3aCiNglEwCkbBKBgFo2AUjIJRMApGwSgYBcOj/88I5TNDaRYGBgEQnZifl7p+w28mEBuXmqSS8vwTx5hZkNVwQGlOmDklGUWpqQqHl0QnPNREVgijmWCG/V96xlsAWYYBoRIsnpwWfs0GxAAAYsUmnQ==")))
+        self.assertIn(b"no damage in ", self.cli("db", "verify", self.dir / "t.db").stdout)
+        self.source("""fn main() uses database, console {
+    print(toJson(dbKeys("t.db", "", "", 10)?), dbGet("t.db", "a")?.getOr("-"), dbGet("t.db", "b")?.getOr("-"), dbGet("t.db", "c")?.getOr("-") + "|")
+    dbPut("t.db", "d", "new")?
+    print(toJson(dbKeys("t.db", "", "", 10)?))
+}""")
+        done = subprocess.run([DUO, "run", "app.duo"], cwd=self.dir, capture_output=True, text=True)
+        self.assertEqual((done.stdout, done.stderr), ('["a","c"] three ä - |\n["a","c","d"]\n', ""))
+
     def test_recovery_and_values_like_entries(self):
         """A value can look like entries. When it comes to light, the notes say so, and many such places cost little time."""
         app = self.build("""fn main() uses args, database, files, console {

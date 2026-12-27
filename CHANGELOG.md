@@ -16,6 +16,7 @@ Released on 27 December 2026. Before this version we attacked 0.11.1 with a list
 - **A commit that turns into a rollback is an error, whatever stands in front of it.** After an ignored error in a transaction, PostgreSQL answers `commit` with a rollback. `pgQueryOn` said so for `commit` and `end`, but `Ok` when the text began with a comment or a semicolon.
 - **`tryPattern` refuses every pattern above its limit at once.** A pattern of 200,000 bars, such as from the search field of a visitor, took more than 40 seconds.
 - `fetch("http://unix:app.sock/")` is an error. It connected to a local socket in the current folder, which only `gateway` is for. And `numericAddress` takes no address with a semicolon or a space any more.
+- A new page, [Versions and support](docs/versions.md), says what may change between versions and which one gets repairs. Stores of every version since 0.5.0 can be read by all others, and a test keeps it that way.
 - The language server does not wait for a pipe or a device called `main.duo` or `duoryn.toml` in the folder. It lists 10,000 fields on one line in 0.1 instead of 10 seconds.
 - `localTime` and `localMoment` take every moment of the years 1 to 9999. In the last hours of the year 9999 they stopped the program in zones east of UTC, and in the first of the year 1 in those west of it.
 

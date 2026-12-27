@@ -15,6 +15,8 @@ When a report is right, the fix comes with a new version and a line in the [chan
 | The newest release | Yes |
 | All others | No. Please update. |
 
+[Versions and support](docs/versions.md) says what an update may change.
+
 ## What you can rely on, and what not
 
 Duoryn is experimental. Nobody outside of the project has reviewed TLS, the cryptography and the HTTP server yet. The [production page](docs/production-readiness.md) says what has been tested.

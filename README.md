@@ -104,6 +104,7 @@ The program starts in `demo/src/main.duo`. The compiler carries the [standard mo
 | [Errors of the compiler](docs/errors.md) | What every error code means and how to repair it |
 | [Duoryn, C, C++, Rust and Zig](docs/comparison.md) | Mistakes, speed, memory, how the five work inside, and when to choose which |
 | [Memory](docs/memory.md) and [the compiler](docs/architecture.md) | What the compiler proves, and how compiler, server and stores work |
+| [Versions and support](docs/versions.md) | What may change, which version gets repairs, and what happens to your data |
 | [Services on Linux](docs/server-trials.md) | Container, systemd, proxy, metrics and tests under load |
 
 ## Examples
