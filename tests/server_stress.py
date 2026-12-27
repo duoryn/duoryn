@@ -345,7 +345,9 @@ class Http(Client):
             if want is not None and (size != len(want) or not bodiless and body != want):
                 return self.fail(f"wrong body of {size} bytes, expected {len(want)}")
             closing = headers.get(b"connection") == b"close"
-            # The crash was behind the server that this client talks to.
+            # The crash was behind the server that this client talks to, unless its own worker was killed just then.
+            if closing and self.run.behind and self.run.kill and status == 500 and not self.closes:
+                return self.lose()
             ends = status != 200 and not (self.run.behind and status == 500)
             if closing != (ends or self.closes and len(self.wanted) == 1):
                 return self.fail(f"connection header {headers.get(b'connection')}")

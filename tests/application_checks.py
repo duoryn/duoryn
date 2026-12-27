@@ -13101,7 +13101,10 @@ fn main() uses net, clock, args, files, database, random, console { runEvery(360
                 # The pause between two runs is an hour, the wake does the work.
                 self.assertLess(sorted(waits)[10], 50, waits)
                 # A process that took over from a dead one listens as well.
-                for pid in self.workers(proc): os.kill(pid, signal.SIGKILL)
+                # Two workers, the process of the job, and perhaps one that stands in for a request that waits.
+                pids = self.workers(proc)
+                self.assertGreaterEqual(len(pids), 3)
+                for pid in pids: os.kill(pid, signal.SIGKILL)
                 time.sleep(.2)
                 added = int(ask("/1"))
                 self.assertLess(int(lines(42)[40][2]) - added, 500)
@@ -13119,7 +13122,7 @@ fn main() uses net, clock, args, files, database, random, console { runEvery(360
             killed = " was ended from outside, perhaps because the system had no memory left"
             # A worker that has just answered may not have put its request away yet.
             told = sorted(errors.read().decode().replace("GET /0 was", "a worker without a request was").splitlines())
-            self.assertEqual(told, ["a worker without a request" + killed] * 2 + ["time limit over while running work", "work" + killed])
+            self.assertEqual(told, ["a worker without a request" + killed] * (len(pids) - 1) + ["time limit over while running work", "work" + killed])
             self.assertEqual([line[:2] for line in lines(45)[43:]], [["start", "300"], ["end", "300"]])
 
     def test_names_of_types_that_clash(self):
