@@ -301,7 +301,7 @@ fn main() { }
 fn twice() { }
 fn twice() { }
 fn main() { }
-=> 2:4 E211 duplicate function twice
+=> 2:4 E211 the function twice stands twice, also in line 1
 
 record Pair { a: Int }
 record Pair { b: Int }
@@ -1608,3 +1608,19 @@ fn main() uses console { print(6 & 3) }
 
 fn main() uses console { print(["a": 1].len) }
 => 1:36 E100 expected a comma or ] behind an item of a list, found :, a map starts with emptyMap<Text, Int>() and gets its values with map[key] = value
+
+fn f(a: Text, b: Int, c: List<Int>) -> Int { return a.len + b + c.len }
+fn main() { print(f(3, [])) }
+=> 2:19 E206 f takes 3 values, found 2, it is declared as fn f(a: Text, b: Int, c: List<Int>) -> Int
+
+fn f(a: Text, b: Int, c: List<Int>) -> Int { return a.len + b + c.len }
+fn main() { print("a".f([])) }
+=> 2:23 E206 f takes 3 values, found 2, it is declared as fn f(a: Text, b: Int, c: List<Int>) -> Int
+
+fn f(a: Text, b: Int, c: List<Int>) -> Int { return a.len + b + c.len }
+fn main() { print(f("a", [], [])) }
+=> 2:26 E206 type mismatch: expected Int, got an empty list
+
+fn f(a: Text, b: Option<Int>) -> Int { return a.len + b.getOr(0) }
+fn main() { print(f(None)) }
+=> 2:19 E206 f takes 2 values, found 1, it is declared as fn f(a: Text, b: Option<Int>) -> Int

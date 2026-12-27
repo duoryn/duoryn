@@ -18,8 +18,12 @@ fn tlsStart(id: Int, host: Text, protocol: Text, roots: Text, end: Int) -> Resul
 }
 
 /// The same without a check of the name, for a private authority that only
-/// signs certificates of this one server.
+/// signs certificates of this one server. So `roots` has to name it.
 fn tlsStartUnnamed(id: Int, host: Text, protocol: Text, roots: Text, end: Int) -> Result<Bytes> uses connect, files, clock, random {
+    if roots == "" {
+        closeConnection(id)
+        return Err("verify-ca needs the PEM file of an authority of your own, because everybody can get a certificate from the public ones")
+    }
     return tlsBegin(id, host, protocol, roots, false, end)
 }
 

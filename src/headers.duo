@@ -242,11 +242,11 @@ fn headers() uses workspace, console {
                 stop("E210 " + spelling(workGet(t + 1)) + " is a function and no type")
             }
             workSet(2, workGet(workGet(workGet(t + 1) + 4) + 15) + 1)
-            stop("E211 " + spelling(workGet(t + 1)) + " is the name of a record and of a function")
+            stop("E211 " + spelling(workGet(t + 1)) + " is the name of this function and of the record in line " + intText(line(typeDeclared(workGet(t + 1)))))
         }
         if (kind(t) == 8 || kind(t) == 9) && workGet(workGet(t + 1) + 4) != 0 {
             workSet(2, workGet(workGet(workGet(t + 1) + 4) + 15) + 1)
-            stop("E211 " + spelling(workGet(t + 1)) + " is the name of an enum and of a function")
+            stop("E211 " + spelling(workGet(t + 1)) + " is the name of this function and of the enum in line " + intText(line(typeDeclared(workGet(t + 1)))))
         }
         if kind(t) == 3 && workGet(t + 3) == 0 {
             if workGet(t + 2) > 0 { workSet(2, workGet(t + 2) - 1) }

@@ -27,7 +27,7 @@ fn offeredFunctions() -> List<Int> uses workspace {
 
 // Values travel as JSON, so every type needs that form.
 fn travels(f: Int, t: Int, what: Text) uses workspace, console {
-    for inner in typesWithin(t) {
+    for inner in typesWithin(t, false) {
         if jsonShape(inner) == 0 {
             workSet(2, workGet(f + 15) + 1)
             var advice = ", or write private before fn"
@@ -102,7 +102,7 @@ fn parameterList(f: Int) -> Text uses workspace {
 // The fields of a record, or the values of a variant. A field that may be
 // missing in JSON is optional.
 fn fieldList(p: Int, n: Int, start: Int, defaults: Int) -> Text uses workspace, console {
-    let own = jsonNames(p, n, start, "one type")
+    let own = jsonNames(p, n, start, "one type", false)
     var all = ""
     for i in 0..n {
         let t = workGet(p + 1 + 2 * i)
@@ -135,10 +135,10 @@ fn apiJson() -> Text uses workspace, console {
     var types = emptyList<Int>()
     for f in offeredFunctions() {
         if !generic(f) {
-            for i in 0..workGet(f + 3) { for t in typesWithin(workGet(f + 17 + 2 * i)) { types = withType(types, t) } }
+            for i in 0..workGet(f + 3) { for t in typesWithin(workGet(f + 17 + 2 * i), false) { types = withType(types, t) } }
             let result = workGet(f + 4)
             if result != 0 {
-                for t in typesWithin(if kind(result) == 2 { workGet(result + 1) } else { result }) { types = withType(types, t) }
+                for t in typesWithin(if kind(result) == 2 { workGet(result + 1) } else { result }, false) { types = withType(types, t) }
             }
             let shown = if result == 0 { "null" } else { jsonQuote(describeType(result)) }
             functions = listEntry(functions, "{\"name\":" + jsonQuote(spelling(workGet(f))) + ",\"signature\":" + jsonQuote(declaration(f)) + ",\"parameters\":" + parameterList(f) + ",\"result\":" + shown + ",\"effects\":" + effectList(workGet(f + 7)) + ",\"line\":" + intText(line(workGet(f + 15))) + "}")

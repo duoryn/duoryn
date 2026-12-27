@@ -44,17 +44,26 @@ fn reservedType(id: Int) -> Bool uses workspace {
     return fixedName(id) || named(id, "Int") || named(id, "Text") || named(id, "Bool") || named(id, "Bytes") || named(id, "Float") || named(id, "List") || named(id, "Result") || named(id, "Option") || named(id, "Map")
 }
 
+// The token with the name of a record or an enum that the program declares.
+fn typeDeclared(id: Int) -> Int uses workspace {
+    var at = 1
+    while token(at) != id || !named(token(at - 1), "record") && !named(token(at - 1), "enum") { at += 1 }
+    return at
+}
+
 // The name of a record or an enum at a token is taken in the same file.
 fn typeTaken(at: Int) uses workspace, console {
     let id = token(at)
     var other = 0
+    var function = 0
     for j in 1..at {
         if token(j) == id && (named(token(j - 1), "record") || named(token(j - 1), "enum")) { other = j }
+        if token(j) == id && named(token(j - 1), "fn") { function = j }
     }
     workSet(2, at)
     if other == 0 {
         if reservedType(id) { stop("E211 " + spelling(id) + " is a name of the language, choose another one for this type") }
-        stop("E211 " + spelling(id) + " is the name of a function as well, choose another one for this type")
+        stop("E211 " + spelling(id) + " is the name of this type and of the function in line " + intText(line(function)))
     }
     stop("E211 the type " + spelling(id) + " stands twice, also in line " + intText(line(other)))
 }

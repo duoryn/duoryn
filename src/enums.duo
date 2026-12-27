@@ -140,7 +140,12 @@ fn enumBody() uses workspace, console {
     while !eat(125) {
         let name = plainName(identifier())
         if v >= workGet(e + 2) { expected("E214 expected a variant or }") }
-        for other in 0..v { if variantName(e, other) == name { stop("E214 " + spelling(id) + " already has a variant " + spelling(name)) } }
+        for other in 0..v {
+            if variantName(e, other) == name {
+                workSet(2, cursor() - 1)
+                stop("E214 " + spelling(id) + " already has a variant " + spelling(name) + ", in line " + intText(line(workGet(place + 3 * other + 2))))
+            }
+        }
         workSet(place + 3 * v, name)
         workSet(place + 3 * v + 1, next)
         workSet(place + 3 * v + 2, cursor() - 1)

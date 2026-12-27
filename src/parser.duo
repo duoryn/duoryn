@@ -28,7 +28,7 @@ fn callBound(id: Int, first: Int, second: Int, third: Int) -> Int uses workspace
     return -1
 }
 
-// What a function for parallelMap may give: Int, Bool, Float, Text or Bytes.
+// What a function for parallelMap may give: any value.
 const ANSWER = -1
 
 // A function of the program that an operation such as serveHttp gets by its
@@ -38,10 +38,10 @@ fn workerAt(id: Int, from: Int, to: Int) -> Int uses workspace, console {
     if arrowHere(at) { stop("E206 " + spelling(id) + " needs the name of a function here, because another process calls it") }
     let word = if current() >= 1120000 { identifier() } else { 0 }
     let f = if word == 0 { 0 } else { calledAlone(id, word) }
-    if f != 0 && !template(f) && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0 && workGet(f + 4) < 6) { return f }
+    if f != 0 && !template(f) && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0) { return f }
     workSet(2, at)
     if f == 0 && word != 0 { unknownName("E205 unknown function", word) }
-    let gives = if to == 0 { " without a result" } else if to == ANSWER { " to Int, Bool, Float, Text or Bytes" } else { " to " + describeType(to) }
+    let gives = if to == 0 { " without a result" } else if to == ANSWER { " with a result" } else { " to " + describeType(to) }
     let got = if f == 0 { " by its name here" } else { ", got " + signatureText(f) }
     stop("E206 " + spelling(id) + " needs a function from " + describeType(from) + gives + got)
     return 0
@@ -193,7 +193,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         arrived(2)
         want(41)
         pushValue()
-        immediate(if managed(answer) { 1 } else { 0 })
+        if managed(answer) && answer != 3 && answer != 4 { jsonSchema(typeOf(1, answer), true) } else { immediate(if managed(answer) { 1 } else { 0 }) }
         pushValue()
         immediate(rowWords(workGet(t + 1)))
         pushValue()
@@ -369,7 +369,7 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         if sig >= 0 { sig = sig * 10 + usual }
     }
     if count == 1 && named(id, "toJson") {
-        jsonSchema(workGet(args))
+        jsonSchema(workGet(args), false)
         pushValue()
         effect(64)
         runtime("__toJson")

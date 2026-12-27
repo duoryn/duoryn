@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.0
+
+Released on 27 December 2026. Before the release we attacked all new parts, and what came out is repaired.
+
+- **Passwords cost an attacker memory.** `passwordHash` works with Argon2id now, 19 MiB and two rounds, so that a graphics card cannot try many guesses at once. Everything that is stored with PBKDF2 goes on working, and `passwordOutdated(stored)` tells which texts to renew after the next login. A wrong password for a PBKDF2 text takes about as long as one for a new text, so the time hardly shows who has an old one. `passwordMatches` also reads Argon2id texts of other programs. New are `argon2id` and `blake2b` for other protocols, compared with OpenSSL and Python by `tests/password_fuzz.py`.
+- **Servers on IPv6.** `listenOn("::", 8080)` takes visitors with IPv6 and IPv4, and `requestAddress` gives either address. `openListener` does the same.
+- **UDP packets.** The new module `udp` takes and sends single packets, on IPv4 and IPv6, see [UDP packets](docs/language.md#udp-packets).
+- **Files of any size in object stores.** `s3PutFile` and `s3GetFile` move a file in parts of 8 MiB, four at a time, with about 40 MiB of memory. A part that fails is sent again, and nobody ever sees half a file or a mixture of two versions.
+- **`parallelMap` gives every type.** The function may return records, lists, maps, Options and Results, not only numbers and texts. `tests/parallel_fuzz.py` compares random types and values with `map`.
+- **MySQL and MariaDB.** The new module `mysql` has the same functions as `postgres`: `mysqlSelect` for rows as records, `mysqlQuery`, transactions and a pool that all workers share. Values always travel apart from the statement. Every host but this machine needs TLS and a certificate, and no server gets a file, or the password over a connection that others can read. After a deadlock nothing runs outside of its transaction, and `commit` is never `Ok` for a part of it. `tests/mysql_fuzz.py` checks this against hostile servers and against MySQL 8.4 and MariaDB 11.8. See [MySQL and MariaDB](docs/language.md#mysql-and-mariadb).
+- `numericAddress` belongs to the language now and needs no `use client`. It also reads `::ffff:192.0.2.7`, and `addressText` turns an address back into text.
+- Messages about connections, programs and keys say what was found and what is allowed, such as `expected a time limit of 1 to 3600000 ms, found 0`. Until now some said only `invalid address, name or time limit` or `invalid key`.
+- **`verify-ca` needs an authority of your own.** `sslmode=verify-ca` in a PostgreSQL URL without `sslrootcert` accepted every certificate of a public authority, for any name, so somebody in the middle could show their own. Such a URL is an error now. Name the authority, or use `verify-full`.
+- **`localhost` is always this machine.** When `/etc/hosts` did not name it, the name server was asked, which could send the connection to another machine. A connection to a database at `localhost` then went there without TLS.
+- When a value is missing in a call that also has an empty list or `None`, the message says how many values the function takes. It used to blame the empty list.
+- When two declarations have one name, the message about the second one names the line of the first.
+- The reference said that `memoryLive` and `memoryPeak` count all values. They count the contents of Bytes and texts.
+
 ## 0.12.0
 
 Released on 27 December 2026. Before this version we attacked 0.11.1 with a list of known ways into servers, clients, stores and tools, and repaired what we found. If your server has a WebSocket path that strangers reach, please update soon.

@@ -584,7 +584,7 @@ A program that expects such a case uses the operation with `try` in front, which
 | `files` | [Files and folders](reference.md#files) |
 | `database` | [The store](reference.md#the-store), a file with texts by key |
 | `net` | The [HTTP server](reference.md#http-server) |
-| `connect` | [Connections](reference.md#connections). Applications use `fetch` from `client` and `pgSelect` and `pgQuery` from `postgres`, see [PostgreSQL](#postgresql) and [encrypted connections](#encrypted-connections). |
+| `connect` | [Connections](reference.md#connections). Applications use `fetch` from `client`, `pgSelect` and `pgQuery` from `postgres`, or `mysqlSelect` and `mysqlQuery` from `mysql`, see [PostgreSQL](#postgresql), [MySQL and MariaDB](#mysql-and-mariadb) and [encrypted connections](#encrypted-connections). |
 | `process` | [Other programs](#other-programs). A started program can do whatever the user of the process may do, so only trusted code should have this permission. |
 | `workspace` | A range of numbers for compilers and other [tools](reference.md#tools-for-compilers), also shared by the workers of a pool |
 | `executable` | Writing and starting executables. Only trusted code should have this permission. |
@@ -612,7 +612,7 @@ fn main() {
 }
 ```
 
-The function has a name of its own and one parameter. It gives an Int, Bool, Float, Text or Bytes. Larger results can go through JSON: the function returns `toJson(result)` and the program reads each text with `fromJson`. Every processor gets a process with a copy of the program's memory, so a function sees all values that its item leads to and changes nothing outside. It can use no permission, neither files nor the network. The compiler checks this, also for the functions that it calls. The processes take items until none is left, a slow item holds up only its own process.
+The function has a name of its own and one parameter. Its result may have any type, also a record, a list, a map or a Result, and comes back as a copy. Lists, records and variants in it can nest up to 1000 levels deep. Every processor gets a process with a copy of the program's memory, so a function sees all values that its item leads to and changes nothing outside. It can use no permission, neither files nor the network. The compiler checks this, also for the functions that it calls. The processes take items until none is left, a slow item holds up only its own process.
 
 When the function fails for one item, the others stop and the reason names it: `item 3 of parallelMap failed: report.duo:12: division by zero`. The whole work may take 30 seconds. `items.parallelMap(work, 120000)` allows two minutes, and up to 86,400,000 ms are possible.
 
@@ -656,12 +656,14 @@ The compiler carries these modules. Load one with `use NAME`.
 | `time` | Dates in UTC and in the time zones of the system: `isoTime(millis)`, `parseTime(text)`, `moment(millis)`, `timeZone(name)`, `localTime(zone, millis)` and more. See [dates and time zones](#dates-and-time-zones). |
 | `client` | `fetch(FetchRequest { url: url })`, `fetchRequest(method, url, body)`, `fetchAll(requests)` for several at the same time, `fetchedHeader(response, name)`. See [requests to other services](#requests-to-other-services). And `dial(host, port, name, end)` for other protocols |
 | `postgres` | `postgresAt(url)`, `pgSelect<T>(db, sql, values)` for rows as records, `pgQuery(db, sql, values)`, `pgValue(rows, row, column)`, `pgQueryAll(db, statements)` with `pgStatement(sql, values)` and `pgRecords<T>(answer)` for several statements in one round trip, and `pgBegin(db)`, `pgSelectOn<T>(id, db, sql, values)`, `pgQueryOn(id, db, sql, values)`, `pgFinish(id, db)` for transactions. See [PostgreSQL](#postgresql). |
+| `mysql` | `mysqlAt(url)`, `mysqlSelect<T>(db, sql, values)` for rows as records, `mysqlQuery(db, sql, values)`, `mysqlValue(rows, row, column)`, and `mysqlBegin(db)`, `mysqlSelectOn<T>(id, db, sql, values)`, `mysqlQueryOn(id, db, sql, values)`, `mysqlFinish(id, db)` for transactions, also for MariaDB. See [MySQL and MariaDB](#mysql-and-mariadb). |
 | `redis` | `redisAt(url)`, `redisCommand(db, words)`, `redisAll(db, commands)`, `redisGet`, `redisSet` and more, see [Redis](#redis) |
+| `udp` | Packets over UDP: `openUdp(host, port)`, `nextPacket(id, millis)`, `sendPacket(id, address, data)`, `packetPlace(address)`, see [UDP packets](#udp-packets) |
 | `websocket` | A client: `connectSocket(SocketRequest { url: url })`, `nextMessage(socket, millis)`, `sendMessage(socket, text)`, see [WebSocket connections to others](#websocket-connections-to-others) |
 | `mail` | `mailServer(url)` and `sendMail(server, message)`, see [sending mail](#sending-mail) |
-| `s3` | `s3Put`, `s3Get`, `s3List`, `s3Link` and more for stores that speak the S3 protocol, see [files in an object store](#files-in-an-object-store) |
+| `s3` | `s3Put`, `s3Get`, `s3PutFile`, `s3GetFile`, `s3List`, `s3Link` and more for stores that speak the S3 protocol, see [files in an object store](#files-in-an-object-store) |
 | `quantum` | [Keys and signatures](#keys-and-signatures) that withstand quantum computers too: `mlkemKey`, `mlkemWrap`, `mlkemOpen`, `mldsaKey`, `mldsaSign` and `mldsaSigned` |
-| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `sha256`, `hmacSha256`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` exists for old protocols only. |
+| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256`, `hmacSha256`, `blake2b`, `argon2id`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` exists for old protocols only. |
 | `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
 | `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text |
@@ -831,7 +833,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.12.0.vsix
+code --install-extension duoryn-0.13.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1381,6 +1383,142 @@ query: `postgres://app@/shop?host=/run/postgresql`, with `&port=5433` for
 another port than 5432. For encryption see
 [encrypted connections](#encrypted-connections).
 
+## MySQL and MariaDB
+
+The module `mysql` has the same functions for MySQL 8.4, MariaDB 11 and later versions:
+
+```duoryn
+use decimal
+use mysql
+
+record Order {
+    id: Int
+    total: Decimal
+    paid: Bool
+    placed: Text as "placed_at"
+    note: Option<Text>
+}
+
+const DB: Result<MySql> uses env = database()
+
+fn database() -> Result<MySql> uses env {
+    return mysqlAt(environment("DATABASE_URL")?)
+}
+
+fn orders(customer: Text) -> Result<List<Order>> uses env, connect, files, clock, random {
+    return mysqlSelect<Order>(DB?, "select id, total, paid, placed_at, note from orders where customer = ?", [Some(customer)])
+}
+
+fn addOrder(customer: Text, total: Decimal) -> Result<Int> uses env, connect, files, clock, random {
+    let db = DB?
+    let id = mysqlBegin(db)?
+    let result = addOrderOn(id, db, customer, total)
+    mysqlFinish(id, db)
+    return result
+}
+
+fn addOrderOn(id: Int, db: MySql, customer: Text, total: Decimal) -> Result<Int> uses connect, files, clock, random {
+    mysqlQueryOn(id, db, "begin", [])?
+    let order = mysqlQueryOn(id, db, "insert into orders (customer, total, paid, placed_at) values (?, ?, 0, now())", [Some(customer), Some(total.decimalText())])?
+    let known = mysqlQueryOn(id, db, "update customers set orders = orders + 1 where name = ?", [Some(customer)])?
+    if known.affected != 1 { return Err("unknown customer") }
+    mysqlQueryOn(id, db, "commit", [])?
+    return Ok(order.lastId)
+}
+```
+
+`mysqlAt` reads `mysql://user:password@host:3306/database`. A value is
+`Some(text)`, or `None` for NULL, and replaces a `?`. Values travel apart from
+the statement, so they cannot change it. One call runs one statement.
+
+| Function | Meaning |
+| --- | --- |
+| `mysqlSelect<T>(db, sql, values)` | The rows as a `List<T>`. Each field takes the column of its name. |
+| `mysqlQuery(db, sql, values)` | Any statement. The answer has `columns`, `rows`, `affected`, `lastId` and `open`. |
+| `mysqlValue(rows, row, column)` | One value of such an answer as an `Option<Text>` |
+| `mysqlBegin(db)`, `mysqlQueryOn`, `mysqlSelectOn`, `mysqlFinish(id, db)` | Several statements on one connection, such as a transaction |
+
+`affected` counts the rows that an `update` has found, also those that had the
+new values already. `lastId` is the first number that `AUTO_INCREMENT` has given
+to the rows of an `insert`.
+
+### Values of MySQL
+
+| Column | As a Text | Field of a record |
+| --- | --- | --- |
+| `tinyint` to `bigint`, `year`, `bit` | A whole number such as `-5`, also those of `bigint unsigned` above the largest Int | `Int`, `Float`, or `Bool` for 0 and 1 |
+| `float`, `double` | The shortest number that reads back as the same value | `Float` |
+| `decimal` | All its digits | `Decimal` or `Text` |
+| `date`, `datetime`, `timestamp`, `time` | `2026-12-27`, `2026-12-27 10:30:00.125`, `-101:30:00`, with as many decimals as the column has | `Text` |
+| `char`, `varchar`, `text`, `enum`, `set` | The text | `Text`, or an enum with a variant for each value |
+| `json` | JSON | A record, a list or anything else that `fromJson` reads |
+| `binary`, `varbinary`, `blob`, `geometry` | Base64 | `Text` |
+
+MariaDB keeps `json` as a text, so take it as a `Text` and give it to
+`fromJson`. Bytes come and go as Base64: `fromBase64(text)?` of the module
+`crypto` gives the bytes of a column, and `from_base64(?)` in the statement
+takes `base64(bytes)`. A `cast(total as signed)` or `cast(total as char)` in the
+statement chooses another type.
+
+Each connection uses `utf8mb4` and the time zone `+00:00`. So `now()` and
+columns of the type `timestamp` are in UTC, whatever the zone of the server is.
+The `sql_mode` stays as the server has it. In the strict mode, which both servers
+have by default, a value that does not fit is an error.
+
+### Encryption and passwords of MySQL
+
+Every host but this machine needs TLS 1.3 and a certificate for its name. Name
+an authority of your own with `?roots=/etc/app/ca.pem`.
+
+| In the address | Effect |
+| --- | --- |
+| Nothing | TLS with all checks, except to `localhost`, `127.0.0.1`, `::1` and a local socket |
+| `security=verify-full` | TLS with all checks on this machine as well |
+| `security=verify-ca` | TLS without a check of the name, only together with `roots`, because everybody can get a certificate from a public authority. MySQL makes a certificate without a name for itself, and `ca.pem` in its data folder is the authority. |
+| `security=disable` | No encryption. Everybody on the way can read and change everything. |
+| `socket=/run/mysqld/mysqld.sock` | A local socket: `mysql://app@/shop?socket=...` |
+
+The module knows the logins `caching_sha2_password`, `mysql_native_password`
+and `ed25519` of MariaDB. With the first one, the server has to see the password
+itself once after its start. That happens only over TLS or a local socket. On
+any other connection the login fails and the reason says what to do. No server
+gets a file, or the password over a connection that others can read.
+
+### Transactions and errors of MySQL
+
+`mysqlFinish` rolls back what is not committed, so `addOrderOn` above can return
+early. An error of the server starts with its number and its code of five
+characters. Any other ends with the server:
+
+```text
+1062 23000 Duplicate entry 'ada' for key 'users.name'
+the statement has 2 question marks for values, found 1 values
+the result has more than 1000000 rows, which maxRows allows. Ask for fewer with LIMIT: db.internal:3306
+timed out after 10000 ms: db.internal:3306
+```
+
+After most errors a transaction goes on, and `commit` keeps the other
+statements. After a deadlock, `1213`, the server has rolled back all of it.
+Every statement but `rollback` then fails, so none runs outside of the
+transaction by mistake, and `commit` is never `Ok` for a part. Repeat the whole
+transaction after `1213`, and after `1205` too.
+
+`db.timeoutMillis` limits a whole call, 10 seconds if you do not change it. Then
+a second connection stops the statement on the server, which can take another
+second. The server knows its connections by a number. When one address leads to
+several servers, that number can belong to another connection of the same user on
+the wrong one, so give each server an address of its own. An answer holds up to `db.maxRows` rows, 1,000,000 if you do not change
+it, and up to `db.maxBytes` bytes, 64 MiB, where each value counts 16 bytes more.
+
+All workers together open up to `db.connections` connections, 16 without a
+change. Each of them keeps 64 prepared statements of up to 16 KiB, so keep the
+text of a statement constant and put into values what changes. A connection on
+which you run `set`, `use`, `lock`, `flush` or `xa` is closed after its use, so
+that nobody else gets it. What other statements leave on a connection stays there
+for the next caller: remove a table of `create temporary table` and a lock of
+`get_lock` yourself, between `mysqlBegin` and `mysqlFinish`. `LOAD DATA LOCAL`, procedures that return rows and
+several statements in one text are not supported.
+
 ## Redis
 
 The module `redis` speaks to Redis and to servers with the same protocol:
@@ -1583,6 +1721,36 @@ fn main() uses net, connect, console {
 
 A guest who does not fetch the answers gets no new ones, so nobody can fill the memory. A process can have about 1,000 connections of this kind, and `acceptConnection` fails when there are more. So the door is left alone while 900 guests are there, and nobody can end the program by coming too often. A real protocol also ends connections on which nothing has happened for a while. For a local socket, write `openListener("unix:/run/app/app.sock", 0)`. Who may use it is decided by the rights of its folder.
 
+## UDP packets
+
+The module `udp` sends and receives single packets, for names, clocks, measurements, games and everything else that need not wait for lost ones. This server answers each packet with its length:
+
+```duoryn
+use udp
+
+fn main() uses net, connect, console {
+    let door = openUdp("127.0.0.1", 0)?
+    print(listenerPort(door))
+    while true {
+        match nextPacket(door, 60000)? {
+            Some(packet) {
+                match sendPacket(door, packet.sender, intText(packet.data.len)) {
+                    Ok(_) { }
+                    Err(reason) { eprint(packetPlace(packet.sender), reason) }
+                }
+            }
+            None { }
+        }
+    }
+}
+```
+
+`openUdp("::", 5000)` takes packets on all addresses, with IPv6 and IPv4. To ask another server, open one with port 0, send the question to `numericAddress("192.0.2.7", 5000)` and wait with `nextPacket(id, 1000)?`. `None` means that the time is over. Then ask again, because each packet can get lost, come twice or come late. `waitConnections` waits for packets and connections together.
+
+- Anybody can send packets to an open port and write another sender on them. Never act on a packet only because of its sender, and never answer a stranger with much more than what came in. Otherwise others use your server to flood somebody.
+- A sender can write any address on a packet, also one that nothing can go to. So look at the result of `sendPacket` as above. With a `?` behind it a stranger could end the server.
+- Up to about 1,200 bytes fit through every network. Larger packets, up to 65,507 bytes, get through only if all their parts do.
+
 ## Your own data files
 
 For most programs the [store](architecture.md#stores) is enough. A program that keeps its own large files, such as a database, an index or a queue, opens a file once and then works on any part of it:
@@ -1659,7 +1827,22 @@ fn main() uses connect, files, clock, random, env, console {
 }
 ```
 
-`s3Link` makes an address that anybody can use for some time, so a browser can load or store a file without passing it through your service. `s3GetRange` reads a part, `s3Head` only the properties, and `s3Delete` removes an object. `s3List` gives up to 1,000 objects and the text `next` for the following ones. Set `hostStyle` when the store wants the name of the bucket in the host. `s3Put` can store an object a second time when a kept connection breaks, which only matters together with `If-None-Match: *`. An object is in memory as a whole, and `maxBytes` limits it to 64 MiB unless you choose another value. There are no uploads in parts yet. `s3Request` signs any other operation for `fetch`. This one makes the bucket itself:
+`s3Link` makes an address that anybody can use for some time, so a browser can load or store a file without passing it through your service. `s3GetRange` reads a part, `s3Head` only the properties, and `s3Delete` removes an object. `s3List` gives up to 1,000 objects and the text `next` for the following ones. Set `hostStyle` when the store wants the name of the bucket in the host. `s3Put` can store an object a second time when a kept connection breaks, which only matters together with `If-None-Match: *`. An object is in memory as a whole, and `maxBytes` limits it to 64 MiB unless you choose another value.
+
+Large files go from the disk to the store and back without that:
+
+```duoryn
+use s3
+
+fn saveAndFetch(bucket: S3Bucket) -> Result<Bool> uses connect, files, clock, random {
+    s3PutFile(bucket, "backup/monday.db", "/var/lib/app/copy.db", [])?
+    return Ok(s3GetFile(bucket, "backup/monday.db", "/var/lib/app/again.db")? != None)
+}
+```
+
+They move in parts of 8 MiB, four at a time, and take about 40 MiB of memory however large the file is. A part that fails gets three more tries. The object appears in the store, and the file on the disk, only when all of it is there. An object that changes while it is read is an error. When the last answer of the store gets lost, the reason of `s3PutFile` starts with `unclear whether the object is stored`: ask with `s3Head` or store the file again.
+
+`s3Request` signs any other operation for `fetch`. This one makes the bucket itself:
 
 ```duoryn
 use client
@@ -1928,18 +2111,20 @@ fn mayEnter(user: Option<User>, password: Text) -> Bool {
 ```
 
 `passwordHash` returns a text such as
-`$pbkdf2-sha256$i=600000$jh2g/8FT7pt26nEbwQ1TUA$VgGhFQHiyApuzshA7yKlB1HoG5bPYVmgqmA1AbpSdHo`,
-with PBKDF2, HMAC-SHA-256, 600,000 rounds and a random salt. Store it as it is.
-`passwordMatches` also reads texts of other programs in this form, with 1 to
-10,000,000 rounds and a key of 32 bytes. If a stored text does not start with
-`$pbkdf2-sha256$i=600000$`, replace it after the next successful login.
+`$argon2id$v=19$m=19456,t=2,p=1$wy5ujLumw+DB2aHbxJValw$RwG+Ot0JMfrKBKLp/IcfIDEtO5INat7PioN9WO9nh3k`,
+with Argon2id, 19 MiB of memory, two rounds and a random salt. Store it as it is.
+`passwordMatches` also reads texts of other programs in this form, and those with
+`$pbkdf2-sha256$i=600000$` that Duoryn made up to 0.12.0. `passwordOutdated(stored)`
+tells that a text is older or weaker than new ones. Then store a new one after the
+next successful login, when the password is there.
 
-- One call takes about 65 ms of processor time, or 370 ms on a processor
-  without instructions for SHA. Its worker is busy that long. Limit the
-  attempts per account and per address, or strangers can keep all workers
-  busy.
+- One call takes about 80 ms of processor time and 19 MiB of memory. Its worker is
+  busy that long. Limit the attempts per account and per address, or strangers can
+  keep all workers busy.
 - An empty or damaged text never matches and takes as long as a good one. The
-  function `mayEnter` above therefore does not reveal which names exist.
+  function `mayEnter` above therefore does not reveal which names exist. A wrong
+  password for a text of PBKDF2 takes only about as long. Until such users have a new
+  text, somebody who measures many attempts could still tell them from unknown names.
 - The comparison takes the same time for every password.
 - The same letters can have two forms in Unicode, such as an `é` of one or two
   characters. They are different passwords.
@@ -2061,9 +2246,10 @@ Take `randomBytes(32)?` for every new secret. A signature with P-256 takes about
 
 ## Encrypted connections
 
-`fetch` and the module `postgres` speak TLS 1.3 themselves. An `https`
-address needs no further setting, and there is no way to switch the checks
-off.
+`fetch` and the modules `postgres`, `mysql`, `redis` and `mail` speak TLS 1.3
+themselves. An `https` address needs no further setting, and there is no way to
+switch the checks off. For `mysql` see
+[its own settings](#encryption-and-passwords-of-mysql).
 
 ```duoryn
 use client
@@ -2083,7 +2269,7 @@ fn main() uses connect, files, clock, random, console {
 | --- | --- |
 | `roots` in a `FetchRequest`, `sslrootcert` in a PostgreSQL address | Trust the authorities in this PEM file instead of those of the system. |
 | `sslmode=verify-full` or `sslmode=require` | Encrypt and check the certificate with its host name. Unlike in libpq, `require` checks as much as `verify-full`. |
-| `sslmode=verify-ca` | Encrypt and check the certificate, but not its host name. |
+| `sslmode=verify-ca` | Encrypt and check the certificate, but not its host name. This needs an authority of your own in `sslrootcert`, because everybody can get a certificate from a public one. |
 | `sslmode=disable`, or no `sslmode` | Do not encrypt. `prefer` and `allow` are errors, because an attacker could switch encryption off. |
 | `channel_binding=require` in a PostgreSQL address | Refuse a server that cannot tie the login to its certificate. Without it, the client does so whenever the server can. |
 
