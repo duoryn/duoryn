@@ -1,0 +1,334 @@
+// The processes of a server: workers, those that stand in for waiting ones, and jobs.
+
+// New connections announce themselves once, so accept until none is left.
+// Queue all but the last one for other workers and serve that one here.
+fn __httpAccept(callback: Int) {
+    let pool = __word(__POOL)
+    let listener = __word(__LISTENER) - 1
+    var held = 0
+    // Somebody else may have the number of the listener once the server stops.
+    if __stopping() { return }
+    while true {
+        __httpMark()
+        let fd = __sys(288, listener, 0, 0, 526336, 0, 0)
+        var e = 0
+        if fd >= __word(pool + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 { e = __httpAdmit(fd) }
+        __httpMark()
+        if e != 0 {
+            if __word(__TLS) != 0 && __tlsWaiting() > __word(pool + 40) / 4 { __httpEvictOne(true) }
+            if held != 0 { __httpWait(held - 1, __httpEntry(held - 1), __word(pool + 16) + 20) }
+            held = 0
+            // The system always gives the lowest free number.
+            if fd > __httpPlaces(pool) && !__httpMakeRoom(__httpLater(1, __httpOpen() - __httpPlaces(pool))) {
+                if __httpSeldom(pool + 1064) { __eprint(__join(__join("a client was refused with 503, because the server has ", __intText(__httpOpen())), " connections and none of them is idle")) }
+                __httpReject(fd, e, __httpBusy())
+            } else { held = fd + 1 }
+        } else if fd == -23 || fd == -24 || fd == -12 || fd == -105 {
+            if !__httpEvictOne(false) {
+                // Only the other clients of this worker can make room. The listener comes up again.
+                if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
+                __pause(1000000)
+                __store(__EVENT, 2147483649)
+                __store(__EVENT_DATA, listener)
+                __sys(233, __word(__QUEUE), 3, listener, __EVENT, 0, 0)
+                return
+            }
+        } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 || fd == -95 {
+            if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
+            return
+        }
+    }
+}
+
+// What a process of the pool does first.
+fn __httpJoin(parent: Int, index: Int) {
+    __followParent(parent)
+    // A lock or a time limit from before serveHttp belongs to the supervisor.
+    __store(__FILE_LOCK, 0)
+    __store(__KEPT_ALARM, 0)
+    __store(__WORKER, __httpSlot(index))
+    __store(__OWNER, 2 + 2 * index)
+    // A client that disconnects must not end the worker with SIGPIPE.
+    let action = __SIGNAL_ACTION
+    __store(action, 1)
+    __store(action + 8, 0)
+    __store(action + 16, 0)
+    __store(action + 24, 0)
+    if __sys(13, 13, action, 0, 8, 0, 0) != 0 { __fail("cannot configure worker signals\n") }
+}
+
+// A lock and a time limit belong to one request, one message or one run. What a
+// function left behind when it ended early must not reach the next one.
+fn __turnOver() {
+    if __word(__LINKS_OPEN) != 0 { __linkEnd() }
+    if __word(__FILE_LOCK) != 0 { __unlockFile() }
+    if __word(__KEPT_ALARM) != 0 {
+        __timeLimit(0)
+        __store(__KEPT_ALARM, 0)
+    }
+}
+
+// Every job has a process of its own behind the workers. Until serveHttp
+// starts, the jobs wait at __JOBS with three words each: the function, the
+// pause and the name. Their number stands at __JOB_COUNT. The pool has two
+// shared words for each from pool + 2048 on: when the next run is due, and 1
+// during a run, 2 when no further run may start or 3 when somebody has called
+// for the next one.
+//
+// From pool + 2304 on, eight more words serve wakeOn and wake: a number that
+// grows with every call, and the checksums of up to seven names that the
+// current or last run waits for. The process keeps their address at __WAKE_NAMES
+// and the number that it saw first at __WAKE_SEEN, or -1.
+fn __runEvery(pause: Int, job: Int, name: Int) {
+    let n = __word(__JOB_COUNT)
+    if pause < 1 || pause > 86400000 { __tooSmallOrLarge("expected a pause of 1 to 86400000 ms", pause) }
+    if n == 16 { __fail("expected at most 16 jobs\n") }
+    let place = __JOBS + 24 * n
+    __store(place, job)
+    __store(place + 8, 1000000 * pause)
+    __store(place + 16, name)
+    __store(__JOB_COUNT, n + 1)
+}
+
+// Whether the server that this process belongs to has been asked to stop.
+fn __stopping() -> Bool {
+    let pool = __word(__POOL)
+    return pool != 0 && __word(pool) != 0
+}
+
+// End this process with SIGALRM after some time, and never with 0. An earlier
+// end that somebody else has set, such as that of a test, stays. The first
+// call keeps it at __KEPT_ALARM, where -1 stands for none.
+fn __timeLimit(millis: Int) {
+    if millis < 0 || millis > 86400000 { __tooSmallOrLarge("expected a time limit of 0 to 86400000 ms", millis) }
+    let kept = __KEPT_ALARM
+    let timer = __room(32)
+    let now = __nanos()
+    if __word(kept) == 0 {
+        __needSignal(14)
+        __sys(36, 0, timer, 0, 0, 0, 0)
+        let rest = 1000000000 * __word(timer + 16) + 1000 * __word(timer + 24)
+        if rest > 0 { __store(kept, now + rest) } else { __store(kept, -1) }
+    }
+    var left = 1000000 * millis
+    if __word(kept) > 0 && (millis == 0 || __word(kept) - now < left) {
+        left = __word(kept) - now
+        if left < 1000 { left = 1000 }
+    }
+    __store(timer, 0)
+    __store(timer + 8, 0)
+    __store(timer + 16, left / 1000000000)
+    __store(timer + 24, left % 1000000000 / 1000)
+    __sys(38, 0, timer, 0, 0, 0, 0)
+    __free(timer, 32)
+}
+
+fn __signal(name: Int) -> Int {
+    let n = __word(name)
+    let text = __room(n + 8)
+    __flatten(text, name)
+    __drop(name)
+    let hash = __checksum(text, n) + 1
+    __free(text, n + 8)
+    return hash
+}
+
+// Let the next run start as soon as somebody calls wake with this name. A call
+// between this moment and the end of the run counts as well. Outside of a
+// server, as in a test, there is no next run.
+fn __wakeOn(name: Int) {
+    let names = __word(__WAKE_NAMES)
+    let hash = __signal(name)
+    if names == 0 { return }
+    if __word(__WAKE_SEEN) < 0 { __store(__WAKE_SEEN, __word(names)) }
+    for i in 1..8 {
+        if __word(names + 8 * i) == hash { return }
+        if __word(names + 8 * i) == 0 {
+            __store(names + 8 * i, hash)
+            return
+        }
+    }
+    __fail("one run waits for at most seven names\n")
+}
+
+// Start the next run of one function that waits for this name. When all of
+// them are busy, each looks once more after its run.
+fn __wake(name: Int) -> Bool {
+    let pool = __word(__POOL)
+    let hash = __signal(name)
+    if pool == 0 { return false }
+    var found = false
+    for turn in 0..2 {
+        for job in 0..__word(__JOB_COUNT) {
+            let names = pool + 2304 + 64 * job
+            for i in 1..8 {
+                if __word(names + 8 * i) == hash && (turn == 1 || __cas(pool + 2056 + 16 * job, 0, 3)) {
+                    __atomicAdd(names, 1)
+                    __sys(202, names, 1, 1, 0, 0, 0)
+                    found = true
+                }
+            }
+            if found && turn == 0 { return true }
+        }
+    }
+    return found
+}
+
+// What a process of the pool did last: a job, a request or nothing.
+fn __httpWork(slot: Int, job: Int) -> Int {
+    if job >= 0 { return __dup(__word(__JOBS + 24 * job + 16)) }
+    if __word(slot + 64) == 0 { return "a worker without a request" }
+    __calm(slot + 72, slot + 72 + __word(slot + 64), false)
+    return __span(slot + 72, __word(slot + 64))
+}
+
+fn __httpJob(number: Int, parent: Int, index: Int) {
+    __httpJoin(parent, index)
+    let pool = __word(__POOL)
+    let place = __JOBS + 24 * number
+    let shared = pool + 2048 + 16 * number
+    let names = pool + 2304 + 64 * number
+    __store(__JOB_NAME, __word(place + 16))
+    __store(__WAKE_NAMES, names)
+    __store(__WAKE_SEEN, -1)
+    __store(__httpSlot(index) + 32, 1)
+    while true {
+        // The names of the last run count, also when another process made it.
+        let listens = __word(names + 8) != 0
+        var seen = __word(__WAKE_SEEN)
+        if seen < 0 { seen = __word(names) }
+        var left = __word(shared) - __nanos()
+        // Free memory goes back to the system before a long pause. A function
+        // that somebody may call keeps it for the first tenth of a second.
+        var trims = left > 100000000
+        if trims && !listens {
+            __trimPages()
+            trims = false
+        }
+        while left > 0 && __word(names) == seen && __word(shared + 8) != 3 {
+            if trims { left = 100000000 }
+            if !listens { __pause(left) } else {
+                __store(__PAUSE_TIME, left / 1000000000)
+                __store(__PAUSE_NANOS, left % 1000000000)
+                __sys(202, names, 0, seen % 4294967296, __PAUSE_TIME, 0, 0)
+            }
+            if trims && __word(names) == seen {
+                __trimPages()
+                trims = false
+            }
+            left = __word(shared) - __nanos()
+        }
+        __store(shared, __nanos() + __word(place + 8))
+        if !__cas(shared + 8, 0, 1) && !__cas(shared + 8, 3, 1) { __quit(0) }
+        for i in 1..8 { __store(names + 8 * i, 0) }
+        __store(__WAKE_SEEN, -1)
+        __apply(__word(place), 0)
+        __turnOver()
+        __cas(shared + 8, 1, 0)
+        if __word(pool) != 0 { __quit(0) }
+    }
+}
+
+fn __httpWorker(callback: Int, parent: Int, index: Int) {
+    __httpJoin(parent, index)
+    let listener = __word(__LISTENER) - 1
+    let queue = __word(__QUEUE)
+    let event = __WORKER_EVENT
+    let extra = index >= __word(__word(__POOL) + 80) + __word(__JOB_COUNT)
+    // A predecessor may have died between two clients.
+    __httpAccept(callback)
+    while true {
+        var wait = -1
+        if extra { wait = 500 }
+        if __canTrim() || __word(__SOCKET_BUFFER_USED) != 0 || __word(__TLS_USED) != 0 { wait = 100 }
+        let n = __sys(232, queue, event, 1, wait, 0, 0)
+        if n == 0 {
+            if extra && __httpLeaves() {
+                __store(__httpSlot(index) + 40, -1)
+                __quit(0)
+            }
+            __trimPages()
+            __store(__ALLOCATIONS_SEEN, __word(__ALLOCATIONS))
+            if __word(__SOCKET_BUFFER_USED) != 0 { __sys(28, __word(__SOCKET_BUFFER), 1187840, 4, 0, 0, 0) }
+            __store(__SOCKET_BUFFER_USED, 0)
+            if __word(__TLS_USED) != 0 { __sys(28, __word(__TLS), 143360, 4, 0, 0, 0) }
+            __store(__TLS_USED, 0)
+        } else if n == 1 {
+            let data = __word(event + 4)
+            let fd = data % 4294967296
+            if data == listener {
+                __httpAccept(callback)
+            } else {
+                let e = __httpEntry(fd)
+                if __httpClaim(e) {
+                    // A late event can name an earlier client of this descriptor.
+                    if __word(e + 8) == data / 4294967296 { __httpServe(fd, e, callback) } else { __httpWait(fd, e, __word(e + 16)) }
+                }
+            }
+        } else if n != -4 { __fail("cannot wait for connections\n") }
+    }
+}
+
+fn __httpLater(a: Int, b: Int) -> Int {
+    if a > b { return a }
+    return b
+}
+
+// A handler that waits, for another server, a store, a lock, a program, a slow reader or
+// the clock, needs no processor. So another process stands in for its worker meanwhile,
+// and `workers` of them are always there to compute. The word at +40 of a record is 1
+// while its process waits, 2 while its request computes for long, see __httpLong, and -1
+// when it leaves because there are too many.
+//
+// The words of the pool: how many wait at +1128, workers with those that stand in at
+// +1136, 1 at +1144 when the supervisor has been called, the most processes at +1152, how
+// many may leave at +1160 and the records in use at +1168. A process can die between its
+// own word and the sum, so the supervisor counts again at every tick. A wrong sum starts
+// one process too many or too late, and nothing else depends on it.
+fn __handlerWaits() {
+    let slot = __word(__WORKER)
+    if slot == 0 || __word(__WAKE_NAMES) != 0 { return }
+    // One that has computed for long is in the sum already.
+    if __word(slot + 40) != 0 {
+        __cas(slot + 40, 2, 1)
+        return
+    }
+    let pool = __word(__POOL)
+    __store(slot + 40, 1)
+    __atomicAdd(pool + 1128, 1)
+    let all = __word(pool + 1136)
+    if all - __word(pool + 1128) < __word(pool + 80) && all < __word(pool + 1152) && __cas(pool + 1144, 0, 1) { __httpCalls(pool) }
+}
+
+// SIGURG only wakes the supervisor, which then counts for itself.
+fn __httpCalls(pool: Int) { __sys(62, __word(pool + 56), 23, 0, 0, 0, 0) }
+
+fn __handlerGoesOn() {
+    let slot = __word(__WORKER)
+    if slot == 0 || __word(slot + 40) != 1 { return }
+    __store(slot + 40, 0)
+    __atomicAdd(__word(__POOL) + 1128, -1)
+}
+
+// The end of a request that has computed for long
+fn __handlerEnds(slot: Int) {
+    if __word(slot + 40) == 2 && __cas(slot + 40, 2, 0) { __atomicAdd(__word(__POOL) + 1128, -1) }
+}
+
+// Whether this process, which has nothing to do, leaves.
+fn __httpLeaves() -> Bool {
+    let place = __word(__POOL) + 1160
+    var left = __word(place)
+    while left > 0 {
+        if __cas(place, left, left - 1) { return true }
+        left = __word(place)
+    }
+    return false
+}
+
+// The most requests that wait at the same time beside the workers.
+fn __waitLimit(limit: Int) {
+    if limit < 0 || limit > 8192 { __tooSmallOrLarge("expected a wait limit of 0 to 8192 requests", limit) }
+    if __word(__WORKER) != 0 { __fail("waitLimit belongs in main, before serveHttp\n") }
+    __store(__WAIT_LIMIT, limit + 1)
+}

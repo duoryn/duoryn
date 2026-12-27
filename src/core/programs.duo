@@ -1,0 +1,555 @@
+// Other programs: `runCommand` and its relatives, with their input, output, time limit
+// and end.
+
+fn __createFile(path: Int, data: Int) -> Int {
+    let written = __fresh(__dup(path), data)
+    if __word(written + 32) != 0 {
+        __drop(written)
+        return __confirmed(path)
+    }
+    __drop(path)
+    return written
+}
+
+fn __fresh(path: Int, data: Int) -> Int {
+    let code = __freshCode(__dup(path), data)
+    if code != 0 { return __createError(path, code) }
+    __drop(path)
+    return __success(1, 0)
+}
+
+fn __freshCode(path: Int, data: Int) -> Int {
+    let fd = __open(__dup(path), 193)
+    if fd < 0 {
+        __drop(path)
+        __drop(data)
+        return fd
+    }
+    __rememberCreated(fd)
+    var done = 0
+    var code = 0
+    while done < __word(data) && code == 0 {
+        let n = __sys(1, fd, __addr(data, done), __chunk(data, done), 0, 0, 0)
+        if n > 0 { done += n } else if n == 0 { code = -5 } else if n != -4 { code = n }
+    }
+    __drop(data)
+    if code == 0 { code = __sys(74, fd, 0, 0, 0, 0, 0) }
+    if __close(fd) != 0 && code == 0 { code = -5 }
+    if code != 0 {
+        let scratch = __SCRATCH
+        __pathAt(scratch, path)
+        __discardCreated(scratch)
+    }
+    __drop(path)
+    return code
+}
+
+// Activate a release in a dedicated, user-owned installation tree.
+// No ordinary file may be replaced. A stale staging link blocks an update.
+fn __activateSlot(root: Int, slot: Int) -> Int {
+    let path = __SCRATCH
+    let temp = path + 4096
+    let target = temp + 4096
+    let m = __word(slot)
+    var valid = m > 0 && m < 65 && __word(root) < 4070 && __pathAt(target, slot)
+    for i in 0..m { if __byte(__addr(slot, i)) == 47 { valid = false } }
+    if !valid || __byte(target) == 46 {
+        __drop(root)
+        return __error(__join("expected a name of up to 64 bytes without a slash and without a dot at its start, found ", __quote(__excerpt(slot, 0))))
+    }
+    // The link itself is no version, and one that leads nowhere would end the installation.
+    let folder = __join(__join(__dup(root), "/"), __dup(slot))
+    var found = -22
+    if __pathAt(path, folder) { found = __openAt(path, 2162688) }
+    if found >= 0 { __close(found) }
+    if found < 0 || __isText(slot, "current") {
+        __drop(slot)
+        __drop(root)
+        if found >= 0 {
+            __drop(folder)
+            return __error("current is the link itself, expected the name of a version")
+        }
+        return __pathError(folder, found)
+    }
+    __drop(folder)
+    __drop(slot)
+    let link = __join(__dup(root), "/current")
+    let next = __join(root, "/.duoryn-new")
+    var problem = 0
+    if !__pathAt(path, link) || !__pathAt(temp, next) { problem = __pathError(__dup(link), -22) }
+    let existing = __sys(89, path, target + 128, 4096, 0, 0, 0)
+    var code = existing
+    if problem == 0 && existing == -2 {
+        code = __sys(88, target, path, 0, 0, 0, 0)
+        if code != 0 { problem = __createError(__dup(link), code) }
+    } else if problem == 0 && existing < 0 {
+        problem = __pathError(__dup(link), existing)
+        if existing == -22 {
+            __drop(problem)
+            problem = __error(__join("expected the link of an installation, found something else: ", __dup(link)))
+        }
+    } else if problem == 0 {
+        code = __sys(88, target, temp, 0, 0, 0, 0)
+        if code != 0 { problem = __createError(__dup(next), code) } else {
+            code = __sys(82, temp, path, 0, 0, 0, 0)
+            if code != 0 {
+                __sys(87, temp, 0, 0, 0, 0, 0)
+                problem = __pathError(__dup(link), code)
+            }
+        }
+    }
+    __drop(next)
+    if problem != 0 {
+        __drop(link)
+        return problem
+    }
+    return __confirmed(link)
+}
+
+// Whether a read returns at once: something has arrived, or the input is over.
+fn __inputWaiting() -> Bool {
+    if __word(__INPUT_AT) < __word(__INPUT_END) { return true }
+    __store(__POLL, 4294967296)
+    return __sys(7, __POLL, 1, 0, 0, 0, 0) != 0
+}
+
+fn __readExact(n: Int) -> Int { return __readInput(n, 0) }
+fn __readUpTo(n: Int) -> Int { return __readInput(n, 1) }
+
+fn __readInput(n: Int, partial: Int) -> Int {
+    if n < 0 || n > 16777216 { return __error("input length outside 0..16 MiB") }
+    let data = __bytes(n, 0)
+    var done = 0
+    let pos = __word(__INPUT_AT)
+    let end = __word(__INPUT_END)
+    if n > 0 && pos < end {
+        done = __min(n, end - pos)
+        __copy(__addr(data, 0), __INPUT + pos, done)
+        __store(__INPUT_AT, pos + done)
+    }
+    while done < n {
+        let count = __receive(__addr(data, done), n - done)
+        if count > 0 {
+            done += count
+        } else if count == 0 && partial == 1 {
+            return __success(__take(data, done), 1)
+        } else if count != -4 {
+            __drop(data)
+            return __error("incomplete input")
+        }
+    }
+    return __success(data, 1)
+}
+
+// Parent waits for the isolated task. The child's heap and compiler tables
+// disappear on exit, including after a failed compilation.
+fn __forkWait() -> Int {
+    __needSignal(17)
+    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
+    let pid = __sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        // Whoever ends the parent does not want the answer any more.
+        __followParent(parent)
+        return 0
+    }
+    if pid < 0 { return -1 }
+    let status = __FILE_INFO
+    var done = __sys(61, pid, status, 0, 0, 0, 0)
+    while done == -4 { done = __sys(61, pid, status, 0, 0, 0, 0) }
+    if done != pid || __word(status) % 4294967296 != 0 { return -1 }
+    return 1
+}
+
+// Other programs. The ends of a run are 64 bytes: both ends of three pipes for
+// input, output and errors, the descriptor of the process, its number at +28
+// and at +32 whether they are in use. A pool keeps them in its shared memory,
+// since its processes share their descriptors as well. When one of them dies
+// during a run, the supervisor closes them and ends the program with
+// everything that it has started.
+//
+// The room starts with 64 bytes for the child's copy of these numbers and
+// with 64 bytes for the ends of a program without a pool. Then follow the
+// reason of a failed start or a status at +128, what SIGPIPE does during and
+// after the run at +136 and +168, an empty signal mask at +200 and the output
+// and the errors so far at +208 and +216. Behind them come the addresses of
+// the arguments and of the environment, the texts, 4,160 bytes for the search
+// and 64 KiB for reading.
+fn __programEnds(slot: Int) -> Int {
+    let pool = __word(__POOL)
+    return pool + 2232320 + 640 * __word(pool + 40) + (slot - pool - 4096) / 4
+}
+
+// This process can die at every step, and the supervisor then does the rest. So
+// the word that says that there is something to do changes last.
+fn __endProgram(ends: Int) {
+    if __word(ends + 32) == 0 { return }
+    let pid = __number32(ends + 28)
+    // The kernel writes the number of the descriptor first and starts the program then.
+    // When that fails, or this process is killed within it, the kernel takes the
+    // descriptor back but leaves the number here, and another worker can have it already.
+    // The pid proves that the program has started.
+    if pid == 4294967295 { __putEnd(ends, 6, 4294967295) } else if pid != 0 { __sys(62, -pid, 9, 0, 0, 0, 0) }
+    __putEnd(ends, 7, 0)
+    for i in 0..7 { __closeEnd(ends, i) }
+    __store(ends + 32, 0)
+}
+
+// Write one of the eight numbers of 32 bits, with a single store of two. After a
+// sudden end the supervisor finds the old number or the new one and nothing between.
+fn __putEnd(ends: Int, i: Int, value: Int) {
+    var low = value
+    var high = __number32(ends + 4 * i + 4)
+    if i % 2 == 1 {
+        low = __number32(ends + 4 * i - 4)
+        high = value
+    }
+    if high > 2147483647 { high -= 4294967296 }
+    __store(ends + i / 2 * 8, high * 4294967296 + low)
+}
+
+// The bytes of a text and a zero byte, or -1 when it contains a zero byte or
+// no mark behind its first character.
+fn __plainLength(text: Int, mark: Int) -> Int {
+    var seen = mark == 0
+    for i in 0..__word(text) {
+        let c = __byte(__addr(text, i))
+        if c == 0 { return -1 }
+        if c == mark && i > 0 { seen = true }
+    }
+    if !seen { return -1 }
+    return __word(text) + 1
+}
+
+fn __plainSize(list: Int, mark: Int) -> Int {
+    var size = 0
+    for i in 0..__word(list) {
+        let n = __plainLength(__word(list + 32 + 8 * i), mark)
+        if n < 0 { return -1 }
+        size += n
+    }
+    return size
+}
+
+// Texts of a list, one after the other, with their addresses.
+fn __plainTexts(places: Int, list: Int, to: Int) -> Int {
+    var at = to
+    for i in 0..__word(list) {
+        let text = __word(list + 32 + 8 * i)
+        __store(places + 8 * i, at)
+        __flatten(at, text)
+        at += __word(text) + 1
+    }
+    return at
+}
+
+// Whether one of the first n variables has the name of this entry.
+fn __overridden(places: Int, n: Int, entry: Int) -> Bool {
+    var size = 0
+    while __byte(entry + size) != 0 && __byte(entry + size) != 61 { size += 1 }
+    for i in 0..n { if __differ(__word(places + 8 * i), entry, size + 1) == size + 1 { return true } }
+    return false
+}
+
+// The file of a program: its path, or the first match in the folders of PATH.
+fn __programFile(envp: Int, name: Int, place: Int) -> Int {
+    var n = 0
+    while __byte(name + n) != 0 {
+        if __byte(name + n) == 47 { return name }
+        n += 1
+    }
+    var from = place + 4096
+    let usual = "/usr/local/bin:/usr/bin:/bin"
+    __copy(from, usual + 24, __word(usual))
+    var i = 0
+    while __word(envp + 8 * i) != 0 {
+        if __differ(__word(envp + 8 * i), "PATH=" + 24, 5) == 5 {
+            from = __word(envp + 8 * i) + 5
+            break
+        }
+        i += 1
+    }
+    let info = __FILE_INFO
+    while true {
+        var m = 0
+        while __byte(from + m) != 0 && __byte(from + m) != 58 { m += 1 }
+        if m + n + 3 <= 4096 {
+            __copy(place, from, m)
+            var end = place + m
+            if m == 0 {
+                __writeByte(place, 46)
+                end += 1
+            }
+            __writeByte(end, 47)
+            __copy(end + 1, name, n + 1)
+            if __sys(4, place, info, 0, 0, 0, 0) == 0 && __word(info + 24) / 4096 % 16 == 8 && __sys(21, place, 1, 0, 0, 0, 0) == 0 { return place }
+        }
+        if __byte(from + m) == 0 { return 0 }
+        from += m + 1
+    }
+}
+
+// Forget the descriptor first. Another worker can get its number at once.
+fn __closeEnd(ends: Int, i: Int) {
+    let fd = __number32(ends + 4 * i)
+    if fd == 4294967295 { return }
+    __httpMark()
+    __putEnd(ends, i, 4294967295)
+    if __word(__WORKER) != 0 { __fileBelongs(fd, 0) }
+    __sys(3, fd, 0, 0, 0, 0, 0)
+    __httpMark()
+}
+
+// The kernel has written new descriptors to these ends. See __fileUse for the count.
+fn __newEnds(ends: Int, from: Int, to: Int) {
+    if __word(__WORKER) != 0 { for i in from..to { __fileBelongs(__number32(ends + 4 * i), 0) } }
+}
+
+// The child. It runs in the memory and on the stack of its parent, which
+// waits meanwhile. So it makes system calls only and never returns.
+fn __becomeProgram(room: Int, parent: Int, file: Int, envp: Int, folder: Int) {
+    // The program ends with the process that started it.
+    if __sys(157, 1, 9, 0, 0, 0, 0) != 0 || __sys(110, 0, 0, 0, 0, 0, 0) != parent { __quit(1) }
+    // A group of its own, so that a time limit reaches its children too.
+    __sys(109, 0, 0, 0, 0, 0, 0)
+    // Move the ends away from 0, 1 and 2 first.
+    let input = __sys(72, __number32(room), 1030, 10, 0, 0, 0)
+    let output = __sys(72, __number32(room + 12), 1030, 10, 0, 0, 0)
+    let errors = __sys(72, __number32(room + 20), 1030, 10, 0, 0, 0)
+    var code = 24
+    if input >= 0 && output >= 0 && errors >= 0 {
+        __sys(33, input, 0, 0, 0, 0, 0)
+        __sys(33, output, 1, 0, 0, 0, 0)
+        __sys(33, errors, 2, 0, 0, 0, 0)
+        __sys(13, 13, room + 136, 0, 8, 0, 0)
+        __sys(14, 2, room + 200, 0, 8, 0, 0)
+        __sys(436, 3, 4294967295, 4, 0, 0, 0)
+        code = 1000
+        if __byte(folder) == 0 || __sys(80, folder, 0, 0, 0, 0, 0) == 0 { code = -__sys(59, file, room + 224, envp, 0, 0, 0) }
+    }
+    __store(room + 128, code)
+    __quit(127)
+}
+
+fn __startFailure(code: Int) -> Int {
+    if code == 2 { return ": program not found" }
+    if code == 1 || code == 13 { return ": permission denied" }
+    if code == 7 { return ": arguments too long" }
+    if code == 8 { return ": not a program for this system" }
+    if code == 24 { return ": too many open files" }
+    if code == 1000 { return ": cannot enter its folder" }
+    return ": the system refused"
+}
+
+// Move what a pipe holds to the output or the errors, up to a megabyte.
+fn __drain(room: Int, ends: Int, which: Int, buffer: Int, limit: Int) -> Int {
+    let place = room + 200 + 8 * which
+    var total = 0
+    for i in 0..16 {
+        let fd = __number32(ends + 8 * which)
+        if fd == 4294967295 { return total }
+        let n = __sys(0, fd, buffer, 65536, 0, 0, 0)
+        if n > 0 {
+            __store(place, __join(__word(place), __span(buffer, n)))
+            total += n
+            if __word(__word(place)) > limit { return total }
+        } else if n == -11 { return total } else if n != -4 { __closeEnd(ends, 2 * which) }
+    }
+    return total
+}
+
+// A signal that would end this process has to wait while a program runs, since
+// everything that the program has started must end first. The result is a
+// descriptor that shows such a signal, or -24 without a free one. The signals
+// that have their usual meaning stand at +104 and those blocked before at +112.
+// In a pool the supervisor does this work.
+fn __holdSignals(room: Int) -> Int {
+    if __word(__WORKER) != 0 { return 4294967295 }
+    var held = 0
+    var bit = 1
+    for number in 1..16 {
+        // SIGHUP, SIGINT, SIGQUIT, SIGALRM and SIGTERM
+        if number < 4 || number > 13 {
+            __sys(13, number, 0, __POLL, 8, 0, 0)
+            if __word(__POLL) == 0 { held += bit }
+        }
+        bit *= 2
+    }
+    __store(room + 104, held)
+    __sys(14, 0, room + 104, room + 112, 8, 0, 0)
+    let signals = __sys(289, -1, room + 104, 8, 526336, 0, 0)
+    if signals < 0 { __sys(14, 2, room + 112, 0, 8, 0, 0) }
+    return signals
+}
+
+// A signal that has come in the meantime takes effect here.
+fn __releaseSignals(room: Int, signals: Int) {
+    if signals == 4294967295 { return }
+    __sys(3, signals, 0, 0, 0, 0, 0)
+    __sys(14, 2, room + 112, 0, 8, 0, 0)
+}
+
+// Start the program and follow it to its end. The status then stands in the
+// room. The result is 0 or the reason of a failure.
+fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, timeoutMs: Int, limit: Int, buffer: Int, signals: Int) -> Int {
+    let deadline = __nanos() + 1000000 * timeoutMs
+    __needSignal(17)
+    var ends = room + 64
+    if __word(__WORKER) != 0 { ends = __programEnds(__word(__WORKER)) }
+    __fill(ends, 255, 32)
+    __store(ends + 32, 1)
+    for i in 0..3 {
+        // The kernel writes the numbers where the supervisor finds them.
+        __httpMark()
+        let made = __sys(293, ends + 8 * i, 524288, 0, 0, 0, 0) == 0
+        if made { __newEnds(ends, 2 * i, 2 * i + 2) }
+        __httpMark()
+        if !made {
+            __endProgram(ends)
+            return __startFailure(24)
+        }
+    }
+    __copy(room, ends, 24)
+    __store(room + 128, 0)
+    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
+    // The child shares this memory until it becomes the program, and this
+    // process waits for that. So the size of its memory costs no time. The
+    // kernel also gives a descriptor that tells the end of the child. It writes
+    // the pid before the child runs, because this process can be killed while
+    // it waits, and then the supervisor has to end what the program has started.
+    __httpMark()
+    let pid = __sys(56, 16797969, 0, ends + 24, ends + 28, 0, 0)
+    if pid == 0 { __becomeProgram(room, parent, file, envp, folder) }
+    if pid > 0 && __number32(ends + 24) != 4294967295 { __newEnds(ends, 6, 7) }
+    __httpMark()
+    if pid < 0 {
+        __endProgram(ends)
+        return __startFailure(0)
+    }
+    __closeEnd(ends, 0)
+    __closeEnd(ends, 3)
+    __closeEnd(ends, 5)
+    var problem = 0
+    if __word(room + 128) != 0 { problem = __startFailure(__word(room + 128)) }
+    // Writing to a program that no longer reads must not end this one.
+    __store(room + 136, 1)
+    __sys(13, 13, room + 136, room + 168, 8, 0, 0)
+    __sys(72, __number32(ends + 4), 4, 2048, 0, 0, 0)
+    __sys(72, __number32(ends + 8), 4, 2048, 0, 0, 0)
+    __sys(72, __number32(ends + 16), 4, 2048, 0, 0, 0)
+    // An old kernel has no such descriptor. Then look every five milliseconds.
+    let known = __number32(ends + 24) != 4294967295
+    let source = __solid(__dup(input))
+    let all = __word(source)
+    var sent = 0
+    if all == 0 { __closeEnd(ends, 1) }
+    let fds = __POLL
+    var over = false
+    var stopped = false
+    while problem == 0 && !over {
+        let left = deadline - __nanos()
+        if stopped { problem = " was ended, as a signal asked this program to end" } else if left <= 0 {
+            problem = __join(__join(" took longer than ", __intText(timeoutMs)), " ms")
+        } else {
+            var pause = left / 1000000 + 1
+            if !known && pause > 5 { pause = 5 }
+            __store(fds, 17179869184 + __number32(ends + 4))
+            __store(fds + 8, 4294967296 + __number32(ends + 8))
+            __store(fds + 16, 4294967296 + __number32(ends + 16))
+            __store(fds + 24, 4294967296 + __number32(ends + 24))
+            __store(fds + 32, 4294967296 + signals)
+            __sys(7, fds, 5, pause, 0, 0, 0)
+            stopped = __word(fds + 32) / 281474976710656 != 0
+            let ended = !known || __word(fds + 24) / 281474976710656 != 0
+            if sent < all {
+                let n = __sys(1, __number32(ends + 4), __addr(source, sent), __min(65536, all - sent), 0, 0, 0)
+                if n > 0 { sent += n } else if n != -11 && n != -4 { sent = all }
+                if sent == all { __closeEnd(ends, 1) }
+            }
+            // First look whether it has ended, then read what is left.
+            if ended && __sys(61, pid, room + 128, 1, 0, 0, 0) == pid { over = true }
+            var more = 1
+            while more > 0 {
+                more = __drain(room, ends, 1, buffer, limit) + __drain(room, ends, 2, buffer, limit)
+                if __word(__word(room + 208)) > limit || __word(__word(room + 216)) > limit {
+                    problem = __join(__join(" wrote more than ", __intText(limit)), " bytes")
+                    more = 0
+                }
+                if __nanos() > deadline { more = 0 }
+            }
+        }
+    }
+    // A program that has ended by itself may leave others running.
+    if over { __putEnd(ends, 7, 0) }
+    __endProgram(ends)
+    if !over {
+        __sys(62, pid, 9, 0, 0, 0, 0)
+        while __sys(61, pid, room + 128, 0, 0, 0, 0) == -4 {}
+    }
+    __drop(source)
+    __sys(13, 13, room + 168, 0, 8, 0, 0)
+    return problem
+}
+
+// words are the program and its arguments, variables NAME=value entries on
+// top of the environment. The list holds the status, the output, the errors.
+fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: Int, limit: Int) -> Int {
+    let given = __given() + 24 + 8 * __argc()
+    var own = 0
+    while __word(given + 8 * own) != 0 { own += 1 }
+    let count = __word(words)
+    let extra = __word(variables)
+    let a = __plainSize(words, 0)
+    let b = __plainSize(variables, 61)
+    let c = __plainLength(folder, 0)
+    var result = 0
+    if timeoutMs < 1 || timeoutMs > 86400000 { result = __error(__found("expected a time limit of 1 to 86400000 ms", timeoutMs)) } else if limit < 0 || limit > 1073741824 { result = __error(__found("expected an output limit of 0 to 1073741824 bytes", limit)) } else if b < 0 { result = __error("expected NAME=value for every variable of a program") } else if a < 0 || c < 0 { result = __error("zero byte in an argument or folder of a program") } else if count == 0 || __word(__word(words + 32)) == 0 { result = __error("expected the name of a program") } else {
+        let size = 224 + 8 * (count + extra + own + 2) + a + b + c + 4160 + 65536
+        let room = __map(size)
+        let envp = room + 232 + 8 * count
+        var at = __plainTexts(room + 224, words, envp + 8 * (extra + own + 1))
+        at = __plainTexts(envp, variables, at)
+        var n = extra
+        for i in 0..own {
+            let entry = __word(given + 8 * i)
+            if !__overridden(envp, extra, entry) {
+                __store(envp + 8 * n, entry)
+                n += 1
+            }
+        }
+        __flatten(at, folder)
+        __store(room + 208, "")
+        __store(room + 216, "")
+        let file = __programFile(envp, __word(room + 224), at + c)
+        var problem = __startFailure(2)
+        if file != 0 {
+            let signals = __holdSignals(room)
+            problem = __startFailure(24)
+            if signals >= 0 {
+                problem = __followProgram(room, file, envp, at, input, timeoutMs, limit, at + c + 4160, signals)
+                __releaseSignals(room, signals)
+            }
+        }
+        let output = __word(room + 208)
+        let errors = __word(room + 216)
+        let status = __word(room + 128) % 4294967296
+        __free(room, size)
+        if problem == 0 {
+            // A signal that ended the program counts as 128 and its number.
+            var code = status / 256 % 256
+            if status % 128 != 0 { code = 128 + status % 128 }
+            result = __success(__listPush(__listPush(__listPush(__references(3), __intText(code)), output), errors), 1)
+        } else {
+            __drop(output)
+            __drop(errors)
+            // A program that did not start has a reason behind a colon.
+            var text = __dup(__word(words + 32))
+            if __byte(__start(problem)) == 58 { text = __join("cannot start ", text) }
+            result = __error(__join(text, problem))
+        }
+    }
+    __drop(words)
+    __drop(variables)
+    __drop(folder)
+    __drop(input)
+    return result
+}

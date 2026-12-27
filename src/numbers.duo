@@ -50,3 +50,101 @@ fn numberCall(id: Int, sig: Int) -> Int uses workspace, console {
     }
     return -1
 }
+
+// The other operations of numbers have names that belong to the language, see dispatch.
+
+// The 64 bits of an Int: single bits, shifts and results without a check.
+fn wordCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if sig == 11 && (named(id, "bitAnd") || named(id, "bitOr") || named(id, "bitXor")) {
+        emit("59 58")
+        if named(id, "bitAnd") { emit("48 21 c8") } else if named(id, "bitOr") { emit("48 09 c8") } else { emit("48 31 c8") }
+        return 1
+    }
+    // Shift the 64-bit pattern. Every count outside 0..63 gives zero.
+    if sig == 11 && (named(id, "shiftLeft") || named(id, "shiftRight")) {
+        emit("59 58")
+        if named(id, "shiftLeft") { emit("48 d3 e0") } else { emit("48 d3 e8") }
+        emit("48 83 f9 40 48 19 d2 48 21 d0")
+        return 1
+    }
+    // The same with the sign in the free places. Such a count becomes 63.
+    if sig == 11 && named(id, "shiftRightSigned") {
+        emit("59 58 48 83 f9 40 48 19 d2 48 83 f2 ff 48 09 d1 48 83 e1 3f 48 d3 f8")
+        return 1
+    }
+    // The lower and the upper 64 bits of a result, without a check.
+    if sig == 11 && (named(id, "wrapAdd") || named(id, "wrapSub") || named(id, "wrapMul") || named(id, "mulHigh")) {
+        emit("59 58")
+        if named(id, "wrapAdd") { emit("48 01 c8") }
+        else if named(id, "wrapSub") { emit("48 29 c8") }
+        else if named(id, "wrapMul") { emit("48 0f af c1") }
+        else { emit("48 f7 e9 48 89 d0") }
+        return 1
+    }
+    if named(id, "swapBytes") && sig == 1 {
+        emit("58 48 0f c8")
+        return 1
+    }
+    return -1
+}
+
+// Arithmetic that gives a Result in place of a failure.
+fn checkedCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if sig == 11 && (named(id, "tryDiv") || named(id, "tryRem")) {
+        effect(64)
+        if named(id, "tryDiv") { emit("6a 00") } else { emit("6a 01") }
+        runtime("__checkedDivision")
+        return typeOf(2, 1)
+    }
+    if sig == 11 && (named(id, "tryAdd") || named(id, "trySub") || named(id, "tryMul")) {
+        effect(64)
+        emit("59 58")
+        if named(id, "tryAdd") { emit("48 01 c8") }
+        else if named(id, "trySub") { emit("48 29 c8") }
+        else { emit("48 0f af c1") }
+        emit("0f 80")
+        let failed = reserve()
+        pushValue()
+        makeChoice(1, false)
+        let done = jump()
+        bind(failed)
+        runtime("__arithmeticError")
+        bind(done)
+        return typeOf(2, 1)
+    }
+    return -1
+}
+
+// Numbers from other types and as texts.
+fn convertCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "toFloat") && sig == 1 {
+        emit("58 f2 48 0f 2a c0 66 48 0f 7e c0")
+        return 5
+    }
+    if named(id, "tryToInt") && sig == 5 {
+        effect(64)
+        runtime("__tryToInt")
+        return typeOf(2, 1)
+    }
+    if named(id, "parseInt") && sig == 3 {
+        effect(64)
+        runtime("__parseInt")
+        return typeOf(2, 1)
+    }
+    if named(id, "parseFloat") && sig == 3 {
+        effect(64)
+        runtime("__parseFloat")
+        return typeOf(2, 5)
+    }
+    if named(id, "intText") && sig == 1 {
+        effect(64)
+        runtime("__intText")
+        return 3
+    }
+    if named(id, "floatText") && sig == 5 {
+        effect(64)
+        runtime("__floatText")
+        return 3
+    }
+    return -1
+}

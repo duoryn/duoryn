@@ -1,0 +1,338 @@
+// The environment, random bytes, clocks, and the reports of `simulate` and `profile`.
+
+fn __appDir() -> Int {
+    let name = "/proc/self/exe"
+    let p = __SCRATCH
+    __flatten(p, name)
+    __writeByte(p + __word(name), 0)
+    let n = __sys(89, p, p + 4096, 4096, 0, 0, 0)
+    if n <= 0 || n == 4096 {
+        __fail("cannot locate executable\n")
+    }
+    var i = n
+    while i > 0 && __byte(p + 4096 + i - 1) != 47 {
+        i -= 1
+    }
+    return __utf8(__span(p + 4096, i))
+}
+
+// The system keeps only the lowest eight bits, so 256 would look like a success.
+fn __status(code: Int) {
+    if code < 0 || code > 255 { __tooSmallOrLarge("expected a status from 0 to 255", code) }
+    __quit(code)
+}
+
+// Capture the identity of an exclusively created output. Never remove an
+// older staging file or follow a symlink during failure cleanup.
+fn __rememberCreated(fd: Int) {
+    let stat = __CREATED_FILE
+    __store(stat - 8, __sys(5, fd, stat, 0, 0, 0, 0) + 1)
+}
+
+fn __discardCreated(path: Int) {
+    let stat = __CREATED_FILE
+    let now = stat + 160
+    if __word(stat - 8) == 1 && __sys(6, path, now, 0, 0, 0, 0) == 0 && __word(now) == __word(stat) && __word(now + 8) == __word(stat + 8) {
+        __sys(87, path, 0, 0, 0, 0, 0)
+    }
+    __store(stat - 8, 0)
+}
+
+fn __intText(n: Int) -> Int {
+    let base = __INT_TEXT
+    return __span(base, __writeInt(n, base) - base)
+}
+
+// The same behind a text. With room for the longest number, its digits go there at once.
+fn __joinNumber(a: Int, n: Int) -> Int {
+    let place = __word(a + 16)
+    if __word(a + 8) == 1 && __word(a + 24) == 0 && place > 0 {
+        let old = __word(a)
+        var room = 0
+        if place == a + 32 { room = __min(__word(__word(__areaOf(a) + 40) + 8) - 32, 2016) } else { room = __min(__word(a + 32), 1073741824) }
+        if old + 24 <= room {
+            let size = __writeInt(n, place + old) - place
+            __store(a, size)
+            __copiedMore(size - old)
+            __account(size - old)
+            __store(__REUSED_BYTES, __word(__REUSED_BYTES) + old)
+            return a
+        }
+    }
+    return __join(a, __intText(n))
+}
+
+fn __stat(label: Int, n: Int) {
+    __send(2, label + 24, __word(label))
+    let start = __STAT_TEXT
+    let size = __decimal(start, n)
+    __send(2, start, size)
+}
+
+fn __environment(key: Int) -> Int {
+    let n = __word(key)
+    var pos = __given() + 24 + 8 * __argc()
+    while __word(pos) != 0 && n > 0 {
+        let entry = __word(pos)
+        var k = 0
+        while __byte(entry + k) != 0 && __byte(entry + k) != 61 { k += 1 }
+        if k == n && __byte(entry + k) == 61 && __equalSpan(key, entry, n) {
+            let start = entry + k + 1
+            var end = start
+            while __byte(end) != 0 { end += 1 }
+            let text = __span(start, end - start)
+            let result = __tryText(text)
+            if __word(result + 32) != 0 { return result }
+            return __error(__join("the environment variable has ", __field(result, 1)))
+        }
+        pos += 8
+    }
+    return __error(__join("the environment variable is not set: ", key))
+}
+
+fn __randomBytes(count: Int) -> Int {
+    if count < 0 || count > 16777216 { return __error(__found("expected 0 to 16777216 random bytes", count)) }
+    let data = __bytes(count, 0)
+    var pos = 0
+    while pos < count {
+        let n = __sys(318, __addr(data, pos), count - pos, 0, 0, 0, 0)
+        if n > 0 { pos += n } else if n != -4 {
+            __drop(data)
+            return __error(__join("the system gives no random bytes: ", __reason(n)))
+        }
+    }
+    return __success(data, 1)
+}
+
+// The kernel maps an ELF image into every process that reads the clocks
+// without a system call. Remember its function at __CLOCK_CODE, or 1 when there
+// is none. Its symbols end where their names begin.
+fn __clockCode() -> Int {
+    __store(__CLOCK_CODE, 1)
+    let image = __auxiliary(33)
+    if image == 0 { return 1 }
+    var shift = 0
+    var entry = 0
+    for i in 0..__byte(image + 56) {
+        let part = image + __word(image + 32) + 56 * i
+        let kind = __number32(part)
+        if kind == 1 && shift == 0 { shift = image + __word(part + 8) - __word(part + 16) }
+        if kind == 2 { entry = image + __word(part + 8) }
+    }
+    if shift == 0 || entry == 0 { return 1 }
+    var names = 0
+    var symbol = 0
+    while __word(entry) != 0 {
+        if __word(entry) == 5 { names = shift + __word(entry + 8) }
+        if __word(entry) == 6 { symbol = shift + __word(entry + 8) }
+        entry += 16
+    }
+    if symbol == 0 { return 1 }
+    while symbol + 24 <= names {
+        let name = names + __number32(symbol)
+        if __differ(name, "__vdso_clock_gettime" + 24, 20) == 20 && __byte(name + 20) == 0 && __word(symbol + 8) != 0 { __store(__CLOCK_CODE, shift + __word(symbol + 8)) }
+        symbol += 24
+    }
+    return __word(__CLOCK_CODE)
+}
+
+// The place of the seconds and nanoseconds of clock 0, the time of day, or 1,
+// which never goes back.
+fn __clock(kind: Int) -> Int {
+    let t = __CLOCK_TIME
+    var code = __word(__CLOCK_CODE)
+    if code == 0 { code = __clockCode() }
+    if code > 1 && __askClock(code, kind, t) == 0 { return t }
+    if __sys(228, kind, t, 0, 0, 0, 0) != 0 { __fail("clock unavailable\n") }
+    return t
+}
+
+fn __unixMillis() -> Int {
+    let t = __clock(0)
+    return __word(t) * 1000 + __word(t + 8) / 1000000
+}
+
+fn __sleepMillis(delay: Int) {
+    if delay < 0 || delay > 86400000 { __tooSmallOrLarge("expected a pause of 0 to 86400000 ms", delay) }
+    let t = __PAUSE_TIME
+    if __word(__WAKE_NAMES) != 0 && !__stopping() {
+        // In a job the end of the server ends this pause as well. One that begins later
+        // is a whole one, or a loop that never asks whether to stop would run hot.
+        let end = __nanos() + 1000000 * delay
+        var left = 1000000 * delay
+        while left > 0 && !__stopping() {
+            __store(t, left / 1000000000)
+            __store(t + 8, left % 1000000000)
+            __sys(202, __word(__POOL), 0, 0, t, 0, 0)
+            left = end - __nanos()
+        }
+        return
+    }
+    __store(t, delay / 1000)
+    __store(t + 8, delay % 1000 * 1000000)
+    __handlerWaits()
+    var status = __sys(35, t, t, 0, 0, 0, 0)
+    while status == -4 { status = __sys(35, t, t, 0, 0, 0, 0) }
+    __handlerGoesOn()
+}
+
+fn __nanos() -> Int {
+    let t = __clock(1)
+    return __word(t) * 1000000000 + __word(t + 8)
+}
+
+// While a program is profiled, a timer interrupts each of its processes once in a
+// millisecond of work. The code behind the start of the program then counts the address
+// where the processor was. The counters of 4 bytes, one for each byte of the program, stand
+// at 17587891077120 in memory that all processes share, and the last one counts every place
+// outside. The sums for the functions follow. The linker writes the table of functions, and
+// the word at __SAMPLES has its address, or 0 when nobody counts.
+fn __profileStart(table: Int) {
+    __store(__REPORT_START, __nanos())
+    if __sys(9, 17587891077120, 285212672, 3, 1064993, -1, 0) != 17587891077120 { return }
+    let space = __sys(9, 0, 65536, 3, 34, -1, 0)
+    let action = __POLL
+    if space <= 0 { return }
+    // A place of its own for the handler, which can come when the stack is nearly full
+    __store(action, space)
+    __store(action + 8, 0)
+    __store(action + 16, 65536)
+    if __sys(131, action, 0, 0, 0, 0, 0) != 0 { return }
+    __needSignal(27)
+    __store(action, __word(__IMAGE) + __word(table))
+    __store(action + 8, 469762048)
+    __store(action + 16, __word(__IMAGE) + __word(table + 8))
+    __store(action + 24, 0)
+    if __sys(13, 27, action, 0, 8, 0, 0) != 0 { return }
+    __store(__SAMPLES, table)
+    __takeSamples()
+}
+
+// A new process begins without a timer.
+fn __takeSamples() { if __word(__SAMPLES) != 0 { __sampleEach(1000) } }
+
+fn __sampleEach(micros: Int) {
+    let t = __POLL
+    __store(t, 0)
+    __store(t + 8, micros)
+    __store(t + 16, 0)
+    __store(t + 24, micros)
+    __sys(38, 2, t, 0, 0, 0, 0)
+}
+
+// Add up the samples of every function, and give the number of all.
+fn __sumSamples(table: Int) -> Int {
+    let counters = 17587891077120
+    let sums = counters + 268435464
+    var all = __number32(counters + 268435456)
+    var at = table + 24
+    for i in 0..__word(table + 16) {
+        var sum = 0
+        let first = counters + 4 * __number32(at)
+        for j in 0..__number32(at + 4) { sum += __number32(first + 4 * j) }
+        __store(sums + 8 * i, sum)
+        all += sum
+        at += 16 + __number32(at + 8) + __number32(at + 12)
+    }
+    return all
+}
+
+// The functions that took most of the time, the first one at the top.
+fn __tellSamples(json: Int) {
+    let table = __word(__SAMPLES)
+    let sums = 17587891077120 + 268435464
+    let all = __sumSamples(table)
+    let outside = __number32(17587891077120 + 268435456)
+    if json != 0 { __stat(",\"samples\":", all) __stat(",\"outside_samples\":", outside) __tell(",\"functions\":[") } else {
+        __stat("Time by function, ", all)
+        __tell(" samples\n")
+    }
+    var shown = 0
+    var more = all > 0
+    while more && (json != 0 || shown < 20) {
+        var best = -1
+        var place = 0
+        var at = table + 24
+        for i in 0..__word(table + 16) {
+            if __word(sums + 8 * i) > 0 && (best < 0 || __word(sums + 8 * i) > __word(sums + 8 * best)) {
+                best = i
+                place = at
+            }
+            at += 16 + __number32(at + 8) + __number32(at + 12)
+        }
+        // The short list leaves out everything below a tenth of a percent.
+        more = best >= 0 && (json != 0 || __word(sums + 8 * best) * 1000 >= all)
+        if more {
+            let count = __word(sums + 8 * best)
+            __store(sums + 8 * best, 0)
+            let length = __number32(place + 8)
+            if json != 0 {
+                if shown > 0 { __tell(",") }
+                __tell("{")
+                __send(2, place + 16 + length, __number32(place + 12))
+                __stat(",\"samples\":", count)
+                __tell("}")
+            } else {
+                __tellShare(count * 1000 / all)
+                __send(2, place + 16, length)
+                __tell("\n")
+            }
+            shown += 1
+        }
+    }
+    if json != 0 { __tell("]") } else if outside > 0 {
+        __tellShare(outside * 1000 / all)
+        __tell("outside of the program, such as the clock of the system\n")
+    }
+}
+
+// A share in tenths of a percent
+fn __tellShare(share: Int) {
+    if share < 100 { __tell(" ") }
+    __stat("  ", share / 10)
+    __stat(".", share % 10)
+    __tell(" %  ")
+}
+
+fn __tell(text: Int) { __send(2, text + 24, __word(text)) }
+
+fn __report(json: Int) {
+    if __word(__SAMPLES) != 0 { __sampleEach(0) }
+    // Pages that only wait for their next use do not belong to the program.
+    __trimPages()
+    let started = __word(__REPORT_START)
+    var elapsed = 0
+    if started != 0 { elapsed = __nanos() - started }
+    if json != 0 {
+        __stat("{\"peak_bytes\":", __peak())
+        if started != 0 { __stat(",\"elapsed_ns\":", elapsed) }
+        __stat(",\"live_bytes\":", __live())
+        __stat(",\"copied_bytes\":", __copied())
+        __stat(",\"shared_bytes\":", __shared())
+        __stat(",\"mapped_bytes\":", __word(__MAPPED_BYTES))
+        __stat(",\"peak_mapped_bytes\":", __word(__PEAK_MAPPED))
+        __stat(",\"metadata_bytes\":", __word(__METADATA_BYTES))
+        __stat(",\"peak_metadata_bytes\":", __word(__PEAK_METADATA))
+        __stat(",\"allocations\":", __word(__ALLOCATIONS))
+        __stat(",\"released_by_projection_bytes\":", __word(__PROJECTED_BYTES))
+        __stat(",\"packed_list_bytes\":", __word(__LIST_BYTES))
+        __stat(",\"peak_packed_list_bytes\":", __word(__PEAK_LISTS))
+        __stat(",\"reused_prefix_bytes\":", __word(__REUSED_BYTES))
+        if __word(__SAMPLES) != 0 { __tellSamples(json) }
+        __send(2, "}\n" + 24, 2)
+    } else {
+        if started != 0 { __stat("Elapsed ns ", elapsed) __send(2, "\n" + 24, 1) }
+        __stat("Payload bytes   peak ", __peak())
+        __stat("   live ", __live())
+        __stat("   copied ", __copied())
+        __stat("   shared ", __shared())
+        __stat("\nMapped bytes    peak ", __word(__PEAK_MAPPED))
+        __stat("   live ", __word(__MAPPED_BYTES))
+        __stat("   peak metadata ", __word(__PEAK_METADATA))
+        __stat("\nAllocations ", __word(__ALLOCATIONS))
+        __stat("   reused prefixes ", __word(__REUSED_BYTES))
+        __stat("   released by projection ", __word(__PROJECTED_BYTES))
+        __send(2, "\n" + 24, 1)
+        if __word(__SAMPLES) != 0 { __tellSamples(json) }
+    }
+}

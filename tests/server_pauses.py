@@ -20,6 +20,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import runtime
+
 ROOT = Path(__file__).resolve().parents[1]
 DUO = ROOT / "duoryn"
 # The functions that share something with other processes.
@@ -91,7 +94,7 @@ def slow(source):
 
 def named(output):
     """The report of a failure with the names of functions in place of their lines."""
-    lines = (ROOT / "src/core.duo").read_text(encoding="utf-8").split("\n")
+    lines = runtime.source().split("\n")
     return re.sub(r"line (\d+)", lambda m: lines[int(m[1]) - 1].split("(")[0].removeprefix("fn "), output)
 
 
@@ -106,7 +109,7 @@ def main():
     end, seed, failed, slept = time.monotonic() + options.seconds, options.seed, 0, set()
     with tempfile.TemporaryDirectory(prefix="duoryn-pauses-") as folder:
         core, compiler = Path(folder) / "core.duo", Path(folder) / "duoryn"
-        text, places = slow((ROOT / "src/core.duo").read_text(encoding="utf-8"))
+        text, places = slow(runtime.source())
         core.write_text(text, encoding="utf-8")
         subprocess.run([DUO, "bootstrap", ROOT / "src/compiler.duo", core, "-o", compiler], check=True, stdout=subprocess.DEVNULL)
         while time.monotonic() < end and not failed:

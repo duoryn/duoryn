@@ -1,0 +1,338 @@
+// Answers in parts, files as answers, and connections that a handler joins with another
+// server.
+
+// A handler may send its response in parts. Mode 1 is chunked framing, 2
+// ends with the connection and 3 has failed. Each part waits for a slow
+// client as long as it takes at least 4 KiB in 10 seconds, within the deadline of
+// the handler.
+fn __streamWrite(p: Int, n: Int, flags: Int) -> Bool {
+    return __clientPush(__word(__CLIENT) - 1, p, n, flags, true)
+}
+
+fn __streamPush(fd: Int, p: Int, n: Int, flags: Int) -> Bool {
+    var done = 0
+    var look = -1
+    var quiet = 0
+    while true {
+        let k = __httpPush(fd, p + done, n - done, flags)
+        if k < 0 { return false }
+        done += k
+        if done == n { return true }
+        __store(__POLL, 17179869184 + fd)
+        __handlerWaits()
+        let ready = __sys(7, __POLL, 1, 500, 0, 0, 0)
+        __handlerGoesOn()
+        if ready < 0 && ready != -4 || __streamYields(fd) { return false }
+        if ready > 0 {
+            look = -1
+            quiet = 0
+        } else if ready == 0 {
+            // The first look comes when the buffers on the way are full.
+            let left = __httpLeft(fd)
+            if look < 0 || left + 4096 <= look {
+                look = left
+                quiet = 0
+            } else {
+                quiet += 1
+                if quiet == 20 { return false }
+            }
+        }
+    }
+}
+
+// Whether this worker gives up its client, because requests wait for a worker while
+// more than half of them wait for readers of streams. The slowest reader goes, if it
+// has not taken 64 KiB within two seconds or is behind the time limit of its request,
+// which sendPart may extend. The outbox of the client, which only
+// WebSockets use, holds at +48 the tick at which its worker waited last, and at +40
+// how many ticks in a row requests have been waiting.
+fn __streamYields(fd: Int) -> Bool {
+    let pool = __word(__POOL)
+    let tick = __word(pool + 16)
+    let box = __outboxAt(pool, fd)
+    if __word(box + 48) == tick { return false }
+    __store(box + 48, tick)
+    let e = __httpEntry(fd)
+    __httpGiven(fd, e)
+    __store(__POLL, 4294967296 + __word(__QUEUE))
+    if __sys(7, __POLL, 1, 0, 0, 0, 0) <= 0 {
+        __store(box + 40, 0)
+        return false
+    }
+    __store(box + 40, __word(box + 40) + 1)
+    let since = __slowSince(__word(__WORKER), e)
+    if __word(box + 40) < 2 || since > tick - 4 { return false }
+    // While the pool can grow, a slow reader keeps nobody waiting.
+    let workers = __word(pool + 1136)
+    if workers < __word(pool + 1152) { return false }
+    var waiting = 0
+    for i in 0..__word(pool + 1168) {
+        let slot = __httpSlot(i)
+        let other = __word(slot + 24) % 4294967296 - 1
+        if other >= 0 && __word(__httpEntry(other) + 24) != 6 && __word(__outboxAt(pool, other) + 48) >= tick - 1 {
+            waiting += 1
+            let from = __slowSince(slot, __httpEntry(other))
+            if from < since || from == since && other < fd { return false }
+        }
+    }
+    if 2 * waiting <= workers { return false }
+    __atomicAdd(pool + 1040, 1)
+    if __httpSeldom(pool + 1064) { __eprint(__join(__join(__httpWork(__word(__WORKER), -1), " was cut off in the middle of its answer, because requests wait and slow readers of streams keep "), __join(__intText(waiting), __join(" of the workers, which are ", __intText(workers))))) }
+    return true
+}
+
+fn __slowSince(slot: Int, e: Int) -> Int { return __min(__word(slot + 56), __word(e + 104)) }
+
+fn __startStream(status: Int, mime: Int) -> Bool { return __streamBegins(status, mime, -1) }
+
+fn __startSized(status: Int, mime: Int, length: Int) -> Bool {
+    if length < 0 { __tooSmallOrLarge("expected a length of at least 0 bytes", length) }
+    return __streamBegins(status, mime, length)
+}
+
+// With a length the parts go out as they are, in mode 5, and __ANSWER_LEFT counts what is left.
+fn __streamBegins(status: Int, mime: Int, length: Int) -> Bool {
+    if status < 200 || status > 599 || status == 204 || status == 205 || status == 304 { __tooSmallOrLarge("expected the status of an answer with a body, from 200 to 599 without 204, 205 and 304", status) }
+    if !__httpMime(mime) { __end(__badMime(mime)) }
+    if __word(__ANSWER_MODE) != 0 { __end("this answer has started already") }
+    var ok = __word(__CLIENT) != 0
+    if ok {
+        if __word(__word(__POOL)) != 0 { __store(__KEEP_ALIVE, 0) }
+        __httpDue(__word(__CLIENT) - 1, false)
+        var mode = 1
+        if length >= 0 { mode = 5 } else if __word(__MODERN) == 0 { mode = 2 __store(__KEEP_ALIVE, 0) }
+        __store(__ANSWER_LEFT, length)
+        __httpGives(__word(__CLIENT) - 1, __httpEntry(__word(__CLIENT) - 1))
+        let out = __word(__OUTPUT_BUFFER)
+        var size = length
+        if length < 0 { size = -mode }
+        let n = __httpHead(out, status, mime, size, __word(__KEEP_ALIVE) != 0)
+        ok = __streamWrite(out, n, 0)
+        if !ok { mode = 3 }
+        __store(__ANSWER_MODE, mode)
+    }
+    __drop(mime)
+    return ok
+}
+
+fn __sendPart(part: Int) -> Bool {
+    let mode = __word(__ANSWER_MODE)
+    let n = __word(part)
+    if __word(__CLIENT) != 0 && mode != 1 && mode != 2 && mode != 3 && mode != 5 { __end("sendPart needs startStream before it") }
+    if mode == 5 && __word(__HEAD_ONLY) == 0 {
+        let left = __word(__ANSWER_LEFT) - n
+        if left < 0 { __end(__join(__join("this answer has ", __intText(-left)), " bytes more than startStream has announced")) }
+        __store(__ANSWER_LEFT, left)
+    }
+    var ok = __word(__CLIENT) != 0 && mode != 3
+    if ok && n > 0 && __word(__HEAD_ONLY) == 0 {
+        var p = __CHUNK_HEAD
+        if mode == 1 {
+            let hex = "0123456789abcdef"
+            __store(p, 2573)
+            var left = n
+            while left > 0 {
+                p -= 1
+                __writeByte(p, __byte(hex + 24 + left % 16))
+                left /= 16
+            }
+        }
+        if mode == 1 && n <= 32000 {
+            // A small part goes out in one piece with its frame.
+            let out = __word(__OUTPUT_BUFFER)
+            let head = __CHUNK_DIGITS - p
+            __copy(out, p, head)
+            __flatten(out + head, part)
+            __copy(out + head + n, "\r\n" + 24, 2)
+            ok = __streamWrite(out, head + n + 2, 0)
+        } else {
+            if mode == 1 { ok = __streamWrite(p, __CHUNK_DIGITS - p, 32768) }
+            var done = 0
+            while ok && done < n {
+                let size = __chunk(part, done)
+                var flags = 0
+                if mode == 1 || done + size < n { flags = 32768 }
+                ok = __streamWrite(__addr(part, done), size, flags)
+                done += size
+            }
+            if ok && mode == 1 { ok = __streamWrite("\r\n" + 24, 2, 0) }
+        }
+        if !ok { __store(__ANSWER_MODE, 3) }
+        // The end of an answer with a known length is certain, so its time starts anew
+        // with each part. Otherwise a slow client could never load a large file.
+        let slot = __word(__WORKER)
+        if ok && mode == 5 && slot != 0 {
+            let since = __word(slot + 8)
+            if since > 0 { __cas(slot + 8, since, __word(__word(__POOL) + 16)) }
+        }
+    }
+    __drop(part)
+    return ok
+}
+
+// Whether the client has closed its side. A long handler can stop early.
+fn __clientGone() -> Bool {
+    let fd = __word(__CLIENT) - 1
+    if fd < 0 { return true }
+    if __word(__TLS) != 0 {
+        // Its goodbye stands in front of the end.
+        __store(__POLL, 35184372088832 + fd)
+        return __sys(7, __POLL, 1, 0, 0, 0, 0) > 0
+    }
+    let n = __sys(45, fd, __CHUNK_HEAD, 1, 66, 0, 0)
+    return n == 0 || n < 0 && n != -11 && n != -4
+}
+
+// Tie the client to another server: first come these bytes for the client, and then
+// whatever one of them sends goes to the other, until one ends. This is for what follows
+// a change of the protocol, such as WebSocket. The time limit of the handler does not
+// count here. A side whose bytes still wait gives no more, so nothing piles up. One that
+// takes nothing for 30 seconds is cut off. When the server stops, both can still say
+// goodbye: the connection ends once nobody has sent a byte for three seconds. False means
+// that nothing has begun.
+fn __joinConnection(id: Int, first: Int) -> Bool {
+    let fd = __word(__CLIENT) - 1
+    let slot = __word(__WORKER)
+    if __word(__ANSWER_MODE) != 0 { __end("this answer has started already") }
+    let link = __linkEntry(id)
+    if fd < 0 || slot == 0 || link == 0 || __word(link + 40) != 0 || !__joinFits(slot) {
+        __drop(first)
+        return false
+    }
+    __timeLimit(0)
+    __store(__ANSWER_MODE, 3)
+    __store(__KEEP_ALIVE, 0)
+    __httpDue(fd, false)
+    let e = __httpEntry(fd)
+    let other = id % 4294967296
+    var done = 0
+    var ok = true
+    while ok && done < __word(first) {
+        let size = __chunk(first, done)
+        ok = __clientPush(fd, __addr(first, done), size, 0, true)
+        done += size
+    }
+    __drop(first)
+    // A client that has gone without a word is found out after two minutes.
+    __store(__POLL, 1)
+    __sys(54, fd, 1, 9, __POLL, 4, 0)
+    __store(__POLL, 60)
+    __sys(54, fd, 6, 4, __POLL, 4, 0)
+    __store(__POLL, 15)
+    __sys(54, fd, 6, 5, __POLL, 4, 0)
+    __store(__POLL, 4)
+    __sys(54, fd, 6, 6, __POLL, 4, 0)
+    // What waits for the server lies at `out`, and what waits for the client at `back`.
+    // An early message of the client has come with the request.
+    let room = __room(131072)
+    var out = __word(__INPUT_BUFFER) + __word(__REQUEST_SIZE)
+    var outs = __word(__INPUT_SIZE) - __word(__REQUEST_SIZE)
+    __store(__INPUT_SIZE, __word(__REQUEST_SIZE))
+    var back = 0
+    var backs = 0
+    // When each side has taken something, or had nothing to take.
+    var outMoved = __nanos()
+    var backMoved = outMoved
+    var deaf = false
+    var ends = false
+    // While the server stops, when somebody has sent something, and 0 before that
+    var heard = 0
+    while ok && !(ends && outs == 0 && backs == 0) {
+        let now = __nanos()
+        if !__stopping() { heard = 0 } else if heard == 0 { heard = now }
+        if outs == 0 && !ends && !deaf {
+            out = room
+            outMoved = now
+            var n = __tlsRest(out, 16384)
+            if n == 0 { n = __clientRead(fd, e, out, 65536) }
+            if n > 0 {
+                outs = n
+                heard = now
+            } else if n != -11 && n != -4 { ends = true }
+        }
+        if backs == 0 && !ends {
+            backMoved = now
+            let n = __sys(45, other, room + 65536, 65536, 64, 0, 0)
+            if n > 0 {
+                back = room + 65536
+                backs = n
+                heard = now
+                if __word(__TLS) != 0 {
+                    backs = __tlsSeal(fd, room + 65536, n, -1, __word(__TLS) + 70656)
+                    back = __word(__TLS) + 70656
+                }
+            } else if n != -11 && n != -4 || deaf { ends = true }
+        }
+        var goes = false
+        if outs > 0 {
+            let n = __httpPush(other, out, outs, 0)
+            if n > 0 {
+                out += n
+                outs -= n
+                outMoved = now
+                goes = true
+            } else if n < 0 {
+                // The server has closed. What it has sent before is still for the client.
+                outs = 0
+                deaf = true
+                goes = true
+            }
+        }
+        if backs > 0 {
+            let n = __httpPush(fd, back, backs, 0)
+            if n > 0 {
+                back += n
+                backs -= n
+                backMoved = now
+                goes = true
+            } else if n < 0 { ok = false }
+        }
+        if outs > 0 && now - outMoved > 30000000000 || backs > 0 && now - backMoved > 30000000000 || heard != 0 && now - heard > 3000000000 { ok = false }
+        if ok && !goes && !(ends && outs == 0 && backs == 0) {
+            // 1 stands for input and 4 for room. A side of which nothing is asked stays out
+            // with the number -1, or its end would wake this process again and again.
+            var client = 0
+            var server = 0
+            if outs == 0 && !ends && !deaf { client = 1 }
+            if backs > 0 { client += 4 }
+            if backs == 0 && !ends { server = 1 }
+            if outs > 0 { server += 4 }
+            __store(__POLL, 4294967295)
+            __store(__POLL_MORE, 4294967295)
+            if client != 0 { __store(__POLL, client * 4294967296 + fd) }
+            if server != 0 { __store(__POLL_MORE, server * 4294967296 + other) }
+            __handlerWaits()
+            __sys(7, __POLL, 2, 1000, 0, 0, 0)
+            __handlerGoesOn()
+        }
+    }
+    __free(room, 131072)
+    return true
+}
+
+// Mark this process as joined, unless too few would stay for other requests: one in eight.
+fn __joinFits(slot: Int) -> Bool {
+    let pool = __word(__POOL)
+    let most = __word(pool + 1152)
+    __store(slot + 48, 1)
+    var joined = 0
+    for i in 0..__word(pool + 1168) { if __word(__httpSlot(i) + 48) == 1 { joined += 1 } }
+    if joined <= most - __httpLater(most / 8, 1) { return true }
+    __store(slot + 48, 0)
+    if __httpSeldom(pool + 1064) { __eprint(__join(__join("a visitor was not joined with another server, because ", __intText(joined - 1)), " others are and the rest of the processes stays for requests, see waitLimit")) }
+    return false
+}
+
+// The returned response supplies an optional last part.
+fn __endStream(response: Int) -> Bool {
+    if !__sendPart(__dup(__word(response + 48))) { return false }
+    if __word(__ANSWER_MODE) == 2 || __word(__HEAD_ONLY) != 0 { return true }
+    if __word(__ANSWER_MODE) == 5 {
+        // The client goes on waiting for the rest, so only the end of the connection tells it.
+        // When it has gone itself, nothing is wrong with the handler.
+        if __word(__ANSWER_LEFT) > 0 && __clientGone() { return false }
+        if __word(__ANSWER_LEFT) > 0 { __end(__join(__join("this answer lacks ", __intText(__word(__ANSWER_LEFT))), " of the bytes that startStream has announced")) }
+        return true
+    }
+    return __streamWrite("0\r\n\r\n" + 24, 5, 0)
+}

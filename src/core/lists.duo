@@ -1,0 +1,332 @@
+// Lists: numbers side by side for `dot`, reading and changing items, and rows of plain
+// records.
+
+// Lists have one contiguous block. A byte view can span several allocations.
+fn __dotLists(a: Int, b: Int) -> Int {
+    if __word(a) != __word(b) { __fail("dot requires equal vector lengths\n") }
+    let result = __dot64(a + 32, b + 32, __word(a))
+    __drop(a)
+    __drop(b)
+    return result
+}
+
+fn __contiguous(v: Int, offset: Int, n: Int) -> Int {
+    if __chunk(v, offset) >= n { return __addr(v, offset) }
+    let data = __alloc(n)
+    var pos = 0
+    while pos < n {
+        let size = __min(n - pos, __chunk(v, offset + pos))
+        __copy(data + pos, __addr(v, offset + pos), size)
+        pos += size
+    }
+    return data
+}
+
+// offset is in bytes. Each binary32 element is widened before multiplying.
+fn __dotAt(matrix: Int, offset: Int, query: Int) -> Int {
+    let n = __word(query)
+    if n % 4 != 0 || offset < 0 || offset > __word(matrix) - n {
+        __fail("invalid binary32 vector range\n")
+    }
+    var result = 0
+    if n != 0 {
+        let a = __contiguous(matrix, offset, n)
+        let b = __contiguous(query, 0, n)
+        result = __dot32(a, b, n / 4)
+        if __chunk(matrix, offset) < n { __release(a, n) }
+        if __chunk(query, 0) < n { __release(b, n) }
+    }
+    __drop(matrix)
+    __drop(query)
+    return result
+}
+
+fn __dotRows(matrix: Int, query: Int) -> Int {
+    let n = __word(query)
+    let size = __word(matrix)
+    if n == 0 || n % 4 != 0 || size % n != 0 || size / n > 16777216 {
+        __fail("invalid binary32 matrix shape\n")
+    }
+    let rows = size / n
+    let out = __packed(rows)
+    __store(out, rows)
+    if rows != 0 {
+        let a = __contiguous(matrix, 0, size)
+        let b = __contiguous(query, 0, n)
+        var i = 0
+        if n % 8 == 0 {
+            while i <= rows - 4 {
+                __dotFour(a + i * n, b, n, out + 32 + 8 * i)
+                i += 4
+            }
+        }
+        while i < rows {
+            __store(out + 32 + 8 * i, __dot32(a + i * n, b, n / 4))
+            i += 1
+        }
+        if __chunk(matrix, 0) < size { __release(a, size) }
+        if __chunk(query, 0) < n { __release(b, n) }
+    }
+    __drop(matrix)
+    __drop(query)
+    return out
+}
+
+fn __dotBytes(a: Int, b: Int) -> Int {
+    if __word(a) != __word(b) { __fail("dot32 requires equal vector lengths\n") }
+    return __dotAt(a, 0, b)
+}
+
+// Primitive elements use packed slots. A managed item owns one consumer.
+// Reuse an exclusive list when possible. Other readers keep the previous list.
+fn __listGet(p: Int, i: Int) -> Int {
+    if i < 0 || i >= __word(p) {
+        let n = __word(p)
+        __drop(p)
+        return __error(__badItem(i, n))
+    }
+    var owned = 1
+    if __word(p + 16) == -2 { owned = 0 }
+    return __success(__field(p, i), owned)
+}
+
+// Move the slots of a list with one owner to a larger block and append.
+// Children keep their references, so nothing is counted or copied singly. A
+// block with its own pages grows in place or is remapped by the kernel.
+// Lists with room for so many words use their whole slot or their last page.
+fn __listRoom(words: Int) -> Int {
+    if words > 1908 { return (8 * words + 32 + 4095) / 4096 * 512 - 4 }
+    return (__word(__sizeList(32 + 8 * __max(4, words)) + 8) - 32) / 8
+}
+
+// The same as far as whole rows fit there. The limit of a list counts its items.
+fn __rowsRoom(rows: Int, words: Int) -> Int {
+    let room = __listRoom(rows * words)
+    return __min(134217728 * words, room - room % words)
+}
+
+// The same list with room for so many words, of which an item takes some.
+fn __listGrow(p: Int, target: Int, words: Int) -> Int {
+    let used = 8 * words * __word(p)
+    let capacity = __word(p + 24)
+    let old = 32 + 8 * capacity
+    let size = 32 + 8 * target
+    var room = target
+    var q = 0
+    if old > 15296 {
+        q = __regrow(p, (old + 4095) / 4096 * 4096, 32 + used, size, size)
+        room = __word(__NEW_SIZE) / 8 - 4
+        if words > 1 { room -= room % words }
+    } else {
+        q = __alloc(size)
+        __copiedMore(used)
+        __copy(q, p, 32 + used)
+        __release(p, old)
+    }
+    if __word(q + 16) == -5 { __metadata(8 * (room - capacity)) } else { __bump(__LIST_BYTES, 8 * (room - capacity)) }
+    __store(q + 24, room)
+    return q
+}
+
+// The same list with one owner and room for one more row, which the caller writes. Only
+// this caller knows how many words a row of the empty list has.
+fn __rowRoom(p: Int, words: Int) -> Int {
+    let count = __word(p)
+    let used = count * words
+    let capacity = __word(p + 24)
+    if __word(p + 8) == 1 && used < capacity { return p }
+    if count >= 134217728 { __fail("a list has at most 134,217,728 items\n") }
+    let room = __rowsRoom(count + 1 + count / 2, words)
+    if __word(p + 8) == 1 && capacity > 0 { return __listGrow(p, room, words) }
+    let q = __rows(room / words, words)
+    __copy(q + 32, p + 32, 8 * used)
+    __copiedMore(8 * used)
+    __store(q, count)
+    __drop(p)
+    return q
+}
+
+// The same with a gap for a row in front of this one
+fn __rowGap(list: Int, i: Int, words: Int) -> Int {
+    let n = __word(list)
+    if i < 0 || i > n { __noItem(i, n) }
+    let p = __rowRoom(list, words)
+    let slot = p + 32 + 8 * words * i
+    __copy(slot + 8 * words, slot, 8 * words * (n - i))
+    __store(p, n + 1)
+    return p
+}
+
+// The list with one owner, for a change of a row that has to be there
+fn __rowOwn(p: Int, i: Int) -> Int {
+    if i < 0 || i >= __word(p) { __noItem(i, __word(p)) }
+    return __own(p)
+}
+
+// A record of its own with the words of a row. The record of a row has them behind its
+// first four words, as every small record.
+fn __rowRecord(from: Int, words: Int) -> Int {
+    let p = __record(words)
+    __store(p + 24, 0)
+    __copy(p + 32, from, 8 * words)
+    return p
+}
+
+// A list of n equal rows. As in __filledList, a large block of zeros needs no work.
+fn __filledRows(n: Int, record: Int, words: Int) -> Int {
+    if n < 0 || n > 134217728 { __tooSmallOrLarge("expected 0 to 134,217,728 items", n) }
+    let known = __word(__WAITING_BYTES)
+    let p = __rows(n, words)
+    var zeros = true
+    for k in 0..words { if __word(record + 32 + 8 * k) != 0 { zeros = false } }
+    if zeros {
+        if n * words <= 32764 || __word(__WAITING_BYTES) != known { __fill(p + 32, 0, 8 * words * n) }
+    } else if n > 0 {
+        __copy(p + 32, record + 32, 8 * words)
+        var done = 1
+        while done < n {
+            let more = __min(done, n - done)
+            __copy(p + 32 + 8 * words * done, p + 32, 8 * words * more)
+            done += more
+        }
+    }
+    __drop(record)
+    __store(p, n)
+    return p
+}
+
+// The list with a value in this place, which can be the one behind its last item.
+fn __listUpdate(p: Int, i: Int, value: Int) -> Int {
+    let count = __word(p)
+    let packed = __word(p + 16) != -5
+    let capacity = __word(p + 24)
+    if __word(p + 8) == 1 {
+        if i < count {
+            let slot = p + 32 + 8 * i
+            if !packed { __drop(__word(slot)) }
+            __store(slot, value)
+            return p
+        }
+        if count < capacity { return __add(p, value) }
+    }
+    var room = count
+    if i == count {
+        let limit = 134217728
+        if count >= limit { __fail("a list has at most 134,217,728 items\n") }
+        room = __min(limit, __listRoom(count + 1 + count / 2))
+        if __word(p + 8) == 1 && capacity > 0 { return __add(__listGrow(p, room, 1), value) }
+    }
+    var q = 0
+    if packed { q = __packed(room) } else { q = __references(room) }
+    __copy(q + 32, p + 32, 8 * count)
+    __copiedMore(8 * count)
+    if !packed {
+        __share(q, 0, i)
+        __share(q, i + 1, count)
+    }
+    __store(q + 32 + 8 * i, value)
+    __store(q, __max(count, i + 1))
+    __drop(p)
+    return q
+}
+
+fn __listPush(p: Int, value: Int) -> Int {
+    let n = __word(p)
+    if __word(p + 8) == 1 && n < __word(p + 24) {
+        __store(p + 32 + 8 * n, value)
+        __store(p, n + 1)
+        return p
+    }
+    return __listUpdate(p, __word(p), value)
+}
+
+// An update in place needs a value with one owner. Copy a single level when
+// another value shares it. The levels below stay shared.
+fn __own(p: Int) -> Int {
+    if __word(p + 8) == 1 { return p }
+    let n = __word(p)
+    let kind = __word(p + 16)
+    var used = 8 * n
+    var q = 0
+    if kind == -1 {
+        q = __record(n)
+        __copy(q + 24, p + 24, __recordSize(n) - 24)
+        __retainFields(q)
+    } else {
+        // The empty list belongs to nobody, so its copy has room for an item.
+        let room = __max(n, 1)
+        if kind == -5 { q = __references(room) } else if kind == -2 { q = __packed(room) } else {
+            let words = __itemWords(p)
+            used *= words
+            q = __rows(room, words)
+        }
+        __copy(q + 32, p + 32, used)
+        __store(q, n)
+        if kind == -5 { __share(q, 0, n) }
+    }
+    __copiedMore(used)
+    __drop(p)
+    return q
+}
+
+// One owner more for everything that belongs to a record
+fn __retainFields(p: Int) {
+    let end = p + __recordSize(__word(p))
+    var at = p + 24
+    while at < end {
+        var rest = __word(at)
+        var slot = at + 8
+        while rest != 0 {
+            if __and(rest, 1) != 0 { __dup(__word(slot)) }
+            rest = __shiftRight(rest, 1)
+            slot += 8
+        }
+        at += 520
+    }
+}
+
+fn __ownAt(slot: Int) -> Int {
+    let p = __word(slot)
+    if __word(p + 8) == 1 { return p }
+    let q = __own(p)
+    __store(slot, q)
+    return q
+}
+
+// The local and its pending update hold the only two references.
+// A separate snapshot forces a normal owning projection instead.
+fn __takeReplaced(p: Int, i: Int) -> Int {
+    if __word(p + 8) != 2 || __word(p + 16) != -5 { return __field(p, i) }
+    if i < 0 || i >= __word(p) { __noItem(i, __word(p)) }
+    let slot = p + 32 + 8 * i
+    let child = __word(slot)
+    __store(slot, "")
+    __drop(p)
+    return child
+}
+
+// A list of n equal values. A large block comes empty from the kernel, or it is
+// one that was kept and still holds what it held before, see __map.
+fn __filledList(n: Int, value: Int, managed: Int) -> Int {
+    if n < 0 || n > 134217728 { __tooSmallOrLarge("expected 0 to 134,217,728 items", n) }
+    let known = __word(__WAITING_BYTES)
+    var p = 0
+    if managed == 0 { p = __packed(n) } else {
+        p = __references(n)
+        if n == 0 { __drop(value) return p }
+        if __word(value + 8) > 0 { __store(value + 8, __word(value + 8) + n - 1) }
+    }
+    if value == 0 {
+        if n <= 32764 || __word(__WAITING_BYTES) != known { __fill(p + 32, 0, 8 * n) }
+    } else {
+        var done = __min(n, 32)
+        for i in 0..done { __store(p + 32 + 8 * i, value) }
+        while done < n {
+            let more = __min(done, n - done)
+            __copy(p + 32 + 8 * done, p + 32, 8 * more)
+            done += more
+        }
+    }
+    __store(p, n)
+    return p
+}

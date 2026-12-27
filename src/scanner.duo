@@ -156,6 +156,11 @@ fn shown(text: Text) -> Text {
 }
 
 fn showAt(path: Text, row: Int, start: Int, where: Int, message: Text) uses workspace, console {
+    let file = if path == "core.duo" { runtimeFile(where) } else { -1 }
+    if file >= 0 {
+        showAt(runtimePath(file), breaksIn(file, where), start, where, message)
+        return
+    }
     // An editor counts characters, and only the first byte of one is not 128 to 191.
     var column = 1
     for i in start..where { if source(i) / 64 != 2 { column += 1 } }

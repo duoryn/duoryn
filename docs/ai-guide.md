@@ -423,7 +423,7 @@ fn main() uses net, clock, console {
 }
 ```
 
-Every worker is a process with its own memory and handles one request at a time. They share the store, `addCounter`, and nothing else. While a handler waits for another server or a database, another process stands in for its worker, so take one worker for each processor. Waiting clients cost no worker.
+Every worker is a process with its own memory and handles one request at a time. They share the store, `addCounter`, and nothing else. While a handler waits for another server or a database, or computes for long, another process stands in for its worker, so take one worker for each processor. Waiting clients cost no worker.
 
 Work that must not delay an answer belongs into a job. `runEvery(60000, cleanUp)` before `serveHttp` calls `fn cleanUp() uses database { … }` at once and then every minute, in a process of its own.
 

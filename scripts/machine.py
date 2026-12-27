@@ -11,6 +11,7 @@ The rest starts with another NOP: four bytes with one bit for each register that
 the routine changes, first RAX to R15 and then XMM0 to XMM15.
 """
 import pathlib, re, subprocess, sys, tempfile
+import runtime
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTERS = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10".split()
@@ -82,7 +83,7 @@ def main():
     source = (ROOT / "src/machine.s").read_text()
     head, *parts = re.split(r"(?m)^# (__\w+): (.*)$", source)
     routines = []
-    core = (ROOT / "src/core.duo").read_text()
+    core = runtime.source()
     for name in parts[::3]:
         assert f"fn {name}(" not in core, f"the runtime already has a function {name}"
     with tempfile.TemporaryDirectory() as folder:

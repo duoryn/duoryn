@@ -1,0 +1,639 @@
+// Bytes and Text as one block, as parts of others or as many blocks: counting owners,
+// slices, copies before a change, and joining.
+
+// A Bytes view stores logical length, consumers, direct address and an
+// optional span list. Literal address zero means inline data at +24.
+// Negative addresses denote groups (-1, -2), retained reads (-3),
+// fragmented snapshots (-4) or bytes that wait in a file (-6). A fresh buffer
+// has no per-page structures.
+fn __view(n: Int, extra: Int) -> Int {
+    let v = __alloc(32 + extra)
+    __metadata(32)
+    __store(v, n)
+    __store(v + 8, 1)
+    __store(v + 16, -4)
+    __store(v + 24, 0)
+    return v
+}
+
+fn __bytes(n: Int, value: Int) -> Int {
+    if value < 0 || value > 255 { __tooSmallOrLarge("expected a byte from 0 to 255", value) }
+    if n <= 2016 {
+        let small = __blank(n, n)
+        __fill(small + 32, value, n)
+        return small
+    }
+    if n > 1073741824 { __tooSmallOrLarge("expected a size of 0 to 1 GiB", n) }
+    let v = __view(n, 8)
+    let size = (n + 4095) / 4096 * 4096
+    var data = 0
+    if value == 0 { data = __map(size) } else {
+        data = __room(size)
+        // This fill will touch every page. Linux may use larger pages
+        // for the dense interior. Keep lazy zero allocations sparse.
+        if n >= 2097152 { __sys(28, data, n, 14, 0, 0, 0) }
+        __fill(data, value, n)
+    }
+    __store(v + 16, data)
+    __store(v + 32, size)
+    __account(n)
+    return v
+}
+
+// A text or buffer with open contents that the caller fills at once. Up to
+// 2,016 bytes follow the view itself. More have pages of their own, and the
+// view keeps their size at +32. Room beyond n lets a text grow in place.
+fn __blank(n: Int, room: Int) -> Int {
+    if n < 0 || n > 1073741824 { __tooSmallOrLarge("expected a size of 0 to 1 GiB", n) }
+    var v = 0
+    if room <= 2016 {
+        v = __view(n, room)
+        __store(v + 16, v + 32)
+    } else {
+        let size = (room + 4095) / 4096 * 4096
+        v = __view(n, 8)
+        __store(v + 16, __room(size))
+        __store(v + 32, size)
+    }
+    __account(n)
+    return v
+}
+
+fn __dup(v: Int) -> Int {
+    if __word(v + 8) > 0 { __store(v + 8, __word(v + 8) + 1) }
+    return v
+}
+
+// A span [logical start, length, first interval, next span, cursor] covers a
+// contiguous physical range. Intervals [address, size, readers, next]
+// split at shared page boundaries. Splitting preserves every old start.
+// The byte count, never a sentinel, bounds each interval walk.
+fn __node(a: Int, b: Int, c: Int, d: Int) -> Int {
+    let p = __alloc(32)
+    __metadata(32)
+    __store(p, a)
+    __store(p + 8, b)
+    __store(p + 16, c)
+    __store(p + 24, d)
+    return p
+}
+
+fn __forget(p: Int) {
+    __metadata(-32)
+    __release(p, 32)
+}
+
+// Each span owns all its intervals for its entire length. Splits keep
+// the old start address valid. Reset the cursor whenever the span shrinks
+// or changes backing storage. Never save a pointer past the end.
+fn __newSpan(start: Int, n: Int, first: Int, next: Int) -> Int {
+    let span = __alloc(40)
+    __metadata(40)
+    __store(span, start)
+    __store(span + 8, n)
+    __store(span + 16, first)
+    __store(span + 24, next)
+    __store(span + 32, first)
+    return span
+}
+
+fn __promote(v: Int) {
+    if __word(v + 24) == 0 {
+        let n = __word(v)
+        let size = (n + 4095) / 4096 * 4096
+        let rest = __word(v + 32) - size
+        if rest > 0 { __giveBack(__word(v + 16) + size, rest) }
+        let run = __node(__word(v + 16), n, 1, 0)
+        __store(v + 24, __newSpan(0, n, run, 0))
+    }
+}
+
+fn __boundary(first: Int, distance: Int) -> Int {
+    var r = first
+    var left = distance
+    while left > 0 {
+        let size = __word(r + 8)
+        if left < size {
+            let next = __node(__word(r) + left, size - left, __word(r + 16), __word(r + 24))
+            __store(r + 8, left)
+            __store(r + 24, next)
+            return next
+        }
+        left -= size
+        r = __word(r + 24)
+    }
+    return r
+}
+
+fn __readers(first: Int, n: Int, change: Int) {
+    var left = n
+    var r = first
+    while left > 0 {
+        let size = __word(r + 8)
+        let next = __word(r + 24)
+        let users = __word(r + 16) + change
+        __store(r + 16, users)
+        if users == 0 {
+            __free(__word(r), size)
+            __account(-size)
+            __forget(r)
+        }
+        left -= size
+        r = next
+    }
+}
+
+fn __findSpan(v: Int, i: Int) -> Int {
+    var s = __word(v + 24)
+    while s != 0 && i >= __word(s) + __word(s + 8) { s = __word(s + 24) }
+    if s == 0 || i < __word(s) { __fail("invalid storage range\n") }
+    return s
+}
+
+fn __addr(v: Int, i: Int) -> Int {
+    let data = __word(v + 16)
+    if data > 0 { return data + i }
+    if data == 0 { return v + 24 + i }
+    if data == -3 { return __retainedAddress(v, i) }
+    if data == -6 {
+        __fetch(v)
+        return __word(v + 16) + i
+    }
+    let s = __findSpan(v, i)
+    return __word(__word(s + 16)) + i - __word(s)
+}
+
+fn __chunk(v: Int, i: Int) -> Int {
+    if __word(v + 16) >= 0 || __word(v + 16) == -6 { return __word(v) - i }
+    if __word(v + 16) == -3 { return 1 }
+    let s = __findSpan(v, i)
+    return __word(s) + __word(s + 8) - i
+}
+
+fn __drop(v: Int) {
+    let todo = __dropQuick(v)
+    if todo == 0 { return }
+    if todo == 1 { __dispose(v) } else if todo == 3 { __settleArea(__areaOf(v)) } else { __dropRest(v) }
+}
+
+// The last use of a retained value, a value with its own pages or a value
+// that shares its pages.
+fn __dropRest(v: Int) {
+    let tag = __word(v + 16)
+    if tag == -1 || tag == -2 || tag == -5 || tag < -6 {
+        __dispose(v)
+        return
+    }
+    if tag == -3 {
+        __discardRetained(v)
+        return
+    }
+    if tag == -6 {
+        if __word(v + 32) != 0 { __close(__word(v + 32) - 1) }
+        __drop(__word(v + 48))
+        __forget(v)
+        return
+    }
+    var s = __word(v + 24)
+    if s == 0 {
+        let n = __word(v)
+        __account(-n)
+        if tag == v + 32 {
+            __metadata(-32)
+            __release(v, 32 + n)
+            return
+        }
+        __free(tag, __word(v + 32))
+    }
+    while s != 0 {
+        let next = __word(s + 24)
+        __readers(__word(s + 16), __word(s + 8), -1)
+        __metadata(-40)
+        __release(s, 40)
+        s = next
+    }
+    __forget(v)
+}
+
+fn __edge(src: Int, n: Int) -> Int {
+    let data = __room(n)
+    __copy(data, src, n)
+    __account(n)
+    __copiedMore(n)
+    return __node(data, n, 1, 0)
+}
+
+fn __slice(v: Int, lo: Int, hi: Int) -> Int {
+    if lo < 0 || hi < lo || hi > __word(v) { __noSlice(lo, hi, "the buffer has ", __word(v), " byte") }
+    if hi - lo == __word(v) { return v }
+    return __partOf(v, lo, hi - lo)
+}
+
+// A new object with n bytes of a buffer. A large one shares the pages with
+// the buffer until one of the two changes.
+fn __partOf(v: Int, lo: Int, n: Int) -> Int {
+    if __word(v + 16) == -6 { return __filePart(v, lo, n) }
+    if n <= 2016 || __word(v + 8) == 0 || __word(v + 16) == -3 {
+        let copy = __blank(n, n)
+        var done = 0
+        while done < n {
+            let size = __min(n - done, __chunk(v, lo + done))
+            __copy(__addr(copy, done), __addr(v, lo + done), size)
+            done += size
+        }
+        __copiedMore(n)
+        __drop(v)
+        return copy
+    }
+    __promote(v)
+    let result = __view(n, 0)
+    var link = result + 24
+    var pos = lo
+    var span = __findSpan(v, lo)
+    while pos < lo + n {
+        let offset = pos - __word(span)
+        let length = __word(span + 8)
+        let remaining = __min(lo + n - pos, length - offset)
+        let first = __word(span + 16)
+        var size = remaining
+        var run = 0
+        if offset % 4096 != 0 {
+            size = __min(remaining, 4096 - offset % 4096)
+        } else if offset + remaining == length || remaining >= 4096 {
+            if offset + remaining < length { size = remaining / 4096 * 4096 }
+            let cursor = __word(span + 32)
+            let saved = __word(cursor) - __word(first)
+            if saved <= offset {
+                run = __boundary(cursor, offset - saved)
+            } else {
+                run = __boundary(first, offset)
+            }
+            let next = __boundary(run, size)
+            if offset + size < length { __store(span + 32, next) }
+            __readers(run, size, 1)
+            __store(__SHARED_BYTES, __shared() + size)
+        }
+        if run == 0 { run = __edge(__word(first) + offset, size) }
+        let part = __newSpan(pos - lo, size, run, 0)
+        __store(link, part)
+        link = part + 24
+        pos += size
+        if offset + size == length { span = __word(span + 24) }
+    }
+    let head = __word(result + 24)
+    if __word(head + 8) == n { __store(result + 16, __word(__word(head + 16))) }
+    __drop(v)
+    return result
+}
+
+fn __take(v: Int, n: Int) -> Int {
+    return __slice(v, 0, __min(n, __word(v)))
+}
+
+fn __len(v: Int) -> Int {
+    let n = __word(v)
+    __drop(v)
+    return n
+}
+
+fn __peek(v: Int, i: Int) -> Int {
+    if i < 0 || i >= __word(v) { __end(__badByte(i, __word(v))) }
+    return __byte(__addr(v, i))
+}
+
+fn __at(v: Int, i: Int) -> Int {
+    let b = __peek(v, i)
+    __drop(v)
+    return b
+}
+
+fn __cut(span: Int, at: Int) -> Int {
+    if at == 0 { return span }
+    let right = __boundary(__word(span + 16), at)
+    __store(span + 32, __word(span + 16))
+    let next = __newSpan(__word(span) + at, __word(span + 8) - at, right, __word(span + 24))
+    __store(span + 8, at)
+    __store(span + 24, next)
+    return next
+}
+
+// A copy in one block of memory.
+fn __flat(v: Int) -> Int {
+    let n = __word(v)
+    let copy = __blank(n, n)
+    __append(__word(copy + 16), v)
+    __copiedMore(n)
+    return copy
+}
+
+fn __manySpans(v: Int) -> Bool {
+    var span = __word(v + 24)
+    for i in 0..48 {
+        if span == 0 { return false }
+        span = __word(span + 24)
+    }
+    return true
+}
+
+// The first change of a buffer that another variable still holds copies it,
+// up to 256 KiB at once. A larger one separates only the page that changes,
+// and is copied as well as soon as the changes are spread over many pages.
+fn __put(v: Int, i: Int, b: Int) -> Int {
+    if i < 0 || i >= __word(v) || b < 0 || b > 255 { __end(__badWrite(i, b, __word(v))) }
+    var dst = v
+    let whole = __word(v) <= 262144
+    if __word(dst + 8) != 1 { if whole { dst = __flat(dst) } else { dst = __partOf(dst, 0, __word(dst)) } }
+    if __word(dst + 24) != 0 {
+        let span = __findSpan(dst, i)
+        let offset = (i - __word(span)) / 4096 * 4096
+        var r = __word(span + 16)
+        var skip = offset
+        while skip >= __word(r + 8) {
+            skip -= __word(r + 8)
+            r = __word(r + 24)
+        }
+        if __word(r + 16) > 1 && (whole || __manySpans(dst)) {
+            dst = __flat(dst)
+        } else if __word(r + 16) > 1 {
+            let changed = __cut(span, offset)
+            if __word(changed + 8) > 4096 { __cut(changed, 4096) }
+            let old = __word(changed + 16)
+            let size = __word(changed + 8)
+            __store(changed + 16, __edge(__word(old), size))
+            __store(changed + 32, __word(changed + 16))
+            __readers(old, size, -1)
+            __store(dst + 16, -4)
+        }
+    }
+    __writeByte(__addr(dst, i), b)
+    return dst
+}
+
+// A residual value keeps the original logical length. Its plan consists
+// of absolute positions and negative distances from the end. Invalid
+// positions are skipped here so untaken branches never trap prematurely.
+// Each entry uses eight bytes for the index and one for the byte itself.
+fn __retainOne(v: Int, index: Int) -> Int {
+    // An out-of-range value may never be used. Preserve fault order.
+    if index < 0 || index >= __word(v) { return v }
+    let plan = __SLICE_PLAN
+    __store(plan, 8)
+    __store(plan + 24, index)
+    return __retain(v, plan, 0)
+}
+
+fn __retain(v: Int, plan: Int, force: Int) -> Int {
+    let n = __word(v)
+    let count = __word(plan) / 8
+    if force != 0 && __word(v + 8) > 1 { __fail("retention requires an exclusive buffer\n") }
+    if __word(v + 8) == 0 || n <= count || force == 0 && n <= 2016 { return v }
+    if __word(v + 16) == -3 && __word(v + 24) <= count { return v }
+    let kept = __view(n, 9 * count)
+    __store(kept + 16, -3)
+    __store(kept + 24, count)
+    __metadata(8 * count)
+    var copied = 0
+    for j in 0..count {
+        var i = __word(plan + 24 + 8 * j)
+        if i < 0 { i += n }
+        let slot = kept + 32 + j * 9
+        __store(slot, i)
+        if i >= 0 && i < n {
+            __writeByte(slot + 8, __byte(__addr(v, i)))
+            copied += 1
+        }
+    }
+    __copiedMore(copied)
+    __account(count)
+    let prior = __live()
+    __drop(v)
+    if prior - __live() > count {
+        __store(__PROJECTED_BYTES, __word(__PROJECTED_BYTES) + prior - __live() - count)
+    }
+    return kept
+}
+
+fn __retainedAddress(v: Int, i: Int) -> Int {
+    for j in 0..__word(v + 24) {
+        let slot = v + 32 + j * 9
+        if __word(slot) == i { return slot + 8 }
+    }
+    __fail("read outside retained positions\n")
+    return 0
+}
+
+fn __discardRetained(v: Int) {
+    let count = __word(v + 24)
+    __account(-count)
+    __metadata(-32 - 8 * count)
+    __release(v, 32 + 9 * count)
+}
+
+// Later lines need only the fields in the mask. A record with a single owner lets the
+// others go, and comes back.
+fn __trimFields(p: Int, needed: Int) -> Int {
+    if __word(p + 8) != 1 { return p }
+    var rest = __and(__word(p + 24), -1 - needed)
+    var slot = p + 32
+    while rest != 0 {
+        if __and(rest, 1) != 0 {
+            __drop(__word(slot))
+            __store(slot, __NOTHING)
+        }
+        rest = __shiftRight(rest, 1)
+        slot += 8
+    }
+    return p
+}
+
+// Well-formed UTF-8 preserves scalar order under unsigned byte comparison.
+fn __orderText(a: Int, b: Int) -> Int {
+    let n = __min(__word(a), __word(b))
+    let i = __common(a, b, 0, n)
+    var order = __word(a) - __word(b)
+    if i < n { order = __byte(__addr(a, i)) - __byte(__addr(b, i)) }
+    __drop(a)
+    __drop(b)
+    return order
+}
+
+// How many of the first n bytes are equal. So many are known to be.
+fn __common(a: Int, b: Int, known: Int, n: Int) -> Int {
+    var p = __word(a + 16)
+    var q = __word(b + 16)
+    if p == 0 { p = a + 24 }
+    if q == 0 { q = b + 24 }
+    if p > 0 && q > 0 { return known + __differ(p + known, q + known, n - known) }
+    var i = known
+    while i < n {
+        let size = __min(n - i, __min(__chunk(a, i), __chunk(b, i)))
+        let equal = __differ(__addr(a, i), __addr(b, i), size)
+        i += equal
+        if equal < size { return i }
+    }
+    return n
+}
+
+fn __same(a: Int, b: Int) -> Bool {
+    let equal = __isText(a, b)
+    __drop(a)
+    __drop(b)
+    return equal
+}
+
+// The same for one value that has an owner. Only the first (1) or the second
+// (2) one is released.
+fn __sameDrop(a: Int, b: Int, owned: Int) -> Bool {
+    let equal = __isText(a, b)
+    if owned == 1 { __drop(a) } else { __drop(b) }
+    return equal
+}
+
+fn __append(dst: Int, v: Int) {
+    let n = __word(v)
+    let data = __word(v + 16)
+    if data > 0 { __copy(dst, data, n) } else if data == 0 { __copy(dst, v + 24, n) } else {
+        var i = 0
+        while i < n {
+            let part = __chunk(v, i)
+            __copy(dst + i, __addr(v, i), part)
+            i += part
+        }
+    }
+    __drop(v)
+}
+
+// Reuse an exclusive prefix. Up to 2,016 bytes stay within their block, whose size its
+// area knows. More have pages of their own. Those grow by half, so that a text built
+// from many parts needs few copies and system calls.
+fn __extend(a: Int, n: Int) -> Bool {
+    let old = __word(a)
+    let place = __word(a + 16)
+    if __word(a + 8) != 1 || __word(a + 24) != 0 || place <= 0 { return false }
+    if place == a + 32 {
+        if n > 2016 || n + 32 > __word(__word(__areaOf(a) + 40) + 8) { return false }
+    } else if n > __word(a + 32) {
+        __store(a + 16, __regrow(place, __word(a + 32), old, n, n + n / 2))
+        __store(a + 32, __word(__NEW_SIZE))
+    }
+    __store(a, n)
+    __account(n - old)
+    __store(__REUSED_BYTES, __word(__REUSED_BYTES) + old)
+    return true
+}
+
+// Whether a block with room for so many bytes waits
+fn __waits(size: Int) -> Bool {
+    if size <= 262144 { return __word(__FREE_RUNS + size / 512) != 0 }
+    var p = __word(__FREE_RUNS)
+    while p != 0 && __word(p + 8) < size { p = __word(p) }
+    return p != 0
+}
+
+// Large pages that wait right behind a block join it, so its bytes stay where they are.
+// Returns how many bytes, or 0 when there are not enough of them.
+fn __takeBehind(end: Int, least: Int, wanted: Int) -> Int {
+    var cell = __FREE_RUNS
+    while __word(cell) != 0 && __word(cell) != end { cell = __word(cell) }
+    if __word(cell) == 0 || __word(end + 8) < least { return 0 }
+    let size = __min(wanted, __word(end + 8))
+    __takeWaiting(cell, size)
+    return size
+}
+
+// Give a block room for n bytes and, if possible, for as many as wanted. Returns its new
+// place, and its new size is at __NEW_SIZE. The used bytes are copied to a block that
+// waits, or else the kernel moves the pages of a large one.
+fn __regrow(place: Int, held: Int, used: Int, n: Int, wanted: Int) -> Int {
+    let least = (n + 4095) / 4096 * 4096
+    var size = (wanted + 4095) / 4096 * 4096
+    if __word(__PEAK_LIMIT) > 0 { size = least }
+    let behind = __takeBehind(place + held, least - held, size - held)
+    if behind > 0 {
+        __store(__NEW_SIZE, held + behind)
+        return place
+    }
+    if held > 65536 && !__waits(size) {
+        __peakCheck(size - held)
+        var data = __sys(25, place, held, size, 1, 0, 0)
+        if data == -12 && size > least {
+            size = least
+            data = __sys(25, place, held, size, 1, 0, 0)
+        }
+        if data > 0 {
+            __bump(__MAPPED_BYTES, size - held)
+            __store(__NEW_SIZE, size)
+            return data
+        }
+        // Pages of several mappings cannot move as one, so the bytes do.
+    }
+    let room = __room(size)
+    __copiedMore(used)
+    __copy(room, place, used)
+    __free(place, held)
+    __store(__NEW_SIZE, size)
+    return room
+}
+
+// Whoever owns the only copy of a longer text probably appends again.
+fn __spare(a: Int, n: Int) -> Int {
+    if n < 32 || __word(a + 8) != 1 || __word(__PEAK_LIMIT) != 0 { return n }
+    if n <= 2016 { return __min(n + n / 2, 2016) }
+    return n + n / 2
+}
+
+fn __join(a: Int, b: Int) -> Int {
+    let quick = __joinQuick(a, b)
+    if quick < 2 {
+        if quick == 1 { __drop(b) }
+        return a
+    }
+    let old = __word(a)
+    let n = old + __word(b)
+    if n > 1073741824 { __fail("a text or buffer has at most 1 GiB\n") }
+    if __extend(a, n) {
+        __copiedMore(n - old)
+        __append(__word(a + 16) + old, b)
+        return a
+    }
+    __copiedMore(n)
+    let out = __blank(n, __spare(a, n))
+    let p = __word(out + 16)
+    __append(p, a)
+    __append(p + old, b)
+    return out
+}
+
+// The sum of several texts takes one new block at most. The first text stands
+// right in front of the address and the others below it.
+fn __joinAll(end: Int, count: Int) -> Int {
+    let at = end - 8 * count
+    let first = __word(end - 8)
+    let old = __word(first)
+    var n = 0
+    for i in 0..count { n += __word(__word(at + 8 * i)) }
+    if n > 1073741824 { __fail("a text or buffer has at most 1 GiB\n") }
+    var out = first
+    if __extend(first, n) { __copiedMore(n - old) } else {
+        __copiedMore(n)
+        out = __blank(n, __spare(first, n))
+        __append(__word(out + 16), first)
+    }
+    var to = __word(out + 16) + old
+    var left = count - 1
+    while left > 0 {
+        left = __copyParts(at, left, to, __NEW_SIZE)
+        to = __word(__NEW_SIZE)
+        if left < 0 {
+            left = -left - 1
+            __drop(__word(at + 8 * left))
+        } else if left > 0 {
+            left -= 1
+            let part = __word(at + 8 * left)
+            let size = __word(part)
+            __append(to, part)
+            to += size
+        }
+    }
+    return out
+}

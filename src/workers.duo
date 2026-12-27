@@ -1,0 +1,131 @@
+// Operations that get a function of the program by its name, because another process
+// calls it: the answers of a server, repeated jobs and parallelMap. They read their
+// arguments themselves.
+
+// What a function for parallelMap may give: any value.
+const ANSWER = -1
+
+// A function of the program that an operation such as serveHttp gets by its
+// name, with one parameter and a result of these types.
+fn workerAt(id: Int, from: Int, to: Int) -> Int uses workspace, console {
+    let at = cursor()
+    if arrowHere(at) { stop("E206 " + spelling(id) + " needs the name of a function here, because another process calls it") }
+    let word = if current() >= 1120000 { identifier() } else { 0 }
+    let f = if word == 0 { 0 } else { calledAlone(id, word) }
+    if f != 0 && !template(f) && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0) { return f }
+    workSet(2, at)
+    if f == 0 && word != 0 { unknownName("E205 unknown function", word) }
+    let gives = if to == 0 { " without a result" } else if to == ANSWER { " with a result" } else { " to " + describeType(to) }
+    let got = if f == 0 { " by its name here" } else { ", got " + signatureText(f) }
+    stop("E206 " + spelling(id) + " needs a function from " + describeType(from) + gives + got)
+    return 0
+}
+
+// The address of the code of a function in RAX.
+fn codeAddress(f: Int) uses workspace, console {
+    emit("48 8d 05")
+    fixup(f)
+}
+
+// The function of a server for the messages of its WebSockets, which can be missing.
+fn messageWorker(id: Int) uses workspace, console {
+    if eat(44) { codeAddress(workerAt(id, messageType(), 0)) } else { immediate(0) }
+}
+
+// The call of such an operation with the cursor behind its parenthesis, or -1 for another name.
+fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
+    if named(id, "parallelMap") { return parallelWork(id, receiver, at) }
+    if receiver != 0 { return -1 }
+    if named(id, "runEvery") { return repeatedJob(id) }
+    if named(id, "serveHttp") {
+        codeAddress(workerAt(id, httpType(true), httpType(false)))
+        waits(false)
+        want(44)
+        typed(1, 1)
+        waits(false)
+        if eat(44) { typed(1, 1) } else { immediate(30) }
+        arrived(2)
+        pushValue()
+        messageWorker(id)
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__serveHttp")
+        return 0
+    }
+    if named(id, "testServer") && called(id) == 0 {
+        codeAddress(workerAt(id, httpType(true), httpType(false)))
+        pushValue()
+        messageWorker(id)
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__testServer")
+        return 3
+    }
+    if named(id, "answerHandshakes") && called(id) == 0 {
+        codeAddress(workerAt(id, typeOf(1, 4), typeOf(1, 4)))
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__answerHandshakes")
+        return 0
+    }
+    return -1
+}
+
+fn repeatedJob(id: Int) -> Int uses workspace, console {
+    typed(1, 1)
+    pushValue()
+    want(44)
+    let at = cursor()
+    let job = calledAlone(id, identifier())
+    if job == 0 || template(job) || workGet(job + 3) != 0 || workGet(job + 4) != 0 {
+        workSet(2, at)
+        stop("E206 runEvery needs the name of a function without parameters and result, such as runEvery(60000, cleanUp)")
+    }
+    codeAddress(job)
+    pushValue()
+    // Its name for the message about a failure.
+    let header = beginData()
+    for p in begin(at)..end(at) { out(source(p)) }
+    finishData(header)
+    pushValue()
+    want(41)
+    effect(128)
+    runtime("__runEvery")
+    workSet(16, -1)
+    return 0
+}
+
+// The list can stand in front of the dot, with its value in RAX, or in the parentheses.
+fn parallelWork(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
+    var t = receiver
+    if receiver == 0 {
+        if current() == 91 && token(cursor() + 1) == 93 && called(token(cursor() + 3)) != 0 { expect(typeOf(1, workGet(called(token(cursor() + 3)) + 17))) }
+        t = expression(1)
+    }
+    if kind(t) != 1 {
+        workSet(2, at)
+        stop("E206 parallelMap needs a list, got " + describeType(t))
+    }
+    waits(true)
+    if receiver == 0 { want(44) }
+    let worker = workerAt(id, workGet(t + 1), ANSWER)
+    let answer = workGet(worker + 4)
+    workSet(if givenOf(worker) != 0 { givenOf(worker) + 8 } else { worker + 49 }, 1)
+    codeAddress(worker)
+    waits(false)
+    if eat(44) { typed(1, 1) } else { immediate(30000) }
+    arrived(2)
+    want(41)
+    pushValue()
+    if managed(answer) && answer != 3 && answer != 4 { jsonSchema(typeOf(1, answer), true) } else { immediate(if managed(answer) { 1 } else { 0 }) }
+    pushValue()
+    immediate(rowWords(workGet(t + 1)))
+    pushValue()
+    runtime("__parallel")
+    effect(64)
+    workSet(16, -1)
+    return typeOf(2, typeOf(1, answer))
+}

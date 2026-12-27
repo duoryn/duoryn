@@ -1,0 +1,591 @@
+// TLS 1.3 for the clients of a server.
+
+// TLS for the clients of the server. The module https does the handshake, and here
+// are the records. Whatever the server writes to a client goes through __clientPut,
+// __clientPush, __socketWrite, __httpFile or __httpTell, and whatever it reads
+// through __clientRead. Without TLS they pass the bytes on as they are.
+//
+// Everything that waits for a client is encrypted already, in the store of its
+// connection or in its outbox. So nobody needs a key to send it, and a record that is
+// cut off is only a position in a file. Keys and record numbers lie in __vault. One
+// process at a time takes numbers from there: the owner of the connection, or with a
+// WebSocket the owner of the send lock. The supervisor writes for a worker only after
+// its death.
+//
+// The word at __TLS has the private memory for this, or 0 without TLS: the key in
+// use, from +1024 on what has arrived, and from +70656 on what goes out. From +139264
+// on stand the short last words to a client. Room for the records of one client can be
+// made by closing another one, so these must not write over them. The next words are
+// the function for a greeting, the certificates, the address and the size of what is
+// left of an opened record, and whether the memory is worth giving back.
+//
+// Beside the outbox of a connection stand, from +64 on: a memory file with the start
+// of a record that has not arrived completely, its size there, the size to wait for,
+// the bytes that count for the whole pool, where early input lies in the store, how
+// many records in a row had no data or a negative code when nothing more is read, 1
+// during the handshake, and 1 when nothing more may be sent.
+//
+// A connection starts in phase 8. The word at +16 of its keys is 1 after a first
+// greeting that was not enough. The one at +56 has the bytes that a client may send
+// too early, and later 1 while the key for sending changes. The name of a connection,
+// which it gets only as a WebSocket, holds the state between two greetings and then
+// the last message that has to come, followed by the secret for what comes behind it.
+fn __answerHandshakes(answer: Int) {
+    if __word(__WORKER) != 0 { __fail("useCertificate belongs in main, before serveHttp\n") }
+    __store(__TLS_ANSWER, answer)
+}
+
+fn __keepCertificates(list: Int) {
+    if __word(__CERTIFICATES) != 0 { __drop(__word(__CERTIFICATES)) }
+    __store(__CERTIFICATES, list)
+}
+
+fn __keptCertificates() -> Int {
+    if __word(__CERTIFICATES) == 0 { return __references(0) }
+    return __dup(__word(__CERTIFICATES))
+}
+
+fn __tlsBox(fd: Int) -> Int { return __outboxAt(__word(__POOL), fd) + 64 }
+
+// A new client. The last one with this number has left nothing behind.
+fn __tlsBegin(fd: Int, e: Int) {
+    __fill(__tlsBox(fd), 0, 64)
+    __fill(__socketTag(fd) + 8, 0, 120)
+    __store(__vault(fd) + 8, 1)
+    __store(e + 104, __word(__word(__POOL) + 16))
+    __httpTotal(__tlsBox(fd) + 48, 1, 1)
+    __store(e + 24, 8)
+}
+
+// How many handshakes are not finished.
+fn __tlsWaiting() -> Int { return __httpSum(1) }
+
+// The end of a connection. A goodbye tells the client that it has received
+// everything, so it goes out only behind whole records and only from the owner.
+fn __tlsEnd(fd: Int, e: Int) {
+    let box = __tlsBox(fd)
+    if __word(e) == __word(__OWNER) && __word(e + 24) != 4 { __tlsSay(fd, 0) }
+    __tlsInboxClear(box)
+    __tlsFailed(fd)
+    __fill(__vault(fd), 0, 256)
+}
+
+// A handshake that fails must not count as unfinished until its connection is
+// closed. The oldest unfinished one would have to go in its place.
+fn __tlsFailed(fd: Int) {
+    let box = __tlsBox(fd)
+    if __word(box + 48) == 0 { return }
+    // The secret goes first. If this process dies here, the supervisor comes back for the rest.
+    __fill(__socketTag(fd) + 8, 0, 120)
+    __httpTotal(box + 48, 0, 1)
+    __atomicAdd(__word(__POOL) + 1096, 1)
+}
+
+// The last record of this side: a goodbye for 0 or the reason of an error.
+fn __tlsSay(fd: Int, code: Int) {
+    let box = __tlsBox(fd)
+    let v = __vault(fd)
+    let k = __word(__TLS)
+    let p = k + 139264
+    let stage = __word(v + 24)
+    if __word(box + 56) != 0 || stage == 2 && __word(v + 56) != 0 || stage == 0 && code == 0 { return }
+    __store(box + 56, 1)
+    if stage > 0 { __sealKey(k, __word(v), v + 192) }
+    __writeByte(p + 5, 2)
+    if code == 0 { __writeByte(p + 5, 1) }
+    __writeByte(p + 6, code)
+    let n = __vaultSeal(v, k, 21, 2, p)
+    __httpPush(fd, p, n, 64)
+    __fill(k, 0, 1024)
+}
+
+// The client has broken the rules. The code is that of __secureOpen. Nothing can
+// follow a record that has left only in part.
+fn __tlsFault(fd: Int, e: Int, code: Int) {
+    let lock = __socketTag(fd)
+    let tag = __word(__OWNER)
+    let socket = __word(e + 24) == 6
+    if socket { while !__cas(lock, 0, tag) { __pause(100000) } }
+    if !__outboxWaits(__outboxAt(__word(__POOL), fd)) { __tlsSay(fd, -1 - code) }
+    if socket { __cas(lock, tag, 0) }
+}
+
+// Encrypt up to 65,536 bytes from an address, or from a position in a file, into other
+// memory. The result is the size of the records, or -1 when the file has
+// become shorter. A change of the key that is due goes first.
+fn __tlsSeal(fd: Int, from: Int, n: Int, file: Int, out: Int) -> Int {
+    let v = __vault(fd)
+    let k = __word(__TLS)
+    var fill = 0
+    if n > 16384 { __store(__TLS_USED, 1) }
+    __sealKey(k, __word(v), v + 192)
+    if __word(v + 32) != 0 || __word(v + 8) >= 4194304 {
+        __bigEndian(out + 5, 103079215360, 5)
+        fill = __vaultSeal(v, k, 22, 5, out)
+        __store(v + 32, 0)
+        __store(v + 56, 1)
+        __store(v + 8, 0)
+        __vaultTurn(v, v + 64, v + 160, v + 192)
+        __store(v + 56, 0)
+        __sealKey(k, __word(v), v + 192)
+    }
+    var done = 0
+    while done < n {
+        let part = __min(16384, n - done)
+        let to = out + fill + 5
+        if file < 0 { __copy(to, from + done, part) } else {
+            var got = 0
+            while got < part {
+                let some = __sys(17, file, to + got, part - got, from + done + got, 0, 0)
+                if some > 0 { got += some } else if some != -4 {
+                    __fill(k, 0, 1024)
+                    return -1
+                }
+            }
+        }
+        fill += __vaultSeal(v, k, 23, part, out + fill)
+        done += part
+    }
+    __fill(k, 0, 1024)
+    return fill
+}
+
+// Send bytes to a client behind the `at` bytes that wait in its store already. The
+// result is how many wait there now, -1 when the client is gone and -2 when there is
+// no room. What is cut off here ends the connection.
+fn __clientPut(fd: Int, e: Int, p: Int, n: Int, flags: Int, at: Int) -> Int {
+    let k = __word(__TLS)
+    var end = at
+    var done = 0
+    while done < n && end >= 0 {
+        var from = p + done
+        var size = n - done
+        var more = flags
+        if k == 0 { done = n } else {
+            let part = __min(size, 65536)
+            size = __tlsSeal(fd, from, part, -1, k + 70656)
+            from = k + 70656
+            done += part
+            if done < n { more = 32832 }
+        }
+        var sent = 0
+        if end == 0 { sent = __httpPush(fd, from, size, more) }
+        if sent < 0 { end = -1 } else if sent < size {
+            if __httpKeepBytes(e, size - sent) && __httpSave(e, from + sent, size - sent, end) { end += size - sent } else { end = -2 }
+        }
+    }
+    if end < 0 && k != 0 { __store(__tlsBox(fd) + 56, 1) }
+    return end
+}
+
+// The same for a stream, which waits for its client instead.
+fn __clientPush(fd: Int, p: Int, n: Int, flags: Int, stream: Bool) -> Bool {
+    let k = __word(__TLS)
+    var done = 0
+    var ok = true
+    while ok && done < n {
+        var from = p + done
+        var size = n - done
+        var more = flags
+        if k == 0 { done = n } else {
+            let part = __min(size, 65536)
+            size = __tlsSeal(fd, from, part, -1, k + 70656)
+            from = k + 70656
+            done += part
+            if done < n { more = 32768 }
+        }
+        if stream { ok = __streamPush(fd, from, size, more) } else { ok = __socketPush(fd, from, size, more, 10000) }
+    }
+    if !ok && k != 0 { __store(__tlsBox(fd) + 56, 1) }
+    return ok
+}
+
+// Send on from a file, as __sendFile does. The rest of a record that the client does
+// not take waits in the store behind everything else. The kernel still sends from the
+// pages of the last such rest, so each one gets new pages, and only whole pages that
+// nobody writes again go back.
+fn __httpFile(fd: Int, e: Int) -> Int {
+    let file = __word(e + 64) - 1
+    let k = __word(__TLS)
+    if k == 0 { return __sendFile(fd, file, e + 88, __word(e + 48)) }
+    let turn = __word(e + 88) + 2097152
+    while __word(e + 88) < __word(e + 48) {
+        if __word(e + 88) >= turn { return 0 }
+        let part = __min(65536, __word(e + 48) - __word(e + 88))
+        let size = __tlsSeal(fd, __word(e + 88), part, file, k + 70656)
+        if size < 0 { return -1 }
+        let sent = __httpPush(fd, k + 70656, size, 64)
+        if sent < 0 { return -2 }
+        __store(e + 88, __word(e + 88) + part)
+        if sent < size {
+            let first = (__word(__tlsBox(fd) + 32) + __word(e + 72) + 4095) / 4096 * 4096
+            let at = __httpLater(first, (__word(e + 56) + 4095) / 4096 * 4096)
+            if at > first { __sys(285, __word(e + 32) - 1, 3, first, at - first, 0, 0) }
+            __httpHold(e + 112, __word(e + 72))
+            if !(__httpKeepBytes(e, size - sent) && __httpSave(e, k + 70656 + sent, size - sent, at)) {
+                __httpCut(fd, e)
+                return -2
+            }
+            __store(e + 40, at)
+            __store(e + 56, at + size - sent)
+            return 0
+        }
+    }
+    return 1
+}
+
+fn __clientRead(fd: Int, e: Int, to: Int, room: Int) -> Int {
+    if __word(__TLS) == 0 { return __sys(0, fd, to, room, 0, 0, 0) }
+    return __tlsRead(fd, e, to, room)
+}
+
+// Whether a client has broken the rules, so that it has to read why. Input that nobody
+// has read would turn the end into a reset, which can destroy the answer.
+fn __tlsBroken(fd: Int, n: Int) -> Bool { return __word(__TLS) != 0 && n == -104 && __word(__tlsBox(fd) + 40) < 0 }
+
+// Hand out what is left of the last record.
+fn __tlsRest(to: Int, room: Int) -> Int {
+    let n = __min(room, __word(__TLS_REST_SIZE))
+    if n > 0 {
+        __copy(to, __word(__TLS_REST), n)
+        __store(__TLS_REST, __word(__TLS_REST) + n)
+        __store(__TLS_REST_SIZE, __word(__TLS_REST_SIZE) - n)
+    }
+    return n
+}
+
+// The size of the record at p with its head, or a code as __secureOpen gives it. Old
+// clients send the first record with the version 1.0.
+fn __tlsSize(p: Int) -> Int {
+    if __byte(p) < 20 || __byte(p) > 23 { return -11 }
+    if __byte(p + 1) != 3 { return -71 }
+    let n = 256 * __byte(p + 3) + __byte(p + 4)
+    if n == 0 { return -11 }
+    if n > 16640 { return -23 }
+    return n + 5
+}
+
+// Keep the start of a record until the rest has arrived.
+fn __tlsInboxAdd(e: Int, box: Int, p: Int, n: Int) -> Bool {
+    __httpHold(box + 24, __word(box + 24) + n)
+    if !__httpRoom(e, __word(box + 24), 1) { return false }
+    if __word(box) == 0 {
+        let file = __memoryFile(box)
+        if file < 0 {
+            __store(__KEEP_ERROR, file)
+            return false
+        }
+    }
+    if !__saveAt(__word(box) - 1, p, n, __word(box + 8)) { return false }
+    __store(box + 8, __word(box + 8) + n)
+    return true
+}
+
+fn __tlsInboxLoad(box: Int, p: Int, n: Int) {
+    var done = 0
+    while done < n {
+        let k = __sys(17, __word(box) - 1, p + done, n - done, done, 0, 0)
+        if k > 0 { done += k } else if k != -4 { __fail("cannot read stored request\n") }
+    }
+}
+
+fn __tlsInboxClear(box: Int) {
+    if __word(box + 24) != 0 { __httpHold(box + 24, 0) }
+    __store(box + 8, 0)
+    __store(box + 16, 0)
+    // The file goes last. As long as it stands here, somebody closes it after a death.
+    __leaveFile(box)
+}
+
+// Read what a client has sent, as read() does for a socket: the number of bytes, 0 at
+// the end, -11 when there is nothing now, and another negative number when the
+// connection is of no more use. During the handshake each call gives one record.
+//
+// Only whole records leave the socket. When nothing but the start of one has arrived,
+// it moves to the inbox, which is written once and read twice at most. So a client
+// that sends single bytes causes no more work than its bytes are worth. A record that
+// is larger than the room stays in private memory, and the caller has to ask for the
+// rest before it gives the connection back. That happens only with less than 16,384
+// bytes of room.
+fn __tlsRead(fd: Int, e: Int, to: Int, room: Int) -> Int {
+    if __word(__TLS_REST_SIZE) > 0 { return __tlsRest(to, room) }
+    let k = __word(__TLS)
+    let raw = k + 1024
+    let v = __vault(fd)
+    let box = __tlsBox(fd)
+    while true {
+        let state = __word(box + 40)
+        if state == -1000 { return 0 }
+        if state < 0 {
+            if state == -3000 { __tlsPlain(fd) } else if state > -1000 { __tlsFault(fd, e, state) }
+            __store(box + 56, 1)
+            return -104
+        }
+        let stage = __word(v + 24)
+        let have = __word(box + 8)
+        var n = 0
+        if have > 0 { n = __sys(45, fd, raw + have, __word(box + 16) - have, 64, 0, 0) } else {
+            var most = 66624
+            if stage < 2 { most = 16645 }
+            n = __sys(45, fd, raw, most, 66, 0, 0)
+        }
+        if n <= 0 && n != -4 { return n }
+        if n > 16384 { __store(__TLS_USED, 1) }
+        if have > 0 && n > 0 && (have + n < __word(box + 16) || have < 5) {
+            // Still not all of it. The size stands in the first five bytes.
+            if !__tlsInboxAdd(e, box, raw + have, n) { __httpCut(fd, e) __store(box + 56, 1) return -12 }
+            if have + n == 5 {
+                __tlsInboxLoad(box, raw, 5)
+                let size = __tlsSize(raw)
+                if size < 0 { __store(box + 40, size) } else { __store(box + 16, size) }
+            }
+        } else if n > 0 {
+            if have > 0 {
+                __tlsInboxLoad(box, raw, have)
+                __tlsInboxClear(box)
+                n += have
+            }
+            let out = __tlsRecords(fd, e, n, to, room)
+            let took = __word(__TLS_TAKEN)
+            if have == 0 && took > 0 { __sys(45, fd, raw, took, 96, 0, 0) }
+            if out > 0 { return out }
+            if have == 0 && took == 0 && __word(box + 40) >= 0 {
+                __sys(45, fd, raw, n, 96, 0, 0)
+                if !__tlsInboxAdd(e, box, raw, n) { __httpCut(fd, e) __store(box + 56, 1) return -12 }
+                var need = 5
+                if n >= 5 { need = __tlsSize(raw) }
+                __store(box + 16, need)
+            }
+        }
+    }
+}
+
+// Open the whole records among the first n bytes and copy their contents, as far as
+// there is room. The word at __TLS_TAKEN tells how many bytes they had. An error shows
+// at the next call, behind what was still in order.
+fn __tlsRecords(fd: Int, e: Int, n: Int, to: Int, room: Int) -> Int {
+    let k = __word(__TLS)
+    let raw = k + 1024
+    let v = __vault(fd)
+    let box = __tlsBox(fd)
+    let stage = __word(v + 24)
+    var at = 0
+    var out = 0
+    var code = 0
+    var open = true
+    if stage > 0 { __sealKey(k, __word(v), v + 224) }
+    while open && at < n {
+        let p = raw + at
+        let kind = __byte(p)
+        var size = 5
+        // Somebody who speaks HTTP here can read an answer in HTTP.
+        if kind > 64 && kind < 91 && stage == 0 && __word(box + 40) == 0 { size = -3000 } else if kind < 20 || kind > 23 { size = -11 } else if n - at >= 5 { size = __tlsSize(p) }
+        if size < 0 {
+            code = size
+            open = false
+        } else if n - at < 5 || n - at < size || out > 0 && size - 22 > room - out { open = false } else {
+            var got = 0
+            // What an earlier server has allowed to send before the handshake.
+            var early = 0
+            if stage < 2 && kind == 23 { early = __word(v + 56) }
+            if stage == 0 && (early > 0 || kind == 20 && __word(v + 16) == 0) { got = -21 } else { got = __secureOpen(v, k, p, size - 5, p + 5, true) }
+            if got == -21 && early > 0 {
+                __store(v + 56, __httpLater(0, early - size))
+                got = 0
+            } else if got == -21 && stage == 0 { got = -11 } else if got > 0 && stage == 1 { __store(v + 56, 0) }
+            if got < 0 {
+                // Whatever stands behind a goodbye is nobody's business any more, but
+                // unread input would turn the end into a reset.
+                if got == -1000 { at = n }
+                code = got
+                open = false
+            } else {
+                at += size
+                if got > 0 {
+                    let part = __min(got, room - out)
+                    __copy(to + out, p + 5, part)
+                    out += part
+                    if part < got {
+                        __store(__TLS_REST, p + 5 + part)
+                        __store(__TLS_REST_SIZE, got - part)
+                    }
+                    open = stage == 2 && out < room
+                }
+                if got > 0 && stage == 2 { __store(box + 40, 0) } else {
+                    // Changes of the key and other records without data cost work.
+                    __store(box + 40, __word(box + 40) + 1)
+                    if __word(box + 40) > 64 {
+                        code = -11
+                        open = false
+                    }
+                }
+            }
+        }
+    }
+    if code < 0 { __store(box + 40, code) }
+    __fill(k, 0, 1024)
+    __store(__TLS_TAKEN, at)
+    return out
+}
+
+// The handshake. False when the connection waits again or has ended.
+fn __tlsShake(fd: Int, e: Int) -> Bool {
+    let input = __word(__INPUT_BUFFER)
+    let v = __vault(fd)
+    let box = __tlsBox(fd)
+    let name = __socketTag(fd)
+    var stored = __word(e + 40)
+    var used = stored
+    if stored > 0 { __httpLoad(e, input, stored, 0) }
+    while true {
+        let n = __tlsRead(fd, e, input + used, 32768 - used)
+        if n == -11 {
+            if used > stored && !(__httpKeepBytes(e, used - stored) && __httpSave(e, input + stored, used - stored, stored)) {
+                __httpClose(fd, e)
+                return false
+            }
+            __store(e + 40, used)
+            __httpWait(fd, e, __word(e + 104) + 20)
+            return false
+        }
+        if n <= 0 {
+            __httpLeave(fd, e)
+            return false
+        }
+        used += n
+        let last = __word(v + 24) == 1
+        var size = 4
+        if used >= 4 { size = 4 + 65536 * __byte(input + 1) + 256 * __byte(input + 2) + __byte(input + 3) }
+        var code = 0
+        if last && __byte(input) != 20 || !last && __byte(input) != 1 { code = 10 } else if size > 16384 { code = 47 } else if used > size { code = 10 } else if used >= 4 && used == size {
+            __httpDiscard(e)
+            __store(e + 40, 0)
+            stored = 0
+            used = 0
+            if !last { code = __tlsGreet(fd, e, input, size) } else if size != __word(name + 8) { code = 50 } else if __tagDiffers(input, name + 16, size) != 0 { code = 51 } else {
+                __copy(v + 112, name + 16 + size, 48)
+                __vaultKeys(v, v + 112, v + 176, v + 224)
+                __store(v + 16, 0)
+                __store(v + 56, 0)
+                __store(v + 24, 2)
+                __fill(name + 8, 0, 120)
+                __store(box + 40, 0)
+                __httpTotal(box + 48, 0, 1)
+                __atomicAdd(__word(__POOL) + 1088, 1)
+                // Nothing goes back now, and a client may hold its request until it knows
+                // that this message has arrived.
+                __store(input, 1)
+                __sys(54, fd, 6, 12, input, 4, 0)
+                __httpFresh(e)
+                return true
+            }
+        }
+        if code != 0 {
+            __tlsSay(fd, code)
+            __httpLeave(fd, e)
+            return false
+        }
+    }
+}
+
+fn __tlsPlain(fd: Int) {
+    let text = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 38\r\n\r\nThis port speaks HTTPS, not plain HTTP"
+    __atomicAdd(__word(__POOL) + 192, 1)
+    __sys(44, fd, text + 24, __word(text), 16448, 0, 0)
+}
+
+// One record of the handshake that is not encrypted, behind those in the output.
+fn __tlsOpenRecord(v: Int, kind: Int, data: Int, fill: Int) -> Int {
+    let p = __word(__TLS) + 70656 + fill
+    __flatten(p + 5, data)
+    return fill + __vaultSeal(v, 0, kind, __word(data), p)
+}
+
+// Answer a greeting. The module https gets it together with the state after an earlier
+// one. Its answer begins with one byte: 0 for an error with the code behind it, 1 for a
+// message that asks for another greeting and the state until then, and 2 for all of
+// these: the first message, those that follow under the key of the handshake, the
+// secrets for them and for the last message of the client, those of both sides for
+// data, and this last message. Then there are the suite, whether an old device on the
+// way expects one more record, and how many early bytes to skip. The last item is a
+// text for the operator. The result is the code of an error or 0.
+fn __tlsGreet(fd: Int, e: Int, input: Int, size: Int) -> Int {
+    let v = __vault(fd)
+    let k = __word(__TLS)
+    let slot = __word(__WORKER)
+    let name = __socketTag(fd)
+    let pool = __word(__POOL)
+    let both = __references(2)
+    __store(both, 2)
+    __store(both + 32, __span(input, size))
+    __store(both + 40, __span(name + 16, __word(name + 8)))
+    // It has the time limit of a request.
+    let tick = __word(pool + 16)
+    __store(slot + 64, __httpPut(slot + 72, "a TLS handshake") - slot - 72)
+    __store(slot + 8, tick)
+    let answer = __apply(__word(__TLS_ANSWER), both)
+    while !__cas(slot + 8, tick, 0) { __pause(1000000000) }
+    __turnOver()
+    __store(slot + 64, 0)
+    let count = __word(answer)
+    let state = __byte(__addr(__word(answer + 32), 0))
+    let notice = __word(answer + 32 + 8 * (count - 1))
+    if __word(notice) > 0 && __httpSeldom(pool + 1104) { __eprint(__dup(notice)) }
+    var code = 0
+    if state == 0 { code = __byte(__addr(__word(answer + 40), 0)) } else {
+        let more = __word(answer + 32 + 8 * (count - 2))
+        let suite = __byte(__addr(more, 0))
+        let extra = __byte(__addr(more, 1))
+        let early = 32768 * __byte(__addr(more, 2))
+        var fill = __tlsOpenRecord(v, 22, __word(answer + 40), 0)
+        if extra != 0 {
+            __bigEndian(k + 70656 + fill, 22003167789313, 6)
+            __writeByte(k + 70656 + fill, 20)
+            fill += 6
+        }
+        if state == 1 {
+            let kept = __word(answer + 48)
+            __store(name + 8, __word(kept))
+            __flatten(name + 16, kept)
+            __store(v + 16, 1)
+        } else {
+            let flight = __word(answer + 48)
+            __store(v, suite)
+            __store(v + 8, 0)
+            __store(v + 16, 0)
+            __store(v + 24, 1)
+            __flatten(v + 64, __word(answer + 56))
+            __flatten(v + 112, __word(answer + 64))
+            __vaultKeys(v, v + 64, v + 160, v + 192)
+            __vaultKeys(v, v + 112, v + 176, v + 224)
+            __sealKey(k, suite, v + 192)
+            var done = 0
+            while done < __word(flight) {
+                let part = __min(16384, __word(flight) - done)
+                __viewCopy(k + 70656 + fill + 5, flight, done, part)
+                fill += __vaultSeal(v, k, 22, part, k + 70656 + fill)
+                done += part
+            }
+            __fill(k, 0, 1024)
+            __store(v + 8, 0)
+            __flatten(v + 64, __word(answer + 72))
+            __vaultKeys(v, v + 64, v + 160, v + 192)
+            let last = __word(answer + 88)
+            __store(name + 8, __word(last))
+            __flatten(name + 16, last)
+            __flatten(name + 16 + __word(last), __word(answer + 80))
+            for i in 3..7 {
+                let secret = __word(answer + 32 + 8 * i)
+                __fill(__addr(secret, 0), 0, __word(secret))
+            }
+        }
+        __store(v + 56, early)
+        // The socket is empty, and all of this fits into its first buffer.
+        if __httpPush(fd, k + 70656, fill, 64) != fill {
+            __store(__tlsBox(fd) + 56, 1)
+            code = 80
+        }
+    }
+    __drop(answer)
+    return code
+}

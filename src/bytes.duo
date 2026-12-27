@@ -1,0 +1,162 @@
+// Operations of Bytes and Text whose names belong to the language.
+// The arguments are on the stack, the result is in RAX, and -1 means that nothing here fits. See dispatch.
+
+// Bytes as a whole, their parts, and a text made of them.
+fn bytesCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "bytes") && (sig == 1 || sig == 11) {
+        effect(64)
+        if sig == 1 {
+            emit("6a 00")
+        }
+        runtime("__bytes")
+        return 4
+    }
+    if named(id, "tryBytes") && (sig == 1 || sig == 11) {
+        effect(64)
+        if sig == 1 { emit("6a 00") }
+        runtime("__tryBytes")
+        return typeOf(2, 4)
+    }
+    if named(id, "take") && sig == 41 {
+        effect(64)
+        runtime("__take")
+        return 4
+    }
+    if named(id, "slice") && sig == 411 {
+        effect(64)
+        runtime("__slice")
+        return 4
+    }
+    if named(id, "trySlice") && sig == 411 {
+        effect(64)
+        runtime("__trySlice")
+        return typeOf(2, 4)
+    }
+    if named(id, "asText") && sig == 4 {
+        runtime("__utf8")
+        return 3
+    }
+    if named(id, "tryText") && sig == 4 {
+        effect(64)
+        runtime("__tryText")
+        return typeOf(2, 3)
+    }
+    return -1
+}
+
+// Numbers inside of Bytes, changes of single places, and sums over all of them.
+fn bufferCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "tryByte") && sig == 41 {
+        effect(64)
+        runtime("__tryByte")
+        return typeOf(2, 1)
+    }
+    if named(id, "intAt") && sig == 41 {
+        runtime("__intAt")
+        return 1
+    }
+    if named(id, "numberAt") && sig == 411 {
+        runtime("__numberAt")
+        return 1
+    }
+    if named(id, "put") && sig == 414 {
+        effect(64)
+        runtime("__putPart")
+        return 4
+    }
+    if named(id, "tryPut") && sig == 411 {
+        effect(64)
+        runtime("__tryPut")
+        return typeOf(2, 4)
+    }
+    if named(id, "putInt") && sig == 411 {
+        effect(64)
+        runtime("__putInt")
+        return 4
+    }
+    if named(id, "putNumber") && sig == 4111 {
+        effect(64)
+        runtime("__putNumber")
+        return 4
+    }
+    if named(id, "crc32c") && sig == 4 {
+        runtime("__crcFirst")
+        return 1
+    }
+    if named(id, "crc32c") && sig == 41 {
+        runtime("__crcOf")
+        return 1
+    }
+    if sig == 44 && named(id, "dot32") {
+        effect(64)
+        runtime("__dotBytes")
+        return 5
+    }
+    if sig == 414 && named(id, "dot32At") {
+        effect(64)
+        runtime("__dotAt")
+        return 5
+    }
+    if sig == 44 && named(id, "dot32Rows") {
+        effect(64)
+        runtime("__dotRows")
+        return typeOf(1, 5)
+    }
+    return -1
+}
+
+// The length and the parts of a text, and what a text and Bytes have in common.
+fn textPartCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "len") && (sig == 3 || sig == 4) {
+        runtime("__len")
+        return 1
+    }
+    if named(id, "asBytes") && sig == 3 {
+        out(88)
+        return 4
+    }
+    if named(id, "slice") && sig == 311 {
+        effect(64)
+        runtime("__textPart")
+        return 3
+    }
+    if named(id, "trySlice") && sig == 311 {
+        effect(64)
+        runtime("__tryTextPart")
+        return typeOf(2, 3)
+    }
+    if named(id, "indexOf") && (sig == 331 || sig == 441) {
+        runtime("__findPart")
+        return 1
+    }
+    if named(id, "indexOf") && sig == 411 {
+        runtime("__indexOf")
+        return 1
+    }
+    return -1
+}
+
+// JSON as a text, without a type for it.
+fn jsonCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "jsonRaw") && sig == 33 {
+        effect(64)
+        runtime("__jsonRaw")
+        return typeOf(2, 3)
+    }
+    if named(id, "jsonGet") && sig == 33 {
+        effect(64)
+        runtime("__jsonGet")
+        return typeOf(2, 3)
+    }
+    if named(id, "jsonQuote") && sig == 3 {
+        effect(64)
+        runtime("__quote")
+        return 3
+    }
+    if named(id, "quoted") && sig == 3 {
+        effect(64)
+        runtime("__quoted")
+        return 3
+    }
+    return -1
+}

@@ -1,0 +1,484 @@
+// Operations of Text: searching, splitting, replacing, case, and positions in characters.
+
+// Text operations. Every text is made solid first, so that one block of
+// memory holds it.
+// The offset of a part, or the length when it does not occur.
+// The start of the largest end of a part, times 2^31, plus the period of this
+// end. Bytes compare in their order, or for turned the other way round.
+fn __largestEnd(part: Int, size: Int, turned: Bool) -> Int {
+    var start = 0
+    var next = 1
+    var same = 0
+    var period = 1
+    while next + same < size {
+        let a = __byte(part + start + same)
+        let b = __byte(part + next + same)
+        if a == b {
+            same += 1
+            if same == period {
+                next += period
+                same = 0
+            }
+        } else if (a > b) == turned {
+            start = next
+            next += 1
+            same = 0
+            period = 1
+        } else {
+            next += same + 1
+            same = 0
+            period = next - start
+        }
+    }
+    return start * 2147483648 + period
+}
+
+// Where the part stands in the text, or -1. After Crochemore and Perrin it takes
+// at most two steps for each byte of any text: the part is cut in two at a place
+// where a match of the second half says how far to go on when the first one
+// does not fit.
+fn __twoWay(text: Int, count: Int, part: Int, size: Int) -> Int {
+    let cuts = __max(__largestEnd(part, size, false), __largestEnd(part, size, true))
+    let cut = cuts / 2147483648
+    var period = cuts % 2147483648
+    // How much of the next match is known when the whole part repeats itself.
+    var overlap = size - period
+    if __differ(part, part + period, cut) < cut {
+        period = __max(cut, size - cut + 1)
+        overlap = 0
+    }
+    var at = 0
+    var known = 0
+    while at <= count - size {
+        let from = __max(cut, known)
+        let equal = from + __differ(part + from, text + at + from, size - from)
+        if equal < size {
+            at += equal - cut + 1
+            known = 0
+        } else if known >= cut || __differ(part + known, text + at + known, cut - known) == cut - known {
+            return at
+        } else {
+            at += period
+            known = overlap
+        }
+    }
+    return -1
+}
+
+// Where the part stands in the text, or -1. The quick search gives up on a
+// stretch that looks like the part again and again.
+fn __seek(text: Int, count: Int, part: Int, size: Int) -> Int {
+    if size == 1 {
+        let place = __scan(text, __byte(part), count)
+        if place == count { return -1 }
+        return place
+    }
+    var from = 0
+    var at = __search(text, count, part, size)
+    while at < -1 {
+        from += -2 - at
+        let stretch = __min(count - from, 65536 + 16 * size)
+        at = __twoWay(text + from, stretch, part, size)
+        if at < 0 {
+            from += stretch - size + 1
+            at = __search(text + from, count - from, part, size)
+        }
+    }
+    if at < 0 { return -1 }
+    return from + at
+}
+
+fn __findPart(whole: Int, sought: Int, from: Int) -> Int {
+    let v = __solid(whole)
+    let part = __solid(sought)
+    let n = __word(v)
+    if from < 0 || from > n { __end(__outside(__join("search from ", __intText(from)), "the text has ", n, " byte")) }
+    var at = 0
+    if __word(part) > 0 { at = __seek(__start(v) + from, n - from, __start(part), __word(part)) }
+    __drop(v)
+    __drop(part)
+    if at < 0 { return n }
+    return from + at
+}
+
+fn __contains(whole: Int, sought: Int) -> Bool {
+    let v = __solid(whole)
+    let part = __solid(sought)
+    let found = __word(part) == 0 || __seek(__start(v), __word(v), __start(part), __word(part)) >= 0
+    __drop(v)
+    __drop(part)
+    return found
+}
+
+// Whether a text starts with a part, or ends with it for side 1.
+fn __hasEdge(whole: Int, sought: Int, side: Int) -> Bool {
+    let v = __solid(whole)
+    let part = __solid(sought)
+    let n = __word(part)
+    let rest = __word(v) - n
+    let fits = rest >= 0 && __differ(__start(v) + side * rest, __start(part), n) == n
+    __drop(v)
+    __drop(part)
+    return fits
+}
+
+fn __blankByte(b: Int) -> Bool { return b == 32 || b >= 9 && b <= 13 }
+
+fn __trim(whole: Int) -> Int {
+    let v = __solid(whole)
+    let p = __start(v)
+    var lo = 0
+    var hi = __word(v)
+    while lo < hi && __blankByte(__byte(p + lo)) { lo += 1 }
+    while lo < hi && __blankByte(__byte(p + hi - 1)) { hi -= 1 }
+    if hi - lo == __word(v) { return v }
+    let out = __span(p + lo, hi - lo)
+    __drop(v)
+    return out
+}
+
+fn __split(whole: Int, sought: Int) -> Int {
+    let v = __solid(whole)
+    let part = __solid(sought)
+    let size = __word(part)
+    if size == 0 { __fail("split needs a separator\n") }
+    let p = __start(v)
+    let n = __word(v)
+    var list = __references(0)
+    var from = 0
+    var at = __seek(p, n, __start(part), size)
+    while at >= 0 {
+        list = __listPush(list, __span(p + from, at))
+        from += at + size
+        at = __seek(p + from, n - from, __start(part), size)
+    }
+    list = __listPush(list, __span(p + from, n - from))
+    __drop(v)
+    __drop(part)
+    return list
+}
+
+// Lines without their ends. Both "\n" and "\r\n" end a line, and a last
+// line needs no end.
+// Every character of a text as a text of its own.
+fn __chars(whole: Int) -> Int {
+    let v = __solid(whole)
+    var p = __start(v)
+    let end = p + __word(v)
+    var list = __references(__word(v))
+    while p < end {
+        let first = __byte(p)
+        var n = 1
+        if first >= 240 { n = 4 } else if first >= 224 { n = 3 } else if first >= 192 { n = 2 }
+        list = __listPush(list, __span(p, n))
+        p += n
+    }
+    __drop(v)
+    return list
+}
+
+fn __lines(whole: Int) -> Int {
+    let v = __solid(whole)
+    let end = __start(v) + __word(v)
+    var p = __start(v)
+    var list = __references(0)
+    while p < end {
+        let next = p + __scan(p, 10, end - p)
+        var stop = next
+        if next < end && next > p && __byte(next - 1) == 13 { stop = next - 1 }
+        list = __listPush(list, __span(p, stop - p))
+        p = next + 1
+    }
+    __drop(v)
+    return list
+}
+
+fn __joinList(list: Int, between: Int) -> Int {
+    let n = __word(list)
+    var total = 0
+    for i in 0..n { total += __word(__word(list + 32 + 8 * i)) }
+    if n > 1 { total += (n - 1) * __word(between) }
+    let out = __blank(total, total)
+    var to = __word(out + 16)
+    for i in 0..n {
+        if i > 0 {
+            __append(to, __dup(between))
+            to += __word(between)
+        }
+        let part = __word(list + 32 + 8 * i)
+        __append(to, __dup(part))
+        to += __word(part)
+    }
+    __drop(list)
+    __drop(between)
+    return out
+}
+
+fn __replaceAll(whole: Int, sought: Int, new: Int) -> Int {
+    let v = __solid(whole)
+    let part = __solid(sought)
+    let size = __word(part)
+    if size == 0 { __fail("replace needs a text to look for\n") }
+    let p = __start(v)
+    let n = __word(v)
+    var count = 0
+    var from = 0
+    var at = __seek(p, n, __start(part), size)
+    while at >= 0 {
+        count += 1
+        from += at + size
+        at = __seek(p + from, n - from, __start(part), size)
+    }
+    var out = v
+    if count > 0 {
+        let total = n + count * (__word(new) - size)
+        out = __blank(total, total)
+        var to = __word(out + 16)
+        from = 0
+        for i in 0..count {
+            at = __seek(p + from, n - from, __start(part), size)
+            __copy(to, p + from, at)
+            __append(to + at, __dup(new))
+            to += at + __word(new)
+            from += at + size
+        }
+        __copy(to, p + from, n - from)
+        __drop(v)
+    }
+    __drop(part)
+    __drop(new)
+    return out
+}
+
+// The same text with the 26 letters from first in the other case.
+// Unicode, written by scripts/letters.ts.
+fn __upperRuns() -> Int { return "02e00P;W03P0\\OoP03h0<OoP03o00P1i0411MOoo04a00OlH04c09Ooo04j0MOoo05;1IOoo05j09Ooo05o00OkD06000P3306305Ooo06800Ooo06<00Ooo06B00Ooo06E00P1Q06I00Ooo06J00P2S06K00ZI106N00P2206Q09Ooo06X00Ooo06]00Ooo06`00Ooo06d05Ooo06i00Ooo06m00Ooo06o00P0h07500Ooo07600Oon07800Ooo07900Oon07;00Ooo07<00Oon07>0MOoo07M00Ona07O0QOoo07b00Ooo07c00Oon07e00Ooo07i1=Ooo08S0QOoo08l00Ooo08o02RXo09200Ooo0970AOoo09@00RXO09A00RXL09B00RXN09C00Ol^09D00Olb09F02Olc09I00Olf09K00Ole09L00ZE?09P00Olc09Q00ZE;09S00Ola09T00ZEW09U00ZDX09V00ZE409X00Ol_09Y00Ol]09Z00ZE409[00RWg09\\00ZE109_00Ol]09a00RWm09b00Ol[09e00OlZ09g00ZEV09l00ZEV09m00RWW0:000OlV0:200ZE30:300OlV0:700ZDZ0:800OlV0:900Onk0::02OlW0:<00Oni0:B00OlU0:M00ZDE0:N00ZDB0=500P1D0=a05Ooo0=g00Ooo0=k04P220>\\00OoJ0>]04OoK0>a0POoP0?200OoQ0?30@OoP0?<00Oo00?=02Oo10?@00Oo20?A00Oo70?E00OoA0?F00Oo:0?G00Ooh0?I0]Ooo0?`00OnZ0?a00On`0?b00P070?c00On<0?e00OnP0?h00Ooo0?k00Ooo0@`0nOoP0A@0NOn`0AQ11Ooo0B;1YOoo0C20IOoo0C?00Ooa0CA2mOoo0EQ1:Oo@13@1DP_013m04P_01?h0:Ooh1b000NNB1b100NNC1b200NNL1b302NNN1b500NNM1b600NNT1b700NOK1b800XW21b:00Ooo1ei00XX41em00PkV1f>00XXh1h14YOoo1jK00Oo51jQ2mOoo1l00>P081l@0:P081lP0>P081l`0>P081m00:P081mA0=P081mP0>P081m`02P1:1mb06P1F1mf02P1T1mh02P201mj02P1`1ml02P1n1n`02P081nn00N?K1o@02P081oP02P081oU00P0725>00OoT25`0NOo`26400Ooo2C@0bOoV2``1NOo@2aQ00Ooo2aU00MGE2aV00MGH2aX09Ooo2ac00Ooo2af00Ooo2b135Ooo2c\\05Ooo2cc00Ooo2d01:N>P2dW00N>P2d]00N>P:I11IOoo:J10eOoo:LS0IOoo:Lc1iOoo:Mj05Ooo:Mo0AOoo:N<00Ooo:NA05Ooo:ND00P0`:NG0UOoo:Ne0MOoo:O805Ooo:O=0MOoo:Of00Ooo:];02P0Q:]C00OaP:]`2NFP`?m10bOoP@@X1>OoH@CH16OoH@FG0DOoI@FS0LOoI@Fc0<OoI@Fk02OoI@c01TOo0@e`0ZOoPAS00nOoPFiP0nOoPFjk0`OoUMm100OooMm905OooMm>00OooMmB00OooMmY0=OooMmc0IOooNTR12OoN" }
+fn __upperParts() -> Int { return "03O01C01C0000590:l01>00007`01:0<<0000>@0>I0<80<10>`0>U0<80<10F70De0EB0001jF0180<a0001jG01D0<80001jH01G0<:0001jI01I0<:0001jJ0110:n0001m@0>U0<C0001mB0>U0<C0<01mD0>U0<C0<11mF0>U0<C0=21n01l80>I0001n11l90>I0001n21l:0>I0001n31l;0>I0001n41l<0>I0001n51l=0>I0001n61l>0>I0001n71l?0>I0001n81l80>I0001n91l90>I0001n:1l:0>I0001n;1l;0>I0001n<1l<0>I0001n=1l=0>I0001n>1l>0>I0001n?1l?0>I0001n@1lX0>I0001nA1lY0>I0001nB1lZ0>I0001nC1l[0>I0001nD1l\\0>I0001nE1l]0>I0001nF1l^0>I0001nG1l_0>I0001nH1lX0>I0001nI1lY0>I0001nJ1lZ0>I0001nK1l[0>I0001nL1l\\0>I0001nM1l]0>I0001nN1l^0>I0001nO1l_0>I0001nP1mX0>I0001nQ1mY0>I0001nR1mZ0>I0001nS1m[0>I0001nT1m\\0>I0001nU1m]0>I0001nV1m^0>I0001nW1m_0>I0001nX1mX0>I0001nY1mY0>I0001nZ1mZ0>I0001n[1m[0>I0001n\\1m\\0>I0001n]1m]0>I0001n^1m^0>I0001n_1m_0>I0001nb1nj0>I0001nc0>A0>I0001nd0>60>I0001nf0>A0=20001ng0>A0=20>I1nl0>A0>I0001o21o:0>I0001o30>G0>I0001o40>90>I0001o60>G0=20001o70>G0=20>I1o<0>G0>I0001oB0>I0<80<01oC0>I0<80<11oF0>I0=20001oG0>I0<80=21oR0>U0<80<01oS0>U0<80<11oT0>Q0<C0001oV0>U0=20001oW0>U0<80=21ob1oj0>I0001oc0>Y0>I0001od0>?0>I0001of0>Y0=20001og0>Y0=20>I1ol0>Y0>I000?\\0016016000?\\1016019000?\\201601<000?\\3016016019?\\401601601<?\\501C01D000?\\601C01D000?\\C0E40E6000?\\D0E40De000?\\E0E40Dk000?\\F0E>0E6000?\\G0E40Dm000MnE01C01C000" }
+fn __lowerRuns() -> Int { return "0300\\P0P03H0<P0P0401MP0104b09P0104i0MP0105:1IP0105h00On705i09P0106100P3B06205P0106600P3>06700P0106902P3=06;00P0106>00P1?06?00P3:06@00P3;06A00P0106C00P3=06D00P3?06F00P3C06G00P3A06H00P0106L00P3C06M00P3E06O00P3F06P09P0106V00P3J06W00P0106Y00P3J06\\00P0106^00P3J06_00P0106a02P3I06c05P0106g00P3K06h00P0106l00P0107400P0207500P0107700P0207800P0107:00P0207;0QP0107N0QP0107a00P0207b05P0107f00OnO07g00Oo807h1=P0108P00Omn08R0QP0108j00RX[08k00P0108m00OmM08n00RXX09100P0109300Olm09400P1509500P170960AP010=`05P010=f00P010=o00P1d0>600P0V0>804P0U0><00P100>>02P0o0>A0PP0P0>S0@P0P0??00P080?H0]P010?d00Oo40?g00P010?i00Ooi0?j00P010?m04Omn0@00NP1@0@@0nP0P0AP11P010B:1YP010C000P0?0C10IP010C@2mP010Da1:P0`12P1:QaP13700QaP13=00QaP1>P2NYO@1?`0:P081b900P011b@1DOA01bm04OA01h04YP011jN00N911jP2mP011l80>Ooh1lH0:Ooh1lX0>Ooh1lh0>Ooh1m80:Ooh1mI0=Ooh1mX0>Ooh1n80>Ooh1nH0>Ooh1nX0>Ooh1nh02Ooh1nj02Onf1nl00Oog1o806OnZ1o<00Oog1oH02Ooh1oJ02OnL1oX02Ooh1oZ02On@1o\\00Ooi1oh02On01oj02On21ol00Oog24V00N:S24Z00Mm124[00Mnj24b00P0L25P0NP0@26300P012Bf0bP0J2`01NP0`2aP00P012aR00MH92aS00O4J2aT00MHI2aW09P012a]00MGT2a^00MH32a_00MGQ2a`00MGR2ab00P012ae00P012an02MG12b035P012c[05P012cb00P01:I01IP01:J00eP01:LR0IP01:Lb1iP01:Mi05P01:Mm00GGl:Mn0AP01:N;00P01:N=00E[H:N@05P01:NF0UP01:NZ00EZl:N[00EZa:N\\00EZe:N]00EZo:N^00EZl:N`00E[^:Na00E[F:Nb00E[[:Nc00P>P:Nd0MP01:O400Oo@:O500EZm:O600GG8:O705P01:O;00EZI:O<0MP01:OL00EVo:OM00EZJ:OR00EZJ:Oe00P01:]\\02OoO?lQ0bP0P@@01>P0X@B`16P0X@E`0DP0W@El0LP0W@F<0<P0W@FD02P0W@b01TP10@e@0ZP0PARP0nP0PFi00nP0PFjP0`P0KMm000P01Mm805P01Mm=00P01MmA00P01MmX0=P01Mmb0IP01NT012P0R" }
+fn __lowerParts() -> Int { return "04`01Y0<7000" }
+fn __casedRanges() -> Int { return "00110I001Q0I002Z00002e00002j0000300F003H0N003h32006l0300743?00:F0I00=`0300=f0100=k0200=o0000>60000>80200><0000>>0C00>S1B00?g2:00B:2U00Da0U00EP0X012P0U013700013=00013@0Z013m0201>P1E01?h0501b00:01b@0Z01bm0201d00[01e[0<01ei0Q01h04E01lH0501lP0U01m80501m@0701mI0001mK0001mM0001mO0N01n00d01nf0601nn0001o20201o60601o@0301oF0501oP0<01ob0201of06024200024700024:09024E00024I04024T00024V00024X00024Z03024_05024i00024l03025504025>00025P0O02630102Bf0c02`01k02an1V02c[0302cb0102d00U02dW0002d]000:I00]0:J00K0:LR1=0:Ma0F0:N;030:N@1=0:OR000:Oe010:Oj000:\\`0Z0:]P080:]\\010:]`1?0?\\0060?\\C040?lQ0I0?m10I0@@01?0@B`0S0@CH0S0@E`0:0@El0>0@F<060@FD010@FG0:0@FS0>0@Fc060@Fk010@b00b0@c00b0@e@0E0@e`0E0ARP0o0Fi00o0FjP0H0Fjk0H0M@01D0MAF160MBN010MBR000MBU010MBY030MB^0;0MBk000MBm060MC5100MD7030MD=070MDF060MDN0K0MDk030ME0040ME6000ME:060MEB5D0MJX0H0MK20H0MKL0N0MKl0H0MLF0N0MLf0H0MM@0N0MM`0H0MN:0N0MNZ0H0MO4070Ml0090Ml;1d0Mn@060NT0130O4`0I0O5@0I0O5`0I" }
+fn __quietRanges() -> Int { return "000W00000^00000j00001N00001P00002X00002]00002_00002d00002g0100:`2o00=d0100=j0000>40100>70000B30600EH0100EO0000F;0100FA0\\00Fo0000G10100G40100G70200Gd0000H00500H@0:00HL0000I00000I;0D00I`0000KF0700KO0900KZ0300L?0000LA0000L`0J00NV0:00O[0:00Oj0000Om0000PF0G00QI0200R80000R@0100RG0800S90i00Tj0000Tl0000U10700U=0000UA0600UR0100Ua0000V10000Vl0000W10300W=0000WR0100Wn0000X10100Xl0000Y10100Y70100Y;0200YA0000Y`0100Ye0000Z10100Zl0000[10400[70100[=0000[R0100[j0500\\10000\\l0000\\o0000]10300]=0000]C0300]R0100^20000_00000_=0000`00000`40000`l0000`n0200a60200a:0300aE0100aR0100b10000bl0000bo0000c60000c<0100cR0100d00100dk0100e10300e=0000eR0100f10000g:0000gB0200gF0000ha0000hd0600i60800ja0000jd0800k60000k80600lH0100le0000lg0000li0000ma0=00n00400n60100n=0:00nI0S00o600010]03010b05010i01010m01011H01011N02011a03012200012501012=00012M00013l0001=M0201LB0201Lb0101MB0101Mb0101Nd0101Ng0601O60001O90:01OG0001OM0001P;0401Q30001R50101RY0001TP0201TW0101Tb0001Ti0201XG0101XK0001YF0001YH0601YP0001YR0001YU0701Yc0901Yo0001ZW0001Z`1001\\00301\\d0001\\f0401\\l0001]20001][0801^00101^R0301^X0101^[0201_V0001_X0101_]0001__0201`\\0701`f0101ah0501c@0201cD0<01cR0601c]0001cd0001ch0101d\\0n01eh0001fK1T01nm0001no0201o=0201oM0201o]0201om01020;04020H01020T00020W00020Z04021P04021V09021a00021o00022?0@023@0P02al0102c_0202e_0002eo0002gP0O02h_00030500030Z03030a04030k00032I05033l020:0E000:Ch050:H<000:I_030:Id090:Io000:JL030:K`010:L00Q0:M`000:N8020:Oa030:Oh010:P2000:P6000:P;000:PU010:P\\000:S4010:SP0A0:So000:TV070:U70:0:V0020:Vc000:Vf030:Vl010:W?000:WU010:XY050:Xa010:Xe010:Y3000:Y<000:Y`000:Yl000:Z`000:Zb020:Zg010:Zn010:[1000:[M000:[\\010:[c010:[f000:]K040:]Y020:_U000:_X000:_]000?\\N000?^b0@0?h00?0?hC000?hP0?0?iB000?iE000?ko000?l7000?l>000?lJ000?ln000?m0000?m`000?nN010?oS000?oi020@7m000@;P000@=f040@N0050@N70Y0@Nb0=0@X1020@X5010@X<030@Xh020@Xo000@[U010@dT030@e>000@eY040@e_000@j[010@k5000@k9060@k`0?0@m60:0@n2030A01000A0h0>0A1`000A1c010A1o020A2c030A2i010A2m000A32000A3=000A40020A4W040A4]070A5c000A60010A6f080A79030A7?000A8_020A8d000A8f010A8n000A91000A;O000A;S070A<0010A<k010A=0000A=V060A=`040A>k050A?>000A?@000A?B000A?Q010A@h070AA2020AA6000AAN000ABc050ABj000ABo010AC2010AFb030AFl010AFo010AGL010AHc070AHm000AHo010AJ[000AJ]000AJ`050AJg000ALM000ALO000ALR030ALW040AP_080APi010ATk010ATn000AU3000AWD030AWJ010AWP000AX1090AXc050AXk030AY7000AYA050AYI020AZ:0<0AZH010A]P000A]R020A]V000A``060A`h050A`o000AbB0E0AbZ060Abb010Abe010Ada050Adj000Adl010Ado060Ae7000Af@010AfE000AfG000AgI000Ag`000Akc010Al0010Alf040Am0000Am2000AmJ000C@`0@0CA70>0F4N0;0F4]020F[`040F\\`060F]0030Fe0020Fe[010Fm?000Fn?0@0FoP010FoS010Fob010Jo`030Joe060Jom010KbM010KbP030Ll00]0Ll`0F0M4W010M5W020M5c0?0M65060M6Z030M92020M9K010MX00f0MXk0a0MYe000MZ4000MZK040MZQ0>0Mo=0i0N080@0N0K060N0S010N0V040N0`0m0N2?000N4`0=0N:^000N;\\030NC[040NG^010NKS000NKV000NK^010NKe000NKo000NS@060NU4070O?k043P01003P0P1O3P403_" }
+// The end of these tables.
+
+fn __number64(p: Int, count: Int) -> Int {
+    var n = 0
+    for i in 0..count { n = 64 * n + __byte(p + i) - 48 }
+    return n
+}
+
+// The last entry of a table that does not begin behind this character, or 0. The next
+// letter of a text mostly has the same one, so `last` keeps it with the characters
+// from and up to which it holds.
+fn __entry(table: Int, size: Int, scalar: Int, last: Int) -> Int {
+    if scalar >= __word(last) && scalar < __word(last + 8) { return __word(last + 16) }
+    let p = __start(table)
+    var key = 3
+    if size == 6 { key = 4 }
+    var lo = 0
+    var hi = __word(table) / size
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if __number64(p + size * middle, key) <= scalar { lo = middle + 1 } else { hi = middle }
+    }
+    var entry = 0
+    __store(last, 0)
+    __store(last + 8, 1114112)
+    if lo > 0 {
+        entry = p + size * (lo - 1)
+        __store(last, __number64(entry, key))
+    }
+    if lo < __word(table) / size { __store(last + 8, __number64(p + size * lo, key)) }
+    __store(last + 16, entry)
+    return entry
+}
+
+fn __inRanges(table: Int, scalar: Int, last: Int) -> Bool {
+    let entry = __entry(table, 6, scalar, last)
+    return entry != 0 && scalar - __number64(entry, 4) <= __number64(entry + 4, 2)
+}
+
+// The character at a place of a text.
+fn __scalarAt(p: Int) -> Int {
+    let first = __byte(p)
+    if first < 128 { return first }
+    if first < 224 { return 64 * (first - 192) + __byte(p + 1) - 128 }
+    if first < 240 { return 4096 * (first - 224) + 64 * (__byte(p + 1) - 128) + __byte(p + 2) - 128 }
+    return 262144 * (first - 240) + 4096 * (__byte(p + 1) - 128) + 64 * (__byte(p + 2) - 128) + __byte(p + 3) - 128
+}
+
+// Whether the next character in this direction that counts is a letter with two forms.
+fn __besideCased(from: Int, at: Int, n: Int, step: Int, last: Int) -> Bool {
+    var i = at + step
+    while i >= 0 && i < n {
+        if __byte(from + i) / 64 != 2 {
+            let scalar = __scalarAt(from + i)
+            if !__inRanges(__quietRanges(), scalar, last) { return __inRanges(__casedRanges(), scalar, last + 24) }
+        }
+        i += step
+    }
+    return false
+}
+
+// Write the text with the other form of all letters beyond ASCII, or only count its bytes
+// when `to` is 0. The result is the number of bytes.
+fn __casedText(from: Int, n: Int, to: Int, up: Bool) -> Int {
+    // Room for one character and for the last entries of four tables.
+    let cell = __blank(112, 112)
+    let last = __start(cell) + 16
+    __fill(last, 0, 96)
+    var runs = __lowerRuns()
+    var parts = __lowerParts()
+    if up {
+        runs = __upperRuns()
+        parts = __upperParts()
+    }
+    var size = 0
+    var i = 0
+    while i < n {
+        var p = __start(cell)
+        if to != 0 { p = to + size }
+        let first = __byte(from + i)
+        if first < 128 {
+            __writeByte(p, first)
+            size += 1
+            i += 1
+            continue
+        }
+        let scalar = __scalarAt(from + i)
+        var entry = __entry(runs, 8, scalar, last)
+        var far = 0
+        if entry != 0 {
+            let span = __number64(entry + 3, 2)
+            let away = scalar - __number64(entry, 3)
+            if away <= span / 2 && (span % 2 == 0 || away % 2 == 0) { far = __number64(entry + 5, 3) - 131072 }
+        }
+        // A sigma at the end of a word has a form of its own.
+        if scalar == 931 && !up && __besideCased(from, i, n, -1, last + 48) && !__besideCased(from, i, n, 1, last + 48) { far = 31 }
+        entry = 0
+        if far == 0 { entry = __entry(parts, 12, scalar, last + 24) }
+        if entry != 0 && __number64(entry, 3) == scalar {
+            for k in 1..4 {
+                let part = __number64(entry + 3 * k, 3)
+                if part != 0 {
+                    let more = __encode(p, part)
+                    p += more
+                    size += more
+                }
+            }
+        } else { size += __encode(p, scalar + far) }
+        i += 2
+        while i < n && __byte(from + i) / 64 == 2 { i += 1 }
+    }
+    __drop(cell)
+    return size
+}
+
+fn __otherCase(whole: Int, first: Int) -> Int {
+    let v = __asciiCase(whole, first)
+    let n = __word(v)
+    let from = __start(v)
+    var i = 0
+    while i + 8 <= n && __and(__word(from + i), -9187201950435737472) == 0 { i += 8 }
+    while i < n && __byte(from + i) < 128 { i += 1 }
+    if i == n { return v }
+    let size = __casedText(from, n, 0, first == 97)
+    let out = __blank(size, size)
+    __casedText(from, n, __word(out + 16), first == 97)
+    __drop(v)
+    return out
+}
+
+fn __asciiCase(whole: Int, first: Int) -> Int {
+    let v = __solid(whole)
+    let n = __word(v)
+    let out = __blank(n, n)
+    __letters(__start(v), n, __word(out + 16), first)
+    __drop(v)
+    return out
+}
+
+fn __repeat(whole: Int, times: Int) -> Int {
+    let v = __solid(whole)
+    let n = __word(v)
+    if times < 0 { __tooSmallOrLarge("expected a number of times from 0", times) }
+    if n > 0 && times > 1073741824 / n { __fail("a text or buffer has at most 1 GiB\n") }
+    let out = __blank(n * times, n * times)
+    let to = __word(out + 16)
+    if times > 0 { __copy(to, __start(v), n) }
+    var done = n
+    while done < n * times {
+        let more = __min(done, n * times - done)
+        __copy(to + done, to, more)
+        done += more
+    }
+    __drop(v)
+    return out
+}
+
+// Characters are counted, not bytes.
+fn __pad(whole: Int, width: Int, other: Int, side: Int) -> Int {
+    let v = __solid(whole)
+    let fill = __solid(other)
+    let missing = width - __characters(v)
+    let unit = __characters(fill)
+    if missing < 1 || unit == 0 {
+        __drop(fill)
+        return v
+    }
+    // The other text as often as it fits, and then its first characters.
+    let rest = __characterAt(fill, missing % unit)
+    var more = __repeat(__dup(fill), missing / unit)
+    if rest > 0 { more = __join(more, __slice(fill, 0, rest)) } else { __drop(fill) }
+    if side == 0 { return __join(more, v) }
+    return __join(v, more)
+}
+
+fn __characters(v: Int) -> Int {
+    let p = __start(v)
+    var count = 0
+    for i in 0..__word(v) { if __byte(p + i) / 64 != 2 { count += 1 } }
+    return count
+}
+
+// The place of a character, counted from 0.
+fn __characterAt(v: Int, number: Int) -> Int {
+    let p = __start(v)
+    var left = number
+    var i = 0
+    while i < __word(v) {
+        if __byte(p + i) / 64 != 2 {
+            if left == 0 { return i }
+            left -= 1
+        }
+        i += 1
+    }
+    return i
+}
+
+fn __badCut(lo: Int, hi: Int) -> Int { return __join(__join("slice from ", __intText(lo)), __join(" to ", __intText(hi))) }
+
+// What is wrong with a part of a text, or 0.
+fn __badPart(v: Int, lo: Int, hi: Int) -> Int {
+    let n = __word(v)
+    if lo < 0 || hi < lo || hi > n { return __badSlice(lo, hi, "the text has ", n, " byte") }
+    if lo < n && __byte(__addr(v, lo)) / 64 == 2 || hi < n && __byte(__addr(v, hi)) / 64 == 2 { return __join(__badCut(lo, hi), " cuts through a character") }
+    return 0
+}
+
+fn __textPart(v: Int, lo: Int, hi: Int) -> Int {
+    let problem = __badPart(v, lo, hi)
+    if problem != 0 {
+        __store(__PEAK_LIMIT, 0)
+        __end(problem)
+    }
+    return __slice(v, lo, hi)
+}
+
+fn __tryTextPart(v: Int, lo: Int, hi: Int) -> Int {
+    let problem = __badPart(v, lo, hi)
+    if problem != 0 {
+        __drop(v)
+        return __error(problem)
+    }
+    return __success(__slice(v, lo, hi), 1)
+}

@@ -1,0 +1,325 @@
+// Operations of a list that go through it with an expression or a function, such as
+// items.map(item => item.name). Their loop stands in the code of the function around it.
+const MAP = 1
+const FILTER = 2
+const ANY = 3
+const ALL = 4
+const FIND = 5
+const COUNT = 6
+const SUM = 7
+const SORTED_BY = 8
+
+// Which of them a name means, or 0 for another name.
+fn eachKind(id: Int) -> Int uses workspace {
+    if named(id, "map") { return MAP }
+    if named(id, "filter") { return FILTER }
+    if named(id, "any") { return ANY }
+    if named(id, "all") { return ALL }
+    if named(id, "find") { return FIND }
+    if named(id, "count") { return COUNT }
+    if named(id, "sum") { return SUM }
+    if named(id, "sortedBy") { return SORTED_BY }
+    return 0
+}
+
+// Whether the expression is a question about each item.
+fn asks(what: Int) -> Bool { return what >= FILTER && what <= COUNT }
+
+// What to write between the parentheses, for a message.
+fn eachExample(what: Int, item: Int) -> Text uses workspace {
+    var part = "item"
+    if kind(item) == 3 && workGet(item + 2) > 0 { part = "item." + spelling(workGet(workGet(item + 3))) }
+    if asks(what) { part += " == ..." }
+    return "item => " + part
+}
+
+fn needsEach(id: Int, what: Int, item: Int) uses workspace, console {
+    let at = cursor()
+    let example = spelling(id) + "(" + eachExample(what, item) + ")"
+    if current() == 40 && (arrow(at + 3) || token(at + 2) == 44) { stop("E206 one name without parentheses stands in front of =>, such as " + example) }
+    if current() >= 1120000 && token(at + 1) == 41 && kind(item) == 3 && hasField(item, current()) {
+        stop("E205 " + nameAt(at) + " is a field, write " + spelling(id) + "(item => item." + nameAt(at) + ")")
+    }
+    stop("E206 " + spelling(id) + " needs an expression such as " + example + " or the name of a function")
+}
+
+// The loop while it is being compiled, with the types and variables that all parts need.
+record Each {
+    what: Int
+    // The type of the items, and the number of their words when they are rows
+    item: Int
+    words: Int
+    // The number of words of the new items when they are rows
+    made: Int
+    // The variables with the list, the number of the round, and the result or 0
+    list: Int
+    index: Int
+    result: Int
+}
+
+// What stands between the parentheses: its first token, the variable of the item, the type of
+// the value, and for a question the jumps that leave when the answer is known.
+record Round {
+    at: Int
+    element: Int
+    got: Int
+    sites: List<Int>
+}
+
+// Such a call with the list in RAX and the cursor behind the parenthesis.
+fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
+    let item = workGet(t + 1)
+    let words = rowWords(item)
+    let floor = locals()
+    let list = holdValue(t)
+    // The first pass finds the type of the results.
+    let note = noteIR()
+    let made = if what == MAP { rowWords(workGet(note)) } else { 0 }
+    let result = startResult(what, t, workGet(note), made)
+    load(list)
+    emit("48 8b 00")
+    let limit = holdValue(1)
+    immediate(0)
+    let index = holdValue(1)
+    let each = Each { what: what, item: item, words: words, made: made, list: list, index: index, result: result }
+    let outer = workGet(56)
+    workSet(56, locals())
+    openLoop()
+    load(index)
+    compareLimit(limit)
+    emit("0f 8d")
+    let done = reserve()
+    let again = label()
+    load(index)
+    loadInto(1, list)
+    if words > 0 { rowRead(words) } else { elementRead(t, true) }
+    openBlock(LOOP_BLOCK, 0, true)
+    var round = readRound(id, what, item)
+    closeBlock()
+    if what == SORTED_BY && isExact(round.got) {
+        // Texts stand for the numbers, in the same order.
+        callExact("decimalOrder")
+        round.got = 3
+    }
+    workSet(note, round.got)
+    endRound(each, round)
+    if words > 0 { dropLocal(round.element) }
+    incrementIndex(index)
+    load(index)
+    compareLimit(limit)
+    backLess(again)
+    bind(done)
+    workSet(60, workGet(60) - 1)
+    workSet(56, outer)
+    if what == ANY || what == ALL || what == FIND { answerEarly(each, round) } else if what == SORTED_BY { sortByKeys(each, round) } else {
+        dropLocal(list)
+        load(result)
+    }
+    label()
+    workSet(13, floor)
+    workSet(16, -1)
+    if what == MAP { return typeOf(1, round.got) }
+    if what == ANY || what == ALL { return 2 }
+    if what == FIND { return typeOf(5, item) }
+    if what == COUNT { return 1 }
+    if what == SUM { return round.got }
+    return t
+}
+
+// The variable for the result, with its first value: an empty list or 0. any, all and find
+// have none. The first pass has found out what the expression gives.
+fn startResult(what: Int, t: Int, got: Int, made: Int) -> Int uses workspace, console {
+    if what == MAP || what == SORTED_BY {
+        effect(64)
+        pushValue()
+        emit("6a")
+        if made > 0 {
+            out(made)
+            runtime("__rowsLike")
+        } else {
+            out(if managed(got) { 1 } else { 0 })
+            runtime("__roomLike")
+        }
+        return holdValue(t)
+    }
+    if what == FILTER {
+        effect(64)
+        immediate(if ownsItems(workGet(t + 1)) { NO_ITEMS } else { NO_NUMBERS })
+        return holdValue(t)
+    }
+    if what == FIND { effect(64) }
+    if what != COUNT && what != SUM { return 0 }
+    let total = if what == SUM && (got == 5 || isExact(got)) { got } else { 1 }
+    immediate(if isExact(total) { NO_NUMBERS } else { 0 })
+    return holdValue(total)
+}
+
+// The variable of the item, whose value is in RAX. The list keeps its item, but a row is a value
+// of its own in each round, which the loop itself can need behind the expression.
+fn eachVariable(id: Int, item: Int) -> Int uses workspace, console {
+    let p = declare(id, item, false)
+    if rowWords(item) > 0 {
+        workSet(p + 2, KEEPS)
+        noteRow(p)
+    } else if managed(item) { workSet(p + 2, 2) }
+    save(p)
+    return p
+}
+
+// What stands between the parentheses, with the item in RAX: item => ..., the name of a
+// function, or nothing for the sum of the items themselves.
+fn readRound(id: Int, what: Int, item: Int) -> Round uses workspace, console {
+    let at = cursor()
+    if arrow(at + 1) { return behindArrow(id, what, item) }
+    if what != SUM || current() != 41 { return byName(id, what, item) }
+    advance()
+    let element = eachVariable(0, item)
+    load(element)
+    return Round { at: at, element: element, got: item, sites: [] }
+}
+
+// Whether the jump behind a question leaves when it holds, and not when it fails.
+fn leavesWhenTrue(what: Int) -> Bool { return what == ANY || what == FIND }
+
+fn behindArrow(id: Int, what: Int, item: Int) -> Round uses workspace, console {
+    let at = cursor()
+    let element = eachVariable(identifier(), item)
+    advance()
+    let around = workGet(BEHIND_ARROW)
+    workSet(BEHIND_ARROW, 1)
+    var got = 2
+    var sites = emptyList<Int>()
+    if current() == 123 {
+        got = part(locals(), 0, false)
+        if asks(what) {
+            if got != 2 {
+                workSet(2, at)
+                stop("E206 " + spelling(id) + " needs a Bool behind =>, got " + describeType(got))
+            }
+            sites = [branch(leavesWhenTrue(what))]
+        }
+    } else if asks(what) {
+        sites = decide(leavesWhenTrue(what))
+    } else {
+        got = expression(1)
+        if got == 0 { givesNothing() }
+    }
+    workSet(BEHIND_ARROW, around)
+    if current() == 44 { stop("E205 " + spelling(id) + " takes one expression") }
+    want(41)
+    return Round { at: at, element: element, got: got, sites: sites }
+}
+
+fn byName(id: Int, what: Int, item: Int) -> Round uses workspace, console {
+    let at = cursor()
+    // Variables hold no functions, so a function comes before a variable of
+    // the same name.
+    if current() < 1120000 || token(at + 1) != 41 || lookup(current()) != 0 && called(current()) == 0 && !builtin(current()) { needsEach(id, what, item) }
+    let f = identifier()
+    if called(f) == 0 && kind(item) == 3 && hasField(item, f) {
+        workSet(2, at)
+        needsEach(id, what, item)
+    }
+    let element = eachVariable(0, item)
+    load(element)
+    if managed(item) {
+        if rowWords(item) > 0 { effect(64) }
+        keepValue()
+        lends(element)
+    }
+    enter()
+    workSet(52, at)
+    let got = callArgs(f, item, 0)
+    want(41)
+    exitLevel()
+    if asks(what) && got != 2 || got == 0 {
+        workSet(2, at)
+        if got == 0 { stop("E206 " + spelling(id) + " needs a function with a result, " + spelling(f) + " has none") }
+        stop("E206 " + spelling(id) + " needs a function from " + describeType(item) + " to Bool, " + spelling(f) + " gives " + describeType(got))
+    }
+    var sites = emptyList<Int>()
+    if asks(what) { sites = [branch(leavesWhenTrue(what))] }
+    return Round { at: at, element: element, got: got, sites: sites }
+}
+
+// What one round does for the result, with the value of the expression in RAX. After a question
+// that has failed, filter and count go on with the next round.
+fn endRound(each: Each, round: Round) uses workspace, console {
+    if each.what == MAP || each.what == SORTED_BY {
+        if each.made > 0 {
+            // The row takes the words out of the value, so a lent one needs no count.
+            let owned = !lent()
+            loadInto(1, each.result)
+            loadInto(2, each.index)
+            rowPlace(2, each.made)
+            rowWrite(each.made, owned)
+            emit("48 ff 01")
+        } else {
+            loadInto(1, each.result)
+            loadInto(2, each.index)
+            emit("48 89 44 d1 20 48 ff 01")
+        }
+    } else if each.what == SUM {
+        addValue(each, round)
+    } else if each.what == FILTER || each.what == COUNT {
+        if each.what == COUNT { incrementIndex(each.result) } else {
+            load(round.element)
+            if ownsItems(each.item) { keepValue() }
+            loadInto(1, each.result)
+            if each.words > 0 { pushRow(each.result, false, each.words, false) } else { pushItem(each.result, false) }
+        }
+        for site in round.sites { bind(site) }
+    }
+}
+
+fn addValue(each: Each, round: Round) uses workspace, console {
+    let got = round.got
+    if got != 1 && got != 5 && !isExact(got) {
+        workSet(2, round.at)
+        stop("E206 sum adds Int or Float values, got " + describeType(got) + if got == 3 { ", texts.join(\"\") puts texts together" } else { "" })
+    }
+    workSet(each.result + 1, got)
+    pushValue()
+    load(each.result)
+    combine(43, got)
+    save(each.result)
+}
+
+// The results of any, all and find, whose loop ends as soon as one item answers the question.
+fn answerEarly(each: Each, round: Round) uses workspace, console {
+    let what = each.what
+    // any is false and all is true for an empty list, and find gives None.
+    immediate(if what == ANY { 0 } else if what == ALL { 1 } else { NONE })
+    let end = jump()
+    for site in round.sites { bind(site) }
+    if what == FIND {
+        load(round.element)
+        if ownsItems(each.item) { keepValue() }
+        pushValue()
+        makeChoice(1, managed(each.item))
+    } else {
+        if each.words > 0 { dropLocal(round.element) }
+        immediate(if what == ANY { 1 } else { 0 })
+    }
+    bind(end)
+    pushValue()
+    dropLocal(each.list)
+    emit("58")
+}
+
+// The list in the order of the values that the rounds have written.
+fn sortByKeys(each: Each, round: Round) uses workspace, console {
+    let got = round.got
+    let key = if got == 2 || enumOf(got) != 0 && !managed(got) { 1 } else { got }
+    if key != 1 && key != 3 && key != 5 {
+        workSet(2, round.at)
+        stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got))
+    }
+    load(each.list)
+    pushValue()
+    load(each.result)
+    pushValue()
+    emit("6a")
+    out(key)
+    runtime("__sortedBy")
+}

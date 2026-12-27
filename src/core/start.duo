@@ -1,0 +1,343 @@
+// Duoryn's private Linux runtime begins here. It stands in the files of this folder, and
+// src/runtime.duo has their order. The compiler reserves the names with __ for it.
+// This one starts a program, writes messages and ends it when something goes wrong.
+
+// All addresses stay inside this compilation unit. Calls from user code
+// consume their managed arguments and return one lifetime for each result.
+// The words and buffers with names such as __SCRATCH stand in globals.duo.
+
+// What comes before the program.
+fn __beginProgram() {
+    __fixedObjects()
+    __stackLimit()
+    __standardStreams()
+}
+
+// Objects that nobody owns: None, and the empty lists of values with owners and of
+// plain ones. The word for the owners stays 0.
+fn __fixedObjects() {
+    __store(__NONE, 2)
+    __store(__NONE_KIND, -1)
+    __store(__NONE_VALUE, __NOTHING)
+    __store(__NO_ITEMS_KIND, -5)
+    __store(__NO_NUMBERS_KIND, -2)
+}
+
+fn __stackLimit() {
+    let slot = __STACK_LIMIT
+    var size = 8388608
+    if __sys(97, 3, slot, 0, 0, 0, 0) == 0 {
+        size = __word(slot)
+        if size < 0 || size > 67108864 { size = 67108864 }
+    }
+    // The kernel measures the limit from the top of the stack. Arguments and
+    // environment strings lie between that top and the initial pointer.
+    var p = __word(__STACK_START)
+    p += 8 * (__word(p) + 2)
+    while __word(p) != 0 { p += 8 }
+    p += 8
+    var top = __word(__STACK_START)
+    while __word(p) != 0 {
+        if __word(p) == 31 { top = __word(p + 8) }
+        p += 16
+    }
+    __store(slot, top - size + 65536)
+}
+
+// Whoever starts a program can leave out its input, output or errors. The next
+// file or client would take over the free number, and with it everything that
+// the program prints. So the numbers 0 to 2 are taken before anything else runs.
+fn __standardStreams() {
+    let fds = __POLL
+    for i in 0..3 { __store(fds + 8 * i, i) }
+    if __sys(7, fds, 3, 0, 0, 0, 0) <= 0 { return }
+    for i in 0..3 {
+        if __word(fds + 8 * i) / 9007199254740992 % 2 == 1 {
+            // Without that device, take a number that refuses all data.
+            if __sys(2, "/dev/null\u0000" + 24, 2, 0, 0, 0, 0) < 0 { __sys(2, "/\u0000" + 24, 2097152, 0, 0, 0, 0) }
+        }
+    }
+}
+
+fn __stackOverflow() { __fail("stack overflow\n") }
+
+// The check in front of a read passes the index and the list.
+fn __indexFailure(i: Int, list: Int) { __noItem(i, __word(list)) }
+
+// What is wrong with an index, a slice or a number, for whoever reads the message.
+fn __outside(what: Int, whole: Int, n: Int, unit: Int) -> Int {
+    var end = "s"
+    if n == 1 { end = "" }
+    return __join(__join(what, __join(" outside range, ", whole)), __join(__intText(n), __join(unit, end)))
+}
+
+fn __found(what: Int, n: Int) -> Int { return __join(__join(what, ", found "), __intText(n)) }
+fn __badItem(i: Int, n: Int) -> Int { return __outside(__join("list index ", __intText(i)), "the list has ", n, " item") }
+fn __badByte(i: Int, n: Int) -> Int { return __outside(__join("byte index ", __intText(i)), "the buffer has ", n, " byte") }
+fn __badArg(i: Int) -> Int { return __outside(__join("argument index ", __intText(i)), "the program got ", __argc(), " argument") }
+
+fn __badWrite(i: Int, b: Int, n: Int) -> Int {
+    if b < 0 || b > 255 { return __found("expected a byte from 0 to 255", b) }
+    return __badByte(i, n)
+}
+
+fn __badSlice(lo: Int, hi: Int, whole: Int, n: Int, unit: Int) -> Int {
+    let what = __badCut(lo, hi)
+    // The end is the size when only the start was given.
+    if hi < lo && (hi != n || lo <= n) { return __join(what, " ends before it starts") }
+    return __outside(what, whole, n, unit)
+}
+
+// The last message of a program needs no limit for its memory.
+fn __noItem(i: Int, n: Int) {
+    __store(__PEAK_LIMIT, 0)
+    __end(__badItem(i, n))
+}
+
+fn __noSlice(lo: Int, hi: Int, whole: Int, n: Int, unit: Int) {
+    __store(__PEAK_LIMIT, 0)
+    __end(__badSlice(lo, hi, whole, n, unit))
+}
+
+fn __tooSmallOrLarge(what: Int, n: Int) {
+    __store(__PEAK_LIMIT, 0)
+    __end(__found(what, n))
+}
+
+fn __end(text: Int) { __fail(__join(text, "\n")) }
+
+// The ? in main or in a test: nobody is left who could take the error.
+fn __unpassed(reason: Int) {
+    __store(__PEAK_LIMIT, 0)
+    __end(reason)
+}
+
+fn __constantLoop() { __fail("a constant needs its own value\n") }
+fn __byteIndexFailure(i: Int, buffer: Int) {
+    __store(__PEAK_LIMIT, 0)
+    __end(__badByte(i, __word(buffer)))
+}
+fn __arithmeticFailure() { __fail("integer overflow, the result needs more than 64 bits\n") }
+fn __divisionFailure() { __fail("division by zero\n") }
+
+fn __send(fd: Int, p: Int, n: Int) {
+    var done = 0
+    while done < n {
+        var k = __sys(1, fd, p + done, n - done, 0, 0, 0)
+        if k > 0 {
+            done += k
+        } else if k != -4 {
+            if k == -11 {
+                // POLLOUT on a nonblocking pipe. Avoid spinning on a full pipe.
+                let fds = __POLL
+                __store(fds, 17179869184 + fd)
+                let ready = __sys(7, fds, 1, 5000, 0, 0, 0)
+                if ready > 0 || ready == -4 { k = -4 }
+            }
+            if k != -4 {
+                // A server goes on answering when its log cannot be written.
+                if __word(__POOL) != 0 && fd < 3 { return }
+                if fd != 2 { __end(__join("cannot write the output: ", if k == -11 { "nobody has read it for 5 seconds" } else { __reason(k) })) }
+                __quit(1)
+            }
+        }
+    }
+}
+
+// Read the cold call-site map only on a trap. Runtime frames have no source
+// entries. The innermost call of the program stands before the message, and
+// the calls that led to it follow, so a failure inside a library also names
+// the line of the program. A small function that stands in the place of its call
+// has several entries for one address, from the inside to the outside. A
+// recursion shows each line once in a row. One write sends everything, so
+// messages of several workers do not mix. With `outside` the message starts at the
+// first line that is not in the innermost file.
+fn __printFailure(msg: Int, outside: Bool) {
+    let start = __SCRATCH
+    var at = start
+    var first = start
+    var frame = __framePointer()
+    let base = __word(__IMAGE)
+    let end = base + __word(base + 96) - 23
+    let top = __word(__STACK_START)
+    var shown = 0
+    var last = 0
+    var place = 0
+    var size = 0
+    var file = 0
+    var name = 0
+    for depth in 0..4096 {
+        if frame <= 0 || frame > top - 16 || shown > 12 { break }
+        let address = __word(frame + 8) - base
+        var site = end
+        if address != last {
+            site = base + __word(end)
+            while site < end && __word(site) % 4294967296 != address { site += 8 + __word(site) / 4294967296 }
+        }
+        while site < end && __word(site) % 4294967296 == address {
+            let n = __word(site) / 4294967296
+            if outside && file == 0 {
+                file = site + 8
+                name = __find(file, file + n, 58) - file + 1
+            }
+            if outside && shown == 0 && n >= name && __differ(file, site + 8, name) == name {
+                // A line of the module itself
+            } else if shown == 0 {
+                at = __note(at, site + 8, n)
+                first = __note(at, __start(msg), __word(msg))
+                __calm(at, first, true)
+                at = first
+                shown = 1
+            } else if n != size || __differ(place, site + 8, n) < n {
+                at = __note(__note(__note(at, "  called from " + 24, 14), site + 8, n - 2), "\n" + 24, 1)
+                shown += 1
+                place = site + 8
+                size = n
+            }
+            last = address
+            site += 8 + n
+        }
+        let caller = __word(frame)
+        if caller <= frame { break }
+        frame = caller
+    }
+    if shown == 0 {
+        // The program can have the name of the module.
+        if file != 0 {
+            __printFailure(msg, false)
+            return
+        }
+        first = __note(at, __start(msg), __word(msg))
+        __calm(at, first, true)
+        at = first
+    }
+    let worker = __word(__PARALLEL_SLOT)
+    if worker != 0 { __parallelFailure(worker, start, first - start - 1) }
+    let slot = __word(__WORKER)
+    // The request line without its query, as the client sent it.
+    var line = __word(__REQUEST_LINE)
+    var work = __word(__TARGET_END) - line
+    if __word(__CLIENT) == 0 {
+        // A message or nothing.
+        line = slot + 72
+        work = 0
+        if slot != 0 { work = __word(slot + 64) }
+    }
+    if work > 0 {
+        let from = __note(at, "  while answering " + 24, 18)
+        at = __note(from, line, work)
+        __calm(from, at, false)
+        at = __note(at, "\n" + 24, 1)
+    }
+    let job = __word(__JOB_NAME)
+    if job != 0 { at = __note(__note(__note(at, "  while running " + 24, 16), job + 24, __word(job)), "\n" + 24, 1) }
+    __send(2, start, at - start)
+}
+
+// The output of print is 1, that of eprint 2.
+fn __eprint(v: Int) { __printText(v, 2) }
+fn __printFloat(x: Int, fd: Int) { __printText(__floatText(x), fd) }
+fn __printInt(x: Int, fd: Int) { __printText(__intText(x), fd) }
+
+fn __printBool(x: Int, fd: Int) {
+    if x == 0 { __printText("false", fd) } else { __printText("true", fd) }
+}
+
+// One write for a line and its end, so that lines of several processes do
+// not mix.
+fn __printText(v: Int, fd: Int) {
+    let n = __word(v)
+    if n < 4096 {
+        let place = __SCRATCH
+        __flatten(place, v)
+        __writeByte(place + n, 10)
+        __drop(v)
+        __send(fd, place, n + 1)
+    } else {
+        let line = __join(v, "\n")
+        __writeImage(fd, line)
+        __drop(line)
+    }
+}
+
+// Several values on one line with a blank between them. They wait on the stack in front of
+// `end`, the first one right there, and `kinds` has a digit for the type of each, the first
+// one in front. One write sends everything, as for a single value.
+fn __printAll(end: Int, count: Int, kinds: Int, fd: Int) {
+    let start = __SCRATCH
+    var size = count
+    var rest = kinds
+    var unit = 1
+    for i in 0..count {
+        size += if rest % 10 == 3 { __word(__word(end - 8 * count + 8 * i)) } else { 40 }
+        rest /= 10
+        if i > 0 { unit *= 10 }
+    }
+    var at = start
+    var long = 0
+    for i in 0..count {
+        let value = __word(end - 8 - 8 * i)
+        let kind = kinds / unit % 10
+        unit /= 10
+        if size > 4096 {
+            let part = __shownText(value, kind)
+            long = if i == 0 { part } else { __join(__join(long, " "), part) }
+        } else {
+            if i > 0 {
+                __writeByte(at, 32)
+                at += 1
+            }
+            if kind == 1 { at = __writeInt(value, at) } else if kind == 5 { at = __writeFloat(value, at) } else {
+                let part = __shownText(value, kind)
+                __flatten(at, part)
+                at += __word(part)
+                __drop(part)
+            }
+        }
+    }
+    if size > 4096 { __printText(long, fd) } else {
+        __writeByte(at, 10)
+        __send(fd, start, at + 1 - start)
+    }
+}
+
+// The text of an Int, a Bool, a Text or a Float
+fn __shownText(value: Int, kind: Int) -> Int {
+    if kind == 1 { return __intText(value) }
+    if kind == 5 { return __floatText(value) }
+    if kind == 3 { return value }
+    return if value == 0 { "false" } else { "true" }
+}
+
+// Add a piece to a failure message of up to 4,096 bytes.
+fn __note(at: Int, p: Int, n: Int) -> Int {
+    let size = __min(n, __SCRATCH_END - at)
+    __copy(at, p, size)
+    return at + size
+}
+
+// Put a question mark in the place of every control character. What a client has
+// sent must neither look like a line of its own nor give orders to a terminal. The
+// message of a failure can have several lines.
+fn __calm(from: Int, end: Int, lines: Bool) {
+    for p in from..end {
+        let c = __byte(p)
+        if c < 32 && (c != 10 || !lines) || c == 127 { __writeByte(p, 63) }
+        // In UTF-8, those from U+0080 to U+009F have two bytes.
+        if c == 194 && p + 1 < end && __byte(p + 1) < 160 {
+            __writeByte(p, 63)
+            __writeByte(p + 1, 63)
+        }
+    }
+}
+
+fn __fail(msg: Int) {
+    __printFailure(msg, false)
+    __quit(1)
+}
+
+// A standard module does not take what the program has given to it.
+fn __refused(reason: Int) {
+    __printFailure(__join(reason, "\n"), true)
+    __quit(1)
+}

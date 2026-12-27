@@ -1,0 +1,196 @@
+// Whether bytes are valid text, and the messages of assertions with an excerpt of what
+// differs.
+
+// Runs of ASCII pass in blocks.
+fn __valid(v: Int) -> Bool {
+    var need = 0
+    var low = 128
+    var high = 191
+    let n = __word(v)
+    var i = 0
+    while i < n {
+        var p = __addr(v, i)
+        let end = p + __chunk(v, i)
+        i += end - p
+        while p < end {
+            if need == 0 {
+                p = __ascii(p, end)
+                if p == end { break }
+            }
+            let c = __byte(p)
+            p += 1
+            if need > 0 {
+                if c < low || c > high {
+                    return false
+                }
+                need -= 1
+                low = 128
+                high = 191
+            } else {
+                if c > 127 {
+                    if c < 194 || c > 244 {
+                        return false
+                    }
+                    need = 1
+                    if c >= 224 {
+                        need = 2
+                    }
+                    if c >= 240 {
+                        need = 3
+                    }
+                    if c == 224 {
+                        low = 160
+                    }
+                    if c == 237 {
+                        high = 159
+                    }
+                    if c == 240 {
+                        low = 144
+                    }
+                    if c == 244 {
+                        high = 143
+                    }
+                }
+            }
+        }
+    }
+    return need == 0
+}
+
+fn __utf8(v: Int) -> Int {
+    if !__valid(v) {
+        __store(__PEAK_LIMIT, 0)
+        __end(__noText(v))
+    }
+    return v
+}
+
+// The message about bytes that are no text, with the place where the first
+// wrong character starts.
+fn __noText(v: Int) -> Int {
+    let n = __word(v)
+    var i = 0
+    var good = true
+    while good && i < n {
+        let c = __byte(__addr(v, i))
+        var more = -1
+        if c < 128 { more = 0 }
+        if c >= 194 && c < 224 { more = 1 }
+        if c >= 224 && c < 240 { more = 2 }
+        if c >= 240 && c < 245 { more = 3 }
+        var low = 128
+        var high = 191
+        if c == 224 { low = 160 }
+        if c == 237 { high = 159 }
+        if c == 240 { low = 144 }
+        if c == 244 { high = 143 }
+        good = more >= 0 && i + more < n
+        for k in 1..more + 1 {
+            if good {
+                let b = __byte(__addr(v, i + k))
+                good = b >= low && b <= high
+                low = 128
+                high = 191
+            }
+        }
+        if good { i += more + 1 }
+    }
+    return __join("invalid UTF-8 at byte ", __intText(i))
+}
+
+fn __assertFailed() { __fail("assertion failed\n") }
+
+fn __assertText(reason: Int) { __fail(__join(__join("assertion failed: ", reason), "\n")) }
+
+// A comparison that fails shows both values with the operator between them:
+// 1 ==, 2 !=, 3 <, 4 <=, 5 >, 6 >=. The reason is 0 when there is none.
+fn __assertInts(a: Int, b: Int, reason: Int, how: Int) { __assertValues(__intText(a), __intText(b), reason, how) }
+
+fn __assertValues(a: Int, b: Int, reason: Int, how: Int) {
+    let from = __differ(__addr(a, 0), __addr(b, 0), __min(__word(a), __word(b)))
+    __unequal(__excerpt(a, from), __excerpt(b, from), reason, how)
+}
+
+fn __assertBytes(a: Int, b: Int, reason: Int, how: Int) {
+    if __readable(a) && __readable(b) { __assertValues(__quote(a), __quote(b), reason, how) }
+    let n = __min(__word(a), __word(b))
+    var from = 0
+    while from < n && __byte(__addr(a, from)) == __byte(__addr(b, from)) { from += 1 }
+    __unequal(__bytesNear(a, from), __bytesNear(b, from), reason, how)
+}
+
+// Whether bytes are a text that one can read.
+fn __readable(v: Int) -> Bool {
+    for i in 0..__word(v) {
+        let c = __byte(__addr(v, i))
+        if c < 32 && c != 9 && c != 10 && c != 13 { return false }
+    }
+    return __valid(v)
+}
+
+fn __unequal(a: Int, b: Int, reason: Int, how: Int) {
+    var sign = " >= "
+    if how == 1 { sign = " == " }
+    if how == 2 { sign = " != " }
+    if how == 3 { sign = " < " }
+    if how == 4 { sign = " <= " }
+    if how == 5 { sign = " > " }
+    let values = __join(__join(a, sign), b)
+    if reason == 0 { __assertText(values) }
+    __assertText(__join(__join(__join(reason, " ("), values), ")"))
+}
+
+// Part of a long text, from a little before the place where it differs from
+// another one. No character of UTF-8 is cut.
+fn __excerpt(v: Int, from: Int) -> Int {
+    let n = __word(v)
+    if n <= 300 { return v }
+    let p = __addr(v, 0)
+    var start = __max(0, from - 100)
+    while start > 0 && __byte(p + start) / 64 == 2 { start -= 1 }
+    var end = __min(n, start + 280)
+    while end < n && __byte(p + end) / 64 == 2 { end -= 1 }
+    var part = __span(p + start, end - start)
+    if start > 0 { part = __join("…", part) }
+    if end < n { part = __join(part, "…") }
+    __drop(v)
+    return part
+}
+
+// Bytes as numbers, long ones from a little before the place where they differ.
+fn __bytesNear(v: Int, from: Int) -> Int {
+    let n = __word(v)
+    var i = 0
+    var end = n
+    if n > 40 {
+        i = __max(0, from - 8)
+        end = __min(n, i + 32)
+    }
+    var text = "["
+    if i > 0 { text = "[…" }
+    while i < end {
+        if __word(text) > 1 { text = __join(text, ",") }
+        text = __join(text, __intText(__byte(__addr(v, i))))
+        i += 1
+    }
+    if end < n { text = __join(text, ",…") }
+    return __join(text, "]")
+}
+
+// Ok(value) or Err("reason"), with the description of the value for toJson.
+fn __resultText(v: Int, schema: Int) -> Int {
+    if __word(v + 32) == 0 { return __join(__join("Err(", __quote(__field(v, 1))), ")") }
+    return __join(__join("Ok(", __toJson(__field(v, 1), schema)), ")")
+}
+
+fn __optionText(v: Int, schema: Int) -> Int {
+    if __word(v + 32) == 0 { return "None" }
+    return __join(__join("Some(", __toJson(__field(v, 1), schema)), ")")
+}
+
+fn __bound(v: Int, limit: Int) -> Int {
+    if __word(v) > limit {
+        __fail("retention bound exceeded\n")
+    }
+    return v
+}

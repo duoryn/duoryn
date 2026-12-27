@@ -1,0 +1,194 @@
+// The workspace and shared memory.
+// The arguments are on the stack, the result is in RAX, and -1 means that nothing here fits. See dispatch.
+
+// The workspace: an array of Int for each program, which its processes can share.
+fn workCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "workGet") && sig == 1 {
+        effect(16)
+        inlineWorkspace(false)
+        return 1
+    }
+    if named(id, "workSet") && sig == 11 {
+        effect(16)
+        inlineWorkspace(true)
+        return 0
+    }
+    if named(id, "workAdd") && sig == 11 {
+        effect(16)
+        runtime("__workAdd")
+        return 1
+    }
+    if named(id, "workSwap") && sig == 111 {
+        effect(16)
+        runtime("__workSwap")
+        return 2
+    }
+    if named(id, "workWait") && sig == 111 {
+        effect(16)
+        runtime("__workWait")
+        return 2
+    }
+    if named(id, "workWake") && sig == 1 {
+        effect(16)
+        runtime("__workWake")
+        return 0
+    }
+    if named(id, "workBytes") && sig == 11 {
+        effect(16)
+        effect(64)
+        runtime("__workBytes")
+        return 4
+    }
+    if named(id, "workStore") && sig == 14 {
+        effect(16)
+        runtime("__workStore")
+        return 0
+    }
+    if named(id, "shareWork") && sig == 11 {
+        effect(16)
+        workSet(SHARES, 1)
+        runtime("__shareWork")
+        return 0
+    }
+    if named(id, "largePages") && sig == 11 {
+        effect(16)
+        runtime("__largePages")
+        return 2
+    }
+    return -1
+}
+
+// Memory that several processes have in common: how it starts, and single numbers in it.
+fn sharedCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "shareMemory") && sig == 1 {
+        effect(16)
+        workSet(SHARES, 1)
+        runtime("__shareMemory")
+        return typeOf(2, 2)
+    }
+    if named(id, "sealMemory") && sig == 11 {
+        effect(16)
+        runtime("__sealMemory")
+        return 0
+    }
+    if named(id, "sharedInt") && sig == 1 {
+        effect(16)
+        inlineShared(8)
+        return 1
+    }
+    if named(id, "setSharedInt") && sig == 11 {
+        effect(16)
+        inlineSharedWrite()
+        return 0
+    }
+    if named(id, "sharedNumber") && sig == 11 {
+        effect(16)
+        // A size that stands there as a number, in front of the closing parenthesis
+        let at = cursor() - 2
+        let size = if token(at) == 128 && token(at - 1) == 44 && token(at + 1) == 41 { literalAt(at) } else { 0 }
+        if size < 1 || size > 7 { runtime("__sharedNumber") } else {
+            emit("58")
+            inlineShared(size)
+        }
+        return 1
+    }
+    if named(id, "setSharedNumber") && sig == 111 {
+        effect(16)
+        runtime("__setSharedNumber")
+        return 0
+    }
+    return -1
+}
+
+// Whole ranges of this memory.
+fn rangeCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "sharedBytes") && sig == 11 {
+        effect(16)
+        effect(64)
+        runtime("__sharedBytes")
+        return 4
+    }
+    if named(id, "setSharedBytes") && sig == 14 {
+        effect(16)
+        runtime("__setSharedBytes")
+        return 0
+    }
+    if named(id, "moveShared") && sig == 111 {
+        effect(16)
+        runtime("__moveShared")
+        return 0
+    }
+    if named(id, "clearShared") && sig == 11 {
+        effect(16)
+        runtime("__clearShared")
+        return 0
+    }
+    if named(id, "dropShared") && sig == 11 {
+        effect(16)
+        runtime("__dropShared")
+        return 0
+    }
+    if named(id, "compareShared") && sig == 114 {
+        effect(16)
+        runtime("__compareShared")
+        return 1
+    }
+    if named(id, "sharedCrc32c") && sig == 11 {
+        effect(16)
+        runtime("__crcShared")
+        return 1
+    }
+    if named(id, "sharedCrc32c") && sig == 111 {
+        effect(16)
+        runtime("__crcSharedOn")
+        return 1
+    }
+    if named(id, "readShared") && sig == 1111 {
+        effect(4)
+        effect(16)
+        runtime("__readShared")
+        return typeOf(2, 1)
+    }
+    if named(id, "writeShared") && sig == 1111 {
+        effect(4)
+        effect(16)
+        runtime("__writeShared")
+        return typeOf(2, 2)
+    }
+    return -1
+}
+
+// What only the compiler itself needs: the runtime inside of it, and the programs that it starts and writes.
+fn buildCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "bundledCode") && sig == 0 {
+        effect(16)
+        emitRuntime()
+        return 4
+    }
+    if named(id, "bundledCore") && sig == 0 {
+        effect(16)
+        embedCore()
+        return 4
+    }
+    if named(id, "forkWait") && sig == 0 {
+        effect(32)
+        runtime("__forkWait")
+        return 1
+    }
+    if named(id, "testImage") && sig == 4 {
+        effect(32)
+        runtime("__testImage")
+        return 1
+    }
+    if named(id, "launchBuild") && sig == 41 {
+        effect(32)
+        runtime("__launch")
+        return 0
+    }
+    if named(id, "writeExecutable") && sig == 34 {
+        effect(32)
+        runtime("__writeExecutable")
+        return typeOf(2, 2)
+    }
+    return -1
+}

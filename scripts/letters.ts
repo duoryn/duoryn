@@ -1,4 +1,4 @@
-// Writes the tables of upper and lower case into src/core.duo, from the Unicode data of Bun:
+// Writes the tables of upper and lower case into src/core/text.duo, from the Unicode data of Bun:
 //     bun scripts/letters.ts          writes them
 //     bun scripts/letters.ts --check  only tells whether they are up to date
 // A number is written with the 64 characters from "0" on, the largest digit first.
@@ -49,10 +49,10 @@ const lower = (text: string) => text.toLowerCase()
 const cased = (c: string) => lower(`${c}Σ`).endsWith('ς')
 const quiet = (c: string) => !cased(c) && lower(`a${c}Σ`).endsWith('ς')
 const tables = { __upperRuns: runs(upper), __upperParts: several(upper), __lowerRuns: runs(lower), __lowerParts: several(lower), __casedRanges: ranges(cased), __quietRanges: ranges(quiet) }
-const file = new URL('../src/core.duo', import.meta.url)
+const file = new URL('../src/core/text.duo', import.meta.url)
 const source = readFileSync(file, 'utf8')
 const [begin, end] = ['// Unicode, written by scripts/letters.ts.\n', '// The end of these tables.\n']
-if (source.split(begin).length !== 2 || source.split(end).length !== 2) throw new Error('src/core.duo has no place for the tables')
+if (source.split(begin).length !== 2 || source.split(end).length !== 2) throw new Error('src/core/text.duo has no place for the tables')
 const lines = Object.entries(tables).map(([name, table]) => `fn ${name}() -> Int { return ${JSON.stringify(table)} }\n`)
 const next = source.split(begin)[0] + begin + lines.join('') + end + source.split(end)[1]
 if (process.argv[2] === '--check') {

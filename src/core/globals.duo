@@ -1,0 +1,251 @@
+// The global area of a program: words and buffers at fixed addresses from 268435456 on, for the
+// runtime alone. Each has its name here and nowhere a number. The compiler puts the number in the
+// place of the name, so a name costs nothing. Below the name of a file stands what only that file
+// uses.
+
+// Several files
+const __STACK_START = 268435456 // the stack pointer at the start of the program
+const __SHARED_BYTES = 268435488 // bytes that parts use of other values
+const __IMAGE = 268435496 // where the program stands in memory
+const __PARALLEL_SLOT = 268435512 // the record of this child of parallelMap, or 0
+const __LISTENER = 268435520 // descriptor of the listener + 1
+const __CLIENT = 268435528 // descriptor of the request in work + 1
+const __MAPPED_BYTES = 268437504 // memory from the system
+const __METADATA_BYTES = 268437520 // heads of values
+const __ALLOCATIONS = 268437536 // how many blocks were asked for
+const __PROJECTED_BYTES = 268437544 // bytes given back because only a part was needed
+const __LIST_BYTES = 268437552 // memory of lists with numbers side by side
+const __REUSED_BYTES = 268437568 // bytes that did not have to be copied when a value grew
+const __HEAD_ONLY = 268437576 // 1 for a HEAD request
+const __TEST_MARK = 268438000 // the page that a test shares with its parent, or 0
+const __TEST_ARGS = 268438024 // the arguments that a test gave itself, or 0
+const __PAUSE_TIME = 268438032 // seconds and nanoseconds of a pause
+const __REQUEST_LINE = 268438080 // where the request in work starts
+const __EXTRA_HEADERS = 268438120 // bytes in HEADER_LINES
+const __HEADER_LINES = 268438128 // the headers that a handler adds, up to 32 KiB
+const __INPUT_AT = 268438208 // how much of INPUT is read
+const __INPUT_END = 268438216 // how much of it is filled
+const __EXPECTS = 268438240 // 1 when the client waits for 100 Continue
+const __POLL = 268438256 // a descriptor or a time for the system
+const __POLL_MORE = 268438264 // its second word
+const __PEAK_LIMIT = 268438360 // the limit of peak in work, or 0
+const __NEW_SIZE = 268438376 // the size of the block that __regrow returned
+const __POOL = 268438912 // the shared part of a server, or 0 outside of one
+const __WORKER = 268438920 // the record of this worker, or 0
+const __OWNER = 268438928 // 2 + 2 * its number, the mark of what belongs to it
+const __INPUT_BUFFER = 268438936 // the request in work
+const __BODY_BUFFER = 268438944 // the head of a request whose body still comes
+const __OUTPUT_BUFFER = 268438952 // the answer: 32 KiB, or a head with all its headers
+const __EVENT = 268438976 // an event for the queue
+const __EVENT_DATA = 268438980 // the descriptor in EVENT
+const __KEEP_ALIVE = 268438992 // 1 when the connection stays open
+const __MODERN = 268439000 // 1 for HTTP/1.1
+const __REQUEST_SIZE = 268439008 // bytes of the request in INPUT_BUFFER
+const __INPUT_SIZE = 268439016 // bytes in INPUT_BUFFER, also of the next request
+const __ANSWER_MODE = 268439024 // how an answer in parts goes out, 0 for a whole one
+const __QUEUE = 268439032 // descriptor of the queue with the events
+const __TARGET_END = 268439056 // the end of the path
+const __CHUNKS_END = 268439064 // the first byte behind the chunks
+const __CHUNK_HEAD = 268439120 // the size of a part in base 16, between two line ends
+const __RECEIVE = 268439160 // the function for messages, or 0
+const __SOCKET_BUFFER = 268439168 // the message in work
+const __LINKS_OPEN = 268439208 // how many this process has in use
+const __LAST_VIEW = 268439336 // the largest descriptor that a view of a file ever had
+const __SOCKET_BUFFER_USED = 268439360 // 1 when SOCKET_BUFFER may hold much memory
+const __SCRATCH = 268439552 // 4,096 bytes for a path or a message
+const __FILE_INFO = 268447744 // what the system says about a file
+const __INPUT = 268485000 // 4,096 bytes of standard input
+const __FREE_RUNS = 268499152 // lists of free blocks, one for each number of pages
+const __WAITING_BYTES = 268499680 // how much waits in these lists
+const __JSON_AT = 268499832 // the text in work, or the value that was read
+const __JSON_END = 268499840 // the end of its memory
+const __JOB_COUNT = 268499984 // how many jobs runEvery has
+const __JOB_NAME = 268500376 // the name of the job in work, or 0
+const __LARGE_ANSWERS = 268500408 // 1 when the handler answers requests above the limit
+const __TOO_LARGE = 268500416 // 1 for such a request
+const __FILE_LOCK = 268500424 // descriptor of the lock + 1
+const __WAKE_NAMES = 268500448 // the names that the run in work waits for
+const __KEEP_ERROR = 268500504 // why an answer cannot wait, 0 when too much does
+const __NOTHING = 268500560 // 32 bytes that stay 0, see moves.duo
+const __TLS = 268500592 // private memory for TLS, or 0 without it
+const __TLS_ANSWER = 268500600 // the function that answers a handshake
+const __CERTIFICATES = 268500608 // what keepCertificates got
+const __TLS_REST_SIZE = 268500624 // how many
+const __TLS_USED = 268500632 // 1 when TLS may hold much memory
+const __DISKS_FAILED = 268500944 // a bit for each file that failed
+const __WAIT_LIMIT = 268500960 // the limit of waitLimit + 1
+const __ALLOCATIONS_SEEN = 268501976 // ALLOCATIONS when the worker last gave memory back
+
+// start.duo
+const __STACK_LIMIT = 268438224 // the lowest place that the stack may reach
+const __NO_ITEMS_KIND = 268438336 // its word for the kind
+const __SCRATCH_END = 268443648 // the byte behind them, where a second path begins
+const __NONE = 268499088 // the None of an Option in an Option, see moves.duo
+const __NONE_KIND = 268499104 // its word for the kind
+const __NONE_VALUE = 268499128 // its value
+const __NO_NUMBERS_KIND = 268499744 // its word for the kind
+
+// memory.duo
+const __LIVE_BYTES = 268435464 // bytes that values use now
+const __PEAK_BYTES = 268435472 // the most that they ever used
+const __COPIED_BYTES = 268435480 // bytes copied for values
+const __FREE_PAGES = 268499160 // the list for one page
+const __UNMAP_START = 268499712 // pages that go back to the system together
+const __UNMAP_END = 268499720 // the end of them
+const __FREE_STATE = 268499896 // most bytes in use, frees until the next look, its time
+const __FREES_LEFT = 268499904 // its second word
+const __SMALL_SIZES = 268500992 // the list for each size up to 1,024 bytes, in steps of 8
+const __LARGE_SIZES = 268501128 // the same for larger ones, in steps of 64
+const __SIZE_LISTS = 268501368 // areas with free blocks and the size, for each list
+const __SIZE_BYTES = 268501376 // the size in the first one
+const __FREE_AREAS = 268501944 // areas that nobody uses
+const __RUN_START = 268501952 // the next new area
+const __RUN_END = 268501960 // the end of the memory for them
+const __RUN_SIZE = 268501968 // how much the system gives next
+
+// buffers.duo
+const __SLICE_PLAN = 268438400 // which part of a value stays
+
+// files.duo
+const __NAME_INFO = 268448384 // the same for a descriptor and a name
+const __DISKS = 268500656 // descriptors + 1 of up to 32 open files
+
+// shared.duo
+const __CELL_COUNT = 268500400 // how many cells workGet and workSet have
+const __SHARED_SIZE = 268500912 // bytes of the shared part
+const __SEALED_COUNT = 268500920 // how many parts this process can only read
+const __SEALED = 268500928 // their starts and ends
+const __WORK_WAITS = 268500952 // the page with the waiting processes
+
+// launch.duo
+const __LAUNCH_NAME = 268435600 // the name of the program that starts
+
+// objects.duo
+const __NO_ITEMS = 268438320 // the empty list of values, see moves.duo
+const __NO_NUMBERS = 268499728 // the empty list of numbers, see moves.duo
+const __DISPOSE_CELL = 268499872 // a cell for the value that goes back
+
+// numbers.duo
+const __FLOAT_TEXT = 268435712 // digits of a Float
+const __BIG_NUMBERS = 268460032 // large numbers for exact digits
+const __TEN_BITS = 268499784 // the bits of a power of ten
+
+// store.duo
+const __STORE_RECORD = 268438160 // a random number, or the head of a record
+const __STORE_SLOTS = 268493008 // what this process knows about the stores it used
+const __STORE_USED = 268498128 // the one in work
+const __STORE_WAIT = 268498144 // how long a lock is waited for
+const __STORE_LIST_LIMIT = 268499936 // how many keys are wanted
+const __WATCH_START = 268501984 // the mapped store that is read now
+const __WATCH_SIZE = 268501992 // its bytes, or 0
+const __WATCH_FAILED = 268502000 // 1 when the disk could not read it
+const __WATCHES = 268502008 // 1 when the signal for this is set
+
+// jsontext.duo
+const __JSON_FAULT = 268499856 // where a text is no JSON
+const __JSON_REASON = 268500512 // why a text is no JSON
+
+// requests.duo
+const __QUERY_START = 268438088 // the part behind the question mark
+const __QUERY_SIZE = 268438096 // its bytes
+const __HEADERS_START = 268438104 // the first header of the request
+const __HEADERS_END = 268438112 // the end of the last one
+const __OWN_DATE = 268439040 // 1 when the handler gave the date itself
+const __METHOD_END = 268439048 // the space behind the method
+const __BODY_LIMIT = 268499968 // the limit of bodyLimit
+
+// streams.duo
+const __CHUNK_DIGITS = 268439122 // its digits
+const __ANSWER_LEFT = 268502024 // bytes that an answer with a length still owes
+
+// clients.duo
+const __NO_NAME = 268439144 // stays 0, the empty name of a file in memory
+const __BUFFER_LIMIT = 268500496 // the limit of bufferLimit
+
+// server.duo
+const __PAUSE_NANOS = 268438040 // its second word
+const __SIGNAL_ACTION = 268438880 // what a worker does with a signal
+const __WORKER_EVENT = 268438960 // an event of the queue for the worker
+const __JOBS = 268499992 // three words each: the function, the pause and the name
+const __KEPT_ALARM = 268500440 // an earlier end that timeLimit keeps, -1 for none
+const __WAKE_SEEN = 268500456 // the number that it saw first, or -1
+
+// supervisor.duo
+const __SIGNALS = 268439368 // a page for signals and what comes with them, see supervisor.duo
+const __SEEN = 268439376 // what the search for lost connections noted
+const __STOPPED = 268439384 // the tick at which the server was asked to stop, or 0
+const __STOP_END = 268439392 // when it ends whatever still runs
+const __STOP_KILLS = 268439400 // 1 when it began to end processes that nobody needs
+const __PROCESSES = 268439408 // how many processes it has
+const __WORKERS_FROM = 268439416 // not before this time starts a worker
+const __OTHERS_FROM = 268439424 // not before this time starts one that stands in
+const __NEXT_TICK = 268439432 // when the clock goes on
+const __NEXT_LOOK = 268439440 // when to look for requests that compute for long
+const __QUIET_TICKS = 268439448 // ticks without a client
+const __FULL_TICKS = 268439456 // ticks without a process for a new request
+const __SPARE = 268439464 // the fewest that were too many in the last ticks, or -1
+const __SPARE_TICKS = 268439472 // how many ticks that are
+const __SEARCH_STEPS = 268439480 // what the search for lost connections still has to do
+const __GIVEN_LATE = 268439488 // 1 while a connection is still being given back
+const __JOB_PAUSES = 268500000 // the pauses in JOBS, one word behind each function
+
+// counters.duo
+const __COUNTERS = 268439152 // the table that all workers share
+const __COUNTER_FREE = 268499952 // the free cell that a search found
+
+// websocket.duo
+const __MASK = 268439176 // the mask of a client, twice
+const __SOCKET_SENT = 268500544 // bytes that this run of the function sent
+
+// connections.duo
+const __PORT_ADDRESS = 268435968 // an address, for its port
+const __LINKS = 268439200 // the connections of a program without a server
+const __CONNECT_ADDRESS = 268439216 // the address to connect to
+const __LAST_KEPT = 268439344 // the descriptor that this process kept last + 1
+const __RESERVED = 268439352 // the entry for the connection that opens now
+
+// system.duo
+const __INT_TEXT = 268436992 // digits of an Int
+const __PEAK_MAPPED = 268437512 // the most of it
+const __PEAK_METADATA = 268437528 // the most of them
+const __PEAK_LISTS = 268437560 // the most of it
+const __REPORT_START = 268437584 // when the program started, for the report
+const __CLOCK_TIME = 268437600 // seconds and nanoseconds of a clock
+const __STAT_TEXT = 268437632 // digits of a number in the report
+const __CREATED_FILE = 268438512 // what the system says about a file that this program made
+const __CLOCK_CODE = 268499960 // the function of the system for clocks, 1 without one
+const __SAMPLES = 268500936 // the table of profile, or 0
+
+// tests.duo
+const __TEST_STATUS = 268435536 // how the process of a test ended
+const __FORK_STATUS = 268438008 // how the child ended
+const __TESTS_FAILED = 268438016 // how many tests failed
+const __RUN_NUMBERS = 268438048 // the row of random numbers of this run
+const __RUN_COUNT = 268438056 // how many runs a test has
+const __RUN_SEED = 268438064 // the number that they start from
+
+// json.duo
+const __JSON_PATH = 268499848 // the path to an error
+const __JSON_KEY = 268499864 // a key that is a number
+const __ONE_FIELD = 268499888 // a record that is stored as its only field
+const __ONE_FIELD_VALUE = 268499920 // the field of ONE_FIELD
+const __JSON_DEFAULTS = 268500432 // the functions for fields that are left out
+const __JSON_FOUND = 268500520 // what stands there instead
+
+// maps.duo
+const __MAP_CELL = 268439136 // a cell for the value that a map gives away
+const __MAP_SEED = 268499760 // a random number for the places of keys
+const __MAP_FREE = 268499768 // the free cell that a search found
+const __MAP_KEY = 268499776 // a number as a key, for its hash
+const __MAP_FOUND = 268499944 // the position that the last search found
+const __MAP_TAG = 268499976 // the hash of the key in work
+
+// digests.duo
+const __PROCESSOR = 268500984 // what the processor offers
+
+// tlsserver.duo
+const __TLS_REST = 268500616 // bytes that are open but not yet read
+const __TLS_TAKEN = 268500640 // bytes of the records that were read
+
+// curves.duo
+const __CURVE_TABLES = 268500648 // multiples of the base point

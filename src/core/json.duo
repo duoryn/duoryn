@@ -1,0 +1,1009 @@
+// JSON of types: `toJson`, `fromJson`, and packed values for other processes.
+
+// Typed JSON. A schema is described in src/schema.duo.
+//
+// The text in work is at __JSON_AT, the end of its memory at __JSON_END.
+// Whether values of this type count references: texts and everything that is
+// made of parts, but no enum without values.
+fn __jsonOwned(node: Int) -> Bool {
+    let shape = __word(node)
+    return shape == 3 || shape == 4 || shape > 5 && shape != 11
+}
+
+fn __toJson(value: Int, schema: Int) -> Int { return __written(value, schema, false) }
+
+fn __written(value: Int, schema: Int, whole: Bool) -> Int {
+    let node = schema + 24
+    let v = __blank(0, 2016)
+    let start = __word(v + 16)
+    __store(__JSON_AT, v)
+    __store(__JSON_END, start + 2016)
+    var end = 0
+    if whole { end = __packValue(node, value, start, 0) } else { end = __writeJson(node, value, start, 0) }
+    if __jsonOwned(node) { __drop(value) }
+    let n = end - __word(v + 16)
+    if __word(v + 16) == v + 32 {
+        let out = __span(start, n)
+        __drop(v)
+        return out
+    }
+    __store(v, n)
+    __account(n)
+    return v
+}
+
+// Make sure that so many bytes fit behind the text written so far.
+fn __jsonSpace(to: Int, need: Int) -> Int {
+    if need <= __word(__JSON_END) - to { return to }
+    let v = __word(__JSON_AT)
+    let place = __word(v + 16)
+    let used = to - place
+    var start = 0
+    if place == v + 32 {
+        // The first block of its own. The view stays, its bytes move.
+        let size = (2 * used + need + 4095) / 4096 * 4096
+        start = __room(size)
+        __copy(start, place, used)
+        __store(v + 32, size)
+    } else {
+        start = __regrow(place, __word(v + 32), used, used + need, (used + need) / 2 * 3)
+        __store(v + 32, __word(__NEW_SIZE))
+    }
+    __store(v + 16, start)
+    __store(__JSON_END, start + __word(v + 32))
+    return start + used
+}
+
+// The results of parallelMap on their way to another process, as words: plain values as
+// they are, texts and lists behind their length, an Option or a variant behind its number.
+fn __packValue(node: Int, value: Int, to: Int, depth: Int) -> Int {
+    if depth > 1000 { __fail("a result of parallelMap nests deeper than 1000 levels\n") }
+    let shape = __word(node)
+    var at = to
+    if shape == 3 || shape == 13 {
+        at = __jsonSpace(at, __word(value) + 80)
+        __store(at, __word(value))
+        __flatten(at + 8, value)
+        return at + 8 + __word(value)
+    }
+    if shape < 6 && shape != 4 || shape == 11 {
+        __store(at, value)
+        return __jsonSpace(at + 8, 64)
+    }
+    if shape == 8 {
+        if __word(node + 8) == 1 && __word(node + 24) / 4 % 2 == 1 { return __packValue(node + __word(node + 16), value, at, depth + 1) }
+        return __packFields(node, value, 0, at, depth)
+    }
+    if shape == 12 || shape == 15 {
+        let v = __word(value + 32)
+        __store(at, v)
+        return __packFields(node + __word(node + 16 + 32 * v), value, 1, __jsonSpace(at + 8, 64), depth)
+    }
+    if shape == 7 || shape == 14 {
+        let fine = __word(value + 32)
+        __store(at, fine)
+        at = __jsonSpace(at + 8, 64)
+        if fine == 1 { return __packValue(node + __word(node + 8), __word(value + 40), at, depth + 1) }
+        if shape == 7 { return at }
+        let reason = __word(value + 40)
+        at = __jsonSpace(at, __word(reason) + 80)
+        __store(at, __word(reason))
+        __flatten(at + 8, reason)
+        return at + 8 + __word(reason)
+    }
+    if shape == 4 || shape == 6 {
+        let n = __word(value)
+        __store(at, n)
+        at = __jsonSpace(at + 8, 64)
+        var words = 1
+        if shape == 6 { words = __word(node + 16) }
+        if shape == 4 || words != 1 {
+            let size = 8 * n * __max(words - 1, 1)
+            at = __jsonSpace(at, size + 80)
+            __copy(at, value + 32, size)
+            return at + size
+        }
+        for i in 0..n { at = __packValue(node + __word(node + 8), __word(value + 32 + 8 * i), at, depth + 1) }
+        return at
+    }
+    let keys = __word(value + 32)
+    __store(at, __mapLeft(value))
+    at = __jsonSpace(at + 8, 64)
+    for i in 0..__word(keys) {
+        if !__mapGone(value, i) {
+            let key = __word(keys + 32 + 8 * i)
+            if shape == 9 {
+                at = __jsonSpace(at, __word(key) + 80)
+                __store(at, __word(key))
+                __flatten(at + 8, key)
+                at = at + 8 + __word(key)
+            } else {
+                __store(at, key)
+                at = __jsonSpace(at + 8, 64)
+            }
+            at = __packValue(node + __word(node + 8), __word(__word(value + 40) + 32 + 8 * i), at, depth + 1)
+        }
+    }
+    return at
+}
+
+fn __packFields(node: Int, object: Int, first: Int, to: Int, depth: Int) -> Int {
+    var at = to
+    for i in 0..__word(node + 8) { at = __packValue(node + __word(node + 16 + 32 * i), __word(__fieldAt(object, first + i)), at, depth + 1) }
+    return at
+}
+
+// The other way round. It leaves the value at __JSON_AT and returns the place behind it.
+fn __unpackValue(node: Int, from: Int) -> Int {
+    let shape = __word(node)
+    let cell = __JSON_AT
+    let n = __word(from)
+    var at = from + 8
+    if shape == 3 || shape == 13 {
+        __store(cell, __span(at, n))
+        return at + n
+    }
+    if shape < 6 && shape != 4 || shape == 11 {
+        __store(cell, n)
+        return at
+    }
+    if shape == 8 {
+        if __word(node + 8) == 1 && __word(node + 24) / 4 % 2 == 1 { return __unpackValue(node + __word(node + 16), from) }
+        let object = __group(__word(node + 8))
+        return __unpackFields(node, object, 0, from)
+    }
+    if shape == 12 || shape == 15 {
+        let object = __group(__word(node + 24 + 32 * n))
+        __store(object + 32, n)
+        let inside = node + __word(node + 16 + 32 * n)
+        for i in 1 + __word(inside + 8)..__word(node + 24 + 32 * n) { __store(object + 32 + 8 * i, 0) }
+        return __unpackFields(inside, object, 1, at)
+    }
+    if shape == 7 || shape == 14 {
+        if n == 1 {
+            at = __unpackValue(node + __word(node + 8), at)
+            __store(cell, __success(__word(cell), __word(node + 16)))
+            return at
+        }
+        if shape == 7 {
+            __store(cell, __none())
+            return at
+        }
+        let size = __word(at)
+        __store(cell, __error(__span(at + 8, size)))
+        return at + 8 + size
+    }
+    if shape == 4 || shape == 6 {
+        var words = 1
+        if shape == 6 { words = __word(node + 16) }
+        if shape == 4 || words != 1 {
+            let width = __max(words - 1, 1)
+            let list = __rows(n, width)
+            if n > 0 {
+                __copy(list + 32, at, 8 * n * width)
+                __store(list, n)
+            }
+            __store(cell, list)
+            return at + 8 * n * width
+        }
+        var list = __references(n)
+        for _i in 0..n {
+            at = __unpackValue(node + __word(node + 8), at)
+            list = __add(list, __word(cell))
+        }
+        __store(cell, list)
+        return at
+    }
+    var m = __emptyMap(__flag(shape == 9) + 2 * __word(node + 16))
+    for _i in 0..n {
+        var key = __word(at)
+        at += 8
+        if shape == 9 {
+            let size = key
+            key = __span(at, size)
+            at += size
+        }
+        at = __unpackValue(node + __word(node + 8), at)
+        m = __mapPut(m, key, __word(cell))
+    }
+    __store(cell, m)
+    return at
+}
+
+fn __unpackFields(node: Int, object: Int, first: Int, from: Int) -> Int {
+    let count = __word(node + 8)
+    var at = from
+    for i in 0..count {
+        at = __unpackValue(node + __word(node + 16 + 32 * i), at)
+        __store(__fieldAt(object, first + i), __word(__JSON_AT))
+    }
+    for i in 0..(first + count + 63) / 64 { __store(object + 24 + 520 * i, __word(node + 16 + 32 * count + 8 * i)) }
+    __store(__JSON_AT, object)
+    return at
+}
+
+// About 60 bytes are free at every call, so that short values and the signs
+// around them need no further question.
+fn __writeJson(node: Int, value: Int, to: Int, depth: Int) -> Int {
+    let shape = __word(node)
+    var at = to
+    if shape == 3 { return __writeText(value, at) }
+    if shape == 1 { return __jsonSpace(__writeInt(value, at), 64) }
+    if shape == 8 {
+        if __word(node + 8) == 1 && __word(node + 24) / 4 % 2 == 1 {
+            // This record is stored as its only field, which a cell has in its place.
+            __store(__ONE_FIELD_VALUE, value)
+            return __writeFields(node, __ONE_FIELD, 0, at, depth, 123)
+        }
+        return __writeFields(node, value, 0, at, depth, 123)
+    }
+    if shape == 6 {
+        if depth > 127 { __fail("JSON nests deeper than 128 levels\n") }
+        let item = node + __word(node + 8)
+        let words = __word(node + 16) - 1
+        at = __jsonSpace(at, 128)
+        __writeByte(at, 91)
+        at += 1
+        for i in 0..__word(value) {
+            if i > 0 {
+                __writeByte(at, 44)
+                at += 1
+            }
+            // A row counts as a record that begins four words in front of it.
+            if words > 0 { at = __writeJson(item, value + 8 * words * i, at, depth + 1) } else { at = __writeJson(item, __word(value + 32 + 8 * i), at, depth + 1) }
+        }
+        __writeByte(at, 93)
+        return __jsonSpace(at + 1, 64)
+    }
+    if shape == 7 {
+        if __word(value + 32) == 1 { return __writeJson(node + __word(node + 8), __word(value + 40), at, depth) }
+        __copy(at, "null" + 24, 4)
+        return __jsonSpace(at + 4, 64)
+    }
+    if shape == 2 {
+        if value == 1 {
+            __copy(at, "true" + 24, 4)
+            return __jsonSpace(at + 4, 64)
+        }
+        __copy(at, "false" + 24, 5)
+        return __jsonSpace(at + 5, 64)
+    }
+    if shape == 5 {
+        // JSON has no word for a number without a value.
+        if __notFinite(value) {
+            __copy(at, "null" + 24, 4)
+            return __jsonSpace(at + 4, 64)
+        }
+        return __jsonSpace(__writeFloat(value, at), 64)
+    }
+    if shape == 15 {
+        // The first variant is null, and the others have one value.
+        let v = __word(value + 32)
+        if v == 0 { return __putText("null", at) }
+        let inside = node + __word(node + 16 + 32 * v)
+        return __writeJson(inside + __word(inside + 16), __word(__fieldAt(value, 1)), at, depth)
+    }
+    if shape > 10 { return __writeVariant(node, value, at, depth) }
+    if shape == 4 { return __writeDecimal(value, at) }
+    return __writeMap(node, value, at, depth)
+}
+
+// A Decimal is the list in its only field, which std/decimal.duo describes: a head, and
+// groups of nine digits with the lowest first.
+fn __writeDecimal(parts: Int, to: Int) -> Int {
+    let count = __word(parts) - 1
+    if count < 1 {
+        __writeByte(to, 48)
+        return __jsonSpace(to + 1, 64)
+    }
+    let head = __word(parts + 32)
+    let behind = head / 2
+    var i = __max(count, behind)
+    var at = __jsonSpace(to, 9 * i + 128)
+    if head % 2 == 1 {
+        __writeByte(at, 45)
+        at += 1
+    }
+    if count <= behind {
+        __writeByte(at, 48)
+        at += 1
+    }
+    while i > 0 {
+        if i == behind {
+            __writeByte(at, 46)
+            at += 1
+        }
+        var group = 0
+        if i <= count { group = __word(parts + 32 + 8 * i) }
+        if i == count && i > behind { at = __writeInt(group, at) } else {
+            for k in 0..9 {
+                __writeByte(at + 8 - k, 48 + group % 10)
+                group /= 10
+            }
+            at += 9
+        }
+        i -= 1
+    }
+    if behind > 0 { while __byte(at - 1) == 48 { at -= 1 } }
+    return __jsonSpace(at, 64)
+}
+
+// The Decimal of a number whose form is right, or 0 when it has more than 10,000 digits
+// on one side of the point.
+fn __readDecimal(start: Int, end: Int) -> Int {
+    var from = start
+    var sign = 0
+    if __byte(from) == 45 {
+        sign = 1
+        from += 1
+    }
+    let point = __digits(from, end)
+    var last = point
+    if last < end && __byte(last) == 46 { last = __digits(last + 1, end) }
+    var scale = __max(last - point - 1, 0)
+    if last < end {
+        var at = last + 1
+        let down = __byte(at) == 45
+        if down || __byte(at) == 43 { at += 1 }
+        var power = 0
+        while at < end {
+            power = __min(10 * power + __byte(at) - 48, 1000000000)
+            at += 1
+        }
+        if down { scale += power } else { scale -= power }
+    }
+    // Zeros in front do not count.
+    while from < last && (__byte(from) == 48 || __byte(from) == 46) { from += 1 }
+    if from == last { return __packed(0) }
+    var digits = last - from
+    if from < point && last > point { digits -= 1 }
+    if scale > 10000 || digits - scale > 10000 { return 0 }
+    // Neither do those at the end, and the last digit then stands in the lowest group.
+    while __byte(last - 1) == 48 || __byte(last - 1) == 46 {
+        last -= 1
+        if last != point {
+            digits -= 1
+            scale -= 1
+        }
+    }
+    let behind = (__max(scale, 0) + 8) / 9
+    var place = 9 * behind - scale + 9
+    let size = (place + digits + 8) / 9
+    let parts = __packed(size)
+    __store(parts, size)
+    __fill(parts + 32, 0, 8 * size)
+    __store(parts + 32, 2 * behind + sign)
+    var unit = 1
+    for i in 0..place % 9 { unit *= 10 }
+    while last > from {
+        last -= 1
+        if last != point {
+            let group = parts + 32 + 8 * (place / 9)
+            __store(group, __word(group) + unit * (__byte(last) - 48))
+            place += 1
+            unit *= 10
+            if place % 9 == 0 { unit = 1 }
+        }
+    }
+    return parts
+}
+
+// The fields of a record from its sign {, or the values of a variant behind the
+// first field from the comma behind its name. Then the closing sign.
+fn __writeFields(node: Int, object: Int, first: Int, to: Int, depth: Int, sign: Int) -> Int {
+    if depth > 127 { __fail("JSON nests deeper than 128 levels\n") }
+    let count = __word(node + 8)
+    var at = to
+    var field = node + 16
+    for i in 0..count {
+        let size = __word(field + 24)
+        at = __jsonSpace(at, size + 80)
+        __copy(at, node + __word(field + 16), size)
+        if i == 0 { __writeByte(at, sign) }
+        at = __writeJson(node + __word(field), __word(__fieldAt(object, first + i)), at + size, depth + 1)
+        field += 32
+    }
+    if count == 0 && sign == 123 {
+        __writeByte(at, 123)
+        at += 1
+    }
+    __writeByte(at, 125)
+    return __jsonSpace(at + 1, 64)
+}
+
+// "name" for a variant without values, or {"type":"name", and its values.
+fn __writeVariant(node: Int, value: Int, to: Int, depth: Int) -> Int {
+    var at = to
+    var v = value
+    if __word(node) == 12 {
+        v = __word(value + 32)
+        let tag = node + 16 + 32 * __word(node + 8)
+        at = __jsonSpace(at, __word(tag + 8) + 80)
+        __copy(at, node + __word(tag), __word(tag + 8))
+        at += __word(tag + 8)
+    }
+    let entry = node + 16 + 32 * v
+    let size = __word(entry + 24) - 2
+    at = __jsonSpace(at, size + 80)
+    __copy(at, node + __word(entry + 16) + 1, size)
+    at += size
+    if __word(node) == 12 { return __writeFields(node + __word(entry), value, 1, at, depth, 44) }
+    return __jsonSpace(at, 64)
+}
+
+fn __notFinite(x: Int) -> Bool {
+    var bits = x
+    if bits < 0 { bits = (bits + 9223372036854775807) + 1 }
+    return bits >= 9218868437227405312
+}
+
+fn __writeText(v: Int, to: Int) -> Int {
+    if __word(v + 16) < 0 {
+        let whole = __solid(__dup(v))
+        let end = __writeText(whole, to)
+        __drop(whole)
+        return end
+    }
+    var p = __start(v)
+    let end = p + __word(v)
+    var at = __jsonSpace(to, __word(v) + 96)
+    __writeByte(at, 34)
+    at += 1
+    while p < end {
+        let n = __copyPlain(p, end, at)
+        at += n
+        p += n
+        if p < end {
+            at = __jsonSpace(at, end - p + 96)
+            at = __writeEscape(__byte(p), at)
+            p += 1
+        }
+    }
+    __writeByte(at, 34)
+    return __jsonSpace(at + 1, 64)
+}
+
+fn __writeEscape(b: Int, to: Int) -> Int {
+    let letter = __escapeLetter(b)
+    __writeByte(to, 92)
+    if letter != 0 {
+        __writeByte(to + 1, letter)
+        return to + 2
+    }
+    __copy(to + 1, "u00" + 24, 3)
+    __writeByte(to + 4, 48 + b / 16)
+    __writeByte(to + 5, __byte("0123456789abcdef" + 24 + b % 16))
+    return to + 6
+}
+
+fn __writeMap(node: Int, m: Int, to: Int, depth: Int) -> Int {
+    if depth > 127 { __fail("JSON nests deeper than 128 levels\n") }
+    let item = node + __word(node + 8)
+    let keys = __word(m + 32)
+    let values = __word(m + 40)
+    var at = __jsonSpace(to, 128)
+    __writeByte(at, 123)
+    at += 1
+    var first = true
+    for i in 0..__word(keys) {
+        if !__mapGone(m, i) {
+            if !first {
+                __writeByte(at, 44)
+                at += 1
+            }
+            first = false
+            let key = __word(keys + 32 + 8 * i)
+            if __word(node) == 9 { at = __writeText(key, at) } else {
+                __writeByte(at, 34)
+                at = __writeInt(key, at + 1)
+                __writeByte(at, 34)
+                at = __jsonSpace(at + 1, 64)
+            }
+            __writeByte(at, 58)
+            at = __writeJson(item, __word(values + 32 + 8 * i), at + 1, depth + 1)
+        }
+    }
+    __writeByte(at, 125)
+    return __jsonSpace(at + 1, 64)
+}
+
+// Reading. Every function returns the place behind its value and leaves the
+// value at __JSON_AT. The result 0 means a problem. Then the text is no JSON, as
+// __noJson says, or a value does not fit its type. That is described at
+// __JSON_END, with the path to it at __JSON_PATH and what stands there instead at
+// __JSON_FOUND.
+fn __fromJson(text: Int, schema: Int) -> Int {
+    let v = __solid(text)
+    let node = schema + 24
+    let start = __start(v)
+    let end = start + __word(v)
+    __store(__JSON_END, 0)
+    __store(__JSON_PATH, "")
+    __store(__JSON_FOUND, "")
+    var p = __readJson(node, __space(start, end), end, 0)
+    var result = 0
+    if p != 0 {
+        let value = __word(__JSON_AT)
+        let owned = __jsonOwned(node)
+        if __space(p, end) == end {
+            result = __success(value, __flag(owned))
+        } else {
+            if owned { __drop(value) }
+            p = __jsonRest(__space(p, end))
+        }
+    }
+    if p == 0 {
+        let problem = __word(__JSON_END)
+        let path = __word(__JSON_PATH)
+        let found = __word(__JSON_FOUND)
+        if problem == 0 {
+            __drop(path)
+            result = __error(__jsonFault(start))
+        }
+        else if __word(path) == 0 { result = __error(__join(__join(problem, " at the top level"), found)) }
+        else { result = __error(__join(__join(__join(problem, " at "), path), found)) }
+        // A default value may read JSON of its own while this text waits.
+        __store(__JSON_END, 0)
+        __store(__JSON_PATH, "")
+        __store(__JSON_FOUND, "")
+    }
+    __drop(v)
+    return result
+}
+
+// The same for a type with default values. In front of the address stand the
+// text, the description and the addresses of the functions that make them.
+fn __fromJsonWith(end: Int, count: Int) -> Int {
+    let before = __word(__JSON_DEFAULTS)
+    __store(__JSON_DEFAULTS, end - 16 - 8 * count)
+    let result = __fromJson(__word(end - 8), __word(end - 16))
+    __store(__JSON_DEFAULTS, before)
+    return result
+}
+
+fn __flag(b: Bool) -> Int {
+    if b { return 1 }
+    return 0
+}
+
+fn __jsonProblem(problem: Int) -> Int {
+    __store(__JSON_END, problem)
+    return 0
+}
+
+fn __jsonRest(at: Int) -> Int { return __noJson(at, "expected nothing more behind the value") }
+
+// The value has another type, or it is no JSON at all.
+fn __jsonOther(at: Int, end: Int, depth: Int, problem: Int) -> Int {
+    if __jsonEnd(at, end, depth) == 0 {
+        __drop(problem)
+        return 0
+    }
+    let c = __byte(at)
+    var found = ", found another number"
+    if c == 34 { found = ", found a text" }
+    if c == 123 { found = ", found an object" }
+    if c == 91 { found = ", found a list" }
+    if c == 110 { found = ", found null" }
+    if c == 116 { found = ", found true" }
+    if c == 102 { found = ", found false" }
+    __store(__JSON_FOUND, found)
+    return __jsonProblem(problem)
+}
+
+// Leave a value that has a problem inside.
+fn __jsonLeave(value: Int, name: Int) -> Int {
+    __drop(value)
+    var part = name
+    if __contains(__dup(part), "~") { part = __replaceAll(part, "~", "~0") }
+    if __contains(__dup(part), "/") { part = __replaceAll(part, "/", "~1") }
+    __store(__JSON_PATH, __join(__join("/", part), __word(__JSON_PATH)))
+    return 0
+}
+
+fn __readJson(node: Int, start: Int, end: Int, depth: Int) -> Int {
+    let shape = __word(node)
+    let cell = __JSON_AT
+    if start >= end { return __jsonLacks(start, end, 0) }
+    let c = __byte(start)
+    if depth > 127 && (c == 91 || c == 123) { return __jsonDeep(start) }
+    if shape == 3 {
+        if c != 34 { return __jsonOther(start, end, depth, "expected Text") }
+        let stop = __stringEnd(start, end)
+        if stop == 0 { return 0 }
+        __store(cell, __stringValue(start, stop))
+        return stop
+    }
+    if shape == 1 {
+        let stop = __readInt(start, end, cell)
+        if stop > 0 { return stop }
+        if stop < 0 {
+            __jsonOther(start, end, depth, "Int outside 64 bits")
+            __store(__JSON_FOUND, "")
+            return 0
+        }
+        return __jsonOther(start, end, depth, "expected Int")
+    }
+    if shape == 8 { return __readRecord(node, start, end, depth, 0, 0) }
+    if shape == 12 { return __readVariant(node, start, end, depth) }
+    if shape == 15 { return __readAny(node, start, end, depth) }
+    if shape == 11 {
+        if c != 34 { return __jsonOther(start, end, depth, __variantProblem(node)) }
+        let stop = __stringEnd(start, end)
+        if stop == 0 { return 0 }
+        let v = __fieldNamed(node, start, stop)
+        if v < 0 {
+            __store(__JSON_FOUND, ", found another text")
+            return __jsonProblem(__variantProblem(node))
+        }
+        __store(cell, v)
+        return stop
+    }
+    if shape == 6 { return __readList(node, start, end, depth) }
+    if shape == 7 {
+        if c == 110 {
+            let stop = __jsonPlain(start, end)
+            if stop != 0 { __store(cell, __none()) }
+            return stop
+        }
+        let stop = __readJson(node + __word(node + 8), start, end, depth)
+        if stop != 0 { __store(cell, __success(__word(cell), __word(node + 16))) }
+        return stop
+    }
+    if shape == 2 {
+        if c != 116 && c != 102 { return __jsonOther(start, end, depth, "expected Bool") }
+        let stop = __jsonPlain(start, end)
+        __store(cell, __flag(c == 116))
+        return stop
+    }
+    if shape == 5 {
+        if c != 45 && (c < 48 || c > 57) { return __jsonOther(start, end, depth, "expected Float") }
+        let stop = __jsonPlain(start, end)
+        if stop == 0 { return 0 }
+        let bits = __readFloat(start, stop)
+        if __notFinite(bits) { return __jsonProblem("Float outside its range") }
+        __store(cell, bits)
+        return stop
+    }
+    if shape == 4 {
+        if c == 34 {
+            // Programs that would round a number send it as a text.
+            let stop = __stringEnd(start, end)
+            if stop == 0 { return 0 }
+            let text = __solid(__stringValue(start, stop))
+            let from = __start(text)
+            let to = from + __word(text)
+            var parts = -1
+            if to > from && __byte(from) < 58 && __jsonPlain(from, to) == to { parts = __readDecimal(from, to) }
+            __drop(text)
+            return __decimalRead(parts, stop)
+        }
+        if c != 45 && (c < 48 || c > 57) { return __jsonOther(start, end, depth, "expected Decimal") }
+        let stop = __jsonPlain(start, end)
+        if stop == 0 { return 0 }
+        return __decimalRead(__readDecimal(start, stop), stop)
+    }
+    return __readMap(node, start, end, depth)
+}
+
+// A value of any form. Its first character tells the variant of the enum Json in std/json.duo.
+fn __readAny(node: Int, start: Int, end: Int, depth: Int) -> Int {
+    let c = __byte(start)
+    let cell = __JSON_AT
+    var v = 0
+    if c == 116 || c == 102 { v = 1 } else if c == 34 { v = 4 } else if c == 91 { v = 5 } else if c == 123 { v = 6 } else if c == 45 || c >= 48 && c < 58 {
+        v = 2
+        if __readInt(start, end, cell) <= 0 { v = 3 }
+    }
+    let inside = node + __word(node + 16 + 32 * v)
+    var stop = 0
+    if v == 0 { stop = __jsonPlain(start, end) } else { stop = __readJson(inside + __word(inside + 16), start, end, depth) }
+    if stop == 0 { return 0 }
+    let size = __word(node + 24 + 32 * v)
+    let object = __group(size)
+    for i in 1..size { __store(object + 32 + 8 * i, 0) }
+    __store(object + 32, v)
+    if v > 3 { __giveField(object, 1, __word(cell)) } else if v > 0 { __store(__fieldAt(object, 1), __word(cell)) }
+    __store(cell, object)
+    return stop
+}
+
+fn __decimalRead(parts: Int, stop: Int) -> Int {
+    if parts == 0 { return __jsonProblem("Decimal with more than 10000 digits on one side of the point") }
+    if parts < 0 {
+        __store(__JSON_FOUND, ", found another text")
+        return __jsonProblem("expected Decimal")
+    }
+    __store(__JSON_AT, parts)
+    return stop
+}
+
+// The sign behind an item: the place of the next item after a comma, the
+// negative place behind the closing sign, or 0.
+fn __jsonNext(at: Int, end: Int, close: Int) -> Int {
+    var p = at
+    if p < end && __byte(p) < 33 { p = __space(p, end) }
+    if p < end && __byte(p) == close { return -p - 1 }
+    if p >= end || __byte(p) != 44 {
+        if close == 93 { return __jsonLacks(p, end, "expected a comma or ]") }
+        return __jsonLacks(p, end, "expected a comma or }")
+    }
+    p += 1
+    if p < end && __byte(p) < 33 { p = __space(p, end) }
+    if p >= end || __byte(p) == close { return __jsonLacks(p, end, "a comma stands in front of the end") }
+    return p
+}
+
+fn __readList(node: Int, start: Int, end: Int, depth: Int) -> Int {
+    if __byte(start) != 91 { return __jsonOther(start, end, depth, "expected a list") }
+    let item = node + __word(node + 8)
+    var list = 0
+    let words = __word(node + 16) - 1
+    if words == 0 { list = __references(0) } else { list = __packed(0) }
+    var p = __space(start + 1, end)
+    if p < end && __byte(p) == 93 {
+        __store(__JSON_AT, list)
+        return p + 1
+    }
+    while p > 0 {
+        p = __readJson(item, p, end, depth + 1)
+        if p == 0 { return __jsonLeave(list, __intText(__word(list))) }
+        let value = __word(__JSON_AT)
+        if words > 0 {
+            list = __rowRoom(list, words)
+            let n = __word(list)
+            __copyWords(list + 32 + 8 * words * n, value + 32, words)
+            __store(list, n + 1)
+            __drop(value)
+        } else { list = __listPush(list, value) }
+        p = __jsonNext(p, end, 93)
+        if p == 0 {
+            __drop(list)
+            return 0
+        }
+    }
+    __store(__JSON_AT, list)
+    return -p
+}
+
+// The place behind a name, or 0.
+fn __jsonName(at: Int, end: Int) -> Int {
+    if at < end && __byte(at) == 34 { return __stringEnd(at, end) }
+    return __jsonLacks(at, end, "expected a name in double quotes")
+}
+
+// A name in front of a value. The result is the place of the value.
+fn __jsonColon(at: Int, end: Int) -> Int {
+    var p = at
+    if p < end && __byte(p) != 58 { p = __space(p, end) }
+    if p >= end || __byte(p) != 58 { return __jsonLacks(p, end, "expected a colon") }
+    p += 1
+    if p < end && __byte(p) < 33 { p = __space(p, end) }
+    return p
+}
+
+// What a text for an enum could have been.
+fn __variantProblem(node: Int) -> Int {
+    let count = __word(node + 8)
+    var text = "expected "
+    for v in 0..count {
+        if v > 0 && v == count - 1 { text = __join(text, " or ") } else if v > 0 { text = __join(text, ", ") }
+        text = __join(text, __fieldName(node, v))
+    }
+    return text
+}
+
+// An enum with values is an object. One of its fields tells the variant and
+// can stand at any place, so it is looked up before the values are read.
+fn __readVariant(node: Int, start: Int, end: Int, depth: Int) -> Int {
+    if __byte(start) != 123 { return __jsonOther(start, end, depth, "expected an object") }
+    let last = node + 16 + 32 * __word(node + 8)
+    let tag = node + __word(last) + 1
+    let size = __word(last + 8) - 2
+    var p = __space(start + 1, end)
+    if p < end && __byte(p) == 125 { p = -p - 1 }
+    while p > 0 {
+        let stop = __jsonName(p, end)
+        if stop == 0 { return 0 }
+        let value = __jsonColon(stop, end)
+        if value == 0 { return 0 }
+        if __nameIs(tag, size, p, stop) {
+            var behind = 0
+            if value < end && __byte(value) == 34 { behind = __stringEnd(value, end) }
+            var v = -1
+            if behind != 0 { v = __fieldNamed(node, value, behind) }
+            if v >= 0 { return __readRecord(node + __word(node + 16 + 32 * v), start, end, depth, node, v) }
+            __jsonOther(value, end, depth + 1, __variantProblem(node))
+            if __word(__JSON_END) == 0 { return 0 }
+            if behind != 0 { __store(__JSON_FOUND, ", found another text") }
+            return __jsonLeave("", __stringValue(tag, tag + size))
+        }
+        p = __jsonEnd(value, end, depth + 1)
+        if p != 0 { p = __jsonNext(p, end, 125) }
+    }
+    if p == 0 { return 0 }
+    __jsonProblem("missing value")
+    return __jsonLeave("", __stringValue(tag, tag + size))
+}
+
+// A record, or the values of a variant with the number v. This number is the first field
+// of its object then, and choice is the node of the enum.
+fn __readRecord(node: Int, start: Int, end: Int, depth: Int, choice: Int, v: Int) -> Int {
+    if __byte(start) != 123 { return __jsonOther(start, end, depth, "expected an object") }
+    let count = __word(node + 8)
+    var first = 0
+    var size = count
+    if choice != 0 {
+        first = 1
+        size = __word(choice + 24 + 32 * v)
+    }
+    let object = __group(size)
+    if choice != 0 {
+        __store(object + 32, v)
+        for i in 1 + count..size { __store(object + 32 + 8 * i, 0) }
+    }
+    let p = __readFields(object, first, node, start, end, depth, choice)
+    // Until now its bits said which fields have a value. From here on they say which
+    // values it owns.
+    var owners = object + 24
+    for i in 0..(first + count + 63) / 64 {
+        __store(owners, __and(__word(owners), __word(node + 16 + 32 * count + 8 * i)))
+        owners += 520
+    }
+    if p == 0 {
+        __drop(object)
+        return 0
+    }
+    if count == 1 && __word(node + 24) / 4 % 2 == 1 {
+        // This record is stored as its only field.
+        __store(__JSON_AT, __word(object + 32))
+        __store(object + 24, 0)
+        __drop(object)
+        return p
+    }
+    __store(__JSON_AT, object)
+    return p
+}
+
+// Fields usually come in the order of the record, so the next one is tried
+// first, with its quotes and the colon at once. For a variant the field that told
+// its number has been read already.
+fn __readFields(object: Int, first: Int, node: Int, start: Int, end: Int, depth: Int, choice: Int) -> Int {
+    let count = __word(node + 8)
+    let fields = node + 16
+    var missing = count
+    var told = 0
+    var next = 0
+    var p = __space(start + 1, end)
+    if p < end && __byte(p) == 125 { p = -p - 1 }
+    while p > 0 {
+        var i = -1
+        var known = false
+        if next < count {
+            let field = fields + 32 * next
+            let size = __word(field + 24) - 1
+            if end - p > size && __differ(p, node + __word(field + 16) + 1, size) == size {
+                known = true
+                i = next
+                p += size
+                if __byte(p) < 33 { p = __space(p, end) }
+            }
+        }
+        if !known {
+            let stop = __jsonName(p, end)
+            if stop == 0 { return 0 }
+            i = __fieldNamed(node, p, stop)
+            if i < 0 && choice != 0 {
+                let last = choice + 16 + 32 * __word(choice + 8)
+                if __nameIs(choice + __word(last) + 1, __word(last + 8) - 2, p, stop) { told += 1 }
+                if told > 1 {
+                    __jsonProblem("name occurs twice")
+                    return __jsonLeave("", __stringValue(p, stop))
+                }
+            }
+            p = __jsonColon(stop, end)
+        }
+        if p != 0 && i < 0 { p = __jsonEnd(p, end, depth + 1) } else if p != 0 {
+            if __ownsField(object, first + i) {
+                __jsonProblem("name occurs twice")
+                return __jsonLeave("", __fieldName(node, i))
+            }
+            p = __readJson(node + __word(fields + 32 * i), p, end, depth + 1)
+            if p == 0 { return __jsonLeave("", __fieldName(node, i)) }
+            __giveField(object, first + i, __word(__JSON_AT))
+            missing -= 1
+            next = i + 1
+        }
+        if p != 0 { p = __jsonNext(p, end, 125) }
+    }
+    if p == 0 || missing == 0 { return -p }
+    for i in 0..count {
+        if !__ownsField(object, first + i) {
+            let flags = __word(fields + 32 * i + 8)
+            if flags / 8 % 2 == 1 { __giveField(object, first + i, __apply(__word(__word(__JSON_DEFAULTS) + 8 * (flags / 16)), 0)) } else if flags / 2 % 2 == 1 { __giveField(object, first + i, __none()) } else {
+                __jsonProblem("missing value")
+                return __jsonLeave("", __fieldName(node, i))
+            }
+        }
+    }
+    return -p
+}
+
+fn __fieldName(node: Int, i: Int) -> Int {
+    let field = node + 16 + 32 * i
+    let quoted = node + __word(field + 16) + 1
+    return __stringValue(quoted, quoted + __word(field + 24) - 2)
+}
+
+// Whether two names with their quotes are the same. Either can have escapes.
+fn __nameIs(name: Int, size: Int, start: Int, end: Int) -> Bool {
+    let n = end - start
+    if size == n && __differ(name, start, n) == n { return true }
+    if __scan(start, 92, n) == n && __scan(name, 92, size) == size { return false }
+    return __same(__stringValue(start, end), __stringValue(name, name + size))
+}
+
+// The field or variant with the name between start and end, or -1.
+fn __fieldNamed(node: Int, start: Int, end: Int) -> Int {
+    let n = end - start
+    let plain = __scan(start, 92, n) == n
+    for i in 0..__word(node + 8) {
+        let field = node + 16 + 32 * i
+        let name = node + __word(field + 16) + 1
+        let size = __word(field + 24) - 2
+        if plain && size == n && __differ(name, start, n) == n { return i }
+        if !plain || __scan(name, 92, size) != size {
+            if __nameIs(name, size, start, end) { return i }
+        }
+    }
+    return -1
+}
+
+fn __readMap(node: Int, start: Int, end: Int, depth: Int) -> Int {
+    if __byte(start) != 123 { return __jsonOther(start, end, depth, "expected an object") }
+    let text = __word(node) == 9
+    let item = node + __word(node + 8)
+    var m = __emptyMap(__flag(text) + 2 * __word(node + 16))
+    var p = __space(start + 1, end)
+    if p < end && __byte(p) == 125 { p = -p - 1 }
+    while p > 0 {
+        let from = p
+        let stop = __jsonName(p, end)
+        if stop == 0 {
+            __drop(m)
+            return 0
+        }
+        var key = 0
+        if text { key = __stringValue(from, stop) } else {
+            let name = __stringValue(from, stop)
+            let last = __start(name) + __word(name)
+            if __readInt(__start(name), last, __JSON_KEY) != last {
+                __jsonProblem("expected an Int as name")
+                return __jsonLeave(m, name)
+            }
+            __drop(name)
+            key = __word(__JSON_KEY)
+        }
+        p = __jsonColon(stop, end)
+        if p != 0 { p = __readJson(item, p, end, depth + 1) }
+        let before = __mapLeft(m)
+        if p != 0 {
+            m = __mapPut(m, key, __word(__JSON_AT))
+            if __mapLeft(m) == before { p = __jsonProblem("name occurs twice") }
+        } else if text { __drop(key) }
+        if p == 0 {
+            if __word(__JSON_END) == 0 {
+                __drop(m)
+                return 0
+            }
+            return __jsonLeave(m, __stringValue(from, stop))
+        }
+        p = __jsonNext(p, end, 125)
+    }
+    if p == 0 {
+        __drop(m)
+        return 0
+    }
+    __store(__JSON_AT, m)
+    return -p
+}

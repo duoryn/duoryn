@@ -1,0 +1,351 @@
+// Maps, which keep the order of their keys.
+
+// A map is a record of four lists: keys, values, index and removed. Keys and
+// values keep the order of insertion. An index cell is 0, or 31 bits of the
+// hash above a position plus one. The last list is empty until an entry goes
+// away. Then it holds the number of removed entries and a byte for each.
+fn __emptyMap(flags: Int) -> Int {
+    let p = __record(4)
+    __store(p + 24, 15)
+    let none = __packed(0)
+    let texts = __references(0)
+    if flags % 2 == 1 { __store(p + 32, texts) } else { __store(p + 32, none) }
+    if flags > 1 { __store(p + 40, texts) } else { __store(p + 40, none) }
+    __store(p + 48, none)
+    __store(p + 56, none)
+    return p
+}
+
+// The kernel gives every process random bytes. With them nobody can prepare
+// keys that collide.
+fn __mapSeed() -> Int {
+    let slot = __MAP_SEED
+    if __word(slot) == 0 {
+        let random = __auxiliary(25)
+        if random == 0 { __store(slot, 1) } else { __store(slot, __word(random)) }
+    }
+    return __word(slot)
+}
+
+// A value that the kernel left behind the environment, or 0.
+fn __auxiliary(kind: Int) -> Int {
+    var p = __word(__STACK_START)
+    p += 8 * (__word(p) + 2)
+    while __word(p) != 0 { p += 8 }
+    p += 8
+    while __word(p) != 0 && __word(p) != kind { p += 16 }
+    if __word(p) == 0 { return 0 }
+    return __word(p + 8)
+}
+
+fn __mapTag(text: Bool, key: Int) -> Int {
+    if text { return __hashCode(__addr(key, 0), __word(key), __mapSeed()) }
+    __store(__MAP_KEY, key)
+    return __hashCode(__MAP_KEY, 8, __mapSeed())
+}
+
+fn __textKeys(p: Int) -> Bool { return __word(__word(p + 32) + 16) == -5 }
+
+fn __mapGone(p: Int, at: Int) -> Bool {
+    let removed = __word(p + 56)
+    return at < 8 * __word(removed) - 8 && __byte(removed + 40 + at) != 0
+}
+
+fn __mapLeft(p: Int) -> Int {
+    let removed = __word(p + 56)
+    if __word(removed) == 0 { return __word(__word(p + 32)) }
+    return __word(__word(p + 32)) - __word(removed + 32)
+}
+
+// The position of the key of the last search, when the next one wants it
+// again: m.put(k, m.getOr(k, 0) + 1) needs one search only. Otherwise -1.
+fn __mapAgain(p: Int, key: Int, text: Bool) -> Int {
+    let keys = __word(p + 32)
+    let at = __word(__MAP_FOUND)
+    if at >= __word(keys) || __word(__word(p + 56)) != 0 { return -1 }
+    let other = __word(keys + 32 + 8 * at)
+    if other == key { return at }
+    if !text { return -1 }
+    let n = __word(key)
+    if __word(other) != n || __differ(__start(other), __start(key), n) != n { return -1 }
+    return at
+}
+
+// The position of a key, or -1 and the free index cell at __MAP_FREE.
+fn __mapFind(p: Int, key: Int, text: Bool, tag: Int) -> Int {
+    let index = __word(p + 48)
+    let mask = __word(index) - 1
+    if mask < 0 { return -1 }
+    let cells = index + 32
+    let items = __word(p + 32) + 32
+    if text && __word(__word(p + 56)) == 0 {
+        let at = __findText(cells, mask, tag, items, __start(key), __word(key))
+        if at >= 0 {
+            __store(__MAP_FOUND, at)
+            return at
+        }
+        __store(__MAP_FREE, -1 - at)
+        return -1
+    }
+    var slot = tag
+    while true {
+        slot = __probe(cells, mask, tag, slot)
+        let cell = __word(cells + 8 * slot)
+        if cell == 0 {
+            __store(__MAP_FREE, slot)
+            return -1
+        }
+        let at = cell % 4294967296 - 1
+        let other = __word(items + 8 * at)
+        var equal = other == key
+        if text && !equal && __word(other) == __word(key) { equal = __common(other, key, 0, __word(key)) == __word(key) }
+        if equal && !__mapGone(p, at) {
+            __store(__MAP_FOUND, at)
+            return at
+        }
+        slot += 1
+    }
+}
+
+fn __mapPut(m: Int, name: Int, value: Int) -> Int {
+    let p = __own(m)
+    let text = __textKeys(p)
+    var key = name
+    if text { key = __solid(name) }
+    var at = __mapAgain(p, key, text)
+    if at < 0 {
+        at = __mapSeek(p, key)
+        if at == -2 {
+            __store(__MAP_TAG, __mapTag(text, key))
+            at = __mapFind(p, key, text, __word(__MAP_TAG))
+        }
+    }
+    if at >= 0 {
+        if text { __drop(key) }
+        let values = __word(p + 40)
+        if __word(values + 8) == 1 && __word(values + 16) == -2 { __store(values + 32 + 8 * at, value) } else { __store(p + 40, __listReplace(values, at, value)) }
+        return p
+    }
+    let tag = __word(__MAP_TAG)
+    if 4 * __word(__word(p + 32)) >= 3 * __word(__word(p + 48)) {
+        __mapGrow(p)
+        let index = __word(p + 48)
+        __store(__MAP_FREE, __probe(index + 32, __word(index) - 1, -1, tag))
+    }
+    let index = __ownAt(p + 48)
+    __store(index + 32 + 8 * __word(__MAP_FREE), 4294967296 * tag + __word(__word(p + 32)) + 1)
+    __store(p + 32, __listPush(__word(p + 32), key))
+    __store(p + 40, __listPush(__word(p + 40), value))
+    return p
+}
+
+// Make room for more entries. Removed ones go away on this occasion.
+fn __mapGrow(p: Int) {
+    if __word(__word(p + 56)) > 0 { __mapPack(p) }
+    let count = __word(__word(p + 32))
+    var size = 8
+    while 3 * size <= 4 * count { size *= 2 }
+    let old = __word(p + 48)
+    let index = __packed(size)
+    __fill(index + 32, 0, 8 * size)
+    __store(index, size)
+    __store(p + 48, index)
+    if __word(old) > 0 { __reindex(old + 32, __word(old), index + 32, size - 1) } else {
+        let text = __textKeys(p)
+        let items = __word(p + 32) + 32
+        for i in 0..count {
+            let tag = __mapTag(text, __word(items + 8 * i))
+            let slot = __probe(index + 32, size - 1, -1, tag)
+            __store(index + 32 + 8 * slot, 4294967296 * tag + i + 1)
+        }
+    }
+    __drop(old)
+}
+
+// Forget removed entries. The index is empty afterwards.
+fn __mapPack(p: Int) {
+    let keys = __mapLive(p, __word(p + 32))
+    let values = __mapLive(p, __word(p + 40))
+    for i in 0..4 { __drop(__word(p + 32 + 8 * i)) }
+    __store(p + 32, keys)
+    __store(p + 40, values)
+    __store(p + 48, __packed(0))
+    __store(p + 56, __packed(0))
+}
+
+fn __mapLive(p: Int, list: Int) -> Int {
+    let count = __mapLeft(p)
+    var out = 0
+    if __word(list + 16) == -5 { out = __references(count) } else { out = __packed(count) }
+    for i in 0..__word(list) { if !__mapGone(p, i) { __add(out, __child(list, i)) } }
+    return out
+}
+
+fn __mapRemove(m: Int, name: Int) -> Int {
+    let text = __textKeys(m)
+    var key = name
+    if text { key = __solid(name) }
+    let at = __mapFind(m, key, text, __mapTag(text, key))
+    if text { __drop(key) }
+    if at < 0 { return m }
+    let p = __own(m)
+    var none = 0
+    if text { none = "" }
+    __store(p + 32, __listReplace(__word(p + 32), at, none))
+    none = 0
+    if __word(__word(p + 40) + 16) == -5 { none = "" }
+    __store(p + 40, __listReplace(__word(p + 40), at, none))
+    let count = __word(__word(p + 32))
+    var marks = __word(p + 56)
+    let old = __word(marks)
+    if at >= 8 * old - 8 || __word(marks + 8) != 1 {
+        let size = count / 8 + 2
+        let list = __packed(size)
+        __fill(list + 32, 0, 8 * size)
+        __copy(list + 32, marks + 32, 8 * old)
+        __store(list, size)
+        __drop(marks)
+        __store(p + 56, list)
+        marks = list
+    }
+    __writeByte(marks + 40 + at, 1)
+    __store(marks + 32, __word(marks + 32) + 1)
+    if __word(marks + 32) > 32 && 2 * __word(marks + 32) > count { __mapGrow(p) }
+    return p
+}
+
+fn __mapSize(m: Int) -> Int {
+    let n = __mapLeft(m)
+    __drop(m)
+    return n
+}
+
+// Lookups. Bit 0 of owned gives the map away to them and bit 1 the key.
+fn __mapSearch(m: Int, name: Int) -> Int {
+    let text = __textKeys(m)
+    var key = name
+    if text { key = __solid(__dup(name)) }
+    let at = __mapFind(m, key, text, __mapTag(text, key))
+    if text { __drop(key) }
+    return at
+}
+
+fn __mapDone(m: Int, name: Int, owned: Int) {
+    if owned % 2 == 1 { __drop(m) }
+    if owned > 1 { __drop(name) }
+}
+
+fn __mapHas(m: Int, name: Int, owned: Int) -> Bool {
+    var at = __mapSeek(m, name)
+    if at == -2 { at = __mapSearch(m, name) }
+    if owned != 0 { __mapDone(m, name, owned) }
+    return at >= 0
+}
+
+fn __mapGet(m: Int, name: Int, owned: Int) -> Int {
+    var at = __mapSeek(m, name)
+    if at == -2 { at = __mapSearch(m, name) }
+    var result = 0
+    if at < 0 { result = __none() } else {
+        let values = __word(m + 40)
+        var managed = 1
+        if __word(values + 16) == -2 { managed = 0 }
+        result = __success(__child(values, at), managed)
+    }
+    if owned != 0 { __mapDone(m, name, owned) }
+    return result
+}
+
+// The place of a value that is counted for the caller, or 0 for a missing key.
+// The value moves to a cell when its map ends here.
+fn __mapValue(m: Int, name: Int, owned: Int) -> Int {
+    var at = __mapSeek(m, name)
+    if at == -2 { at = __mapSearch(m, name) }
+    var place = 0
+    if at >= 0 {
+        let values = __word(m + 40)
+        place = values + 32 + 8 * at
+        if __word(values + 16) == -5 { __dup(__word(place)) }
+        if owned % 2 == 1 {
+            __store(__MAP_CELL, __word(place))
+            place = __MAP_CELL
+        }
+    }
+    if owned != 0 { __mapDone(m, name, owned) }
+    return place
+}
+
+// The value of a key or, when the key is missing, the other one. Nothing is
+// counted.
+fn __mapEither(m: Int, name: Int, other: Int) -> Int {
+    var at = __mapSeek(m, name)
+    if at == -2 { at = __mapSearch(m, name) }
+    if at < 0 { return other }
+    return __word(__word(m + 40) + 32 + 8 * at)
+}
+
+// map[key], for a key that has to be there. The value of a map that stays is
+// not counted.
+fn __mapItem(m: Int, name: Int, owned: Int) -> Int {
+    var at = __mapSeek(m, name)
+    if at == -2 { at = __mapSearch(m, name) }
+    if at < 0 { __noKey(m, name) }
+    let values = __word(m + 40)
+    let result = __word(values + 32 + 8 * at)
+    if owned != 0 {
+        if owned % 2 == 1 && __word(values + 16) == -5 { __dup(result) }
+        __mapDone(m, name, owned)
+    }
+    return result
+}
+
+fn __noKey(m: Int, name: Int) {
+    var key = 0
+    if __textKeys(m) { key = __quote(__excerpt(name, 0)) } else { key = __intText(name) }
+    __fail(__join(__join("the map has no key ", key), "\n"))
+}
+
+// The address of a value, for an update in place of a map with one owner. The
+// key stays counted by the caller.
+fn __mapAt(p: Int, name: Int) -> Int {
+    var at = __mapSeek(p, name)
+    if at == -2 { at = __mapSearch(p, name) }
+    if at < 0 { __noKey(p, name) }
+    return __ownAt(p + 40) + 32 + 8 * at
+}
+
+// The same for a key that gets this value first when it is missing.
+fn __mapMade(p: Int, name: Int, other: Int) -> Int {
+    var at = __mapSeek(p, name)
+    if at == -2 { at = __mapSearch(p, name) }
+    if at >= 0 {
+        if __word(__word(p + 40) + 16) == -5 { __drop(other) }
+        return __ownAt(p + 40) + 32 + 8 * at
+    }
+    if __textKeys(p) { __dup(name) }
+    __mapPut(p, name, other)
+    return __word(p + 40) + 24 + 8 * __word(__word(p + 40))
+}
+
+fn __mapList(m: Int, part: Int) -> Int {
+    if __word(__word(m + 56)) == 0 { return __field(m, part) }
+    let list = __mapLive(m, __word(m + 32 + 8 * part))
+    __drop(m)
+    return list
+}
+
+// The values of a map as a list of rows
+fn __mapRows(m: Int, words: Int) -> Int {
+    let values = __word(m + 40)
+    let out = __rows(__mapLeft(m), words)
+    var n = 0
+    for i in 0..__word(values) {
+        if !__mapGone(m, i) {
+            __copyWords(out + 32 + 8 * words * n, __word(values + 32 + 8 * i) + 32, words)
+            n += 1
+        }
+    }
+    if n > 0 { __store(out, n) }
+    __drop(m)
+    return out
+}

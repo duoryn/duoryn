@@ -1,0 +1,155 @@
+// Counters that all workers share, the state of the pool, and the address of a client.
+
+// Named totals that every worker shares: the number of entries, 8 times 4,096
+// index cells from +64 and 16,384 entries of 256 bytes from +262400. A cell is 0
+// or 31 bits of the name's hash above the entry's number plus one. A search goes
+// through the eight parts in turn, so that a few names touch the first one only.
+// An entry holds the total, the length of the name and the name. It is complete
+// when its cell appears, and it stays. The length gets 2^32 on top when the
+// entry counts, for another worker can win the cell for the same name.
+fn __counterTable() -> Int {
+    var table = __word(__COUNTERS)
+    if table == 0 {
+        table = __sys(9, 0, 4460544, 3, 33, -1, 0)
+        if table <= 0 { return 0 }
+        __store(__COUNTERS, table)
+    }
+    return table
+}
+
+// The entry of a name, or 0 and the free index cell at __COUNTER_FREE.
+fn __counterFind(table: Int, text: Int, n: Int, hash: Int) -> Int {
+    for step in 0..32768 {
+        let cell = table + 64 + 8 * (4096 * (step % 8) + (hash + step / 8) % 4096)
+        let seen = __word(cell)
+        if seen == 0 {
+            __store(__COUNTER_FREE, cell)
+            return 0
+        }
+        if seen / 32768 == hash {
+            let entry = table + 262400 + 256 * (seen % 32768 - 1)
+            if __word(entry + 8) % 4294967296 == n && __differ(entry + 16, text, n) == n { return entry }
+        }
+    }
+    __store(__COUNTER_FREE, 0)
+    return 0
+}
+
+fn __addCounter(name: Int, amount: Int) -> Bool {
+    let n = __word(name)
+    let table = __counterTable()
+    if n == 0 || n > 240 || table == 0 {
+        __drop(name)
+        return false
+    }
+    let text = __SCRATCH
+    __flatten(text, name)
+    __drop(name)
+    // The kernel's random number is the same one in all workers.
+    let hash = __hashCode(text, n, __mapSeed())
+    var entry = __counterFind(table, text, n, hash)
+    if entry == 0 {
+        for i in 0..n { if __byte(text + i) < 32 || __byte(text + i) == 127 { return false } }
+        // A full table refuses new names and goes on counting the others.
+        var number = __word(table)
+        while number < 16384 && !__cas(table, number, number + 1) { number = __word(table) }
+        if number >= 16384 || __word(__COUNTER_FREE) == 0 { return false }
+        let fresh = table + 262400 + 256 * number
+        __store(fresh + 8, n)
+        __copy(fresh + 16, text, n)
+        // Another worker may add the same name now. The first cell counts.
+        while entry == 0 {
+            if __cas(__word(__COUNTER_FREE), 0, 32768 * hash + number + 1) {
+                entry = fresh
+                __atomicAdd(fresh + 8, 4294967296)
+            } else { entry = __counterFind(table, text, n, hash) }
+        }
+    }
+    __atomicAdd(entry, amount)
+    return true
+}
+
+// One "name total" line per entry, in the order in which the names came.
+fn __readCounters() -> Int {
+    let table = __word(__COUNTERS)
+    var lines = __references(0)
+    if table != 0 {
+        for i in 0..__word(table) {
+            let entry = table + 262400 + 256 * i
+            let n = __word(entry + 8)
+            if n > 4294967296 {
+                let line = __join(__span(entry + 16, n - 4294967296), " ")
+                lines = __listPush(lines, __join(line, __intText(__word(entry))))
+            }
+        }
+    }
+    return lines
+}
+
+// Workers, workers with a request, open connections, workers that died, then
+// the pool's own answers with 400, 408, 413, 500, 503 and 504, and clients that
+// lost their connection because they were slow, because too much waited or
+// because they did not answer a ping.
+fn __poolState() -> Int {
+    let out = __packed(16)
+    let pool = __word(__POOL)
+    var workers = 0
+    var busy = 0
+    var open = 0
+    var lost = 0
+    var waiting = 0
+    if pool != 0 {
+        workers = __word(pool + 1136)
+        open = __httpOpen()
+        lost = __word(pool + 88)
+        for i in 0..__word(pool + 1168) { if __word(__httpSlot(i) + 8) != 0 { busy += 1 } }
+        waiting = __word(pool + 1128)
+    }
+    __add(out, workers)
+    __add(out, busy)
+    __add(out, open)
+    __add(out, lost)
+    __add(out, __poolCount(192))
+    __add(out, __poolCount(256))
+    __add(out, __poolCount(296))
+    __add(out, __poolCount(992))
+    __add(out, __poolCount(1016))
+    __add(out, __poolCount(1024))
+    __add(out, __poolCount(1040))
+    __add(out, __poolCount(1048))
+    __add(out, __poolCount(1072))
+    __add(out, __poolCount(1088))
+    __add(out, __poolCount(1096))
+    return __add(out, waiting)
+}
+
+fn __poolCount(place: Int) -> Int {
+    if __word(__POOL) == 0 { return 0 }
+    return __word(__word(__POOL) + place)
+}
+
+// The address of the client at the other end, or an empty text.
+fn __requestAddress() -> Int {
+    let place = __SCRATCH
+    __store(place + 64, 28)
+    if __word(__CLIENT) == 0 || __sys(52, __word(__CLIENT) - 1, place, place + 64, 0, 0, 0) != 0 { return "" }
+    return __addressName(place)
+}
+
+// The other way round. Empty for a text that is no numeric address.
+fn __numericAddress(host: Int, port: Int) -> Int {
+    var size = 0
+    if port >= 0 && port < 65536 { size = __addressAt(__SCRATCH, host, port) }
+    __drop(host)
+    return __span(__SCRATCH, size)
+}
+
+// The same for an address that receiveDatagram has given.
+fn __addressText(address: Int) -> Int {
+    let n = __word(address)
+    let place = __SCRATCH
+    __fill(place, 0, 32)
+    if n == 16 || n == 28 { __flatten(place, address) }
+    __drop(address)
+    return __addressName(place)
+}

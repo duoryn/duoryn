@@ -1,0 +1,214 @@
+// Arguments, standard input, and numbers in binary data.
+
+// Where the arguments and the environment stand: on the stack, or for a test that has
+// its own at the address in __TEST_ARGS.
+fn __given() -> Int {
+    let own = __word(__TEST_ARGS)
+    if own != 0 { return own }
+    return __word(__STACK_START)
+}
+
+fn __argc() -> Int {
+    return __word(__given()) - 1
+}
+
+fn __arg(i: Int) -> Int {
+    if i < 0 || i >= __argc() {
+        __end(__badArg(i))
+    }
+    let p = __word(__given() + 16 + 8 * i)
+    var n = 0
+    while __byte(p + n) != 0 {
+        n += 1
+    }
+    let v = __bytes(n, 0)
+    if n > 0 {
+        __copy(__addr(v, 0), p, n)
+    }
+    return __utf8(v)
+}
+
+// The next bytes of the input. Another program that shares it can have made it
+// nonblocking. Then wait until something arrives.
+fn __receive(p: Int, n: Int) -> Int {
+    let got = __sys(0, 0, p, n, 0, 0, 0)
+    if got != -11 { return got }
+    __store(__POLL, 4294967296)
+    __sys(7, __POLL, 1, -1, 0, 0, 0)
+    return -4
+}
+
+// Buffered input is shared by line and exact byte reads, including LSP
+// frames. Offsets refer only to the current process's stdin.
+fn __refill() -> Int {
+    var got = __receive(__INPUT, 4096)
+    while got == -4 { got = __receive(__INPUT, 4096) }
+    __store(__INPUT_AT, 0)
+    __store(__INPUT_END, got)
+    return got
+}
+
+fn __readLine() -> Int {
+    var line = ""
+    var more = true
+    var overflow = false
+    while more {
+        var pos = __word(__INPUT_AT)
+        var end = __word(__INPUT_END)
+        if pos >= end {
+            end = __refill()
+            pos = 0
+        }
+        if end < 0 {
+            __drop(line)
+            return __error(__join("cannot read the input: ", __reason(end)))
+        } else if end == 0 {
+            if __word(line) == 0 && !overflow { return __success(__none(), 1) }
+            more = false
+        } else {
+            let start = __INPUT + pos
+            let last = __find(start, __INPUT + end, 10)
+            let size = last - start
+            if __word(line) + size > 16777216 { overflow = true }
+            if !overflow && size > 0 { line = __join(line, __span(start, size)) }
+            pos += size
+            if pos < end { more = false pos += 1 }
+            __store(__INPUT_AT, pos)
+        }
+    }
+    if overflow {
+        __drop(line)
+        return __error("a line of the input is longer than 16 MiB")
+    }
+    let n = __word(line)
+    if n > 0 && __byte(__addr(line, n - 1)) == 13 { line = __take(line, n - 1) }
+    if !__valid(line) { __drop(line) return __error("a line of the input is not valid UTF-8, readUpTo(n) reads Bytes") }
+    return __success(__success(line, 1), 1)
+}
+
+fn __tryArg(i: Int) -> Int {
+    if i < 0 || i >= __argc() { return __error(__badArg(i)) }
+    let p = __word(__given() + 16 + 8 * i)
+    var n = 0
+    while __byte(p + n) != 0 { n += 1 }
+    return __tryText(__span(p, n))
+}
+
+fn __tryBytes(n: Int, fill: Int) -> Int {
+    if n < 0 || n > 1073741824 || fill < 0 || fill > 255 {
+        if fill < 0 || fill > 255 { return __error(__found("expected a byte from 0 to 255", fill)) }
+        return __error(__found("expected a size of 0 to 1 GiB", n))
+    }
+    return __success(__bytes(n, fill), 1)
+}
+
+fn __tryPut(v: Int, i: Int, b: Int) -> Int {
+    if i < 0 || i >= __word(v) || b < 0 || b > 255 {
+        let n = __word(v)
+        __drop(v)
+        return __error(__badWrite(i, b, n))
+    }
+    return __success(__put(v, i, b), 1)
+}
+
+fn __tryByte(v: Int, i: Int) -> Int {
+    if i < 0 || i >= __word(v) {
+        let n = __word(v)
+        __drop(v)
+        return __error(__badByte(i, n))
+    }
+    return __success(__at(v, i), 0)
+}
+
+// Numbers at a place of a Bytes value, lowest byte first.
+fn __placeFailure(v: Int, at: Int, count: Int) {
+    __end(__outside(__join(__join(__intText(count), " bytes from "), __intText(at)), "the buffer has ", __word(v), " byte"))
+}
+
+fn __numberSize(size: Int) { __tooSmallOrLarge("expected 1 to 7 bytes for a number, intAt and putInt take 8", size) }
+
+fn __intAt(v: Int, at: Int) -> Int {
+    if at < 0 || at > __word(v) - 8 { __placeFailure(v, at, 8) }
+    var value = 0
+    if __chunk(v, at) >= 8 { value = __word(__addr(v, at)) } else { value = __slowNumber(v, at, 8) }
+    __drop(v)
+    return value
+}
+
+fn __numberAt(v: Int, at: Int, size: Int) -> Int {
+    if size < 1 || size > 7 { __numberSize(size) }
+    if at < 0 || at > __word(v) - size { __placeFailure(v, at, size) }
+    var value = 0
+    if __chunk(v, at) >= 8 { value = __and(__word(__addr(v, at)), __shiftLeft(1, 8 * size) - 1) } else { value = __slowNumber(v, at, size) }
+    __drop(v)
+    return value
+}
+
+fn __slowNumber(v: Int, at: Int, size: Int) -> Int {
+    var value = 0
+    for i in 0..size { value = __or(value, __shiftLeft(__byte(__addr(v, at + i)), 8 * i)) }
+    return value
+}
+
+// The address of a part of a value that has one owner and one block of memory from
+// now on. The value itself is at __NEW_SIZE then.
+fn __partToChange(v: Int, at: Int, count: Int) -> Int {
+    if at < 0 || at > __word(v) - count { __placeFailure(v, at, count) }
+    var dst = v
+    if __word(dst + 8) != 1 || __word(dst + 16) <= 0 || __word(dst + 24) != 0 { dst = __flat(dst) }
+    __store(__NEW_SIZE, dst)
+    return __word(dst + 16) + at
+}
+
+fn __putPart(v: Int, at: Int, part: Int) -> Int {
+    let p = __partToChange(v, at, __word(part))
+    let dst = __word(__NEW_SIZE)
+    __append(p, part)
+    return dst
+}
+
+fn __putInt(v: Int, at: Int, value: Int) -> Int {
+    __store(__partToChange(v, at, 8), value)
+    return __word(__NEW_SIZE)
+}
+
+fn __putNumber(v: Int, at: Int, size: Int, value: Int) -> Int {
+    if size < 1 || size > 7 { __numberSize(size) }
+    if value < 0 || __shiftRight(value, 8 * size) != 0 { __noRoom(value, size) }
+    let p = __partToChange(v, at, size)
+    for i in 0..size { __writeByte(p + i, __and(__shiftRight(value, 8 * i), 255)) }
+    return __word(__NEW_SIZE)
+}
+
+fn __noRoom(value: Int, size: Int) { __end(__join(__join(__join(__intText(value), " does not fit into "), __intText(size)), if size == 1 { " byte without a sign" } else { " bytes without a sign" })) }
+
+fn __trySlice(v: Int, lo: Int, hi: Int) -> Int {
+    if lo < 0 || hi < lo || hi > __word(v) {
+        let n = __word(v)
+        __drop(v)
+        return __error(__badSlice(lo, hi, "the buffer has ", n, " byte"))
+    }
+    return __success(__slice(v, lo, hi), 1)
+}
+
+fn __indexOf(v: Int, b: Int, from: Int) -> Int {
+    let n = __word(v)
+    if b < 0 || b > 255 { __tooSmallOrLarge("expected a byte from 0 to 255", b) }
+    if from < 0 || from > n { __end(__outside(__join("search from ", __intText(from)), "the buffer has ", n, " byte")) }
+    let direct = __word(v + 16)
+    if direct > 0 {
+        let result = from + __scan(direct + from, b, n - from)
+        __drop(v)
+        return result
+    }
+    var i = from
+    while i < n {
+        let size = __chunk(v, i)
+        let p = __addr(v, i)
+        let offset = __scan(p, b, size)
+        i += offset
+        if offset < size { __drop(v) return i }
+    }
+    __drop(v)
+    return n
+}

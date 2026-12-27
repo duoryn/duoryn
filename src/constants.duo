@@ -24,6 +24,25 @@ fn newEntry() -> Int uses workspace, console {
     return f
 }
 
+// A constant of the runtime is a name for a number, such as an address of the global area. It
+// makes no entry. The word for the entry has the token of the number instead, below 0.
+fn runtimeName() uses workspace, console {
+    advance()
+    let name = identifier()
+    if workGet(name + 4) != 0 { stop("E211 the name " + spelling(name) + " stands twice") }
+    want(61)
+    workSet(name + 4, -cursor())
+    want(128)
+}
+
+// Put the number in the place of its name in a function of the runtime.
+fn placeNumber(word: Int) uses workspace {
+    if word < 1120000 || workGet(word + 4) >= 0 { return }
+    let from = workGet(1004) - 4 * workGet(word + 4)
+    let to = workGet(1004) + 4 * cursor()
+    for i in 0..3 { workSet(to + i, workGet(from + i)) }
+}
+
 // Register the name of a function or constant.
 fn nameEntry(f: Int, name: Int) uses workspace, console {
     let previous = workGet(name + 4)

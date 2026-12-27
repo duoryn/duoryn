@@ -1,0 +1,178 @@
+// The layout of lists, records, Options and Results, and giving them back.
+
+// Lists and records begin with four words: the number of their items or fields, the
+// number of their owners, their kind, and one more. A list whose items have owners has
+// the kind -5 and one of plain numbers -2. Their fourth word tells for how many words
+// they have room, and the items follow. Nobody owns the empty ones. Records with nothing
+// but a few plain fields, and enums with nothing but such values, stand in their list as
+// rows of so many words, see src/rows.duo. Rows of one word are a list of numbers, and for more the kind is -2 less
+// 2^32 for each word. The room of such a list is a multiple of its rows. A record has the kind
+// -1. The number of a variant, an Option or a Result is its first field. Its fields stand
+// in groups of up to 64, and the word in front of each group has a bit for every field
+// that the record owns. The first of these words is the fourth one.
+fn __references(n: Int) -> Int {
+    if n == 0 { return __NO_ITEMS }
+    let p = __alloc(32 + 8 * n)
+    __metadata(32 + 8 * n)
+    __store(p, 0)
+    __store(p + 8, 1)
+    __store(p + 16, -5)
+    __store(p + 24, n)
+    return p
+}
+
+// A record that owns none of its fields so far.
+fn __group(n: Int) -> Int {
+    let p = __record(n)
+    let end = p + __recordSize(n)
+    var at = p + 24
+    while at < end {
+        __store(at, 0)
+        at += 520
+    }
+    return p
+}
+
+fn __packed(n: Int) -> Int {
+    if n == 0 { return __NO_NUMBERS }
+    let p = __alloc(32 + 8 * n)
+    __metadata(32)
+    __bump(__LIST_BYTES, 8 * n)
+    __store(p, 0)
+    __store(p + 8, 1)
+    __store(p + 16, -2)
+    __store(p + 24, n)
+    return p
+}
+
+// A list with room for n rows of so many words
+fn __rows(n: Int, words: Int) -> Int {
+    let p = __packed(n * words)
+    if words > 1 && n > 0 { __store(p + 16, -2 - 4294967296 * words) }
+    return p
+}
+
+// How many words each item of a list takes
+fn __itemWords(p: Int) -> Int {
+    let kind = __word(p + 16)
+    if kind > -7 { return 1 }
+    return __shiftRight(-2 - kind, 32)
+}
+
+// Another item for a list that has room for it and no other owner.
+fn __add(p: Int, value: Int) -> Int {
+    let n = __word(p)
+    __store(p + 32 + 8 * n, value)
+    __store(p, n + 1)
+    return p
+}
+
+fn __fieldAt(p: Int, i: Int) -> Int { return p + 32 + 8 * (i + __shiftRight(i, 6)) }
+
+// The word with the bit for a field
+fn __ownersAt(p: Int, i: Int) -> Int { return p + 24 + 520 * __shiftRight(i, 6) }
+
+fn __ownsField(p: Int, i: Int) -> Bool { return __and(__shiftRight(__word(__ownersAt(p, i)), i), 1) != 0 }
+
+fn __giveField(p: Int, i: Int, value: Int) {
+    let owners = __ownersAt(p, i)
+    __store(__fieldAt(p, i), value)
+    __store(owners, __or(__word(owners), __shiftLeft(1, i)))
+}
+
+// An item or a field, with one owner more when it has any.
+fn __child(p: Int, i: Int) -> Int {
+    if i < 0 || i >= __word(p) { __noItem(i, __word(p)) }
+    if __word(p + 16) != -1 {
+        let item = __word(p + 32 + 8 * i)
+        if __word(p + 16) == -5 { return __dup(item) }
+        return item
+    }
+    let field = __word(__fieldAt(p, i))
+    if __ownsField(p, i) { return __dup(field) }
+    return field
+}
+
+fn __field(p: Int, i: Int) -> Int {
+    let value = __child(p, i)
+    __drop(p)
+    return value
+}
+
+fn __dispose(p: Int) {
+    if __word(p + 16) == -2 || __word(p + 16) < -6 {
+        __bump(__LIST_BYTES, -8 * __word(p + 24))
+        __bump(__METADATA_BYTES, -32)
+        __release(p, 32 + __word(p + 24) * 8)
+        return
+    }
+    let cell = __DISPOSE_CELL
+    var group = p
+    while group != 0 {
+        group = __disposeRun(group, cell)
+        let todo = __word(cell)
+        let what = __word(cell + 8)
+        if todo == 1 { __settleArea(what) } else if todo == 2 { __drop(what) } else if todo == 3 { __free(what, __word(cell + 16)) } else if todo == 4 { group = __disposeNext(group) }
+    }
+}
+
+// The first group of fields of a large record is done. The next one that has owners takes
+// its place. After the last one the record goes, and the one that waits for it is next.
+fn __disposeNext(p: Int) -> Int {
+    let size = __recordSize(__word(p))
+    var at = 544
+    while at < size {
+        if __word(p + at) != 0 {
+            __copy(p + 24, p + at, __min(520, size - at))
+            __store(p + at, 0)
+            return p
+        }
+        at += 520
+    }
+    let above = __word(p + 8)
+    __metadata(-size)
+    __release(p, size)
+    return above
+}
+
+// Whether a text equals a constant one. Both stay as they are.
+fn __isText(v: Int, literal: Int) -> Bool {
+    if __word(v) != __word(literal) { return false }
+    let quick = __equal(v, literal)
+    if quick >= 0 { return quick != 0 }
+    return __common(v, literal, 0, __word(v)) == __word(v)
+}
+
+// The variant with this name in a table of constant texts of the same size.
+fn __variantFrom(text: Int, table: Int, stride: Int, count: Int) -> Int {
+    for i in 0..count {
+        if __same(__dup(text), table + i * stride) {
+            __drop(text)
+            return __success(i, 0)
+        }
+    }
+    __drop(text)
+    return __none()
+}
+
+// A record whose fields and words for their owners the caller fills in at once.
+fn __record(n: Int) -> Int {
+    let size = __recordSize(n)
+    let p = __alloc(size)
+    __bump(__METADATA_BYTES, size)
+    __store(p, n)
+    __store(p + 8, 1)
+    __store(p + 16, -1)
+    return p
+}
+
+fn __recordSize(n: Int) -> Int { return 32 + 8 * n + (n - 1) / 64 * 8 }
+
+fn __tryText(v: Int) -> Int {
+    if !__valid(v) {
+        let problem = __noText(v)
+        __drop(v)
+        return __error(problem)
+    }
+    return __success(v, 1)
+}

@@ -227,7 +227,7 @@ fn headers() uses workspace, console {
             workSet(7, 0)
             enumBody()
         } else if named(current(), "const") {
-            constantHeader()
+            if begin(cursor()) < workGet(4) { runtimeName() } else { constantHeader() }
         } else {
             functionHeader()
         }
@@ -446,6 +446,7 @@ fn functionHeader() uses workspace, console {
             }
             if c == 41 || c == 93 || c == 125 { depth = closesBracket(c, depth) }
             if c == 129 { preparedPattern() }
+            if workGet(f + 10) == 1 { placeNumber(c) }
             advance()
         }
     }

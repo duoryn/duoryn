@@ -1,0 +1,782 @@
+// `duoryn test`: a process for each test, random values and simpler ones after a failure,
+// and the clock, the files and the network that a test sees.
+
+// One isolated child per test. A shared completion word distinguishes
+// returning normally from an early exitProgram(0). Only the parent counts.
+fn __beginTest(name: Int) -> Bool {
+    let status = __forkTest(30, false)
+    if status < 0 { return true }
+    __tellTest(name, status)
+    return false
+}
+
+fn __tellTest(name: Int, status: Int) {
+    var word = "PASS "
+    if status != 0 {
+        __store(__TESTS_FAILED, __word(__TESTS_FAILED) + 1)
+        word = "FAIL "
+        if status == 14 { word = "TIMEOUT " }
+    }
+    __printText(__join(word, name), 1)
+}
+
+// The result is -1 in the child, and in its parent later how the child has ended, 0 for a
+// test that has passed. A quiet child writes nothing.
+fn __forkTest(seconds: Int, quiet: Bool) -> Int {
+    __needSignal(17)
+    // Whatever a test leaves behind becomes a child of this process.
+    __sys(157, 36, 1, 0, 0, 0, 0)
+    let marker = __sys(9, 0, 4096, 3, 33, -1, 0)
+    if marker <= 0 { __fail("cannot allocate test state\n") }
+    __store(__TEST_MARK, marker)
+    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
+    let pid = __sys(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { __fail("cannot fork test\n") }
+    if pid == 0 {
+        __followParent(parent)
+        __needSignal(14)
+        __sys(37, seconds, 0, 0, 0, 0, 0)
+        if quiet {
+            __pathAt(__SCRATCH, "/dev/null")
+            let nowhere = __sys(2, __SCRATCH, 1, 0, 0, 0, 0)
+            __sys(33, nowhere, 1, 0, 0, 0, 0)
+            __sys(33, nowhere, 2, 0, 0, 0, 0)
+            __sys(3, nowhere, 0, 0, 0, 0, 0)
+        }
+        return -1
+    }
+    let status = __FORK_STATUS
+    var done = __sys(61, pid, status, 0, 0, 0, 0)
+    while done == -4 { done = __sys(61, pid, status, 0, 0, 0, 0) }
+    if done != pid { __fail("cannot wait for test\n") }
+    let servers = __word(marker + 48)
+    if servers != 0 {
+        __sys(62, -servers, 9, 0, 0, 0, 0)
+        while done > 0 || done == -4 { done = __sys(61, -servers, 0, 0, 0, 0, 0) }
+    }
+    if __byte(marker + 64) != 0 { __removeFolder(marker + 64) }
+    var result = __number32(status)
+    if result == 0 && __word(marker) != 1 { result = 256 }
+    __sys(11, marker, 4096, 0, 0, 0, 0)
+    __store(__TEST_MARK, 0)
+    return result
+}
+
+// A test with parameters runs many times. Everything that is random about its values is a
+// row of numbers in memory that the children share, at the address in __RUN_NUMBERS:
+//     0  0 when the numbers are new, 1 when they are given, 2 when the values are shown too
+//     8  how many are given
+//    16  how many the child has used
+//    24  how large the values may get, 0 to 99
+//    32  state of the random numbers
+//    64  the numbers
+// A smaller number always means a simpler value, and where no number is left it is 0. So a
+// failure gets simpler when numbers are left out or get smaller. __RUN_COUNT has the
+// number of runs and __RUN_SEED the number that they start from.
+fn __planRuns(runs: Int) { __store(__RUN_COUNT, runs) }
+fn __planSeed(seed: Int) { __store(__RUN_SEED, seed) }
+
+fn __mostNumbers() -> Int { return 65000 }
+
+fn __beginRuns(name: Int) -> Bool {
+    let size = 64 + 8 * __mostNumbers()
+    let row = __sys(9, 0, size, 3, 33, -1, 0)
+    if row <= 0 { __fail("cannot allocate test state\n") }
+    __store(__RUN_NUMBERS, row)
+    let runs = __word(__RUN_COUNT)
+    let end = __nanos() + 30000000000
+    var status = 0
+    var run = 0
+    while run < runs && status == 0 {
+        __store(row, 0)
+        __store(row + 16, 0)
+        __store(row + 24, run % 100)
+        __store(row + 32, __firstNumber(row + 48, __word(__RUN_SEED), run))
+        let left = (end - __nanos()) / 1000000000
+        if left < 1 { status = 14 } else {
+            status = __forkTest(left, true)
+            if status < 0 { return true }
+        }
+        run += 1
+    }
+    if status != 0 && status != 14 {
+        if __simplify(row, status) { return true }
+        __store(row, 2)
+        __store(row + 16, 0)
+        let again = __forkTest(30, false)
+        if again < 0 { return true }
+        if again == 0 { __printText("the test has failed with these values and then passed with them, so it depends on something else too", 2) }
+    }
+    if status == 14 && __word(row + 16) > 0 {
+        // It would take as long again, so only its values are shown.
+        __store(row, 2)
+        __store(row + 8, __word(row + 16))
+        __store(row + 16, 0)
+        if __forkTest(1, false) < 0 { return true }
+    }
+    __sys(11, row, size, 0, 0, 0, 0)
+    __tellTest(name, status)
+    return false
+}
+
+// Look for the simplest values with the same failure, for up to 5 seconds. The numbers of
+// the last failure are given afterwards. True in a child.
+fn __simplify(row: Int, status: Int) -> Bool {
+    let best = __map(64 + 8 * __mostNumbers())
+    let end = __nanos() + 5000000000
+    __keepNumbers(row, best)
+    var better = true
+    while better && __nanos() < end {
+        better = false
+        // Leave out up to 8 numbers next to each other, such as one item of a list.
+        var size = 8
+        while size > 0 {
+            var at = __word(best + 16) - size
+            while at >= 0 && __nanos() < end {
+                let n = __word(best + 16)
+                __copy(row + 64, best + 64, 8 * at)
+                __copy(row + 64 + 8 * at, best + 64 + 8 * (at + size), 8 * (n - at - size))
+                let answer = __tryNumbers(row, best, n - size, status)
+                if answer < 0 { return true }
+                if answer > 0 { better = true }
+                at = __min(at, __word(best + 16) - size + 1) - 1
+            }
+            size /= 2
+        }
+        var i = 0
+        while i < __word(best + 16) && __nanos() < end {
+            // First 0, then an even number, which is a positive one, then half of the way again and again.
+            var low = -1
+            while i < __word(best + 16) && low + 1 < __half(best, i) && __nanos() < end {
+                let half = __half(best, i)
+                var next = 0
+                if low >= 0 { next = low + (half - low) / 2 }
+                let answer = __tryNumber(row, best, i, __or(__shiftLeft(next, 1), __and(__word(best + 64 + 8 * i), 1)), status)
+                if answer < 0 { return true }
+                if answer > 0 { better = true } else { low = next }
+            }
+            for step in 0..2 {
+                let old = __word(best + 64 + 8 * i)
+                if i < __word(best + 16) && old != 0 && (step == 0 || __and(old, 1) == 1) {
+                    var next = 0
+                    if step == 1 { next = old - 1 }
+                    let answer = __tryNumber(row, best, i, next, status)
+                    if answer < 0 { return true }
+                    if answer > 0 { better = true }
+                }
+            }
+            i += 1
+        }
+    }
+    __copy(row + 64, best + 64, 8 * __word(best + 16))
+    __store(row + 8, __word(best + 16))
+    __free(best, 64 + 8 * __mostNumbers())
+    return false
+}
+
+fn __half(best: Int, i: Int) -> Int { return __shiftRight(__word(best + 64 + 8 * i), 1) }
+
+fn __tryNumber(row: Int, best: Int, i: Int, number: Int, status: Int) -> Int {
+    let n = __word(best + 16)
+    __copy(row + 64, best + 64, 8 * n)
+    __store(row + 64 + 8 * i, number)
+    return __tryNumbers(row, best, n, status)
+}
+
+// Run the test with the n numbers in the row. When it fails in the same way and they are
+// simpler than the best ones so far, they become the best: 1. Otherwise 0, and -1 in the child.
+fn __tryNumbers(row: Int, best: Int, n: Int, status: Int) -> Int {
+    __store(row, 1)
+    __store(row + 8, n)
+    __store(row + 16, 0)
+    let ended = __forkTest(2, true)
+    if ended < 0 { return -1 }
+    let used = __word(row + 16)
+    var simpler = used < __word(best + 16)
+    if used == __word(best + 16) {
+        var i = 0
+        while i < used && __word(row + 64 + 8 * i) == __word(best + 64 + 8 * i) { i += 1 }
+        // The numbers have no sign, so one with the first bit is a large one.
+        if i < used { simpler = __below64(__word(row + 64 + 8 * i), __word(best + 64 + 8 * i)) }
+    }
+    if ended != status || !simpler { return 0 }
+    __keepNumbers(row, best)
+    return 1
+}
+
+fn __below64(a: Int, b: Int) -> Bool {
+    if (a < 0) != (b < 0) { return b < 0 }
+    return a < b
+}
+
+fn __keepNumbers(row: Int, best: Int) {
+    let n = __word(row + 16)
+    __copy(best + 64, row + 64, 8 * n)
+    __store(best + 16, n)
+}
+
+// The next number of the row, below a limit, or any 64 bits with the limit 0. A new one is
+// the suggested one.
+fn __draw(limit: Int, new: Int) -> Int {
+    let row = __word(__RUN_NUMBERS)
+    let used = __word(row + 16)
+    var n = new
+    if __word(row) != 0 {
+        if used >= __word(row + 8) { return 0 }
+        n = __word(row + 64 + 8 * used)
+    }
+    if used == __mostNumbers() { return 0 }
+    if limit > 0 && (n < 0 || n >= limit) { n = __shiftRight(n, 1) % limit }
+    __store(row + 64 + 8 * used, n)
+    __store(row + 16, used + 1)
+    return n
+}
+
+// A random number from 0 up to a limit, which costs no place in the row.
+fn __chance(limit: Int) -> Int { return __shiftRight(__nextNumber(__word(__RUN_NUMBERS) + 32), 1) % limit }
+
+fn __drawBelow(limit: Int) -> Int { return __draw(limit, __chance(limit)) }
+
+// Whether a list or a text goes on. Inner ones are shorter.
+fn __drawMore(depth: Int) -> Bool {
+    if depth > 8 { return false }
+    var new = 0
+    if __chance(2 + __word(__word(__RUN_NUMBERS) + 24) / (6 * (depth + 1))) > 0 { new = 1 }
+    return __draw(2, new) == 1
+}
+
+// Any Int: 0, -1, 1, -2, 2 and so on for the numbers 0, 1, 2, 3, 4. Most are small, and the
+// largest and the smallest come often.
+fn __drawInt() -> Int {
+    let kind = __chance(16)
+    var width = 1 + __chance(5)
+    if kind > 9 { width = 1 + __chance(16) }
+    if kind > 13 { width = 1 + __chance(64) }
+    var new = __shiftRight(__nextNumber(__word(__RUN_NUMBERS) + 32), 64 - width)
+    if kind == 15 { new = -1 - __chance(2) }
+    let n = __draw(0, new)
+    if __and(n, 1) == 0 { return __shiftRight(n, 1) }
+    return -1 - __shiftRight(n, 1)
+}
+
+// The JSON of a random value for a parameter of a test.
+fn __testInput(schema: Int, name: Int) -> Int {
+    let v = __blank(0, 2016)
+    let start = __word(v + 16)
+    __store(__JSON_AT, v)
+    __store(__JSON_END, start + 2016)
+    let end = __randomJson(schema + 24, start, 0)
+    let text = __span(__word(v + 16), end - __word(v + 16))
+    __drop(v)
+    if __word(__word(__RUN_NUMBERS)) == 2 {
+        var shown = __dup(text)
+        if __word(shown) > 2000 {
+            shown = __join(__span(__addr(text, 0), 2000), "...")
+            __drop(text)
+        }
+        __printText(__join(__join(__dup(name), " = "), shown), 2)
+    }
+    return text
+}
+
+fn __putText(text: Int, to: Int) -> Int {
+    let n = __word(text)
+    let at = __jsonSpace(to, n + 64)
+    __copy(at, text + 24, n)
+    return at + n
+}
+
+fn __randomJson(node: Int, to: Int, depth: Int) -> Int {
+    if depth > 100 { __fail("this type of a parameter of a test has no value that comes to an end\n") }
+    let shape = __word(node)
+    var at = __jsonSpace(to, 128)
+    if shape == 1 { return __writeInt(__drawInt(), at) }
+    if shape == 2 {
+        if __drawBelow(2) == 1 { return __putText("true", at) }
+        return __putText("false", at)
+    }
+    if shape == 3 { return __randomText(at, depth, -1) }
+    if shape == 5 { return __randomFloat(at) }
+    if shape == 4 { return __randomDecimal(at) }
+    if shape == 7 {
+        if depth > 8 || __drawBelow(4) == 0 { return __putText("null", at) }
+        return __randomJson(node + __word(node + 8), at, depth + 1)
+    }
+    if shape == 8 { return __randomFields(node, at, depth, 123) }
+    if shape > 10 {
+        let count = __word(node + 8)
+        var variant = __drawBelow(count)
+        if depth > 8 && shape != 11 { variant = __shortVariant(node) }
+        if shape == 15 {
+            let inside = node + __word(node + 16 + 32 * variant)
+            if variant == 0 { return __putText("null", at) }
+            return __randomJson(inside + __word(inside + 16), at, depth + 1)
+        }
+        let place = node + 16 + 32 * variant
+        let name = node + __word(place + 16)
+        let size = __word(place + 24)
+        if shape == 11 {
+            // Without the comma in front of the name and the colon behind it.
+            at = __jsonSpace(at, size + 64)
+            __copy(at, name + 1, size - 2)
+            return at + size - 2
+        }
+        let tag = node + 16 + 32 * count
+        at = __jsonSpace(at, size + __word(tag + 8) + 64)
+        __copy(at, node + __word(tag), __word(tag + 8))
+        at += __word(tag + 8)
+        __copy(at, name + 1, size - 2)
+        return __randomFields(node + __word(place), at + size - 2, depth, 44)
+    }
+    // A list, or a map whose keys all have to be different.
+    var close = 93
+    if shape == 6 { __writeByte(at, 91) } else {
+        __writeByte(at, 123)
+        close = 125
+    }
+    at += 1
+    var n = 0
+    var key = 0
+    while __drawMore(depth) {
+        at = __jsonSpace(at, 128)
+        if n > 0 {
+            __writeByte(at, 44)
+            at += 1
+        }
+        if shape == 9 { at = __randomText(at, depth + 1, n) }
+        if shape == 10 {
+            if n == 0 { key = __drawInt() / 2 } else { key += 1 + __drawBelow(1000) }
+            __writeByte(at, 34)
+            at = __writeInt(key, at + 1)
+            __writeByte(at, 34)
+            at += 1
+        }
+        if shape != 6 {
+            at = __jsonSpace(at, 64)
+            __writeByte(at, 58)
+            at += 1
+        }
+        at = __randomJson(node + __word(node + 8), at, depth + 1)
+        n += 1
+    }
+    at = __jsonSpace(at, 64)
+    __writeByte(at, close)
+    return at + 1
+}
+
+fn __randomFields(node: Int, to: Int, depth: Int, sign: Int) -> Int {
+    let count = __word(node + 8)
+    var at = __jsonSpace(to, 64)
+    for i in 0..count {
+        let field = node + 16 + 32 * i
+        let size = __word(field + 24)
+        at = __jsonSpace(at, size + 64)
+        __copy(at, node + __word(field + 16), size)
+        if i == 0 { __writeByte(at, sign) }
+        at = __jsonSpace(__randomJson(node + __word(field), at + size, depth + 1), 64)
+    }
+    if count == 0 && sign == 123 {
+        __writeByte(at, 123)
+        at += 1
+    }
+    __writeByte(at, 125)
+    return at + 1
+}
+
+// The variant that needs the fewest levels, so that a value comes to its end.
+fn __shortVariant(node: Int) -> Int {
+    var best = 0
+    var least = 1000
+    for i in 0..__word(node + 8) {
+        let levels = __levels(node + __word(node + 16 + 32 * i), 4)
+        if levels < least {
+            least = levels
+            best = i
+        }
+    }
+    return best
+}
+
+fn __levels(node: Int, limit: Int) -> Int {
+    let shape = __word(node)
+    if shape < 8 || shape > 8 && shape < 12 { return 0 }
+    if limit == 0 { return 1000 }
+    let count = __word(node + 8)
+    var most = 0
+    var least = 1000
+    for i in 0..count {
+        let levels = 1 + __levels(node + __word(node + 16 + 32 * i), limit - 1)
+        most = __max(most, levels)
+        least = __min(least, levels)
+    }
+    if shape == 8 { return most }
+    return least
+}
+
+// Mostly small letters, but also what programs like to forget: quotes, ends of lines,
+// zero, signs of two to four bytes, one that stands on the letter in front of it and one that
+// turns the direction around. The key of a map gets its number behind the last minus.
+fn __randomText(to: Int, depth: Int, number: Int) -> Int {
+    var at = __jsonSpace(to, 128)
+    __writeByte(at, 34)
+    at += 1
+    while __drawMore(depth) {
+        at = __jsonSpace(at, 128)
+        var new = __chance(26)
+        if __chance(4) == 0 { new = __chance(105) }
+        let n = __draw(105, new)
+        var c = 97 + n
+        if n > 25 { c = 65 + n - 26 }
+        if n > 51 { c = 48 + n - 52 }
+        if n > 61 { c = 32 + n - 62 }
+        if n > 77 { c = 58 + n - 78 }
+        if n > 84 { c = 91 + n - 85 }
+        if n > 90 { c = 123 + n - 91 }
+        if c == 45 && number >= 0 { c = 95 }
+        if n > 94 { c = __specialSign(n - 95) }
+        if n > 103 {
+            // U+1F600 as its two halves.
+            at = __putHex(at, 55357)
+            c = 56832
+        }
+        if n < 62 {
+            __writeByte(at, c)
+            at += 1
+        } else { at = __putHex(at, c) }
+    }
+    if number > 0 {
+        __writeByte(at, 45)
+        at = __writeInt(number, at + 1)
+    }
+    __writeByte(at, 34)
+    return at + 1
+}
+
+fn __specialSign(i: Int) -> Int {
+    if i == 0 { return 10 }
+    if i == 1 { return 9 }
+    if i == 2 { return 13 }
+    if i == 3 { return 0 }
+    if i == 4 { return 127 }
+    if i == 5 { return 228 }
+    if i == 6 { return 8364 }
+    if i == 7 { return 769 }
+    return 8238
+}
+
+fn __putHex(to: Int, c: Int) -> Int {
+    __writeByte(to, 92)
+    __writeByte(to + 1, 117)
+    for i in 0..4 {
+        let digit = __and(__shiftRight(c, 12 - 4 * i), 15)
+        var sign = 48 + digit
+        if digit > 9 { sign = 87 + digit }
+        __writeByte(to + 2 + i, sign)
+    }
+    return to + 6
+}
+
+// An Int, some digits behind the point, or a very large or small number.
+fn __randomFloat(to: Int) -> Int {
+    var at = __writeInt(__drawInt() / 1024, to)
+    let form = __drawBelow(4)
+    if form == 0 { return at }
+    __writeByte(at, 46)
+    at = __writeInt(__drawBelow(1000), at + 1)
+    if form < 3 { return at }
+    __writeByte(at, 101)
+    let power = __drawBelow(560)
+    if __and(power, 1) == 1 { return __writeInt(-power / 2, at + 1) }
+    return __writeInt(power / 2, at + 1)
+}
+
+// An amount with cents is as frequent as a whole number, a rate or up to 30 digits.
+fn __randomDecimal(to: Int) -> Int {
+    let whole = __drawInt()
+    var at = to
+    if whole == 0 && __drawBelow(2) == 1 {
+        __writeByte(at, 45)
+        at += 1
+    }
+    at = __writeInt(whole, at)
+    let form = __drawBelow(4)
+    if form == 0 { return at }
+    __writeByte(at, 46)
+    at += 1
+    var digits = form + 1
+    if form == 3 { digits = 1 + __drawBelow(30) }
+    for i in 0..digits { __writeByte(at + i, 48 + __drawBelow(10)) }
+    return at + digits
+}
+
+// A new empty folder for the running test. All of them stand in one folder,
+// which the parent deletes after the test. It finds the path in the page that
+// both share. A name that exists already belongs to somebody else.
+fn __testFolder() -> Int {
+    let marker = __word(__TEST_MARK)
+    if marker == 0 { __fail("testFolder() works only in a test\n") }
+    let root = marker + 64
+    if __byte(root) == 0 {
+        var base = "/tmp"
+        let place = __environment("TMPDIR")
+        let wanted = __word(place + 40)
+        if __word(place + 32) == 1 && __word(wanted) > 0 && __word(wanted) < 2048 { base = __dup(wanted) }
+        __drop(place)
+        let path = __join(__join(__join(base, "/duoryn-test-"), __intText(__sys(39, 0, 0, 0, 0, 0, 0))), "-")
+        __flatten(root, path)
+        __numberedFolder(root + __word(path), root)
+        __drop(path)
+    }
+    let start = __SCRATCH
+    let size = __find(root, root + 4032, 0) - root
+    __copy(start, root, size)
+    __writeByte(start + size, 47)
+    let end = __numberedFolder(start + size + 1, start)
+    return __utf8(__span(start, end - start))
+}
+
+// What a test puts in the place of the real thing. The page that it shares with its
+// parent, and so with all processes that it starts, has at +8 whether the clock stands,
+// at +16 its milliseconds since 1970, at +24 its nanoseconds, at +32 how many of them have
+// passed since then, at +40 the state of the random numbers, 0 for real ones, and at +48
+// the process group of its servers. In a test the compiler calls these functions and not
+// those that they stand for.
+fn __testPage(name: Int) -> Int {
+    let page = __word(__TEST_MARK)
+    if page == 0 { __fail(__join(name, "() works only in a test\n")) }
+    return page
+}
+
+fn __testClock(millis: Int) {
+    let page = __testPage("testClock")
+    if millis < 0 || millis > 253402300799999 { __tooSmallOrLarge("expected milliseconds since 1970 up to the year 9999", millis) }
+    if __word(page + 8) == 0 { __store(page + 24, __nanos()) } else { __store(page + 24, __testNanos()) }
+    __store(page + 16, millis)
+    __store(page + 32, 0)
+    __store(page + 8, 1)
+}
+
+fn __testPass(nanos: Int) {
+    let page = __word(__TEST_MARK)
+    if __word(page + 8) != 0 { __atomicAdd(page + 32, nanos) }
+}
+
+fn __testMillis() -> Int {
+    let page = __word(__TEST_MARK)
+    if __word(page + 8) == 0 { return __unixMillis() }
+    return __word(page + 16) + __word(page + 32) / 1000000
+}
+
+fn __testNanos() -> Int {
+    let page = __word(__TEST_MARK)
+    if __word(page + 8) == 0 { return __nanos() }
+    return __word(page + 24) + __word(page + 32)
+}
+
+fn __testSleep(delay: Int) {
+    if __word(__word(__TEST_MARK) + 8) == 0 {
+        __sleepMillis(delay)
+        return
+    }
+    if delay < 0 || delay > 86400000 { __tooSmallOrLarge("expected a pause of 0 to 86400000 ms", delay) }
+    __testPass(1000000 * delay)
+}
+
+fn __testRandom(seed: Int) {
+    let page = __testPage("testRandom")
+    __store(page + 40, __firstNumber(__SCRATCH, seed, 0))
+}
+
+// The address of a server that answers with this handler until the test ends. All servers of
+// a test are one process group, which its parent ends before it removes the folder.
+fn __testServer(callback: Int, receive: Int) -> Int {
+    let page = __testPage("testServer")
+    let own = __word(__LISTENER)
+    __store(__LISTENER, 0)
+    let made = __listen(0)
+    let listener = __word(__LISTENER) - 1
+    if listener < 0 { __fail("testServer finds no free port\n") }
+    let port = __word(made + 40)
+    __drop(made)
+    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
+    let group = __word(page + 48)
+    let pid = __sys(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { __fail("cannot start the server of a test\n") }
+    if pid == 0 {
+        __followParent(parent)
+        __sys(109, 0, group, 0, 0, 0, 0)
+        __serveHttp(callback, 2, 30, receive)
+        __quit(0)
+    }
+    __sys(109, pid, group, 0, 0, 0, 0)
+    if group == 0 { __store(page + 48, pid) }
+    __sys(3, listener, 0, 0, 0, 0, 0)
+    __store(__LISTENER, own)
+    // Certificates are for names.
+    let secure = __word(__CERTIFICATES) != 0 && __word(__word(__CERTIFICATES)) != 0
+    return __join(if secure { "https://localhost:" } else { "http://127.0.0.1:" }, __intText(port))
+}
+
+// Where the series for two numbers starts. Seeds that differ in one bit give series that
+// have nothing in common. The result is never 0. Two words at the place are free for this.
+fn __firstNumber(place: Int, seed: Int, run: Int) -> Int {
+    __store(place, seed)
+    __store(place + 8, run)
+    let a = __hashCode(place, 16, 5871781006564002453)
+    let b = __hashCode(place, 16, __xor(a, 7046029254386353131))
+    return __or(__xor(__shiftLeft(a, 32), b), 1)
+}
+
+// The next number of a series that starts anywhere but at 0 and never comes to it.
+fn __testNumber() -> Int { return __nextNumber(__word(__TEST_MARK) + 40) }
+
+fn __nextNumber(place: Int) -> Int {
+    var old = 0
+    var next = 0
+    while next == 0 || !__cas(place, old, next) {
+        old = __word(place)
+        next = __xor(old, __shiftLeft(old, 13))
+        next = __xor(next, __shiftRight(next, 7))
+        next = __xor(next, __shiftLeft(next, 17))
+    }
+    return next
+}
+
+fn __testBytes(count: Int) -> Int {
+    if __word(__word(__TEST_MARK) + 40) == 0 || count < 0 || count > 16777216 { return __randomBytes(count) }
+    let data = __bytes(count, 0)
+    for i in 0..count { __writeByte(__addr(data, i), __and(__shiftRight(__testNumber(), 24), 255)) }
+    return __success(data, 1)
+}
+
+fn __testArgs(words: Int) {
+    __testPage("testArgs")
+    let size = __plainSize(words, 0)
+    if size < 0 { __fail("zero byte in an argument of a test\n") }
+    let count = __word(words)
+    let old = __given()
+    var variables = 0
+    while __word(old + 24 + 8 * (__word(old) - 1 + variables)) != 0 { variables += 1 }
+    let new = __map(8 * (count + variables + 4) + size)
+    __store(new, count + 1)
+    __store(new + 8, __word(old + 8))
+    __plainTexts(new + 16, words, new + 8 * (count + variables + 4))
+    for i in 0..variables { __store(new + 24 + 8 * (count + i), __word(old + 24 + 8 * (__word(old) - 1 + i))) }
+    __store(__TEST_ARGS, new)
+    __drop(words)
+}
+
+fn __testEnvironment(variables: Int) {
+    __testPage("testEnvironment")
+    let size = __plainSize(variables, 61)
+    if size < 0 { __fail("expected NAME=value for every variable of a test\n") }
+    let count = __word(variables)
+    let old = __given()
+    let words = __word(old)
+    let new = __map(8 * (count + words + 3) + size)
+    for i in 0..words + 1 { __store(new + 8 * i, __word(old + 8 * i)) }
+    __plainTexts(new + 16 + 8 * words, variables, new + 8 * (count + words + 3))
+    __store(__TEST_ARGS, new)
+    __drop(variables)
+}
+
+// Create the folder path1, path2 or the first other one that does not exist.
+fn __numberedFolder(place: Int, path: Int) -> Int {
+    var n = 0
+    var code = -17
+    var end = 0
+    while code == -17 && n < 100000 {
+        n += 1
+        end = __writeInt(n, place)
+        __writeByte(end, 0)
+        code = __sys(83, path, 448, 0, 0, 0, 0)
+    }
+    if code != 0 {
+        __writeByte(path, 0)
+        __fail("cannot create a folder for the test\n")
+    }
+    return end
+}
+
+// Delete a folder with everything in it. A link is deleted and not followed.
+fn __removeFolder(path: Int) {
+    let fd = __sys(2, path, 720896, 0, 0, 0, 0)
+    if fd >= 0 {
+        __emptyFolder(fd)
+        __sys(3, fd, 0, 0, 0, 0, 0)
+    }
+    __sys(84, path, 0, 0, 0, 0, 0)
+}
+
+fn __emptyFolder(fd: Int) {
+    let buffer = __map(32768)
+    var n = __sys(217, fd, buffer, 32768, 0, 0, 0)
+    while n > 0 {
+        var p = buffer
+        while p < buffer + n {
+            let name = p + 19
+            if __byte(name) != 46 || __byte(name + 1) != 0 && (__byte(name + 1) != 46 || __byte(name + 2) != 0) {
+                if __sys(263, fd, name, 0, 0, 0, 0) != 0 {
+                    let inner = __sys(257, fd, name, 720896, 0, 0, 0)
+                    if inner >= 0 {
+                        __emptyFolder(inner)
+                        __sys(3, inner, 0, 0, 0, 0, 0)
+                    }
+                    __sys(263, fd, name, 512, 0, 0, 0)
+                }
+            }
+            p += __byte(p + 16) + 256 * __byte(p + 17)
+        }
+        n = __sys(217, fd, buffer, 32768, 0, 0, 0)
+    }
+    __free(buffer, 32768)
+}
+
+fn __finishTest() {
+    __store(__word(__TEST_MARK), 1)
+    __quit(0)
+}
+
+fn __passed(n: Int) {
+    let failed = __word(__TESTS_FAILED)
+    __printText(__join(__join(__intText(n - failed), " passed, "), __join(__intText(failed), " failed")), 1)
+    if failed > 0 { __quit(1) }
+}
+
+fn __workingDir() -> Int {
+    let p = __SCRATCH
+    let n = __sys(79, p, 4096, 0, 0, 0, 0)
+    if n < 2 {
+        __fail("cannot locate working directory\n")
+    }
+    if n == 2 { return "/" }
+    __writeByte(p + n - 1, 47)
+    return __utf8(__span(p, n))
+}
+
+// Conformance runner. The child replaces its address space with the
+// compiled test and the parent receives just the exit status.
+fn __testImage(v: Int) -> Int {
+    __needSignal(17)
+    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
+    let pid = __sys(57, 0, 0, 0, 0, 0, 0)
+    if pid == 0 {
+        // The program keeps this order of the parent.
+        __followParent(parent)
+        __launch(v, __argc())
+        __quit(1)
+    }
+    __drop(v)
+    if pid < 0 {
+        __fail("cannot start test\n")
+    }
+    let status = __TEST_STATUS
+    var done = __sys(61, pid, status, 0, 0, 0, 0)
+    while done == -4 {
+        done = __sys(61, pid, status, 0, 0, 0, 0)
+    }
+    if done != pid {
+        __fail("cannot wait for test\n")
+    }
+    return __word(status)
+}
