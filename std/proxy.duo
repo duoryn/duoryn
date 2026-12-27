@@ -6,7 +6,8 @@ use web
 /// socket such as "unix:/run/app.sock". The connection has no TLS, so choose a server
 /// on this machine or in a network of your own. Each of the `headers` is one
 /// "Name: value" line. It replaces whatever the visitor has sent under this name, so
-/// the server can trust it. The answer has to begin within `timeoutMillis`.
+/// the server can trust it. The answer has to begin within `timeoutMillis`, and one of up
+/// to 1 MiB may not pause for longer either.
 record PassTo {
     server: Text
     headers: List<Text> = []
@@ -18,9 +19,10 @@ private const CLOSED = "the connection was closed before the answer"
 // A longer answer goes on while it comes, and so does one without a length.
 private const WHOLE = 1048576
 
-// A connection to the server: what still goes out, what has come in and nobody has read, and
-// the moment after which nobody waits for more, or 0. `sent` is -1 when the server takes no more.
-private record ProxyLink { id: Int, out: Bytes, sent: Int = 0, data: Bytes = "", over: Bool = false, end: Int }
+// A connection to the server: what still goes out and what follows it, what has come in and
+// nobody has read, and the moment after which nobody waits for more, or 0. `sent` is -1 when the
+// server takes no more.
+private record ProxyLink { id: Int, out: Bytes, rest: Bytes, sent: Int = 0, data: Bytes = "", over: Bool = false, end: Int }
 
 /// Let another server answer this request, with all headers and the body. Long answers
 /// and event streams go to the visitor as they come, and a WebSocket stays connected as
@@ -34,13 +36,16 @@ fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, f
     let place = hostAndPort(to.server, 80)?
     let end = clientEnd(to.timeoutMillis)?
     let socket = request.method == "GET" && request.body.len == 0 && requestHeader("upgrade").lower() == "websocket" && proxyWords(requestHeaders("connection")).contains("upgrade")
-    let message = proxyHead(request, to, socket)? + request.body
+    // A small body goes out in one packet with the head, and a large one is not copied.
+    let small = request.body.len < 16384
+    let head = proxyHead(request, to, socket)?
+    let message = if small { head + request.body } else { head }
     let name = "proxy " + (if to.server.len > 100 { hexText(sha256(to.server)) } else { to.server })
     let safe = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"].contains(request.method)
     var kept = keptConnection(name, 65536, 0)?
     while true {
         let id = if kept != 0 { kept } else { dial(place.host, place.port, name, end)? }
-        match proxyFills(ProxyLink { id: id, out: message, end: end }) {
+        match proxyFills(ProxyLink { id: id, out: message, rest: if small { bytes(0) } else { request.body }, end: end }) {
             Ok(link) {
                 match proxyAnswer(request, to, link, socket) {
                     Ok(response) { return Ok(response) }
@@ -106,8 +111,13 @@ private fn proxyNext(from: ProxyLink) -> Result<ProxyLink> uses net, connect, cl
     var link = from
     while true {
         if link.end != 0 && monotonicNanos() >= link.end { return Err("the server has not answered in time") }
+        if link.sent == link.out.len && link.rest.len > 0 {
+            link.out = link.rest
+            link.rest = ""
+            link.sent = 0
+        }
         if link.sent >= 0 && link.sent < link.out.len { link.sent = sendSome(link.id, link.out, link.sent).getOr(-1) }
-        let sending = if link.sent >= 0 && link.sent < link.out.len { [link.id] } else { emptyList<Int>() }
+        let sending = if link.sent >= 0 && (link.sent < link.out.len || link.rest.len > 0) { [link.id] } else { emptyList<Int>() }
         if waitConnections([link.id], sending, if link.end == 0 { 1000 } else { min(1000, clientTime(link.end)) }).len > 0 {
             match receiveData(link.id, 65536, 0) {
                 Ok(more) {
@@ -212,7 +222,8 @@ private fn proxyAnswer(request: Request, to: PassTo, begun: ProxyLink, socket: B
     // Only now, so that an answer in place of a failed one has none of its headers.
     responseHeaderLines(head.lines)?
     if short {
-        proxyEnds(link, head.keep && link.data.len == size)
+        // A server that sends a body where none belongs would answer the next visitor with it.
+        proxyEnds(link, head.keep && link.data.len == size && request.method != "HEAD" && !(empty && (head.chunked || head.length > 0)))
         if !empty { return Ok(Response { status: head.status, contentType: head.kind, body: link.data.take(size) }) }
         // The answer to HEAD tells the length of the one to GET.
         let told = request.method == "HEAD" && head.status != 204 && head.status != 205 && head.status != 304
@@ -234,7 +245,7 @@ private fn proxyAnswer(request: Request, to: PassTo, begun: ProxyLink, socket: B
 
 // Use the connection again only when nothing is left on it in either direction. Otherwise the
 // next request would become a part of this one, or get its answer.
-private fn proxyEnds(link: ProxyLink, clean: Bool) uses connect { if clean && link.sent == link.out.len { keepConnection(link.id) } else { closeConnection(link.id) } }
+private fn proxyEnds(link: ProxyLink, clean: Bool) uses connect { if clean && link.sent == link.out.len && link.rest.len == 0 { keepConnection(link.id) } else { closeConnection(link.id) } }
 
 private fn proxyStreams(from: ProxyLink, head: ProxyHead) -> Result<ProxyLink> uses net, connect, clock {
     var link = from

@@ -6364,10 +6364,15 @@ fn __streamYields(fd: Int) -> Bool {
     return true
 }
 
-fn __startStream(status: Int, mime: Int) -> Bool { return __startSized(status, mime, -1) }
+fn __startStream(status: Int, mime: Int) -> Bool { return __streamBegins(status, mime, -1) }
+
+fn __startSized(status: Int, mime: Int, length: Int) -> Bool {
+    if length < 0 { __tooSmallOrLarge("expected a length of at least 0 bytes", length) }
+    return __streamBegins(status, mime, length)
+}
 
 // With a length the parts go out as they are, in mode 5, and 268502024 counts what is left.
-fn __startSized(status: Int, mime: Int, length: Int) -> Bool {
+fn __streamBegins(status: Int, mime: Int, length: Int) -> Bool {
     if status < 200 || status > 599 || status == 204 || status == 205 || status == 304 { __tooSmallOrLarge("expected the status of an answer with a body, from 200 to 599 without 204, 205 and 304", status) }
     if !__httpMime(mime) { __end(__badMime(mime)) }
     if __word(268439024) != 0 { __end("this answer has started already") }
@@ -6590,6 +6595,8 @@ fn __endStream(response: Int) -> Bool {
     if __word(268439024) == 2 || __word(268437576) != 0 { return true }
     if __word(268439024) == 5 {
         // The client goes on waiting for the rest, so only the end of the connection tells it.
+        // When it has gone itself, nothing is wrong with the handler.
+        if __word(268502024) > 0 && __clientGone() { return false }
         if __word(268502024) > 0 { __end(__join(__join("this answer lacks ", __intText(__word(268502024))), " of the bytes that startStream has announced")) }
         return true
     }
@@ -7672,6 +7679,8 @@ fn __httpAccept(callback: Int) {
     let pool = __word(268438912)
     let listener = __word(268435520) - 1
     var held = 0
+    // Somebody else may have the number of the listener once the server stops.
+    if __stopping() { return }
     while true {
         __httpMark()
         let fd = __sys(288, listener, 0, 0, 526336, 0, 0)
@@ -7697,7 +7706,7 @@ fn __httpAccept(callback: Int) {
                 __sys(233, __word(268439032), 3, listener, 268438976, 0, 0)
                 return
             }
-        } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 {
+        } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 || fd == -95 {
             if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
             return
         }

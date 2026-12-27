@@ -677,7 +677,7 @@ The [server](../examples/server.duo) shows how to separate a handler from the li
 
 A server for other programs on the same machine needs no port. `listenOn("unix:/run/app/app.sock", 0)?` listens on a local socket, a file that nobody reaches over the network, and gives 0. `fetch` calls such a server with `gateway: "unix:/run/app/app.sock"` in its request, and nginx with `proxy_pass http://unix:/run/app/app.sock`. Only who may write to the file can connect. Its rights follow the umask, so usually this is its owner, and a folder of its own keeps everybody else out. The file stays when the server ends, and the next start replaces it. While another server still answers there, or when the file is no socket, `listenOn` gives an error. `requestAddress()` is empty for these clients.
 
-#### Requests that wait
+### Requests that wait
 
 There is no `async` and no `await`. A handler calls `fetch`, a database or `sleepMillis` like any other function, and while the call waits, the server answers other requests:
 
@@ -703,7 +703,7 @@ fn main() uses net, connect, files, clock, random {
 
 Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to 8,192, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. Programs that `runProgram` starts and `parallelMap` need processors, so they keep their worker. All requests together still open at most `db.connections` connections to a database. `poolState()` and `metricsText()` tell how many wait.
 
-#### Passing requests on
+### Passing requests on
 
 With the module `proxy`, a Duoryn server answers some paths itself and lets another server, in any language, answer the rest:
 
@@ -732,9 +732,11 @@ fn main() uses net, connect, files, clock, random, console {
 
 The other server gets the address of the visitor in `X-Forwarded-For`, the name that the visitor asked for in `Host` and `X-Forwarded-Host`, and `http` or `https` in `X-Forwarded-Proto`. What a visitor sends under these names is dropped, and so are `X-Forwarded-Port`, `X-Real-IP` and `Forwarded`. Only the host stays the choice of the visitor. The same holds for each line in `headers`, as in `PassTo { server: "127.0.0.1:3000", headers: ["X-Gate: " + secret] }`. The connection between the servers has no TLS, so both belong on one machine or into a network of your own. When the other server stops in the middle of an answer, the connection of the visitor ends too, so nobody takes half an answer for a whole one.
 
-`Err` comes when the server cannot be reached, when its answer does not begin within `timeoutMillis`, when that answer breaks the rules of HTTP or has more than 8 KiB of headers, and when the body of the request is larger than `bodyLimit`. None of the headers of a failed answer stays, so you can write one of your own.
+`Err` comes when the server cannot be reached, when its answer does not begin within `timeoutMillis` or an answer of up to 1 MiB pauses for longer, when that answer breaks the rules of HTTP or has more than 8 KiB of headers, and when the body of the request is larger than `bodyLimit`. None of the headers of a failed answer stays, so you can write one of your own.
 
 Each WebSocket holds a process while it is open, about 135 KiB, and counts towards `waitLimit`. One process in eight stays free for ordinary requests, and further WebSockets get `Err`. With the usual limit about 900 fit.
+
+An event stream holds a process in the same way, whether `passOn` or your own handler sends it, and no process stays free for others there. When all of them wait for five seconds, the server says so on standard error. So choose a `waitLimit` above the number of streams that you expect, and let the proxy in front of a public server limit the connections of each address, or one visitor can take them all.
 
 What slow clients have not taken yet waits in the server, for all of them together up to 64 MiB. `bufferLimit(bytes)` before `serveHttp` changes that. Above it the client with the most bytes loses its connection, and the server says so on standard error. To many WebSocket clients, send with `sendSocket(id, text)` without a thought about slow ones, because it does not wait for them. When every message replaces the one before, such as prices or positions, leave it out for a client that is behind:
 

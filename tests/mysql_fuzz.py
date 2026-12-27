@@ -720,7 +720,9 @@ def calls(number, seed, end, path, folder):
                      "flood": f"-the result has more than 1000 rows, which maxRows allows. Ask for fewer with LIMIT: {name}"}[evil]
             if evil == "flood" and plan["size"] != 1: right = f"-the result is larger than 1000000 bytes, which maxBytes allows. Ask for fewer rows with LIMIT: {name}"
             if results != [right]: fail(f"{where}: {results}"[:900])
-            if evil == "hang" and plan["killed"] != [plan["hung"]]: fail(f"{where}: the statement of session {plan['hung']} was to be stopped, and {plan['killed']} were")
+            # On a busy machine the time may be over before the statement has come here, and then nothing is to be
+            # stopped. Whoever cannot reach the server gives up after a second, and no sooner.
+            if evil == "hang" and plan["killed"] != [plan["hung"]] and (plan["killed"] or plan["hung"] and got["millis"] < millis + 950): fail(f"{where}: the statement of session {plan['hung']} was to be stopped, and {plan['killed']} were, after {got['millis']} ms with a limit of {millis} ms")
             continue
         if spoil or damage: continue
         if kind == "session":

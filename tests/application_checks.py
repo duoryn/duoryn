@@ -3737,6 +3737,7 @@ fn main() uses net, args, console, connect, files, clock, random {
 use proxy
 fn handle(req: Request) -> Response uses net, connect, files, clock, random {
     if req.path == "/timed" { timeLimit(1500) }
+    if req.path == "/state" { return Response { body: toJson(poolState()) } }
     return match passOn(req, PassTo { server: "unix:back.sock", timeoutMillis: 1500 }) { Ok(r) { r } Err(why) { Response { status: 502, body: why } } }
 }
 fn main() uses net, console, connect, files, clock, random {
@@ -3769,6 +3770,14 @@ fn main() uses net, console, connect, files, clock, random {
                         client.sendall(b"HTTP/1.1 200 OK\r\nCache-Control: public\r\nContent-Encoding: gzip\r\nSet-Cookie: s=1\r\nContent-Length: 1000\r\n\r\nabc")
                         return
                     elif path == "/refused": client.sendall(b"HTTP/1.1 200 OK\r\nCache-Control: public\r\nX-A: a\x01b\r\nContent-Length: 2\r\n\r\nok")
+                    elif path == "/pause":
+                        client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n" + b"p" * 100000)
+                        time.sleep(4)
+                        return
+                    elif path in ("/wrong", "/changed"):
+                        client.sendall(b"HTTP/1.1 %s\r\nContent-Length: 40\r\n\r\n" % (b"200 OK" if path == "/wrong" else b"304 Not Modified"))
+                        time.sleep(.02)
+                        client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno")
                     elif path == "/type": client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: a/b; c=\xe9\r\nContent-Length: 2\r\n\r\nok")
                     elif path == "/hints":
                         while True: client.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n" * 100)
@@ -3797,6 +3806,7 @@ fn main() uses net, console, connect, files, clock, random {
                 if joins: return client
                 head, _, body = client.makefile("rb").read().partition(b"\r\n\r\n")
                 return int(head[9:12]), head, body
+            state = lambda: json.loads(ask("GET /state HTTP/1.1\r\nHost: a")[2])
             for size in 219300, 1500000:
                 self.assertEqual(ask("POST /early HTTP/1.1\r\nHost: a", b"A" * size)[::2], (200, b"early"))
                 self.assertEqual(ask("GET /private HTTP/1.1\r\nHost: a\r\nCookie: secret")[::2], (200, b"ok"))
@@ -3818,6 +3828,19 @@ fn main() uses net, console, connect, files, clock, random {
             self.assertTrue(seen.empty())
             ask("GET /old HTTP/1.0\r\nX-Real-IP: 1.1.1.1\r\nForwarded: for=1.1.1.1\r\nX-Forwarded-Proto: https\r\nX_Forwarded_For: 1.1.1.1")
             self.assertEqual(seen.get(timeout=9)[1], {"host": "localhost", "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http"})
+            # A visitor who leaves during a pause is no fault of the handler.
+            deaths = state()[3]
+            client = ask("GET /pause HTTP/1.1\r\nHost: a", joins=True)
+            self.assertIn(b"Content-Length: 5000000", client.recv(300))
+            client.close()
+            time.sleep(2.5)
+            self.assertEqual(state()[3], deaths)
+            # A body behind an answer that has none never reaches the next visitor.
+            for _ in range(5):
+                self.assertEqual(ask("HEAD /wrong HTTP/1.1\r\nHost: a")[::2], (200, b""))
+                self.assertEqual(ask("GET /right HTTP/1.1\r\nHost: a")[::2], (200, b"ok"))
+                self.assertEqual(ask("GET /changed HTTP/1.1\r\nHost: a")[::2], (304, b""))
+                self.assertEqual(ask("GET /right HTTP/1.1\r\nHost: a")[::2], (200, b"ok"))
             # The last bytes arrive also when the server has closed long before.
             client = ask("GET /last HTTP/1.1\r\nHost: a", joins=True)
             time.sleep(.5)
