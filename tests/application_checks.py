@@ -4094,7 +4094,7 @@ fn main() uses net, console, args, process {
             self.assertEqual(proc.wait(timeout=12), 0)
 
     def test_the_time_limit_counts_all_of_a_calculation(self):
-        """Short waits between do not start its processor time anew, and requests on one processor do not end each other."""
+        """Only the waiting for a processor is left out, not that for a clock or a disk, and requests on one processor do not end each other."""
         code = '''use http
 use time
 fn compute(rounds: Int) -> Int {
@@ -4102,13 +4102,14 @@ fn compute(rounds: Int) -> Int {
     for i in 0..1000 * rounds { x = (x * 31 + i) % 1000003 }
     return x
 }
-fn handle(req: Request) -> Response uses net, clock {
+fn handle(req: Request) -> Response uses net, clock, files, args {
     let rounds = parseInt(requestQuery()).getOr(0)
+    if req.path == "/files" { while true { let _ = writeFile(arg(3) + "/part", "text") } }
     if req.path == "/pieces" { for _ in 0..2 { let _ = compute(rounds) sleepMillis(600) } }
     if req.path == "/short" { for _ in 0..7 { let _ = compute(rounds) sleepMillis(50) } }
     return Response { body: intText(compute(rounds)) }
 }
-fn main() uses net, console, args, clock {
+fn main() uses net, console, args, clock, files {
     print(listen(0)?)
     serveHttp(handle, parseInt(arg(1)).getOr(0), parseInt(arg(2)).getOr(0))
 }'''
@@ -4120,7 +4121,7 @@ fn main() uses net, console, args, clock {
             return int(answer[9:12] or 0), time.monotonic() - began
         with self.serving(code, "1", "9") as (port, proc), concurrent.futures.ThreadPoolExecutor(1) as pool:
             second = int(40000 / min(ask("/?40000")[1] for _ in range(5)))
-            # The words of each process: how many requests it had, and its processor time when the last one began.
+            # The words of each process: how many requests it had, and how long it had waited for a processor when the last one began.
             seen = set()
             with open(f"/proc/{proc.pid}/mem", "rb", 0) as memory:
                 words, _ = self.clock(memory)
@@ -4131,7 +4132,10 @@ fn main() uses net, console, args, clock {
                         if words(slot + 8, 1)[0] > 0 and words(slot + 32, 1) == words(slot + 232, 1): seen.add(words(slot + 248, 1)[0])
                     time.sleep(.02)
             self.assertEqual((pieces.result()[0], len(seen)), (200, 1))
-        with self.serving(code, "2", "2") as (port, proc), concurrent.futures.ThreadPoolExecutor(12) as pool:
+        # /tmp often is memory, and only a disk lets a program wait.
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as disk, self.serving(code, "2", "2", disk) as (port, proc), concurrent.futures.ThreadPoolExecutor(12) as pool:
+            status, took = ask("/files")
+            self.assertTrue(status == 504 and took < 8, (status, took))
             def idle(): return {int(l.split()[0][3:]): int(l.split()[4]) for l in Path("/proc/stat").read_text().splitlines() if re.match(r"cpu\d", l)}
             before = idle()
             time.sleep(.5)
@@ -4297,18 +4301,19 @@ fn main() uses net, console, connect, files, clock, random {
     waitLimit(14)
     serveHttp(handle, 2)
 }'''
-        seen = queue.Queue()
+        seen, private = queue.Queue(), threading.Event()
         def answer(client):
             with client, client.makefile("rb") as source, contextlib.suppress(OSError, ValueError):
                 while line := source.readline():
                     path = line.split()[1].decode()
                     headers = dict(l.decode().rstrip("\r\n").lower().split(": ", 1) for l in iter(source.readline, b"\r\n"))
                     seen.put((path, headers))
+                    if path == "/private": private.set()
                     size = int(headers.get("content-length", 0))
                     if path == "/early":
-                        # An answer comes at once, and nobody reads the body for a while.
+                        # An answer comes at once, and nobody reads the body until the next request is here.
                         client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nearly")
-                        time.sleep(1)
+                        private.wait(9)
                         body = source.read(size)
                         seen.put(("body", len(body), body.strip(b"A")))
                     elif path == "/echo":
@@ -4359,6 +4364,7 @@ fn main() uses net, console, connect, files, clock, random {
                 return int(head[9:12]), head, body
             state = lambda: json.loads(ask("GET /state HTTP/1.1\r\nHost: a")[2])
             for size in 219300, 1500000:
+                private.clear()
                 self.assertEqual(ask("POST /early HTTP/1.1\r\nHost: a", b"A" * size)[::2], (200, b"early"))
                 self.assertEqual(ask("GET /private HTTP/1.1\r\nHost: a\r\nCookie: secret")[::2], (200, b"ok"))
                 self.assertEqual([seen.get(timeout=9)[0] for _ in range(2)], ["/early", "/private"])
@@ -9057,7 +9063,8 @@ fn main() {
         with concurrent.futures.ThreadPoolExecutor() as pool:
             for lines in pool.map(lambda seed: self.run_app(app, str(seed), "250"), range(6)):
                 self.assertEqual(lines, ["0 wrong, 1 bytes in use"])
-        numbers = json.loads(self.cli("simulate", self.source(code), "--json", "--", "7", "250").stderr.splitlines()[-1])
+        # With hardly any registers this takes up to five times as long, see few_registers.py.
+        numbers = json.loads(self.cli("simulate", self.source(code), "--json", "--", "7", "250", seconds=60).stderr.splitlines()[-1])
         self.assertEqual([numbers[k] for k in ("live_bytes", "mapped_bytes", "metadata_bytes")], [0, 0, 0])
 
     def test_parts_outlive_their_record(self):

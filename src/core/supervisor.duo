@@ -122,11 +122,11 @@ fn __supervisorBegins() {
     __store(__GIVEN_LATE, 0)
 }
 
-// The memory at SEEN: what __httpMissing notes, the processor time of each process at the
-// last tick, and a byte for each connection that somebody was giving back when a worker died.
+// The memory at SEEN: what __httpMissing notes, when the request of each process was
+// first seen to compute, and a byte for each connection that somebody was giving back when a worker died.
 fn __seenSize() -> Int { return 17 * __word(__word(__POOL) + 40) + 139264 }
-fn __usedBefore(index: Int) -> Int { return __word(__SEEN) + 16 * __word(__word(__POOL) + 40) + 69632 + 8 * index }
-fn __lateMarks() -> Int { return __usedBefore(8704) }
+fn __seenSince(index: Int) -> Int { return __word(__SEEN) + 16 * __word(__word(__POOL) + 40) + 69632 + 8 * index }
+fn __lateMarks() -> Int { return __seenSince(8704) }
 
 // Start a process with the record of this number, as a job or for requests. It shares
 // the descriptors, not the memory, and SIGCHLD reports its end.
@@ -391,7 +391,7 @@ fn __httpOverdue(workers: Int, limit: Int) {
     for i in 0..workers {
         let slot = __httpSlot(i)
         let since = __word(slot + 8)
-        if since > 0 && tick - since > limit && __word(slot + 48) == 0 && !__httpComputes(i, 500000000 * limit) && __cas(slot + 8, since, -1) {
+        if since > 0 && tick - since > limit && __word(slot + 48) == 0 && !__httpHeldUp(i, 500000000 * (tick - since - 1 - limit)) && __cas(slot + 8, since, -1) {
             let fd = __word(slot + 24) % 4294967296 - 1
             var ending = " s and was ended"
             // The answer follows in __httpBury, when nobody else can write any more.
@@ -419,8 +419,8 @@ fn __httpLong(workers: Int, all: Int) -> Bool {
     return computes
 }
 
-// The first look at a request notes its number at +232 and the processor time of its process
-// at +248, which stays until the request ends. The time stands at +240 and starts anew when it
+// The first look at a request notes its number at +232, the time, and at +248 how long its
+// process has waited for a processor, which all stay until the request ends. The time stands at +240 and starts anew when it
 // has waited. A later look marks the request when its patience is over.
 fn __longLook(index: Int, now: Int, patience: Int) {
     let slot = __httpSlot(index)
@@ -428,8 +428,8 @@ fn __longLook(index: Int, now: Int, patience: Int) {
     if __word(slot + 232) != number {
         __store(slot + 232, number)
         __store(slot + 240, 0)
-        __store(slot + 248, __processorTime(__word(slot)))
-        __store(__usedBefore(index), 0)
+        __store(slot + 248, __heldUp(__word(slot)))
+        __store(__seenSince(index), now)
     }
     if __word(slot + 240) == 0 {
         __store(slot + 240, now)
@@ -462,28 +462,35 @@ fn __longTime(workers: Int, all: Int) -> Int {
     return __min(time, most)
 }
 
-// Whether a request goes on although its time is over. While more of them compute than there
-// are processors, each gets only a part of one. So the limit is that for its processor time
-// as long as it gets a twentieth of one, 25 ms in a tick. One that waits for parallelMap or
-// a program uses less, though it looks after them. A short wait may fall on a tick, but not on
-// two in a row. __usedBefore has twice the time of the last tick, plus 1 when it waited then.
-fn __httpComputes(index: Int, limit: Int) -> Bool {
+// Whether a request goes on although its time has been over for `over` nanoseconds. While
+// more of them compute than there are processors, each gets only a part of one. So the time
+// in which it could compute and had none does not count. One that gets less than a twentieth
+// of a processor ends all the same, so a crowd that never ends does not hold up the others
+// for long. Waiting for a disk, a clock or parallelMap does count.
+fn __httpHeldUp(index: Int, over: Int) -> Bool {
     let slot = __httpSlot(index)
     // Nobody has looked at one that never computed for long, nor at any with waitLimit(0).
     if __word(slot + 232) != __word(slot + 32) { return false }
-    let used = __processorTime(__word(slot)) - __word(slot + 248)
-    let before = __word(__usedBefore(index))
-    let waits = if __word(slot + 40) == 1 { 1 } else { 0 }
-    __store(__usedBefore(index), 2 * used + waits)
-    return used < limit && used - before / 2 >= 25000000 && before % 2 + waits < 2
+    let without = __heldUp(__word(slot)) - __word(slot + 248)
+    let all = __nanos() - __word(__seenSince(index))
+    // Waiting for 25 ms happens to everybody, and at first a share is 100 ms off by chance.
+    return over < without - 25000000 && 20 * (all - without + 100000000) >= all
 }
 
-// The nanoseconds that a process has computed, all of its threads together
-fn __processorTime(process: Int) -> Int {
-    __store(__POLL, 0)
-    __store(__POLL_MORE, 0)
-    __sys(228, 2 - 8 * (process + 1), __POLL, 0, 0, 0, 0)
-    return 1000000000 * __word(__POLL) + __word(__POLL_MORE)
+// The nanoseconds that a process could compute and had no processor, the second number that
+// the system gives. Without that file nothing is left out.
+fn __heldUp(process: Int) -> Int {
+    let fd = __open(__join(__join("/proc/", __intText(process)), "/schedstat"), 0)
+    if fd < 0 { return 0 }
+    let n = __sys(0, fd, __SCRATCH, 100, 0, 0, 0)
+    __close(fd)
+    var numbers = 0
+    var time = 0
+    for i in 0..n {
+        let c = __byte(__SCRATCH + i)
+        if c == 32 { numbers += 1 } else if numbers == 1 { time = 10 * time + c - 48 }
+    }
+    return time
 }
 
 // The processes that can compute now. Jobs stand between `workers` and `all`.
