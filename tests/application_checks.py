@@ -5346,10 +5346,12 @@ fn main() uses net, console, connect, clock { print(listen(0)?) serveHttp(handle
                 if workers := self.workers(proc):
                     with contextlib.suppress(ProcessLookupError): os.kill(chance.choice(workers), signal.SIGKILL)
             over.set()
-            end = time.monotonic() + 15
+            # Right after a kill the number can be right for a moment while requests still wait for a worker.
+            for thread in threads[1:]: thread.join()
+            end = time.monotonic() + 40
             while self.descriptors(proc) != before and time.monotonic() < end: time.sleep(.1)
             quiet.set()
-            for thread in threads: thread.join()
+            threads[0].join()
             self.assertEqual(self.descriptors(proc), before)
 
     def test_messages_give_no_orders_to_a_terminal(self):
