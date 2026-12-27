@@ -117,6 +117,9 @@ def trace(program, question, start, uses, often, asks):
     call(0x4200, child, None, 0x100000)  # it ends together with this process
     registers = (ctypes.c_uint64 * 27)()
     here = ctypes.addressof(registers)
+    # The program can stand at any place. Its first instruction tells how far that is from the one in the file.
+    call(12, child, None, here)
+    moved = registers[16] - struct.unpack("<Q", Path(program).read_bytes()[24:32])[0]
 
     def run_to(at, above=0):
         """Go on until the program comes to this place with fewer bytes on the stack than before."""
@@ -133,13 +136,13 @@ def trace(program, question, start, uses, often, asks):
             call(9, child, None, None)
             os.waitpid(child, 0)
 
-    run_to(start)
+    run_to(start + moved)
     first, back = registers[19], call(2, child, registers[19], None) % 2**64
     steps, places, calls = array.array("Q"), array.array("Q"), dict.fromkeys(often, 0)
     while True:
         call(12, child, None, here)
-        at = registers[16]
-        if at == back and registers[19] > first: break
+        if registers[16] == back and registers[19] > first: break
+        at = registers[16] - moved
         steps.append(at)
         places.append(sum(registers[r] * n for r, n in uses[at]) % 2**64 if at in uses else 0)
         if at in calls:

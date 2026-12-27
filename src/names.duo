@@ -238,7 +238,7 @@ fn moduleFile(file: Int, id: Int, path: Text) -> Int uses workspace, files, cons
             var known = loadedFile(id, place)
             if known == 0 { known = addModule(place, embedded.asBytes(), id, 1) }
             if !standardFile(file) && workGet(known + 5) == 1 {
-                match readFile(folderOf(file) + path + ".duo", 16777216) {
+                match ordinaryFile(folderOf(file) + path + ".duo", 16777216) {
                     Ok(own) { workSet(known + 5, 2) }
                     Err(ignored) {}
                 }
@@ -314,7 +314,7 @@ fn dependencyFile(id: Int, here: Text, path: Text) -> Int uses workspace, files,
     var base = here
     for i in 0..2 {
         let manifest = base + "duoryn.toml"
-        match readFile(manifest, 1048576) {
+        match ordinaryFile(manifest, 1048576) {
             Ok(data) {
                 let known = readPackages(data)
                 if known.fault != "" { problem("E110 " + base + known.fault) return -1 }
@@ -513,13 +513,14 @@ fn settleNames() uses workspace, console {
 }
 
 // What the shared names mean in a file. Its own declarations go before those
-// of its modules, and there the ones of the program go before the compiler's.
+// of its modules, and there the ones of the program go before the compiler's
+// and those of packages. So no package takes the place of anything unnoticed.
 fn answerNames(file: Int) uses workspace, console {
     for rank in 1..3 {
         var load = workGet(file + 3)
         while load != 0 {
             let module = workGet(load + 2)
-            if standardFile(module) == (rank == 1) { answerFor(file, module, rank) }
+            if (standardFile(module) || workGet(load + 4) != EVERYTHING) == (rank == 1) { answerFor(file, module, rank) }
             load = workGet(load)
         }
     }
@@ -531,7 +532,9 @@ fn answerFor(file: Int, module: Int, rank: Int) uses workspace, console {
     while p != 0 {
         let entry = workGet(p + 1)
         let shared = workGet(entry + 7)
-        if shared != 0 && (rank == 3 || workGet(p + 4) == 0) {
+        // The function of a package only serves the calls that the operation of its name cannot.
+        let second = rank == 1 && !standardFile(module) && workGet(shared + 8) == 1
+        if shared != 0 && !second && (rank == 3 || workGet(p + 4) == 0) {
             let same = workGet(shared + 2) == file && workGet(shared + 4) == rank
             if same && workGet(shared + 3) != entry { workSet(shared + 3, unclearName(shared)) }
             else {

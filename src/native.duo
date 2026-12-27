@@ -562,36 +562,37 @@ const TEST_SEED = 487
 // its timer and the way back from it.
 const PROFILE = 489
 
+// Where the start of a program names the size of the global words, see linkLocations.
+const GLOBAL_ROOM = 492
+
+// An executable has two program headers behind its own one and then the code. The system
+// puts it at any place that is free, so every address in it counts from IMAGE. The global
+// words stand at a fixed place, which the start of the program takes.
+const IMAGE = 4194304
+const FIRST_CODE = 176
+
 // Whether a function is a test that runs. chooseTests leaves some out.
 fn chosenTest(f: Int) -> Bool uses workspace { return workGet(f + 48) == 1 && workGet(f + 52) == 0 }
 
 fn elfStart() uses workspace, console {
-    // ELF64, ET_EXEC, EM_X86_64. Three program headers and no sections.
+    // ELF64, ET_DYN, EM_X86_64. Two program headers and no sections.
     emit("7f 45 4c 46 02 01 01 00")
     bits(0, 8)
-    emit("02 00 3e 00 01 00 00 00")
-    bits(4194304 + 232, 8)
+    emit("03 00 3e 00 01 00 00 00")
+    bits(IMAGE + FIRST_CODE, 8)
     bits(64, 8)
     bits(0, 8)
     // Flags for the portable edition: 1 for a program with a workspace
     let workspace = usesWorkspace()
     if workspace { bits(1, 4) } else { bits(0, 4) }
-    emit("40 00 38 00 03 00 00 00 00 00 00 00")
+    emit("40 00 38 00 02 00 00 00 00 00 00 00")
     // RX load segment
     emit("01 00 00 00 05 00 00 00")
     bits(0, 8)
-    bits(4194304, 8)
-    bits(4194304, 8)
+    bits(IMAGE, 8)
+    bits(IMAGE, 8)
     bits(0, 8)
     bits(0, 8)
-    bits(4096, 8)
-    // RW zero-initialized globals
-    emit("01 00 00 00 06 00 00 00")
-    bits(0, 8)
-    bits(268435456, 8)
-    bits(268435456, 8)
-    bits(0, 8)
-    bits(65536, 8)
     bits(4096, 8)
     // PT_GNU_STACK with no executable bit
     emit("51 e5 74 64 06 00 00 00")
@@ -599,17 +600,29 @@ fn elfStart() uses workspace, console {
         bits(0, 8)
     }
     bits(16, 8)
-    assert(pc() == 232)
+    assert(pc() == FIRST_CODE)
+    // mmap(268435456, size, read and write, private, anonymous and nothing else there, -1, 0)
+    emit("bf 00 00 00 10 be")
+    workSet(GLOBAL_ROOM, pc())
+    bits(0, 4)
+    emit("ba 03 00 00 00 41 ba 22 00 10 00 49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05")
+    emit("48 3d 00 00 00 10 0f 85")
+    let taken = reserve()
     emit("48 89 24 25 00 00 00 10")
+    // Where the program stands: LEA RAX with the distance to its first byte
+    emit("48 8d 05")
+    bits(-pc() - 4, 4)
+    emit("48 89 04 25")
+    bits(268435496, 4)
     runtime("__beginProgram")
     if workspace {
         if compiles() { runtime("__openTables") } else { runtime("__openWorkspace") }
     }
     if workGet(24) == 2 {
-        // The linker writes the address of the table of functions here.
-        emit("48 b8")
+        // The linker writes the distance to the table of functions here.
+        emit("48 8d 05")
         workSet(PROFILE, pc())
-        bits(0, 8)
+        bits(0, 4)
         enterWith("__profileStart")
     }
     if workGet(17) == 1 {
@@ -642,11 +655,20 @@ fn elfStart() uses workspace, console {
         enterWith("__report")
     }
     emit("31 ff b8 3c 00 00 00 0f 05 0f 0b")
+    // Somebody else has the place of the global words. Write that and end with status 1.
+    let message = "cannot start: the memory at 0x10000000 is taken\n"
+    bind(taken)
+    emit("bf 02 00 00 00 48 8d 35 0e 00 00 00 ba")
+    bits(message.len, 4)
+    emit("b8 01 00 00 00 0f 05 eb")
+    out(message.len)
+    for ch in message.asBytes() { out(ch) }
+    emit("bf 01 00 00 00 b8 3c 00 00 00 0f 05 0f 0b")
     if workGet(24) == 2 {
         workSet(PROFILE + 1, pc())
         // The handler of the timer: the place of the processor counts from the start of
         // the program, and every other one is the last counter.
-        emit("48 8b 82 a8 00 00 00 48 2d 00 00 40 00 b9 00 00 00 04 48 39 c8 48 0f 43 c1")
+        emit("48 8b 82 a8 00 00 00 48 2b 04 25 28 00 00 10 b9 00 00 00 04 48 39 c8 48 0f 43 c1")
         emit("48 b9 00 00 00 00 ff 0f 00 00 f0 ff 04 81 c3")
         workSet(PROFILE + 2, pc())
         emit("b8 0f 00 00 00 0f 05")

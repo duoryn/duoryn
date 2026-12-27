@@ -137,6 +137,13 @@ the gateway without TLS.
   and checks what they do and say.
 - `python3 -B tests/store_faults.py` fails or kills the cleaning of a store
   at every system call. It needs `strace`.
+- `python3 -B tests/power_loss.py --seconds 60` works out what a disk can hold
+  when the power fails in front of any system call, with everything unsynced
+  lost, kept or in parts, and checks that no confirmed change is missing.
+- `sudo python3 -B tests/disk_loss.py --seconds 60` does the same with real file
+  systems, ext4, XFS and Btrfs, on a virtual disk of which the kernel notes
+  every block. Then disks refuse to write and to read. It needs root and modules
+  of the kernel, so run it in a virtual machine that may break.
 - `python3 -B tests/update_fuzz.py --seconds 60` compares random updates in
   place with a model.
 - `python3 -B tests/client_fuzz.py --seconds 60` sends many outgoing requests

@@ -19,6 +19,10 @@ private fn timeCheck(millis: Int) {
 /// Take years 1 through 9999.
 fn moment(millis: Int) -> Moment {
     timeCheck(millis)
+    return timeParts(millis)
+}
+
+private fn timeParts(millis: Int) -> Moment {
     // Count from 1 March of year 0, so that leap days fall at the end of a year.
     let shifted = millis + 62162035200000
     let z = shifted / 86400000
@@ -292,8 +296,12 @@ fn zoneChange(zone: Zone, millis: Int) -> Option<Int> {
     return None
 }
 
-/// The calendar values that clocks in a zone show at a moment.
-fn localMoment(zone: Zone, millis: Int) -> Moment { return moment(millis + zoneOffset(zone, millis)) }
+/// The calendar values that clocks in a zone show at a moment. In the first and the
+/// last hours of the years 1 to 9999 the local year can be 0 or 10000.
+fn localMoment(zone: Zone, millis: Int) -> Moment {
+    timeCheck(millis)
+    return timeParts(millis + zoneOffset(zone, millis))
+}
 
 /// The moment at which clocks in a zone show these calendar values. When they
 /// are set back, a time occurs twice, and this is the first of the two. A time
@@ -306,9 +314,12 @@ fn localMillis(zone: Zone, local: Moment) -> Result<Int> {
     return Ok(result)
 }
 
-/// The local time with its offset, such as 2026-07-01T14:00:00.000+02:00.
+/// The local time with its offset, such as 2026-07-01T14:00:00.000+02:00. Where the
+/// local year would be 0 or 10000, it is the time in UTC with +00:00.
 fn localTime(zone: Zone, millis: Int) -> Text {
-    let offset = zoneOffset(zone, millis)
+    timeCheck(millis)
+    var offset = zoneOffset(zone, millis)
+    if millis + offset < -62135596800000 || millis + offset >= TIME_END { offset = 0 }
     let ahead = abs(offset) / 1000
     var out = timeText(moment(millis + offset)).take(23) + "+00:00"
     if offset < 0 { out[23] = 45 }

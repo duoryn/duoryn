@@ -1,17 +1,14 @@
-# Open points after 0.11.1
+# Open points after 0.12.0
 
-Duoryn 0.11.1 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.12.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 
 | Point | State | Done when |
 | --- | --- | --- |
-| A full day under load with the newest version | Both servers of 0.6.0 and both of 0.8.0 ran for 24 hours without a problem. The same test of 0.9.0 and 0.10.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
-| A review from outside | Only the project itself has tested TLS, the cryptography and the HTTP server. | Somebody independent has reviewed `std/tls.duo`, `std/https.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
+| A full day under load with the newest version | Both servers of 0.6.0, 0.8.0 and 0.9.0 ran for 24 hours without a problem. The same test of 0.10.0, 0.11.1 and 0.12.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
+| A review from outside | Only the project itself has attacked TLS, the cryptography, the HTTP server, the clients and the stores, most thoroughly before 0.12.0. The [changelog](CHANGELOG.md) names what it found. | Somebody independent has reviewed `std/tls.duo`, `std/https.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
 | Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
-| Power failures and broken disks | Failed and interrupted system calls, killed processes and full disks are tested. | Stores on ext4 and XFS keep every confirmed write when the power is cut at random, and report a disk that fails. |
-| Fixed addresses | Programs are always loaded at the same address, which would help an attacker who finds a fault in the runtime. | The compiler writes programs that the system can load anywhere. |
-| Versions and support | A new version may still change the language. | A page says what may change between versions and how long an old one gets fixes. |
 
 ## For everyday work
 

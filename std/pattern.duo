@@ -102,6 +102,8 @@ private fn patternInsert(steps: List<Int>, place: Int, kind: Int, a: Int, b: Int
     return changed
 }
 
+private const PATTERN_LARGE = "the pattern is too large, it has more than 10000 steps"
+
 private fn patternChoice(reader: PatternReader) -> PatternReader uses none {
     var r = reader
     var ends: List<Int> = []
@@ -117,6 +119,7 @@ private fn patternChoice(reader: PatternReader) -> PatternReader uses none {
             r.steps = patternInsert(r.steps, start, 5, 1, (r.steps.len - start) / 3 + 2)
             ends.push(r.steps.len)
             r.steps = patternStep(r.steps, 6, 0, 0)
+            if r.steps.len > 30000 { r.fault = PATTERN_LARGE }
         }
     }
     for place in ends { r.steps[place + 1] = (r.steps.len - place) / 3 }
@@ -132,7 +135,7 @@ private fn patternSequence(reader: PatternReader) -> PatternReader uses none {
         r = patternAtom(r)
         if r.fault == "" { r = patternRepeat(r, start) }
         empty = empty && r.empty
-        if r.steps.len > 30000 { r.fault = "the pattern is too large, it has more than 10000 steps" }
+        if r.steps.len > 30000 { r.fault = PATTERN_LARGE }
     }
     r.empty = empty
     return r

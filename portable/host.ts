@@ -224,6 +224,8 @@ export function prepare(
 			pages.reach((a & mask) + b);
 			return a;
 		}
+		// The global words, whose place is always there
+		if (op === 9 && a === 0x10000000) return a;
 		// Private memory, also when Linux is asked to provide the pages at once.
 		if (op === 9 && a === 0 && c === 3 && (d & 0x7fff) === 34) return pages.map(b);
 		if (op === 11) return pages.unmap(a, b);
@@ -276,6 +278,15 @@ export function prepare(
 			if (found === undefined) return -2;
 			handles.set(fd, { bytes: found, pos: 0 });
 			return fd++;
+		}
+		if (op === 4) {
+			const found = files.read(readName(a));
+			if (found === undefined) return -2;
+			const about = new DataView(pages.memory.buffer, b & mask, 144);
+			for (let i = 0; i < 144; i += 8) about.setBigUint64(i, 0n, true);
+			about.setUint32(24, found ? 0x8000 : 0x4000, true);
+			about.setBigUint64(48, BigInt(found?.length ?? 0), true);
+			return 0;
 		}
 		if (op === 3) {
 			handles.delete(a);

@@ -6,7 +6,7 @@ Write to us with the [private form of this repository](https://github.com/duoryn
 
 Say which version you use (`./duoryn --version` and `sha256sum duoryn`), the operating system, what you expected and what happened, with a small example. Use made-up data and no real keys.
 
-When a report is right, the fix comes with a new version, a line in the [changelog](CHANGELOG.md) and a public advisory, which names you if you like.
+When a report is right, the fix comes with a new version and a line in the [changelog](CHANGELOG.md). If somebody could do harm with the fault, we also publish an advisory, whose title begins with the version that repairs it. Both name you if you like.
 
 ## Versions with fixes
 
@@ -14,6 +14,8 @@ When a report is right, the fix comes with a new version, a line in the [changel
 | --- | --- |
 | The newest release | Yes |
 | All others | No. Please update. |
+
+[Versions and support](docs/versions.md) says what an update may change.
 
 ## What you can rely on, and what not
 
@@ -35,7 +37,7 @@ The head of a function names what it and everything it calls can reach. These ar
 - `duoryn run`, `test` and `simulate` start the program with all rights of the user. `simulate` counts memory and is no sandbox. A program of the portable edition reaches only the console, its arguments, the clock, random numbers and 256 MiB of memory.
 - The compiler has limits for the size of a program, but none for its own time. Give it a time limit and little memory when the source comes from strangers. It reads the modules that a source names, also through links and with `../` outside of the folder.
 
-The code and the global words of a program stand at fixed addresses, only the stack and the heap get places by chance. No page is writable and executable, and the stack is not executable. For a program that keeps the promise above this gives an attacker nothing. But a fault in the compiler or the runtime would be easier to use than with chosen places. The workers of a server share the memory with the state of all connections, so such a fault in one worker could reach the others.
+The code, the stack and the heap of a program get other places by chance in every run. Only the words of the runtime and the memory of `shareMemory` stand at fixed addresses. No page is writable and executable, and the stack is not executable. That makes a fault in the compiler or the runtime harder to use. The workers of a server share the memory with the state of all connections, so such a fault in one worker could reach the others.
 
 ## Check what you downloaded
 

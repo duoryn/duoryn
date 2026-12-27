@@ -51,6 +51,8 @@ export const workspaceBytes = 0x8000000;
 export const usesWorkspace = (image: DataView) => image.getUint32(48, true) === 1;
 export const imageLimit = 4 * 1024 * 1024;
 const loaded = 0x400000;
+// The code begins behind three headers.
+const firstCode = 176;
 export const stackTop = loaded + 2 * imageLimit;
 export const stackBytes = 3 * 1024 * 1024;
 
@@ -163,7 +165,7 @@ class Image {
 	constructor(private bytes: Uint8Array) {
 		this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
 		if (bytes.length < 300 || bytes.length > imageLimit || this.view.getUint32(0, true) !== 0x464c457f ||
-			this.view.getUint32(24, true) !== loaded + 232 || this.view.getUint32(96, true) !== bytes.length)
+			this.view.getUint32(24, true) !== loaded + firstCode || this.view.getUint32(96, true) !== bytes.length)
 			throw Error("Unexpected Duoryn executable format.");
 	}
 	unsupported(at: number): never {
@@ -637,7 +639,7 @@ class Image {
 	jump(cc: number, way: number): Step {
 		const target = this.pc + way;
 		// Without room on the stack, a function goes to another one that reports it.
-		if (this.at > 240 && this.view.getUint32(this.at - 8, true) === 0x25243b48) {
+		if (this.at > firstCode + 8 && this.view.getUint32(this.at - 8, true) === 0x25243b48) {
 			const callee = this.fn(target);
 			this.pure = false;
 			return this.step([...this.condition(cc), 0x04, empty, ...this.pass(callee.needs | callee.hands), 0x10, ...u(callee.index), stop, 0x0b], { asks: cc, callee, leaves: true });
@@ -777,7 +779,7 @@ class Image {
 	// ---- ways ----
 	// Follow all ways from the entry point.
 	explore() {
-		const first = this.fn(232);
+		const first = this.fn(firstCode);
 		first.needs = setOf(RSP, RBP);
 		for (let way = this.ways.pop(); way; way = this.ways.pop()) {
 			const f = way[0];
@@ -988,7 +990,7 @@ class Image {
 			}
 			// The caller of a function by its address passes only one value. Any other
 			// result that such a function does not set holds nothing.
-			if (f.at === 232) continue;
+			if (f.at === firstCode) continue;
 			const { live, given } = f.order[0]!, needs = f.needs | (live & PASSED), hands = f.pointer ? 0 : given & PASSED & ~needs;
 			if (needs === f.needs && hands === f.hands) continue;
 			f.needs = needs;

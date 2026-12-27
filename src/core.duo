@@ -156,7 +156,7 @@ fn __printFailure(msg: Int, outside: Bool) {
     var at = start
     var first = start
     var frame = __framePointer()
-    let base = 4194304
+    let base = __word(268435496)
     let end = base + __word(base + 96) - 23
     let top = __word(268435456)
     var shown = 0
@@ -182,8 +182,10 @@ fn __printFailure(msg: Int, outside: Bool) {
             if outside && shown == 0 && n >= name && __differ(file, site + 8, name) == name {
                 // A line of the module itself
             } else if shown == 0 {
-                at = __note(__note(at, site + 8, n), __start(msg), __word(msg))
-                first = at
+                at = __note(at, site + 8, n)
+                first = __note(at, __start(msg), __word(msg))
+                __calm(at, first, true)
+                at = first
                 shown = 1
             } else if n != size || __differ(place, site + 8, n) < n {
                 at = __note(__note(__note(at, "  called from " + 24, 14), site + 8, n - 2), "\n" + 24, 1)
@@ -204,8 +206,9 @@ fn __printFailure(msg: Int, outside: Bool) {
             __printFailure(msg, false)
             return
         }
-        at = __note(at, __start(msg), __word(msg))
-        first = at
+        first = __note(at, __start(msg), __word(msg))
+        __calm(at, first, true)
+        at = first
     }
     let worker = __word(268435512)
     if worker != 0 { __parallelFailure(worker, start, first - start - 1) }
@@ -222,7 +225,7 @@ fn __printFailure(msg: Int, outside: Bool) {
     if work > 0 {
         let from = __note(at, "  while answering " + 24, 18)
         at = __note(from, line, work)
-        __calm(from, at)
+        __calm(from, at, false)
         at = __note(at, "\n" + 24, 1)
     }
     let job = __word(268500376)
@@ -313,11 +316,12 @@ fn __note(at: Int, p: Int, n: Int) -> Int {
 }
 
 // Put a question mark in the place of every control character. What a client has
-// sent must neither look like a line of its own nor give orders to a terminal.
-fn __calm(from: Int, end: Int) {
+// sent must neither look like a line of its own nor give orders to a terminal. The
+// message of a failure can have several lines.
+fn __calm(from: Int, end: Int, lines: Bool) {
     for p in from..end {
         let c = __byte(p)
-        if c < 32 || c == 127 { __writeByte(p, 63) }
+        if c < 32 && (c != 10 || !lines) || c == 127 { __writeByte(p, 63) }
         // In UTF-8, those from U+0080 to U+009F have two bytes.
         if c == 194 && p + 1 < end && __byte(p + 1) < 160 {
             __writeByte(p, 63)
@@ -4236,29 +4240,34 @@ fn __dbSalvage(data: Int, n: Int) -> Int {
     }
     let out = __map(size)
     __store(out, __dbTag())
+    var sums = 0
     var pos = 8
     var total = 8
     while pos < size {
         let from = pos
         var step = __validFrame(stream + pos, size - pos)
-        if step == 0 {
-            // Look for the next place where a complete frame starts.
-            while pos < size && (step == 0 || !__validChecksum(stream + pos, step)) {
-                pos += 1
-                step = __validFrame(stream + pos, size - pos)
+        if step > 0 && __validChecksum(stream + pos, step) { __copy(out + total, stream + pos, step) } else {
+            let mended = __dbMended(stream + pos, size - pos, out + total)
+            if mended > 0 {
+                notes = __dbNote(notes, __join("repaired the lengths of the entry at ", __intText(8192 + pos)))
+                step = mended
+            } else {
+                if step > 0 { pos += step } else {
+                    // Look for the next place where a complete frame starts.
+                    if sums == 0 { sums = __dbSums(stream, size) }
+                    pos += 1
+                    while pos < size && !__dbSummed(sums, stream, pos, __validFrame(stream + pos, size - pos)) { pos += 1 }
+                }
+                notes = __dbLost(notes, from, pos - from)
+                if step == 0 { notes = __dbDoubt(notes, stream, pos, size) }
+                step = 0
             }
-            notes = __dbLost(notes, from, pos - from)
-        } else if !__validChecksum(stream + pos, step) {
-            notes = __dbLost(notes, from, step)
-            pos += step
-            step = 0
         }
-        if step > 0 && pos < size {
-            __copy(out + total, stream + pos, step)
-            total += step
-            pos += step
-        }
+        total += step
+        pos += step
     }
+    if sums != 0 { __free(sums, size / 32 + 8) }
+    if __word(268502000) != 0 { notes = __listPush(notes, "the disk or device could not read all of the store, and these parts count as damaged") }
     let count = __word(notes)
     let result = __references(count + 1)
     __add(result, __dbNew(out, total))
@@ -4270,7 +4279,94 @@ fn __dbSalvage(data: Int, n: Int) -> Int {
 
 fn __dbLost(notes: Int, at: Int, n: Int) -> Int {
     let place = __join(__join(__intText(n), " damaged bytes at "), __intText(8192 + at))
-    return __listPush(notes, __join(__join("left out ", place), ", a key in them has its older value now or is missing"))
+    return __dbNote(notes, __join(__join("left out ", place), ", a key in them has its older value now or is missing"))
+}
+
+// A hundred notes are enough to see that a store is beyond help.
+fn __dbNote(notes: Int, text: Int) -> Int {
+    if __word(notes) < 100 { return __listPush(notes, text) }
+    __drop(text)
+    if __word(notes) == 100 { return __listPush(notes, "there is more damage behind these places") }
+    return notes
+}
+
+// The head of a frame holds both lengths twice. So when one of its numbers is
+// damaged, the others tell it, and the checksum proves that. The result is the
+// size of the whole frame, which then stands in `out`, or 0.
+fn __dbMended(frame: Int, left: Int, out: Int) -> Int {
+    if left < 32 { return 0 }
+    let both = __word(frame + 16)
+    for i in 0..2 {
+        var a = __word(frame)
+        var b = __word(frame + 8)
+        if i == 1 {
+            a = both / 268435457
+            b = both % 268435457
+        }
+        if a >= 0 && b >= 0 && a <= left && b <= left && a + b + 32 <= left {
+            __copy(out, frame, a + b + 32)
+            __store(out, a)
+            __store(out + 8, b)
+            __store(out + 16, a * 268435457 + b)
+            if __validChecksum(out, a + b + 32) { return a + b + 32 }
+        }
+    }
+    return 0
+}
+
+// A value can contain what looks like entries. They only turn up when the head
+// of the entry around them is lost, and then the row of them ends before the
+// store does. Nothing tells them from real ones, so a person has to.
+fn __dbDoubt(notes: Int, stream: Int, start: Int, size: Int) -> Int {
+    var pos = start
+    var count = 0
+    var keys = ""
+    var step = __validFrame(stream + pos, size - pos)
+    while step > 0 && __validChecksum(stream + pos, step) {
+        if count < 5 { keys = __join(__join(keys, if count > 0 { ", " } else { " " }), __quoted(__span(stream + pos + 24, __word(stream + pos)))) }
+        count += 1
+        pos += step
+        step = __validFrame(stream + pos, size - pos)
+    }
+    if count == 0 || pos == size {
+        __drop(keys)
+        return notes
+    }
+    if count > 5 { keys = __join(keys, __join(__join(" and ", __intText(count - 5)), " more")) }
+    return __dbNote(notes, __join(__join(__join("what stands at ", __intText(8192 + start)), " may be a part of a damaged value and no change of its own, so check"), keys))
+}
+
+// The checksums of everything up to each 256th byte. With them the checksum of
+// any part takes few steps, however many places look like the start of a frame.
+fn __dbSums(stream: Int, size: Int) -> Int {
+    let sums = __map(size / 32 + 8)
+    var sum = 0
+    for i in 0..size {
+        if i % 256 == 0 { __store(sums + i / 32, sum) }
+        sum = (sum * 257 + __byte(stream + i)) % 2147483647
+    }
+    return sums
+}
+
+fn __dbSumTo(sums: Int, stream: Int, end: Int) -> Int {
+    var sum = __word(sums + end / 256 * 8)
+    for i in end / 256 * 256..end { sum = (sum * 257 + __byte(stream + i)) % 2147483647 }
+    return sum
+}
+
+// Whether the n bytes at a place end with their checksum, which starts at 17.
+fn __dbSummed(sums: Int, stream: Int, at: Int, n: Int) -> Bool {
+    if n == 0 { return false }
+    var power = 1
+    var base = 257
+    var left = n - 8
+    while left > 0 {
+        if left % 2 == 1 { power = power * base % 2147483647 }
+        base = base * base % 2147483647
+        left /= 2
+    }
+    let start = (17 + 2147483647 - __dbSumTo(sums, stream, at)) % 2147483647
+    return __word(stream + at + n - 8) == (start * power + __dbSumTo(sums, stream, at + n - 8)) % 2147483647
 }
 
 // Every change leaves the previous version behind. Once old versions take more
@@ -4315,7 +4411,12 @@ fn __dbTidy(path: Int, fd: Int, stream: Int, size: Int, number: Int) -> Bool {
     var ok = true
     while ok && pos < size {
         let frame = stream + pos
-        let step = 32 + __word(frame) + __word(frame + 8)
+        // The index has proven every frame, but this page may not have been readable now.
+        let step = __validFrame(frame, size - pos)
+        if step == 0 {
+            ok = false
+            break
+        }
         if __liveBytes(frame) != 0 && __isCurrent(stream, size, pos) {
             var done = 0
             while ok && done < step {
@@ -4352,7 +4453,7 @@ fn __dbTidy(path: Int, fd: Int, stream: Int, size: Int, number: Int) -> Bool {
     let group = __number32(old + 32)
     if ok && (user != __number32(new + 28) || group != __number32(new + 32)) { ok = __sys(93, out, user, group, 0, 0, 0) == 0 }
     if ok && mode != __number32(new + 24) % 4096 { ok = __sys(91, out, mode, 0, 0, 0, 0) == 0 }
-    if ok { ok = __sys(74, out, 0, 0, 0, 0, 0) == 0 && __sys(82, from, to, 0, 0, 0, 0) == 0 }
+    if ok { ok = __word(268502000) == 0 && __sys(74, out, 0, 0, 0, 0, 0) == 0 && __sys(82, from, to, 0, 0, 0, 0) == 0 }
     if !ok { __sys(87, from, 0, 0, 0, 0, 0) }
     __close(out)
     if ok { __syncParent(path) }
@@ -4526,6 +4627,9 @@ fn __dbWork(path: Int, data: Int, n: Int, key: Int, value: Int, fd: Int, mode: I
         // Try again when the file has grown by an eighth.
         __store(cache + 96, size + size / 8)
     }
+    let name = __word(active + 24)
+    // Nothing is written on the ground of pages that could not be read, see __dbWatch.
+    if __word(268502000) != 0 { return __damaged() }
     if n > start && __sys(77, fd, start, 0, 0, 0, 0) != 0 { return __error("the system does not cut the end of an unfinished write from the store") }
     if __sys(8, fd, start, 0, 0, 0, 0) != start { return __damaged() }
     var written = 0
@@ -4535,7 +4639,7 @@ fn __dbWork(path: Int, data: Int, n: Int, key: Int, value: Int, fd: Int, mode: I
     } else { written = __appendFrame(fd, start, key, value) }
     if __word(written + 32) == 0 { return written }
     let record = 268438160
-    __dbCommit(record, number + 1, size + growth, __word(active + 24))
+    __dbCommit(record, number + 1, size + growth, name)
     if __sys(18, fd, record, 40, other - data, 0, 0) != 40 || __sys(74, fd, 0, 0, 0, 0, 0) != 0 {
         __drop(written)
         return __error("the disk reports an error at the end of a write, so the store holds either the old or the new state. Read it before you write again")
@@ -4622,7 +4726,9 @@ fn __dbAhead(fd: Int) {
     __sys(73, fd, 8, 0, 0, 0, 0)
     if number >= 0 && size <= n - 8192 && __word(data + 8192) == __dbTag() {
         __sys(28, data, n, 3, 0, 0, 0)
+        __dbWatch(data, n)
         __indexed(data + 8192, size, number, 0)
+        __dbWatched()
     }
     if data > 0 { __sys(11, data, n, 0, 0, 0, 0) }
 }
@@ -4632,6 +4738,31 @@ fn __dbSize(fd: Int) -> Int {
     let info = 268447744
     if __sys(5, fd, info, 0, 0, 0, 0) != 0 { return -1 }
     return __word(info + 48)
+}
+
+// When a disk fails, and when somebody cuts the file, the system sends a signal to who reads
+// the mapped pages. From here on they are zeros instead, and the word at 268502000 is 1.
+fn __dbWatch(data: Int, n: Int) {
+    if __word(268502008) == 0 {
+        __store(268502008, 1)
+        __needSignal(7)
+        let action = __guardCode(268438256)
+        __store(action + 8, 67108868)
+        __store(action + 16, __word(action))
+        __store(action + 24, 0)
+        __sys(13, 7, action, 0, 8, 0, 0)
+    }
+    __store(268501984, data)
+    __store(268501992, n)
+    __store(268502000, 0)
+}
+
+// The end of this, and whether everything could be read. Otherwise the index is worth nothing.
+fn __dbWatched() -> Bool {
+    __store(268501992, 0)
+    if __word(268502000) == 0 { return true }
+    __store(__word(268498128), -2)
+    return false
 }
 
 fn __dbLocked(path: Int, fd: Int, key: Int, value: Int, mode: Int, expected: Int) -> Int {
@@ -4659,10 +4790,14 @@ fn __dbLocked(path: Int, fd: Int, key: Int, value: Int, mode: Int, expected: Int
     if data <= 0 { return __pathError(__dup(path), data) }
     __bump(268437504, mapped)
     var result = 0
+    __dbWatch(data, n)
     if mode == 6 { result = __dbSalvage(data, n) } else { result = __dbWork(path, data, n, key, value, fd, mode, expected) }
+    let whole = __dbWatched()
     __sys(11, data, n, 0, 0, 0, 0)
     __bump(268437504, -mapped)
-    return result
+    if whole || mode == 6 { return result }
+    if result != 0 { __drop(result) }
+    return __pathError(__dup(path), -5)
 }
 
 // Synchronize the directory entry for a newly created file.
@@ -5285,7 +5420,9 @@ fn __hostAt(p: Int, host: Int) -> Bool {
 
 // A local socket is a file that other programs on this machine connect to. A server
 // that has ended leaves its file behind. Nobody answers there any more, so the next one
-// may take its place, but never that of a living server or of another file.
+// may take its place, but never that of a living server or of another file. Meanwhile it
+// locks the folder, because several can start at once: between bind and listen a new
+// server refuses connections like a dead one.
 fn __listenAt(host: Int, port: Int) -> Int {
     let addr = 268439552
     let n = __word(host) - 5
@@ -5304,9 +5441,18 @@ fn __listenAt(host: Int, port: Int) -> Int {
     let fd = __sys(41, 1, 524289, 0, 0, 0, 0)
     var code = fd
     var tries = 0
+    let folder = addr + 512
+    var name = n
+    while name > 0 && __byte(addr + 1 + name) != 47 { name -= 1 }
+    if name == 0 { __writeByte(folder, 46) } else { __copy(folder, addr + 2, name) }
+    __writeByte(folder + __max(name, 1), 0)
     while fd >= 0 {
-        code = __sys(49, fd, addr, n + 3, 0, 0, 0)
-        if code == -98 {
+        // Without the right to read the folder it goes on without the lock.
+        let lock = __sys(2, folder, 591872, 0, 0, 0, 0)
+        let busy = lock >= 0 && __sys(73, lock, 6, 0, 0, 0, 0) == -11
+        code = -98
+        if !busy { code = __sys(49, fd, addr, n + 3, 0, 0, 0) }
+        if code == -98 && !busy {
             let info = addr + 256
             if __sys(6, addr + 2, info, 0, 0, 0, 0) == 0 && __number32(info + 24) / 4096 != 12 { problem = "a file that is no socket stands there" } else {
                 let probe = __sys(41, 1, 526337, 0, 0, 0, 0)
@@ -5318,11 +5464,13 @@ fn __listenAt(host: Int, port: Int) -> Int {
                 }
             }
         }
+        if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+        if lock >= 0 { __sys(3, lock, 0, 0, 0, 0, 0) }
+        if busy && tries == 100 { problem = "another program holds a lock on its folder" }
         if code != -98 || problem != 0 || tries == 100 { break }
         tries += 1
         __pause(10000000)
     }
-    if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
     if code != 0 {
         if problem == 0 && code == -98 { problem = "another program uses this socket" }
         if problem == 0 { problem = __reason(code) }
@@ -6119,7 +6267,7 @@ fn __atomicAdd(p: Int, change: Int) {
     while !__cas(p, old, old + change) { old = __word(p) }
 }
 
-// A process that accepts or closes a connection, or opens or closes a file, has a
+// A process that opens, accepts or closes a connection, or opens or closes a file, has a
 // descriptor without a record for a moment. The number at +184 of its own record goes up before and after that.
 // An odd one tells the supervisor that a process has died there, or that a living
 // one is not finished.
@@ -6330,6 +6478,7 @@ fn __memoryFile(place: Int) -> Int {
 // Reserve bytes in the store of a connection. False when there is no room. The
 // word at 268500504 then has the error of the system, or 0 when too much waits.
 fn __httpKeepBytes(e: Int, n: Int) -> Bool {
+    if __word(e + 24) == 6 && __word(e + 112) == 0 { __store(e + 104, __word(__word(268438912) + 16)) }
     __httpHold(e + 112, __word(e + 112) + n)
     if !__httpRoom(e, __word(e + 112), 1) { return false }
     if __word(e + 32) != 0 { return true }
@@ -6413,6 +6562,8 @@ fn __httpPlaces(pool: Int) -> Int { return __word(pool + 40) - __word(pool + 40)
 // been idle for the longest time, if that is at least a second. Then comes the slowest
 // client: it has been silent since it came, its handshake or request has been coming in
 // for the longest time, or it has not taken 64 KiB of its answer for the longest time.
+// A WebSocket takes part when it needs a file besides, for half a message or for what
+// it has not taken. The others can be as quiet as they want.
 // So nobody keeps others out with many requests or answers that never end. A handshake
 // counts as a second younger than it is: every client needs one, and all of them
 // together hold at most a quarter of the places. With `shaking` only unfinished
@@ -6429,13 +6580,14 @@ fn __httpEvictOne(shaking: Bool) -> Bool {
     for fd in 0..__word(pool + 32) + 1 {
         let e = __httpEntry(fd)
         let phase = __word(e + 24)
-        if __word(e) == 1 && (!shaking || phase == 8) && phase != 6 {
+        if __word(e) == 1 && (!shaking || phase == 8) && (phase != 6 || __httpHeld(fd, e) > 0) {
             var since = __word(e + 104)
+            if phase == 6 && __word(e + 112) == 0 && __outboxWaits(__outboxAt(pool, fd)) { since = __word(__outboxAt(pool, fd) + 24) }
             // The patience of __keepConnection, or of __httpRead.
             if phase == 7 { since = __word(e + 16) - 120 }
             if phase == 0 { since = __word(e + 16) - 20 if __word(e + 120) >= 2 { since -= 130 } }
             // An upload has a second more for each 64 KiB that have come in.
-            if phase > 0 && phase < 4 { since += __word(e + 112) / 32768 }
+            if phase > 0 && phase < 4 || phase == 6 { since += __word(e + 112) / 32768 }
             if phase == 8 { since += 2 }
             let age = since * 1073741824 + __word(e + 8)
             if (phase == 0 || phase == 7) && since < tick - 1 {
@@ -6455,15 +6607,20 @@ fn __httpEvictOne(shaking: Bool) -> Bool {
     let e = __httpEntry(fd)
     if __cas(e, 1, __word(268438928)) {
         let phase = __word(e + 24)
-        if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 6 { __httpWait(fd, e, __word(e + 16)) } else {
+        if phase == 7 { __linkDrop(pool, fd, e) } else if phase == 6 && !__cas(__socketTag(fd), 0, __word(268438928)) {
+            // Somebody sends to it at this moment.
+            __httpWait(fd, e, __word(e + 16))
+            __pause(100000)
+        } else {
             if phase == 4 { __atomicAdd(pool + 1040, 1) }
-            if phase > 0 && phase < 5 && __httpSeldom(pool + 1064) {
+            if phase > 0 && phase < 7 && phase != 5 && __httpSeldom(pool + 1064) {
                 var what = "a slow request was refused with 503"
                 if phase == 4 { what = __httpHalf(fd) }
+                if phase == 6 { what = __socketLost(fd) }
                 __eprint(__join(__join(__join(what, ", because the server has "), __intText(__httpOpen())), " connections and none of them is idle"))
             }
             if phase > 0 && phase < 4 { __httpTell(fd, __httpBusy(), false) }
-            __httpClose(fd, e)
+            if phase == 6 { __socketDrop(fd, e) } else { __httpClose(fd, e) }
         }
     }
     return true
@@ -6479,6 +6636,13 @@ fn __httpMakeRoom(over: Int) -> Bool {
     return true
 }
 
+fn __socketLost(fd: Int) -> Int {
+    let name = __socketTag(fd)
+    let shown = __quote(__span(name + 16, __word(name + 8)))
+    __calm(__start(shown), __start(shown) + __word(shown), false)
+    return __join(__join("a WebSocket client with the tag ", shown), " lost its connection")
+}
+
 // What a client wanted that takes its answer too slowly.
 fn __httpHalf(fd: Int) -> Int {
     let name = __socketTag(fd)
@@ -6486,7 +6650,8 @@ fn __httpHalf(fd: Int) -> Int {
 }
 
 // Remember that a client starts to take an answer now. The word at +104 of its record
-// is the time since which it has not taken 64 KiB, and the last word of its outbox,
+// is the time since which it has not taken 64 KiB, that of a WebSocket the time since
+// which half a message waits, and the last word of its outbox,
 // which only WebSockets use, tells how many bytes it had taken then.
 fn __httpGives(fd: Int, e: Int) {
     __store(e + 104, __word(__word(268438912) + 16))
@@ -6546,7 +6711,6 @@ fn __httpHeld(fd: Int, e: Int) -> Int {
 // waits, and tell why.
 fn __httpCut(fd: Int, e: Int) {
     let pool = __word(268438912)
-    let name = __socketTag(fd)
     let phase = __word(e + 24)
     let slot = __word(268438920)
     __atomicAdd(pool + 1048, 1)
@@ -6554,7 +6718,7 @@ fn __httpCut(fd: Int, e: Int) {
     var what = "a slow request was refused with 503"
     if phase == 4 { what = __httpHalf(fd) }
     if phase == 0 && __word(e) == __word(268438928) && slot != 0 && __word(slot + 64) != 0 { what = __join(__httpWork(slot, -1), " was cut off in the middle of its answer") }
-    if phase == 6 { what = __join(__join("a WebSocket client with the tag ", __quote(__span(name + 16, __word(name + 8)))), " lost its connection") }
+    if phase == 6 { what = __socketLost(fd) }
     var why = 0
     if __word(268500504) < 0 { why = __reason(__word(268500504)) } else { why = __join(__join("more than ", __intText(__httpMost())), " bytes waited for slow clients, see bufferLimit") }
     __eprint(__join(__join(what, ", because "), why))
@@ -7146,7 +7310,15 @@ fn __httpAccept(callback: Int) {
                 __httpReject(fd, e, __httpBusy())
             } else { held = fd + 1 }
         } else if fd == -23 || fd == -24 || fd == -12 || fd == -105 {
-            if !__httpEvictOne(false) { __pause(1000000) }
+            if !__httpEvictOne(false) {
+                // Only the other clients of this worker can make room. The listener comes up again.
+                if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
+                __pause(1000000)
+                __store(268438976, 2147483649)
+                __store(268438980, listener)
+                __sys(233, __word(268439032), 3, listener, 268438976, 0, 0)
+                return
+            }
         } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 {
             if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
             return
@@ -7292,7 +7464,7 @@ fn __wake(name: Int) -> Bool {
 fn __httpWork(slot: Int, job: Int) -> Int {
     if job >= 0 { return __dup(__word(268499992 + 24 * job + 16)) }
     if __word(slot + 64) == 0 { return "a worker without a request" }
-    __calm(slot + 72, slot + 72 + __word(slot + 64))
+    __calm(slot + 72, slot + 72 + __word(slot + 64), false)
     return __span(slot + 72, __word(slot + 64))
 }
 
@@ -7502,15 +7674,16 @@ fn __askProcess(fd: Int) -> Int { return __sys(424, fd, 0, 0, 0, 0, 0) }
 // open, and it belongs to nobody. The living ones have some too, for a moment. So the first look
 // notes which there are, how often each descriptor was in use, and how far every
 // process is. A file has the number -1 here.
-fn __httpMissing(seen: Int, home: Int, processes: Int) {
+fn __httpMissing(seen: Int, processes: Int) {
     let pool = __word(268438912)
     let capacity = __word(pool + 40)
     for fd in 3..capacity {
         let note = seen + 16 * fd
         var number = 0
         var family = 0
-        if fd != __word(268435520) - 1 { family = __httpHome(fd) }
-        if family == home {
+        // What was open before serveHttp belongs to the program.
+        if fd != __word(268435520) - 1 && __word(__fileUse(fd)) != 1023 { family = __httpHome(fd) }
+        if family > 0 {
             let e = __httpEntry(fd)
             __store(note + 8, __word(e + 8))
             if __word(e) == 0 { number = __httpNumber(fd) }
@@ -7561,7 +7734,7 @@ fn __httpMoved(seen: Int, processes: Int) -> Bool {
 
 // The second look. What a living process had without a record in the first one is
 // entered or closed by now, and a connection that is still the same belongs to nobody.
-// It gets a record like any other. A file cannot tell whether it is the same: who was
+// It gets a record like any other, and one to another server is closed. A file cannot tell whether it is the same: who was
 // closing it has done so, and another process may just have opened one with this number.
 // The third look sees that, because the count has changed by then.
 fn __httpAdopt(seen: Int, processes: Int) {
@@ -7572,7 +7745,7 @@ fn __httpAdopt(seen: Int, processes: Int) {
         if number == -1 {
             if __word(__fileUse(fd)) != __word(note + 8) || !__httpIsFile(fd) { __store(note, 0) }
         } else if number != 0 && __word(__httpEntry(fd)) == 0 && __word(__httpEntry(fd) + 8) == __word(note + 8) && __httpNumber(fd) == number {
-            __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + 20)
+            if __httpHome(fd) == __httpHome(__word(268435520) - 1) { __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + 20) } else { __sys(3, fd, 0, 0, 0, 0, 0) }
         }
     }
     __httpSteps(seen, processes)
@@ -7767,7 +7940,6 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     var next = __nanos() + 500000000
     var retry = 0
     var looks = 0
-    let home = __httpHome(listener)
     var again = false
     let seen = __sys(9, 0, 17 * capacity + 4096, 3, 34, -1, 0)
     if seen <= 0 { __fail("cannot allocate server state\n") }
@@ -7840,7 +8012,7 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
         }
         if again { again = __httpAskLate(seen + 16 * capacity + 4096) }
         if looks == 3 {
-            __httpMissing(seen, home, all)
+            __httpMissing(seen, all)
             looks = 2
         } else if looks > 0 && __httpMoved(seen, all) {
             if looks == 2 { __httpAdopt(seen, all) } else { __httpLost(seen) }
@@ -8872,19 +9044,21 @@ fn __linkLock(table: Int) {
 // Take one place under the limit. An unconnected socket holds it, so it ends
 // with its handler or process like any other connection.
 fn __linkReserve(table: Int, text: Int, n: Int, limit: Int) -> Bool {
+    __linkLock(table)
+    __httpMark()
     let fd = __sys(41, 1, 524289, 0, 0, 0, 0)
     var free = fd >= 0 && fd < __word(table + 40)
     if free {
-        __linkLock(table)
         var count = 0
         for i in 0..__word(table + 32) + 1 {
             if __word(__recordAt(table, i)) != 0 && __linkNamed(table, i, text, n) { count += 1 }
         }
         free = count < limit
         if free { __store(268439352, __linkEnter(table, fd, text, n)) }
-        __store(table + 72, 0)
     }
     if !free && fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+    __httpMark()
+    __store(table + 72, 0)
     return free
 }
 
@@ -8938,10 +9112,12 @@ fn __openConnection(address: Int, datagram: Int, name: Int, wait: Int) -> Int {
         return __error("invalid address, name or time limit")
     }
     let end = __nanos() + wait * 1000000
+    __httpMark()
     let fd = __sys(41, family, 526337 + datagram, 0, 0, 0, 0)
     if fd < 0 || fd >= __word(table + 40) {
         __drop(name)
         if fd >= 0 { __sys(3, fd, 0, 0, 0, 0, 0) }
+        __httpMark()
         return __linkProblem(-24)
     }
     let text = 268439552
@@ -8952,6 +9128,7 @@ fn __openConnection(address: Int, datagram: Int, name: Int, wait: Int) -> Int {
     // Nobody may count between these two steps and miss both.
     if reserved { __linkLock(table) }
     let id = __linkEnter(table, fd, text, m)
+    __httpMark()
     if reserved {
         __linkYield(table)
         __store(table + 72, 0)
@@ -8991,20 +9168,27 @@ fn __openConnection(address: Int, datagram: Int, name: Int, wait: Int) -> Int {
 fn __openListener(host: Int, port: Int) -> Int {
     let own = __word(268435520)
     __store(268435520, 0)
+    __httpMark()
     let result = __listenOn(host, port)
     let fd = __word(268435520) - 1
     __store(268435520, own)
-    if fd < 0 { return result }
+    if fd < 0 {
+        __httpMark()
+        return result
+    }
     __drop(result)
     let table = __linkTable()
     if table == 0 || fd >= __word(table + 40) {
         __sys(3, fd, 0, 0, 0, 0, 0)
+        __httpMark()
         return __linkProblem(-24)
     }
     // Not for other programs, and accepting never waits.
     __sys(72, fd, 2, 1, 0, 0, 0)
     __sys(72, fd, 4, 2048, 0, 0, 0)
-    return __success(__linkEnter(table, fd, 268439552, 0), 0)
+    let id = __linkEnter(table, fd, 268439552, 0)
+    __httpMark()
+    return __success(id, 0)
 }
 
 // The port of a listener, 0 for a local socket and for anything else.
@@ -9021,16 +9205,16 @@ fn __acceptConnection(id: Int) -> Int {
     if __linkEntry(id) == 0 { return __error("listener is not open") }
     let table = __linkTable()
     while true {
+        __httpMark()
         let fd = __sys(288, id % 4294967296, 0, 0, 526336, 0, 0)
+        var connection = 0
+        if fd >= __word(table + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 { connection = __linkEnter(table, fd, 268439552, 0) }
+        __httpMark()
         if fd == -11 { return __success(__none(), 1) }
         if fd >= 0 {
-            if fd >= __word(table + 40) {
-                __sys(3, fd, 0, 0, 0, 0, 0)
-                return __linkProblem(-24)
-            }
+            if connection == 0 { return __linkProblem(-24) }
             __store(268438256, 1)
             __sys(54, fd, 6, 1, 268438256, 4, 0)
-            let connection = __linkEnter(table, fd, 268439552, 0)
             if table == __word(268438912) && __word(table + 48) == 0 { __sys(62, __word(table + 56), 17, 0, 0, 0, 0) }
             return __success(__success(connection, 0), 1)
         }
@@ -9500,9 +9684,9 @@ fn __profileStart(table: Int) {
     __store(action + 16, 65536)
     if __sys(131, action, 0, 0, 0, 0, 0) != 0 { return }
     __needSignal(27)
-    __store(action, __word(table))
+    __store(action, __word(268435496) + __word(table))
     __store(action + 8, 469762048)
-    __store(action + 16, __word(table + 8))
+    __store(action + 16, __word(268435496) + __word(table + 8))
     __store(action + 24, 0)
     if __sys(13, 27, action, 0, 8, 0, 0) != 0 { return }
     __store(268500936, table)
