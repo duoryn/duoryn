@@ -810,6 +810,7 @@ private fn clientUrl(url: Text) -> Result<ClientUrl> {
     while to < data.len && data[to] != 47 && data[to] != 63 && data[to] != 35 { to += 1 }
     let authority = data.slice(from, to).asText()
     if authority == "" { return Err("the URL names no host") }
+    if authority.startsWith("unix:") { return Err("a URL names a host, and no local socket such as " + quoted(authority)) }
     if authority.contains("@") { return Err("a URL for fetch() has no user and no password in front of the host, send the header Authorization instead") }
     var port = 80
     if from == 8 { port = 443 }
@@ -922,7 +923,7 @@ fn numericAddress(host: Text, port: Int) -> Bytes {
         return clientAddress(ip, port)
     }
     let groups = split(host, ":")
-    if groups.len < 3 || groups.len > 9 { return bytes(0) }
+    if groups.len < 3 || groups.len > 9 || host.contains(";") || host.contains(" ") { return bytes(0) }
     var ip = bytes(16)
     var gap = -1
     var count = 0

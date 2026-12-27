@@ -110,7 +110,7 @@ Arithmetic keeps the rounding and the order of the source. A sum, a difference o
 
 The routines in `src/machine.s` stand directly in the functions that use them. Each takes its parameters from the stack in the simple code and from registers in the finished one. After a change run `python3 scripts/machine.py`, which needs the GNU assembler, writes `src/machine.duo` with the registers that each routine changes, and refuses a routine that changes one it must keep. `python3 scripts/machine.py --check` tells whether both files belong together. A build of Duoryn itself needs no assembler.
 
-Each fixed-address ELF has a read-only executable segment, a zero-initialized writable segment and a non-executable stack. The emitted program includes only functions reachable from its entry point. The compiler embeds the runtime source and its relocatable machine code. The compiler embeds standard modules from `src/standard.duo`. Regenerate this file with `python3 scripts/embed_std.py` after editing `std/`. The verifier checks that the sources match. Native executables need no Duoryn installation.
+Each executable is an ELF file with a read-only executable segment and a non-executable stack. The system puts it at another random address in every run, and the code reaches its texts, tables and functions by their distance. The start of a program takes the memory for the words of the runtime at the fixed address 0x10000000 and notes there where the program stands. The emitted program includes only functions reachable from its entry point. The compiler embeds the runtime source and its relocatable machine code. The compiler embeds standard modules from `src/standard.duo`. Regenerate this file with `python3 scripts/embed_std.py` after editing `std/`. The verifier checks that the sources match. Native executables need no Duoryn installation.
 
 `run` and `test` use a temporary anonymous executable file and replace the compiler process with the application. Environments that prohibit executable anonymous files can use `build` and launch the named program. `simulate` runs instrumented native code and writes payload statistics to standard error. It executes real I/O and uses the same parallel worker implementation as `run`.
 
@@ -240,7 +240,7 @@ A write takes an exclusive lock on the file, appends its entries, syncs the file
 
 Readers take a shared lock. They need both pages to be whole and to have consecutive numbers. Everybody who waits for the lock stands in a queue, so readers cannot keep a writer waiting. A process gives up after two seconds in which nobody has changed the store, or after 30 seconds in all.
 
-A sync that fails can leave either state on the disk. The error says so. Read the key again before you repeat a change that must not happen twice.
+When the disk cannot read a part of the store, the operation is an error and writes nothing. A sync that fails can leave either state on the disk. The error says so. Read the key again before you repeat a change that must not happen twice.
 
 ### Cleaning
 
@@ -260,4 +260,4 @@ An overwritten value stays in the file until the store is cleaned. A write clean
 
 A program checks the entries that it reads. Only `verify` and `backup` look at all of them, so a damaged entry that nobody reads can stay unnoticed. After an error `the store is damaged` stop the program, keep the damaged file and use the newest backup. `recover` serves for the changes since then: it leaves out what has a wrong checksum. A key there may have an older value than before, and a deleted one may be back. Changes that belong together may be saved only in part.
 
-Use stores on a local file system, and never change the file by other means while a program uses it. The tests interrupt writes, cleaning and system calls at every point. Power failures and disks that lose confirmed data are [not tested yet](../PENDING.md).
+Use stores on a local file system, and never change the file by other means while a program uses it. The tests interrupt writes, cleaning and system calls at every point. They also cut the power of virtual disks with ext4, XFS and Btrfs after any block, and let disks refuse to write or to read, see [the testers](server-trials.md#tests-under-load). A disk that says that data are safe while they are not can still lose confirmed changes.

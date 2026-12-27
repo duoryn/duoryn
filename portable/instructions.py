@@ -257,7 +257,7 @@ class Test:
     def literal(self, r, w, n):
         # The start of a program for tests jumps over its texts.
         text = "".join(r.choice("abcXYZ") for _ in range(8))
-        self.lines = [".byte 0xe9", ".long 8", f'.ascii "{text}"', "lea rax, [rip-15]", f"mov [{SCRATCH}], rax", "mov rax, [rax]"]
+        self.lines = [".byte 0xe9", ".long 8", f'.ascii "{text}"', "lea rax, [rip-15]", "mov rax, [rax]", f"mov [{SCRATCH}], rax"]
 
     def constant(self, r, w, n):
         """Data behind the code of the function"""
@@ -356,7 +356,9 @@ def absolute(text):
 
 
 def build(tests, header, folder):
-    parts = [f"mov [{CELLS}], rsp", "call begin", "xor edi, edi", "mov eax, 60", "syscall", "ud2"]
+    # The program takes the place of its cells itself, see elfStart in src/native.duo.
+    parts = [f"mov edi, {CELLS}", "mov esi, 0x100000", "mov edx, 3", "mov r10d, 0x100022", "mov r8, -1", "xor r9d, r9d", "mov eax, 9", "syscall"]
+    parts += [f"mov [{CELLS}], rsp", "call begin", "xor edi, edi", "mov eax, 60", "syscall", "ud2"]
     groups = [tests[i:i + 8] for i in range(0, len(tests), 8)]
     parts += ["begin: push rbp", "mov rbp, rsp"] + [f"call group{i}" for i in range(len(groups))]
     parts += ["mov eax, 1", "mov edi, 1", f"mov esi, {RESULTS}", f"mov edx, {SIZE * len(tests)}", "syscall", "leave", "ret"]
@@ -414,7 +416,7 @@ def main():
             f.write("fn main() {}\n")
         sample = os.path.join(folder, "empty")
         subprocess.run([options.compiler, "build", os.path.join(folder, "empty.duo"), "-o", sample], check=True, stdout=subprocess.DEVNULL)
-        header = open(sample, "rb").read()[:232]
+        header = open(sample, "rb").read()[:176]
         script = os.path.join(folder, "run.ts")
         with open(script, "w") as f:
             f.write('import { readFileSync, writeFileSync } from "node:fs";\n'

@@ -224,6 +224,8 @@ export function prepare(
 			pages.reach((a & mask) + b);
 			return a;
 		}
+		// The global words, whose place is always there
+		if (op === 9 && a === 0x10000000) return a;
 		// Private memory, also when Linux is asked to provide the pages at once.
 		if (op === 9 && a === 0 && c === 3 && (d & 0x7fff) === 34) return pages.map(b);
 		if (op === 11) return pages.unmap(a, b);

@@ -634,7 +634,7 @@ fn total(cart: Cart) -> Int { return api.total(cart.items) + people.total(cart.g
 This works for functions, constants, records and enums: `orders.total(items)`, `orders.LIMIT`, `orders.Item { id: 1 }`, `orders.Status.Open`, and `items.map(orders.total)`.
 
 - A name on its own means the declaration in the same file. Without one it means that of a module which the file loads, then the operation of the language, then the only other one in the program. When there are several, the compiler lists what to write.
-- A function may have the name of an operation, and the first value of a call decides between the two. With a function `trim(order: Order)` of your own, `order.trim()` calls it and `text.trim()` stays the operation. When both can take the value, yours goes first, except inside the standard modules. Only these names are fixed: `print`, `assert`, `len`, `bytes`, `withItem`, `Ok`, `Err`, `Some`, `None`, `emptyList`, `emptyMap`, `serveHttp`, `runEvery` and `parallelMap`.
+- A function may have the name of an operation, and the first value of a call decides between the two. With a function `trim(order: Order)` of your own, `order.trim()` calls it and `text.trim()` stays the operation. When both can take the value, yours goes first, except inside the standard modules, and that of a [package](#local-packages-and-the-library) goes last. Only these names are fixed: `print`, `assert`, `len`, `bytes`, `withItem`, `Ok`, `Err`, `Some`, `None`, `emptyList`, `emptyMap`, `serveHttp`, `runEvery` and `parallelMap`.
 - `use path as name` calls the module `name` in this file. A second module with the same file name needs this.
 - `private` before `fn`, `const`, `record` or `enum` keeps a name to its file. The tests in the file still see it. `lint` finds a private function that nobody calls, and `doc` and `diff` leave private names out.
 - A variable hides a module of the same name in its function, and a constant or an enum of the file hides one in the file. Where only a type can stand, as in `let first: orders.Item = ...`, the module is meant all the same.
@@ -708,7 +708,7 @@ prices = { path = "../prices", uses = ["files", "clock"] }
 
 A function of the package that the program needs and that reaches more is the error [E307](errors.md#e307-a-package-uses-more-than-it-may). So an update that suddenly wants to use the network does not compile until you allow it. The packages that a package loads itself get no more than it has. `duoryn add prices ../prices files clock` writes such a line.
 
-Use a simple `[dependencies]` section with one line for each package. Each file is loaded once, and two packages may contain files of the same name. Your program may use names that a standard module has too: your code then means yours, and the standard modules keep their own. Imports never download packages or run setup scripts.
+Use a simple `[dependencies]` section with one line for each package. Each file is loaded once, and two packages may contain files of the same name. Your program may use names that a standard module has too: your code then means yours, and the standard modules keep their own. A package cannot take the place of anything that way. When a package and a standard module have the same name, the compiler asks which one you mean, as in `prices.total(...)`, and an operation of the language goes before a function of a package that takes the same values. Imports never download packages or run setup scripts.
 
 Run `duoryn lock [FILE]` to save the source bytes of imported modules beside the entry file in `duoryn.lock`. The snapshot excludes the entry file and includes the transitive imports in load order. It may contain private source, so review it before sharing. Run `duoryn lock [FILE] --check` to verify the snapshot before a build. Build, run, test, simulate and profile also verify an existing lock. When a source differs, the message names the file. After reading an intended change, run `duoryn lock [FILE]` again. An application without a lock still builds. From a project root, `duoryn add webtext ../duoryn-packages/webtext` adds a local dependency, `duoryn tree [FILE] --json` shows resolved modules and `duoryn remove webtext` edits the manifest. Add `use webtext` in source to load it.
 
@@ -831,7 +831,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.11.1.vsix
+code --install-extension duoryn-0.12.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:

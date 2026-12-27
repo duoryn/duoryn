@@ -15,6 +15,8 @@ fn feed(data: Bytes) uses workspace, console {
     }
     workSet(place + n, 10)
     workSet(1, start + n + 1)
+    // No place in this text is known, see spotAt.
+    workSet(49, 0)
 }
 
 fn cursor() -> Int uses workspace {

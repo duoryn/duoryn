@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.12.0
+
+Released on 27 December 2026. Before this version we attacked 0.11.1 with a list of known ways into servers, clients, stores and tools, and repaired what we found. If your server has a WebSocket path that strangers reach, please update soon.
+
+- **Programs stand at another address in every run.** Whoever finds a fault in a program or in the runtime no longer knows where its code is. The stack and the heap had random places before. The code is as fast as before, an executable gets about 130 bytes larger, and a start takes some microseconds more.
+- **A server cannot keep a TLS client busy.** Two ways led past a time limit, in all versions up to 0.11.1. A server could send its first message in tiny records, and `redis`, `postgres`, `mail` and `websocket` waited up to 30 times as long as their limit. And certificates with 20,000 names below an authority with 12,500 limits took 98 seconds of work in every client, also in `fetch`. Now the time limit holds for the whole greeting, and such certificates are refused at once.
+- **WebSocket clients cannot stop a server.** Half a message of a client takes a file of the server. When clients with such messages had used up all descriptors, every worker waited for a free one and served nobody, also after those clients had gone, until somebody started the server again. With fewer of them, all other visitors got the answer 503. Now a worker goes back to its other clients, and when descriptors run short, the message that has been unfinished for the longest time loses its connection first. All versions up to 0.11.1 with a WebSocket path are concerned.
+- **A killed worker leaves no connection open.** 0.11.1 closed its files and clients. But a worker that was killed in the very moment in which it opened a connection to another server left that socket open until the next start. In a handler that did little else, one kill in ten left one.
+- **Only one server gets a local socket.** When several servers started at the same moment on the same `unix:` path, two of them could say that they listen, and nobody reached one of them. The start now locks the folder of the socket for a moment.
+- Text from a client in the message of a failure gives no orders to a terminal. The characters from U+007F to U+009F become question marks, and so do other control characters outside of quotes.
+- **A disk that fails while a store is read is an error.** The program ended with the signal SIGBUS before, without a message and without a loss of data. Now the operation says that the disk or device reports an error, and the program goes on. `duoryn db recover` treats the parts that cannot be read as damaged and saves the others.
+- **`duoryn db recover` repairs more and invents nothing.** When one number at the start of an entry is damaged, the other numbers there tell it, and the entry is saved whole. Until now it was lost, and a text in it that looked like an entry could take the place of a real one, for example a text from a visitor. Where that is still possible, the notes name the place and the keys. The search for the next entry takes the same time for any content.
+- **A package replaces nothing unnoticed.** A package could declare a function such as `sameSecret` or `readText`, and a program that loaded it called that instead of the one of the standard module or the language. Now a name that a package and a standard module share is the error E211, and the operations of the language go before the functions of packages. `prices.readText(...)` still means that of the package.
+- **A commit that turns into a rollback is an error, whatever stands in front of it.** After an ignored error in a transaction, PostgreSQL answers `commit` with a rollback. `pgQueryOn` said so for `commit` and `end`, but `Ok` when the text began with a comment or a semicolon.
+- **`tryPattern` refuses every pattern above its limit at once.** A pattern of 200,000 bars, such as from the search field of a visitor, took more than 40 seconds.
+- `fetch("http://unix:app.sock/")` is an error. It connected to a local socket in the current folder, which only `gateway` is for. And `numericAddress` takes no address with a semicolon or a space any more.
+- The language server does not wait for a pipe or a device called `main.duo` or `duoryn.toml` in the folder. It lists 10,000 fields on one line in 0.1 instead of 10 seconds.
+- `localTime` and `localMoment` take every moment of the years 1 to 9999. In the last hours of the year 9999 they stopped the program in zones east of UTC, and in the first of the year 1 in those west of it.
+
 ## 0.11.1
 
 Released on 27 December 2026. There is no release 0.11.0: a last check failed, and 0.11.1 has the repair.

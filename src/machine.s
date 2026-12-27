@@ -2354,3 +2354,47 @@
         mov     rsp, rbx
         pop     rbx
         cdqe
+
+# __guardCode: cell -> the cell, which gets the address of a handler for the signal SIGBUS
+# The system sends it when a page of a mapped file cannot be read. When the page lies in the
+# guarded part, from the address at 268501984 on with the length at 268501992, the handler
+# puts zeros in its place, writes 1 to 268502000 and goes on. Otherwise the signal gets its
+# usual meaning and comes again. The handler stands in the code like a text.
+        pop     rcx
+        .byte   0xe9
+        .long   2f - 1f
+1:      mov     rdi, [rsi+16]
+        and     rdi, -4096
+        mov     rax, rdi
+        sub     rax, [268501984]
+        cmp     rax, [268501992]
+        jae     3f
+        mov     esi, 4096
+        mov     edx, 1
+        mov     r10d, 50
+        mov     r8, -1
+        xor     r9d, r9d
+        mov     eax, 9
+        syscall
+        cmp     rax, rdi
+        jne     3f
+        mov     qword ptr [268502000], 1
+        jmp     4f
+3:      xor     eax, eax
+        push    rax
+        push    rax
+        push    rax
+        push    rax
+        mov     edi, 7
+        mov     rsi, rsp
+        xor     edx, edx
+        mov     r10d, 8
+        mov     eax, 13
+        syscall
+        add     rsp, 32
+4:      pop     rax
+        mov     eax, 15
+        syscall
+2:      lea     rax, [rip+1b]
+        mov     [rcx], rax
+        mov     rax, rcx

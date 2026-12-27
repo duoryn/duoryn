@@ -19,6 +19,7 @@ REGISTERS = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10".split()
 # What an instruction changes besides the registers that it names. A function of the
 # kernel may change all that the C convention does not make it keep.
 IMPLICIT = {"mul": "rax rdx", "cdqe": "rax", "cpuid": "rax rcx rdx", "xgetbv": "rax rdx", "rep": "rcx rsi rdi",
+            "syscall": "rax rcx r11",
             "call": "rax rcx rdx rsi rdi r8 r9 r10 r11 " + " ".join(f"xmm{i}" for i in range(16))}
 # The instructions that change nothing else. With one operand IMUL does, see changes.
 PLAIN = set("""adc add and bsf bsr bswap bts cmova cmovae cmove cmp dec imul inc lea mov movzx neg not or pop push ror sar seta setbe sete shl shld shr

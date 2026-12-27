@@ -343,7 +343,7 @@ fn foldersAbove(path: Text) -> List<Text> {
 fn fileText(session: Session, path: Text) -> Text uses files {
     let at = pathAt(session, path)
     if at < session.documents.len { return session.documents[at].text }
-    return readText(path, 16777216).getOr("")
+    match ordinaryFile(path, 16777216) { Ok(data) { return tryText(data).getOr("") } Err(_) { return "" } }
 }
 
 fn standardCopy(path: Text, text: Text) -> Bool {
@@ -578,10 +578,20 @@ fn replaced(text: Text, span: Span, part: Text) -> Text {
 }
 
 // The place of a byte in the source, whose line is known.
+// Many places can stand on one long line. So the count goes on from the last place there.
 fn spotAt(position: Int, row: Int) -> Spot uses workspace {
-    var start = position
-    while start > 0 && source(start - 1) != 10 { start -= 1 }
-    return Spot { line: row - 1, character: sourceUnits(start, position) }
+    let last = workGet(49) - 1
+    var units = workGet(50)
+    var at = position
+    while at < last && source(at) != 10 { at += 1 }
+    if at == last { units -= sourceUnits(position, at) } else {
+        at = position
+        while at > 0 && at != last && source(at - 1) != 10 { at -= 1 }
+        units = sourceUnits(at, position) + if at == last { units } else { 0 }
+    }
+    workSet(49, position + 1)
+    workSet(50, units)
+    return Spot { line: row - 1, character: units }
 }
 
 fn spanOf(first: Int, last: Int) -> Span uses workspace {

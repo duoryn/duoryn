@@ -125,10 +125,13 @@ jobs:
           python3 -B tests/zone_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/decimal_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/cron_fuzz.py --seconds 40 --seed "$SEED"
-      - name: Fail and kill the cleaning of a store at every system call
+      - name: Fail and kill the cleaning of a store at every system call, and cut the power
         run: |
           command -v strace || sudo apt-get install --yes strace
           python3 -B tests/store_faults.py
+          python3 -B tests/power_loss.py --seconds 60 --seed "$SEED"
+          python3 -B tests/power_loss.py --seconds 5 --forget files && exit 1
+          python3 -B tests/power_loss.py --seconds 5 --forget folders && exit 1 || true
       - name: Put a service behind the nginx configuration of the examples
         run: |
           command -v nginx || sudo apt-get install --yes nginx

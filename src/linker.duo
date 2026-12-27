@@ -221,7 +221,7 @@ fn link() uses workspace, console {
     patch(104, pc())
     var room = HANDED_WORDS + 128 - 268435456
     if workGet(25) > 0 { room = workGet(26) - 268435456 + 16 * workGet(25) }
-    patch(160, room)
+    patch(workGet(GLOBAL_ROOM), room)
 }
 
 // Function names for perf, gdb and similar tools: a section for the code, one
@@ -241,28 +241,29 @@ fn linkSymbols() uses workspace, console {
             bits(at, 4)
             // A global function in section 1
             bits(18 + 65536, 4)
-            bits(4194304 + workGet(f + 14), 8)
+            bits(IMAGE + workGet(f + 14), 8)
             bits(workGet(f + 13) - workGet(f + 5), 8)
             at += functionName(f).len + 1
         }
     }
     let sections = pc()
     for i in 0..8 { bits(0, 8) }
-    section([1, 1, 6, 4194536, 232, names - 232, 0, 16, 0])
+    section([1, 1, 6, IMAGE + FIRST_CODE, FIRST_CODE, names - FIRST_CODE, 0, 16, 0])
     section([7, 2, 0, 0, table, sections - table, 3 + 4294967296, 8, 24])
     section([15, 3, 0, 0, names, table - names, 0, 1, 0])
     patch(40, sections)
-    // Three program headers, four sections of 64 bytes, names in the last one
-    patch(56, 3 + 65536 * 64)
+    // Two program headers, four sections of 64 bytes, names in the last one
+    patch(56, 2 + 65536 * 64)
     patch(60, 4 + 65536 * 3)
 }
 
-// The functions of a profiled program: handler, way back, how many, and for each function
+// The functions of a profiled program: handler, way back, both counted from the start of
+// the program, how many, and for each function
 // its place, its size, and its name as a line and as JSON.
 fn linkProfile() uses workspace, console {
-    patch(workGet(PROFILE), 4194304 + pc())
-    bits(4194304 + workGet(PROFILE + 1), 8)
-    bits(4194304 + workGet(PROFILE + 2), 8)
+    patch(workGet(PROFILE), pc() - workGet(PROFILE) - 4)
+    bits(workGet(PROFILE + 1), 8)
+    bits(workGet(PROFILE + 2), 8)
     let count = pc()
     bits(0, 8)
     var functions = 0

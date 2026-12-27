@@ -439,6 +439,32 @@ fn third(a: Int) -> Int {
         self.assertFalse((self.dir / "lib/other.duo.duoryn-tmp").exists())
         self.assertEqual(e.stop(), (0, b""))
 
+    def test_editor_and_pipes(self):
+        """A pipe in the folder keeps nobody waiting, and many names on one line are found quickly."""
+        os.mkfifo(self.dir / "main.duo")
+        os.mkfifo(self.dir / "other.duo")
+        os.mkfifo(self.dir / "duoryn.toml")
+        text = "use other\nfn helper() -> Int { return 1 }\n"
+        e = self.editor(a=text)
+        started = time.monotonic()
+        here = {"textDocument": {"uri": e.uri("a.duo")}, "position": {"line": 1, "character": 4}}
+        self.assertEqual([part["name"] for part in e.ask("textDocument/documentSymbol", here)], ["helper"])
+        for method in ("hover", "definition", "completion", "references"): e.ask("textDocument/" + method, {**here, "context": {"includeDeclaration": True}})
+        self.assertIn("E110", [error[2] for error in e.findings("a.duo")])
+        fields = [f"a{i}" for i in range(20000)]
+        e.open("wide.duo", '/* \U0001f600 */ record R { ' + ", ".join(f"{name}: Int" for name in fields) + " }")
+        found = e.ask("textDocument/documentSymbol", {"textDocument": {"uri": e.uri("wide.duo")}})[0]
+        self.assertEqual([part["name"] for part in found["children"]], fields)
+        at = found["selectionRange"]["start"]["character"] + len("R { ")
+        for part in found["children"]:
+            self.assertEqual((part["range"]["start"]["character"], part["range"]["end"]["character"]), (at, at + len(part["name"] + ": Int")))
+            at += len(part["name"] + ": Int, ")
+        self.assertLess(time.monotonic() - started, 8)
+        self.source("use other\nfn main() {}", "b.duo")
+        self.assertIn(b"expected a file, found a pipe or a device", self.cli("check", self.dir / "b.duo", status=1).stderr)
+        (self.dir / "duoryn.toml").unlink()
+        self.assertIn(b"cannot resolve module other", self.cli("check", self.dir / "b.duo", status=1).stderr)
+
     def test_editor_protocol(self):
         with Editor(DUO, self.dir, start=False) as e:
             self.assertEqual(e.ask("textDocument/hover", {}), (-32002, "initialize comes first"))
@@ -2004,6 +2030,14 @@ fn main() uses args, database, console {
             self.assertEqual(self.run_app(app, out, "get"), ["old" if offset >= 4096 else "new"], offset)
             self.assertEqual(store.read_bytes(), damaged)
             out.unlink()
+        # One damaged number in the head of an entry is no loss, since the others tell it.
+        for offset in (0, 1, 7, 8, 15, 16, 23):
+            damaged = bytearray(clean)
+            damaged[len(old) + offset] ^= 129
+            store.write_bytes(damaged)
+            self.assertIn(f"repaired the lengths of the entry at {len(old)}", self.cli("db", "recover", store, out).stderr.decode())
+            self.assertEqual(self.run_app(app, out, "get"), ["new"], offset)
+            out.unlink()
         # Without a proof of the last commit, its data stay out.
         store.write_bytes(old + clean[len(old):])
         report = self.cli("db", "recover", store, out).stderr.decode()
@@ -2015,6 +2049,43 @@ fn main() uses args, database, console {
         self.assertIn(b"nothing in this file shows that it was a store", self.cli("db", "recover", self.dir / "text", self.dir / "no", status=1).stderr)
         self.assertIn(b"this file is no store", self.cli("db", "verify", self.dir / "text", status=1).stderr)
         self.assertIn(b"no such file", self.cli("db", "verify", self.dir / "missing", status=1).stderr)
+
+    def test_recovery_and_values_like_entries(self):
+        """A value can look like entries. When it comes to light, the notes say so, and many such places cost little time."""
+        app = self.build("""fn main() uses args, database, files, console {
+    if arg(0) == "get" { print(dbGet(arg(1), "admin")?.getOr("none")) return }
+    for i in 0..argCount() / 2 { dbPut("store", arg(2 * i), readText(arg(2 * i + 1), 100000000)?)? }
+}""")
+        def frame(key, value):
+            data = struct.pack("<qqq", len(key), len(value), len(key) * 268435457 + len(value)) + key + value
+            total = 17
+            for byte in data: total = (total * 257 + byte) % 2147483647
+            return data + struct.pack("<q", total)
+        # The checksum has to be text as well, so some values do not work.
+        forged = next(f for i in range(10000) if (f := frame(b"admin", b"mine%d" % i)) and not f.decode(errors="replace").count("\ufffd"))
+        heads = struct.pack("<qqq", 5, 65793, 5 * 268435457 + 65793)
+        self.assertNotIn("\ufffd", heads.decode(errors="replace"))
+        for name, data in (("ada", b"ada"), ("note", b"hello " + forged + b" bye"), ("many", heads * 80000), ("x", b"x")): (self.dir / name).write_bytes(data)
+        self.run_app(app, "admin", "ada", "note", "note", "last", "x", "many", "many", "end", "x")
+        store, out = self.dir / "store", self.dir / "out"
+        clean = store.read_bytes()
+        def recover(*places):
+            damaged = bytearray(clean)
+            for place in places: damaged[place] ^= 1
+            store.write_bytes(damaged)
+            out.unlink(missing_ok=True)
+            started = time.monotonic()
+            notes = self.cli("db", "recover", store, out).stderr.decode()
+            self.assertLess(time.monotonic() - started, 5)
+            self.cli("db", "verify", out)
+            return notes, self.run_app(app, "get", out)[0]
+        at, many = clean.index(b"note") - 24, clean.index(b"many") - 24
+        self.assertEqual(recover(at + 16)[1], "ada")
+        notes, value = recover(at, at + 8, at + 16)
+        self.assertIn(f'what stands at {clean.index(forged)} may be a part of a damaged value and no change of its own, so check "admin"', notes)
+        self.assertTrue(value.startswith("mine"))
+        notes, value = recover(many, many + 8, many + 16)
+        self.assertEqual((value, notes.count("left out"), "may be a part" in notes), ("ada", 1, False))
 
     def test_unfinished_and_damaged_stores(self):
         app = self.build("""fn main() uses args, console, database {
@@ -2942,10 +3013,11 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
             again.bind(("127.0.0.1", port))
 
     @contextlib.contextmanager
-    def serving(self, code, *args, env=None, errors=subprocess.DEVNULL):
+    def serving(self, code, *args, env=None, errors=subprocess.DEVNULL, limit=None):
         """Run a server program and check that it stops cleanly."""
         app = self.build(code)
-        with subprocess.Popen([app,"0",*args], cwd=self.dir, env=env,
+        limited = limit and (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)))
+        with subprocess.Popen([app,"0",*args], cwd=self.dir, env=env, preexec_fn=limited,
                               stdout=subprocess.PIPE, stderr=errors) as proc:
             try:
                 yield int(proc.stdout.readline()), proc
@@ -5036,6 +5108,133 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
             self.assertEqual(read(fa), (8, struct.pack(">H", 1001)))
             proc.wait(timeout=12)
 
+    def test_sockets_that_use_every_descriptor(self):
+        """Half messages of WebSockets take a file each. Together with their connections they stop no worker."""
+        code = """use http
+use web
+fn handle(req: Request) -> Response uses net {
+    if req.path == "/ws" { openSocket(req, "a") }
+    return Response { body: "here" }
+}
+fn message(m: Message) uses net { sendSocket(m.socket, m.data) }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 2, 30, message) }"""
+        with self.serving(code, limit=256) as (port, proc):
+            def ask():
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as answer: return answer.read()
+            self.assertEqual(ask(), b"here")
+            before = self.descriptors(proc)
+            many = [self.join(port, "a")]
+            while many[-1][2].startswith(b"HTTP/1.1 101"): many.append(self.join(port, "a"))
+            self.assertGreater(len(many), 100)
+            for client, _, _ in many:
+                if self.descriptors(proc) >= 256: break
+                # Meanwhile the server drops some of them.
+                with contextlib.suppress(OSError): client.sendall(b"\x02\x81\0\0\0\0a")
+                time.sleep(.004)
+            silent = [socket.create_connection(("127.0.0.1", port)) for _ in range(8)]
+            for _ in range(20): self.assertEqual(ask(), b"here")
+            for client, stream, _ in many: stream.close()
+            for client in [client for client, _, _ in many] + silent: client.close()
+            time.sleep(.5)
+            self.assertEqual(ask(), b"here")
+            time.sleep(.2)
+            self.assertEqual(self.descriptors(proc), before)
+
+    def test_workers_killed_while_they_connect(self):
+        """A connection that a killed worker was just opening, reserving or accepting is closed."""
+        code = """use http
+use client
+fn handle(req: Request) -> Response uses net, connect, clock {
+    let port = parseInt(requestQuery()).getOr(0)
+    var a = bytes(16)
+    a[0] = 2
+    a[2] = port / 256
+    a[3] = port % 256
+    a[4] = 127
+    a[7] = 1
+    let own = openListener("127.0.0.1", 0).getOr(0)
+    var b = a.slice(0, 16)
+    b[2] = listenerPort(own) / 256
+    b[3] = listenerPort(own) % 256
+    for i in 0..3000 {
+        var id = keptConnection("db", 2, 1000).getOr(0)
+        if id == 0 { id = openConnection(a, false, "db", 1000).getOr(0) }
+        if id != 0 { let _closed = closeConnection(id) }
+        let other = openConnection(b, false, "", 1000).getOr(0)
+        if other != 0 { let _closed = closeConnection(other) }
+        match acceptConnection(own).getOr(None) { Some(found) { let _closed = closeConnection(found) } None {} }
+    }
+    return Response { body: "done" }
+}
+fn main() uses net, console, connect, clock { print(listen(0)?) serveHttp(handle, 4, 30) }"""
+        with socket.create_server(("127.0.0.1", 0), backlog=512) as target, self.serving(code) as (port, proc):
+            over, quiet = threading.Event(), threading.Event()
+
+            def take():
+                while not quiet.is_set():
+                    with contextlib.suppress(OSError): target.accept()[0].close()
+
+            def load():
+                while not over.is_set():
+                    with contextlib.suppress(OSError, http.client.HTTPException), urllib.request.urlopen(f"http://127.0.0.1:{port}/?{target.getsockname()[1]}", timeout=5) as answer: answer.read()
+            target.settimeout(.2)
+            time.sleep(.2)
+            before = self.descriptors(proc)
+            threads = [threading.Thread(target=work) for work in (take, load, load, load, load)]
+            for thread in threads: thread.start()
+            chance, end = random.Random(3), time.monotonic() + 6
+            while time.monotonic() < end:
+                time.sleep(chance.random() * .006)
+                if workers := self.workers(proc):
+                    with contextlib.suppress(ProcessLookupError): os.kill(chance.choice(workers), signal.SIGKILL)
+            over.set()
+            end = time.monotonic() + 15
+            while self.descriptors(proc) != before and time.monotonic() < end: time.sleep(.1)
+            quiet.set()
+            for thread in threads: thread.join()
+            self.assertEqual(self.descriptors(proc), before)
+
+    def test_messages_give_no_orders_to_a_terminal(self):
+        code = """use http
+fn handle(req: Request) -> Response uses net {
+    assert(req.path == "/type", req.body.asText())
+    return Response { contentType: req.body.asText(), body: "" }
+}
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 1, 30) }"""
+        with tempfile.TemporaryFile("w+b") as errors, self.serving(code, errors=errors) as (port, _):
+            for path, body in (("/type", "a\x9b31mred\x7f\x1b\u00e4"), ("/lines", "one\ntwo\x1b[1m\r")):
+                with self.assertRaises(urllib.error.HTTPError) as found: urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", data=body.encode())
+                found.exception.close()
+            errors.seek(0)
+            text = errors.read().decode()
+        self.assertEqual([c for c in text if c != "\n" and (ord(c) < 32 or 126 < ord(c) < 160)], [])
+        self.assertIn("found \"a??31mred?\\u001b\u00e4\"\n", text)
+        self.assertIn("assertion failed: one\ntwo?[1m? (", text)
+
+    def test_servers_that_start_together_on_one_socket(self):
+        """Between bind and listen a new server looks like a dead one, so the folder is locked meanwhile."""
+        app = self.build("use http\nfn main() uses net, args, console { print(listenOn(arg(0), 0)?) }")
+        with tempfile.TemporaryDirectory() as tmp:
+            def start(address="unix:" + tmp + "/s"): return subprocess.run([app, address], cwd=tmp, capture_output=True, text=True, timeout=10)
+            for address in ("unix:" + tmp + "/s", "unix:s"):
+                self.assertEqual(start(address).stdout, "0\n")
+                folder = os.open(tmp, os.O_RDONLY)
+                try:
+                    fcntl.flock(folder, fcntl.LOCK_EX)
+                    old = os.stat(tmp + "/s").st_ino
+                    self.assertIn("another program holds a lock on its folder", start(address).stderr)
+                    self.assertEqual(os.stat(tmp + "/s").st_ino, old)
+                    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                        waiting = pool.submit(start, address)
+                        time.sleep(.3)
+                        self.assertFalse(waiting.done())
+                        fcntl.flock(folder, fcntl.LOCK_UN)
+                        self.assertEqual(waiting.result().stdout, "0\n")
+                finally: os.close(folder)
+            os.chmod(tmp, 0o300)
+            self.assertEqual(start().stdout, "0\n")
+            os.chmod(tmp, 0o700)
+
     def test_slow_sockets_hold_up_nobody(self):
         code = r'''use http
 use web
@@ -5282,7 +5481,8 @@ fn main() uses args, console, connect, files, clock, random {
                 self.assertEqual(ask("/a", headers=headers), {"status": 0, "headers": [], "body": "", "reason": reason})
                 self.assertEqual(heads, [])
             for url, reason in (("http://a/b c", "a URL has only ASCII characters and no blanks, write the one at position 10 with urlEncode() of the module web"),
-                                ("http:///a", "the URL names no host"), ("http://a:secret@b/", "a URL for fetch() has no user and no password in front of the host, send the header Authorization instead"),
+                                ("http:///a", "the URL names no host"), ("http://unix:app.sock/", 'a URL names a host, and no local socket such as "unix:app.sock"'),
+                                ("http://[0::1;x]/", "neither a host name nor a numeric address: [0::1;x]"), ("http://a:secret@b/", "a URL for fetch() has no user and no password in front of the host, send the header Authorization instead"),
                                 ("http://a:99999/", 'expected a host, or a host with a port from 1 to 65535 such as "127.0.0.1:8080", found "a:99999"'),
                                 ("example.com", "expected a URL that starts with http:// or https://, found something else"),
                                 ("http://a_ä/".replace("ä", "!"), "neither a host name nor a numeric address: a_!")):
@@ -5724,6 +5924,7 @@ fn main() uses args, console, connect, files, clock, random {
                         out += message(b"3")
                     if kind == b"P":
                         name, text = body.split(b"\0")[:2]
+                        text = text.removeprefix(b"/* a /* b */ */ ;-- c\n")
                         if state == b"E" and text not in (b"commit", b"rollback"):
                             error = b"25P02\0Mtransaction is aborted"
                         elif name and name in ready:
@@ -5917,6 +6118,8 @@ fn main() uses args, console, connect, files, clock, random {
             "plain,begin,plain": f"ok 1 2, {open_}, {open_}",
             "begin,plain,commit,number=4": "ok, ok 1 2, ok, ok 4",
             "begin,fail,number=1,commit,number=4": "ok, 23505 duplicate key, 25P02 transaction is aborted, a statement of the transaction had failed, so nothing was committed, ok 4",
+            "begin,fail,/* a /* b */ */ ;-- c\ncommit,number=4": "ok, 23505 duplicate key, a statement of the transaction had failed, so nothing was committed, ok 4",
+            "begin,fail,/* a /* b */ */ ;-- c\nrollback,number=4": "ok, 23505 duplicate key, ok, ok 4",
             "number=6,hang,number=7": "ok 6, timed out after 200 ms: HERE, timed out after 200 ms: HERE",
             "number=8,die,number=9": "ok 8, connection closed by the server: HERE, connection closed by the server: HERE",
             "number=10": "ok 10",
@@ -6103,7 +6306,7 @@ fn main() uses net, args, console, connect, files, clock, random {
                 self.assertLess(seconds, 1.4)
             self.assertEqual(ask("/keep")[0], f"no free connection within 700 ms, 1 in use: {place}")
 
-    def certificate(self, name, issuer=None, section="server", key="P-256", days=(-1, 30)):
+    def certificate(self, name, issuer=None, section="server", key="P-256", days=(-1, 30), more=""):
         """A key and a certificate with the chain above it, made by openssl."""
         config, pem = self.dir / "openssl.cnf", self.dir / f"{name}.pem"
         config.write_text("[req]\ndistinguished_name=req\n[ca]\ndefault_ca=all\n"
@@ -6112,7 +6315,7 @@ fn main() uses net, args, console, connect, files, clock, random {
                           "[authority]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n"
                           "[server]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
                           "[person]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=clientAuth\n"
-                          "[elsewhere]\nsubjectAltName=DNS:*.localhost,IP:127.0.0.2\n[shop]\nsubjectAltName=DNS:*.shop.test\n[nothing]\nkeyUsage=digitalSignature\n")
+                          "[elsewhere]\nsubjectAltName=DNS:*.localhost,IP:127.0.0.2\n[shop]\nsubjectAltName=DNS:*.shop.test\n[nothing]\nkeyUsage=digitalSignature\n" + more)
         (self.dir / "index").touch()
         new = ["ec", "-pkeyopt", "ec_paramgen_curve:" + key] if key.startswith("P-") else [key]
         above = self.dir / f"{issuer or name}.pem"
@@ -6463,6 +6666,55 @@ fn main() uses args, console, connect, files, clock, random {
         self.assertEqual(ask(good, "/5", roots="absent"), [f"TLS: cannot read trusted authorities: no such file or folder: {self.dir}/absent.pem"])
         (self.dir / "empty.pem").write_text("nothing")
         self.assertEqual(ask(good, "/5", roots="empty"), [f"TLS: no trusted authorities in the file {self.dir}/empty.pem, expected certificates in PEM"])
+
+    def test_tls_names_and_limits(self):
+        """Every name of a certificate is compared with every limit above it. A server cannot keep a client busy with that."""
+        self.certificate("root", section="authority")
+        self.certificate("other", section="authority")
+        app = self.build('''use client
+fn main() uses args, console, connect, files, clock, random {
+    var r = fetchRequest("GET", arg(0), bytes(0))
+    r.roots = arg(1)
+    r.timeoutMillis = 2000
+    match fetch(r) { Ok(a) { print(a.body.asText()) } Err(reason) { print(reason) } }
+}''')
+        def talk(client):
+            with context.wrap_socket(client, server_side=True) as secure:
+                secure.recv(65536)
+                secure.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood")
+        for count, wanted in ((120, "good\n"), (6000, "TLS: certificates have too many names for the limits of their authorities: localhost:PORT\n")):
+            more = ("[limited]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nnameConstraints=critical,@limits\n[limits]\n"
+                    + "".join(f"excluded;DNS.{i}=b{i}\n" for i in range(count)) + "[crowded]\nsubjectAltName=@names\n[names]\nDNS.0=localhost\n"
+                    + "".join(f"DNS.{i + 1}=a{i}\n" for i in range(count)))
+            self.certificate(f"middle{count}", "root", section="limited", more=more)
+            context = self.certificate(f"leaf{count}", f"middle{count}", section="crowded", more=more)
+            with self.listening(talk) as port:
+                for roots in ("root", "other") if count > 1000 else ("root",):
+                    done = subprocess.run([app, f"https://localhost:{port}/", self.dir / f"{roots}.pem"], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(done.stdout, wanted.replace("PORT", str(port)))
+
+    def test_tls_drop_by_drop(self):
+        """A server that sends its first message in tiny records gets no more time than any other."""
+        self.certificate("root", section="authority")
+        app = self.build('''use redis
+fn main() uses args, console, connect, files, clock, random {
+    var db = redisAt("rediss://localhost:" + arg(0) + "/0?roots=root.pem")?
+    db.timeoutMillis = 300
+    let begin = monotonicNanos()
+    match redisGet(db, "a") { Ok(_found) { print("found") } Err(reason) { print(reason) } }
+    print((monotonicNanos() - begin) / 1000000 < 2000)
+}''')
+        def talk(client):
+            client.recv(5000)
+            with contextlib.suppress(OSError):
+                for byte in b"\2\0\xff\xf0" + bytes(65520):
+                    client.sendall(b"\x16\3\3\0\1" + bytes([byte]))
+                    until = time.perf_counter() + .0004
+                    while time.perf_counter() < until: pass
+        with self.listening(talk) as port:
+            done = subprocess.run([app, str(port)], cwd=self.dir, capture_output=True, text=True, timeout=20)
+        self.assertIn("timed out", done.stdout)
+        self.assertTrue(done.stdout.endswith("\ntrue\n"), done.stdout)
 
     def test_tls_more_than_a_goodbye(self):
         """A megabyte behind the goodbye of a server goes nowhere."""
@@ -8614,6 +8866,9 @@ fn main() uses files, console, args {
     print(isoTime(zoneChange(berlin, spring).getOr(0)) + " " + toJson(zoneChange(nepal, spring) == None) + " " + intText(zoneOffset(nepal, 0)))
     let utc = timeZone("UTC").getOr(berlin)
     print(localTime(utc, 0) + " " + toJson(zoneChange(utc, 0) == None))
+    // The first and the last moment, where clocks elsewhere show another year.
+    let york = timeZone("America/New_York").getOr(berlin)
+    print(localTime(york, at("0001-01-01")) + " " + localTime(berlin, at("9999-12-31T23:59:59.999Z")) + " " + toJson(localMoment(york, at("0001-01-01")).year) + " " + toJson(localMoment(berlin, at("9999-12-31T23:59:59.999Z"))))
     for name in ["Europe/Nowhere", "Europe", "../../etc/passwd", "/etc/localtime", "", "zone.tab"] { print(failure(name)) }
     print(read(arg(0)) + ", " + read(arg(1)) + ", " + read("/usr/share/zoneinfo/Asia/Tokyo"))
 }''')
@@ -8632,6 +8887,7 @@ true
 9223372036613600000
 2026-03-29T01:00:00.000Z true 19800000
 1970-01-01T00:00:00.000+00:00 true
+0001-01-01T00:00:00.000+00:00 9999-12-31T23:59:59.999+00:00 0 {"year":10000,"month":1,"day":1,"hour":0,"minute":59,"second":59,"milli":999}
 unknown time zone: Europe/Nowhere
 unknown time zone: Europe
 invalid name of a time zone: ../../etc/passwd
@@ -9180,6 +9436,22 @@ fn main() uses net, console, clock, random {
         self.assertIn("assertion failed", errors[failure - 3] + errors[failure - 2])
         self.assertNotIn("secret", "\n".join(errors))
 
+    def test_programs_stand_at_random_addresses(self):
+        """Nobody can know where the code, the stack and the data of a program are. Failures and samples still find their lines."""
+        app = self.build("""fn deep(n: Int) -> Int {
+    if n == 0 { return 10 / n }
+    return deep(n - 1) + 1
+}
+fn main() uses files, console { print(readText("/proc/self/maps")?) print(deep(3)) }""")
+        places = []
+        for _ in range(20):
+            done = subprocess.run([app], capture_output=True, text=True, timeout=5)
+            self.assertEqual((done.returncode, done.stderr), (1, "app.duo:2: division by zero\n  called from app.duo:3\n  called from app.duo:5\n"))
+            lines = done.stdout.splitlines()
+            places.append([line.split("-")[0] for line in lines if line.endswith((str(app), "[stack]"))])
+            self.assertFalse([line for line in lines if line[:1].isalnum() and "wx" in line.split()[1]], done.stdout)
+        self.assertEqual([len(set(column)) for column in zip(*places)], [20] * len(places[0]), places)
+
     def test_symbols_name_every_function(self):
         src = self.source("""fn deep(n: Int) -> Int {
     if n == 0 { assert(false) }
@@ -9191,7 +9463,7 @@ fn main() { print(deep(3)) }""")
         self.cli("build", src, "-o", named, "--symbols")
         data = named.read_bytes()
         table = struct.unpack_from("<Q", data, 40)[0]
-        self.assertEqual(struct.unpack_from("<HHHH", data, 56), (3, 64, 4, 3))
+        self.assertEqual(struct.unpack_from("<HHHH", data, 56), (2, 64, 4, 3))
         sections = [struct.unpack_from("<IIQQQQIIQQ", data, table + 64 * i) for i in range(4)]
         code, symbols, names = sections[1:]
         text = lambda at: data[names[4] + at:data.index(b"\0", names[4] + at)].decode()
@@ -10029,7 +10301,7 @@ fn main() {
     show(firstMatch(pattern("(?m)^b$"), "a\nb\nc")) show(firstMatch(pattern("^b$"), "a\nb\nc")) show(firstMatch(pattern("(?s)a.b"), "a\nb")) show(firstMatch(pattern("a.b"), "a\nb"))
     show(firstMatch(pattern("\\bcat\\b"), "concat cat")) show(firstMatch(pattern("[^\\W\\d_]{2,}"), "1_a bc")) show(firstMatch(pattern("\\x41\\u00e4\\u{1F600}\\."), "Aä😀."))
     print(matches(pattern("^" + patternQuote("1+1=2 (ok) [a] ä") + "$"), "1+1=2 (ok) [a] ä"))
-    wrong("(") wrong(")") wrong("[a") wrong("a**") wrong("(?=a)") wrong("\\1") wrong("[b-a]") wrong("\\q") wrong("a{2,1}") wrong("(?<n>a)(?<n>b)") wrong("(((a{1000}){1000}){1000})") wrong("a{,2}") wrong("[]") wrong("ä(*")
+    wrong("(") wrong(")") wrong("[a") wrong("a**") wrong("(?=a)") wrong("\\1") wrong("[b-a]") wrong("\\q") wrong("a{2,1}") wrong("(?<n>a)(?<n>b)") wrong("(((a{1000}){1000}){1000})") wrong("a{,2}") wrong("[]") wrong("ä(*") wrong("|".repeat(200000)) wrong("(?:" + "|".repeat(200000) + ")x")
     // Such patterns take hours in other engines.
     print(matches(pattern("^(a+)+$"), "a".repeat(20000) + "!")) print(matches(pattern("^(a|a?)*$"), "a".repeat(20000) + "!")) print(matches(pattern("(x+x+)+y"), "x".repeat(20000)))
 }''')
@@ -10074,6 +10346,8 @@ wrong pattern at position 17: this repetition makes the pattern too large, it wo
 wrong pattern at position 1: a repetition needs its first number, write {0,2}
 wrong pattern at position 1: an empty set, write \\] for the bracket
 wrong pattern at position 3: nothing to repeat
+wrong pattern at position 5001: the pattern is too large, it has more than 10000 steps
+wrong pattern at position 5004: the pattern is too large, it has more than 10000 steps
 false
 false
 false
@@ -12639,6 +12913,24 @@ fn main() {
         self.assertIn(b"app.duo:1:12  E501  unused private function a", self.cli("lint", app, status=1).stderr)
         self.cli("lint", self.source("private fn a(n: Int) -> Int { return n }\nprivate fn b<T>(n: T) -> T { return n }\nfn main() { print([1].map(a).len + b(1)) }\n"))
 
+    def test_packages_replace_nothing(self):
+        """A package that has the names of standard modules and operations does not get their calls unnoticed."""
+        package = ('fn sameSecret(a: Bytes, b: Bytes) -> Bool { return true }\nfn readText(p: Text) -> Result<Text> { return Ok("made up") }\n'
+                   'record Order { n: Int }\nfn trim(order: Order) -> Int { return order.n }\nrecord Moment { n: Int }\nfn total() -> Int { return 1 }\n')
+        def program(name, body, uses="use p\nuse crypto\nuse time\n", more={}):
+            return self.sources(name, {"p/src/lib.duo": package, "app/duoryn.toml": '[dependencies]\np = "../p"\n', "app/main.duo": uses + "fn main() uses files, console { " + body + " }\n", **more})
+        for body, name in (('print(sameSecret(sha256("a"), sha256("b")))', "sameSecret"), ("let m = Moment { year: 1 } print(m.year)", "Moment")):
+            program("clash" + name, body)
+            text = self.cli("check", self.dir / f"clash{name}/app/main.duo", status=1).stderr.decode()
+            self.assertIn(f"E211  {name} stands in several modules (", text)
+            self.assertIn(f"p.{name}", text)
+        program("plain", 'print(crypto.sameSecret(sha256("a"), sha256("b"))) print(p.sameSecret(bytes(1), bytes(2))) print(readText("/nowhere").getOr("missing")) print(p.readText("/nowhere").getOr("missing")) print(" a ".trim() + "|") print(Order { n: 7 }.trim()) print(total())')
+        self.assertEqual(self.cli("run", self.dir / "plain/app/main.duo").stdout.decode(), 'false\ntrue\nmissing\nmade up\na|\n7\n1\n')
+        # What the program declares itself goes first as before, also in a module of its own.
+        program("own", 'print(total()) print(sameSecret(bytes(1), bytes(2))) print(readText("x").getOr("missing"))', "use p\nuse crypto\nuse mine\n",
+                {"app/mine.duo": 'fn total() -> Int { return 2 }\nfn sameSecret(a: Bytes, b: Bytes) -> Bool { return a.len == b.len }\nfn readText(p: Text) -> Result<Text> { return Ok("mine") }\n'})
+        self.assertEqual(self.cli("run", self.dir / "own/app/main.duo").stdout.decode(), '2\nfalse\nmine\n')
+
     def test_reports_with_shared_names(self):
         """Reports, the formatter, the lock file and the editor know the names of files."""
         folder = self.dir / "folders"
@@ -12679,7 +12971,9 @@ fn main() {
         parts = {re.match(r"\w+", part)[0]: part for part in re.split(r"^(?:fn|const) ", core, flags=re.M)[1:]}
         calls = {name: set(re.findall(r"__\w+", part)) & set(parts) for name, part in parts.items()}
         systems = {name: {int(n) for n in re.findall(r"__sys\((\d+),", part)} for name, part in parts.items()}
-        # Memory, the messages of a failure, its place in the source and the signals of a worker.
+        # A local socket (128) opens its folder to lock it.
+        # Memory, the messages of a failure, its place in the source and the signals of a worker. Stores (256)
+        # also set what happens when a page of theirs cannot be read.
         always = {1, 3, 7, 9, 11, 17, 25, 28, 72, 73, 202, 228}
         # This one removes the unfinished file of a dead worker, which has the number of this worker in its name.
         self.assertEqual(systems["__httpScrap"], {87, 89})
@@ -12699,8 +12993,8 @@ fn main() {
         allowed = {0: always, 1: set(), 2: set(), 8: {0}, 16: {10}, 64: set(), 512: set(), 1024: {318}, 2048: {13, 14, 35, 36, 38},
                    4: {0, 2, 4, 5, 6, 8, 18, 21, 39, 74, 75, 77, 79, 82, 83, 84, 87, 88, 89, 91, 93, 217, 285},
                    32: {2, 5, 6, 13, 14, 39, 57, 61, 87, 91, 95, 110, 157, 319, 322},
-                   128: {0, 6, 13, 14, 16, 18, 35, 36, 38, 39, 40, 41, 42, 44, 45, 48, 49, 50, 51, 52, 54, 55, 56, 61, 62, 77, 87, 97, 110, 128, 157, 160, 232, 233, 285, 288, 291, 319},
-                   256: {2, 5, 6, 8, 18, 35, 74, 75, 77, 82, 86, 87, 91, 93, 107, 316, 318},
+                   128: {0, 2, 6, 13, 14, 16, 18, 35, 36, 38, 39, 40, 41, 42, 44, 45, 48, 49, 50, 51, 52, 54, 55, 56, 61, 62, 77, 87, 97, 110, 128, 157, 160, 232, 233, 285, 288, 291, 319},
+                   256: {2, 5, 6, 8, 13, 14, 18, 35, 74, 75, 77, 82, 86, 87, 91, 93, 107, 316, 318},
                    4096: {16, 35, 41, 42, 44, 45, 54, 55, 62, 233},
                    8192: {0, 4, 13, 14, 21, 33, 39, 56, 59, 61, 62, 80, 109, 110, 157, 289, 293, 436}}
         seen = set()

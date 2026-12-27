@@ -121,6 +121,12 @@ fn skipSpaces(b: Bytes, start: Int) -> Int {
     return i
 }
 
+// A pipe or a device could keep the compiler waiting forever. Only the entry file may be one.
+fn ordinaryFile(path: Text, limit: Int) -> Result<Bytes> uses files {
+    if fileInfo(path)?[2] == 2 { return Err("expected a file, found a pipe or a device: " + path) }
+    return readFile(path, limit)
+}
+
 // The contents of a file. The language server puts the texts of its open
 // documents into cells: the place of the next one, the lengths of the path and
 // of the text, the path and the text.
@@ -137,12 +143,12 @@ fn readSource(path: Text) -> Result<Bytes> uses workspace, files {
         }
         p = workGet(p)
     }
-    return readFile(path, 16777216)
+    return ordinaryFile(path, 16777216)
 }
 
 // The compiler can write something of its own behind the text of the file.
 fn loadProgram(path: Text, more: Text) uses workspace, files, console {
-    match readSource(path) {
+    match if workGet(39) == 0 { readFile(path, 16777216) } else { readSource(path) } {
         Ok(contents) { loadSources(path, if more == "" { contents } else { contents + more }) }
         Err(reason) {
             if startsAt(reason.asBytes(), 0, "longer than the limit") { reportAt(path, 1, 0, 0, "E402 this file is longer than 16 MiB") }

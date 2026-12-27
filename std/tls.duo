@@ -32,6 +32,8 @@ private fn tlsBegin(id: Int, host: Text, protocol: Text, roots: Text, named: Boo
             if !tlsSettled(id, task) { return Err(tlsFailure(id, task, "connection is not open")) }
             return Ok(task.binding)
         }
+        // A server that sends a little without a pause gets no more time either.
+        if monotonicNanos() >= end { return Err(tlsFailure(id, task, "timed out")) }
         match receiveData(id, 16384, clientTime(end)) {
             Ok(data) { match tlsTake(id, task, data) { Ok(next) { task = next } Err(reason) { return Err(tlsFailure(id, task, reason)) } } }
             Err(reason) { return Err(tlsFailure(id, task, reason)) }
@@ -1038,7 +1040,18 @@ private fn certTrusted(chain: List<Bytes>, host: Text, named: Bool, roots: Text,
     }
     let anchors = certAnchors(roots, leaf, others)?
     for anchor in anchors { if anchor.raw == leaf.raw { return Ok(leaf) } }
-    let found = certSearch([leaf], others, anchors, now, 24)
+    // Every name is compared with every limit, once for each signature. So many names and
+    // limits leave less signatures, and the work stays below about two seconds.
+    var names = leaf.names.len + leaf.subject.len
+    var limits = 0
+    for c in others {
+        names += c.names.len + c.subject.len
+        limits += c.limits.len
+    }
+    for anchor in anchors { limits += anchor.limits.len }
+    let budget = min(24, 67108864 / max(1, names * limits))
+    if budget == 0 { return Err("certificates have too many names for the limits of their authorities") }
+    let found = certSearch([leaf], others, anchors, now, budget)
     if found.problem != "" { return Err(found.problem) }
     return Ok(leaf)
 }
