@@ -638,6 +638,8 @@ class Run:
         self.port = int(self.server.stdout.readline())
         self.family, self.address = (socket.AF_UNIX, f"{folder}/socket") if options.local else (socket.AF_INET, ("127.0.0.1", self.port))
         time.sleep(.3)
+        # A look at the shared tables gives the server their pages, which are no growth.
+        self.shared()
         self.descriptors, self.memory = self.usage()
         self.start = self.own
         self.known = self.names()

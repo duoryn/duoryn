@@ -8,21 +8,28 @@ use web
 /// "Name: value" line. It replaces whatever the visitor has sent under this name, so
 /// the server can trust it. The answer has to begin within `timeoutMillis`, and one of up
 /// to 1 MiB may not pause for longer either.
+///
+/// With `forwarded: false`, passOn tells nothing about the visitor and lets the headers
+/// `X-Forwarded-...`, `X-Real-IP` and `Forwarded` through as they came. Anybody can send
+/// these, so the server may only believe them when another proxy stands in front.
 record PassTo {
     server: Text
     headers: List<Text> = []
     timeoutMillis: Int = 30000
+    forwarded: Bool = true
 }
 
 private const GONE = "the visitor has gone"
 private const CLOSED = "the connection was closed before the answer"
+private const NOT_SENT = "nothing was sent: "
+private const UNUSED = "nothing was sent: the connection was closed"
 // A longer answer goes on while it comes, and so does one without a length.
 private const WHOLE = 1048576
 
 // A connection to the server: what still goes out and what follows it, what has come in and
 // nobody has read, and the moment after which nobody waits for more, or 0. `sent` is -1 when the
-// server takes no more.
-private record ProxyLink { id: Int, out: Bytes, rest: Bytes, sent: Int = 0, data: Bytes = "", over: Bool = false, end: Int }
+// server takes no more, and it has not taken a single byte while `unused` is true.
+private record ProxyLink { id: Int, out: Bytes, rest: Bytes, sent: Int = 0, unused: Bool = true, data: Bytes = "", over: Bool = false, end: Int }
 
 /// Let another server answer this request, with all headers and the body. Long answers
 /// and event streams go to the visitor as they come, and a WebSocket stays connected as
@@ -30,21 +37,26 @@ private record ProxyLink { id: Int, out: Bytes, rest: Bytes, sent: Int = 0, data
 /// `X-Forwarded-For`, the name that the visitor has asked for in `Host` and
 /// `X-Forwarded-Host`, and http or https in `X-Forwarded-Proto`. All headers of the
 /// answer together have at most 8 KiB. Return the Response from the handler. An error
-/// says why there is none, usually for the status 502.
+/// says why there is none, usually for the status 502. notSent(reason) tells whether you
+/// can safely try again.
 fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, files, clock, random {
-    if bodyTooLarge() { return Err("the body of the request is larger than bodyLimit allows") }
-    let place = hostAndPort(to.server, 80)?
-    let end = clientEnd(to.timeoutMillis)?
+    if bodyTooLarge() { return Err(NOT_SENT + "the body of the request is larger than bodyLimit allows") }
+    let place = proxyBefore(hostAndPort(to.server, 80))?
+    let end = proxyBefore(clientEnd(to.timeoutMillis))?
     let socket = request.method == "GET" && request.body.len == 0 && requestHeader("upgrade").asciiLower() == "websocket" && proxyWords(requestHeaders("connection")).contains("upgrade")
     // A small body goes out in one packet with the head, and a large one is not copied.
     let small = request.body.len < 16384
-    let head = proxyHead(request, to, socket)?
+    let head = proxyBefore(proxyHead(request, to, socket))?
     let message = if small { head + request.body } else { head }
     let name = "proxy " + (if to.server.len > 100 { hexText(sha256(to.server)) } else { to.server })
     let safe = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"].contains(request.method)
-    var kept = keptConnection(name, 65536, 0)?
+    var kept = proxyBefore(keptConnection(name, 65536, 0))?
+    var tried = false
     while true {
-        let id = if kept != 0 { kept } else { dial(place.host, place.port, name, end)? }
+        let id = if kept != 0 { kept } else {
+            let fresh = dial(place.host, place.port, name, end)
+            if tried { fresh? } else { proxyBefore(fresh)? }
+        }
         match proxyFills(ProxyLink { id: id, out: message, rest: if small { bytes(0) } else { request.body }, end: end }) {
             Ok(link) {
                 match proxyAnswer(request, to, link, socket) {
@@ -58,12 +70,20 @@ fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, f
             Err(reason) {
                 closeConnection(id)
                 // A server may close an idle connection just as it is used again.
-                if kept == 0 || !safe || reason != CLOSED { return Err(reason) }
+                if kept == 0 || reason != UNUSED && !(safe && reason == CLOSED) { return Err(reason) }
+                tried = reason != UNUSED
                 kept = 0
             }
         }
     }
 }
+
+/// Whether an error of passOn() came before the server got anything of the request. The
+/// same request can then go out again, also a POST. After any other error the server may
+/// have done the work already.
+fn notSent(reason: Text) -> Bool { return reason.startsWith(NOT_SENT) }
+
+private fn proxyBefore<T>(step: Result<T>) -> Result<T> { return match step { Ok(value) { Ok(value) } Err(reason) { Err(NOT_SENT + reason) } } }
 
 private fn proxyWords(values: List<Bytes>) -> List<Text> {
     var words = emptyList<Text>()
@@ -74,9 +94,10 @@ private fn proxyWords(values: List<Bytes>) -> List<Text> {
 private fn proxyName(line: Bytes) -> Text { return lossyText(line.take(line.indexOf(58, 0))).asciiLower() }
 
 private fn proxyHead(request: Request, to: PassTo, socket: Bool) -> Result<Bytes> uses net {
-    // These belong to one connection, or the proxy writes them itself. The last ones say what
-    // only a proxy can know, so a visitor who sends them wants to deceive.
-    let without = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "expect", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded"]
+    // These belong to one connection, or the proxy writes them itself.
+    var without = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "expect"]
+    // And these say what only a proxy can know, so a visitor who sends them wants to deceive.
+    if to.forwarded { without += ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded"] }
     var own = emptyList<Text>()
     for line in to.headers {
         let data = line.asBytes()
@@ -97,12 +118,14 @@ private fn proxyHead(request: Request, to: PassTo, socket: Bool) -> Result<Bytes
     if host == "" && !own.contains("host") { out += ("host: " + (if to.server.startsWith("unix:") { "localhost" } else { to.server }) + "\r\n").asBytes() }
     for line in to.headers { out += (line + "\r\n").asBytes() }
     for told in [["x-forwarded-for", requestAddress()], ["x-forwarded-host", host], ["x-forwarded-proto", if requestSecure() { "https" } else { "http" }]] {
-        if told[1] != "" && !own.contains(told[0]) { out += (told.join(": ") + "\r\n").asBytes() }
+        if to.forwarded && told[1] != "" && !own.contains(told[0]) { out += (told.join(": ") + "\r\n").asBytes() }
     }
     if socket { out += "connection: upgrade\r\nupgrade: websocket\r\n".asBytes() }
     if request.body.len > 0 || request.method == "POST" || request.method == "PUT" || request.method == "PATCH" { out += ("content-length: " + intText(request.body.len) + "\r\n").asBytes() }
     return Ok(out + "\r\n".asBytes())
 }
+
+private fn proxyClosed(link: ProxyLink) -> Text { return if link.unused { UNUSED } else { CLOSED } }
 
 // Wait until more has come from the server or it has ended. The rest of the request goes out
 // meanwhile, because a server may answer before it has read everything. Each second it looks
@@ -116,7 +139,10 @@ private fn proxyNext(from: ProxyLink) -> Result<ProxyLink> uses net, connect, cl
             link.rest = ""
             link.sent = 0
         }
-        if link.sent >= 0 && link.sent < link.out.len { link.sent = sendSome(link.id, link.out, link.sent).getOr(-1) }
+        if link.sent >= 0 && link.sent < link.out.len {
+            link.sent = sendSome(link.id, link.out, link.sent).getOr(-1)
+            if link.sent > 0 { link.unused = false }
+        }
         let sending = if link.sent >= 0 && (link.sent < link.out.len || link.rest.len > 0) { [link.id] } else { emptyList<Int>() }
         if waitConnections([link.id], sending, if link.end == 0 { 1000 } else { min(1000, clientTime(link.end)) }).len > 0 {
             match receiveData(link.id, 65536, 0) {
@@ -125,7 +151,7 @@ private fn proxyNext(from: ProxyLink) -> Result<ProxyLink> uses net, connect, cl
                     link.data = if link.data.len == 0 { more } else { link.data + more }
                     return Ok(link)
                 }
-                Err(reason) { if reason != "timed out" { return Err(if link.data.len == 0 { CLOSED } else { reason }) } }
+                Err(reason) { if reason != "timed out" { return Err(if link.data.len == 0 { proxyClosed(link) } else { reason }) } }
             }
         } else if clientGone() { return Err(GONE) }
     }
@@ -137,7 +163,7 @@ private fn proxyFills(from: ProxyLink) -> Result<ProxyLink> uses net, connect, c
     while clientHeadEnd(link.data, 0) == 0 {
         if link.data.len > 65536 { return Err("the headers of the answer are larger than 64 KiB") }
         link = proxyNext(link)?
-        if link.over { return Err(if link.data.len == 0 { CLOSED } else { "the connection was closed within the headers of the answer" }) }
+        if link.over { return Err(if link.data.len == 0 { proxyClosed(link) } else { "the connection was closed within the headers of the answer" }) }
     }
     return Ok(link)
 }
@@ -172,7 +198,7 @@ private fn proxyReads(head: Bytes) -> Result<ProxyHead> {
             }
             "connection" { if proxyWords([value]).contains("close") { found.keep = false } }
             "content-type" { found.kind = lossyText(value) }
-            "keep-alive", "proxy-connection", "trailer", "upgrade", "date" { }
+            "keep-alive", "proxy-connection", "trailer", "upgrade", "date" {}
             else { found.lines.push(lossyText(line.take(colon)).asBytes() + ": ".asBytes() + value) }
         }
         at = stop + 2

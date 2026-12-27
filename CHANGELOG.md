@@ -9,6 +9,8 @@ Released on 27 December 2026. Before the release we attacked the new parts, and 
 - **Positions as JavaScript counts them.** The new module `utf16` has the length, the parts and the order of a text in units of 16 bits, which is how JavaScript, Java, Windows and editors count. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript.
 - **`%` for numbers with decimals.** `5.5 % 2.0` is `1.5`. The rest is exact and has the sign of the first number. It was the error E206.
 - **A slow visitor can load a large file through `passOn`.** The time limit of `serveHttp` starts anew with each part of an answer whose length is known, also of your own ones with `startStream(status, type, length)`. The limit cut such a download off before. When requests wait and slow readers hold most of the processes, those beyond the limit still have to go.
+- **Try again without doing the work twice.** `notSent(reason)` tells whether an error of `passOn` came before the other server got anything of the request, for example while it starts. Such reasons begin with `nothing was sent: ` now. When a kept connection was closed before a single byte went out, `passOn` itself uses a new one, also for a `POST`.
+- `PassTo { server: "...", forwarded: false }` adds no `X-Forwarded-...` headers and lets through what came under these names.
 
 ## 0.14.0
 

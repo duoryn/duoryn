@@ -3905,6 +3905,74 @@ fn main() uses net, args, console, connect, files, clock, random {
                 self.assertTrue(last.recv(100).startswith(b"HTTP/1.1 101 "))
                 while not seen.empty(): seen.get()
 
+    def test_requests_go_on_a_second_time(self):
+        """notSent() is only true when the other server got nothing, so a POST never runs twice."""
+        code = '''use http
+use proxy
+fn handle(req: Request) -> Response uses net, connect, files, clock, random {
+    let to = PassTo { server: if req.path == "/tcp" { "127.0.0.1:1" } else { "unix:back.sock" }, timeoutMillis: 1000, forwarded: req.path != "/plain" }
+    return match passOn(req, to) { Ok(r) { r } Err(why) { Response { status: if notSent(why) { 503 } else { 502 }, body: why } } }
+}
+fn main() uses net, console, connect, files, clock, random {
+    print(listen(0)?)
+    serveHttp(handle, 1)
+}'''
+        place = self.dir / "back.sock"
+        def ask(path, body=b"x=1", more=""):
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+                client.sendall(f"POST {path} HTTP/1.1\r\nHost: a\r\n{more}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+                head, _, body = client.makefile("rb").read().partition(b"\r\n\r\n")
+                return int(head[9:12]), body
+        def request(client):
+            with client.makefile("rb") as source:
+                lines = [source.readline()] + list(iter(source.readline, b"\r\n"))
+                fields = dict(l.decode().rstrip("\r\n").lower().split(": ", 1) for l in lines[1:])
+                source.read(int(fields["content-length"]))
+                return fields
+        good = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        with self.serving(code) as (port, _), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            self.assertEqual(ask("/a"), (503, b"nothing was sent: no socket at this path: back.sock"))
+            self.assertEqual(ask("/tcp"), (503, b"nothing was sent: connection refused: 127.0.0.1:1"))
+            back = socket.socket(socket.AF_UNIX)
+            self.addCleanup(back.close)
+            back.bind(str(place))
+            self.assertEqual(ask("/a"), (503, b"nothing was sent: connection refused: back.sock"))
+            back.listen(8)
+            back.settimeout(20)
+            # Taken and closed, broken off within a long body, and never answered: it may have worked.
+            for size, says in (3, b"closed before the answer"), (900000, b"closed before the answer"), (3, b"not answered in time"):
+                answer = pool.submit(ask, "/a", b"b" * size)
+                client = back.accept()[0]
+                if says.startswith(b"closed"):
+                    if size == 3: request(client)
+                    else: client.recv(1000)
+                    client.close()
+                status, body = answer.result(20)
+                self.assertTrue(status == 502 and says in body and b"nothing was sent" not in body, (size, status, body))
+                client.close()
+            # A kept connection that was closed meanwhile has taken nothing, so the POST goes out again, once.
+            answer = pool.submit(ask, "/a")
+            client = back.accept()[0]
+            told = request(client)
+            self.assertEqual((told["x-forwarded-for"], told["x-forwarded-proto"], told["x-forwarded-host"]), ("127.0.0.1", "http", "a"))
+            client.sendall(good)
+            self.assertEqual(answer.result(20), (200, b"ok"))
+            client.close()
+            answer = pool.submit(ask, "/plain", b"x=1", "X-Forwarded-For: 9.9.9.9\r\nX-Real-IP: 8.8.8.8\r\nForwarded: for=7.7.7.7\r\n")
+            client = back.accept()[0]
+            told = request(client)
+            self.assertEqual(told, {"host": "a", "x-forwarded-for": "9.9.9.9", "x-real-ip": "8.8.8.8", "forwarded": "for=7.7.7.7", "content-length": "3"})
+            client.sendall(good)
+            self.assertEqual(answer.result(20), (200, b"ok"))
+            answer = pool.submit(ask, "/plain")
+            self.assertEqual(request(client), {"host": "a", "content-length": "3"})
+            client.sendall(good)
+            self.assertEqual(answer.result(20), (200, b"ok"))
+            # Closed and nobody there any more: still nothing was sent.
+            client.close()
+            back.close()
+            self.assertEqual(ask("/a"), (503, b"nothing was sent: connection refused: back.sock"))
+
     def test_requests_that_go_on_stay_apart(self):
         """What the review of passOn has found: nothing of one visitor reaches another one, and nothing gets lost."""
         code = '''use http
