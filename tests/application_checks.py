@@ -3757,7 +3757,9 @@ fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2, 3) }
             self.assertLessEqual(kinds[b"500"], 20)
             self.assertGreaterEqual(kinds[b"500"], 5)
             self.assertLessEqual({a.result()[9:12] for a in long}, {b"504", b"500"})
-            state = json.loads(ask("/state").split(b"\r\n\r\n")[1])
+            # The supervisor notes a moment after the answer 504 that this process waits no more.
+            deadline = time.time() + 3
+            while (state := json.loads(ask("/state").split(b"\r\n\r\n")[1]))[15] and time.time() < deadline: time.sleep(.01)
             self.assertEqual((state[1], state[15]), (1, 0))
             self.assertLessEqual(self.descriptors(proc), before + 3)
             # Those that wait when the server stops get their answers.
@@ -3765,6 +3767,8 @@ fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2, 3) }
             time.sleep(.5)
             proc.terminate()
             self.assertEqual([a.result()[9:12] for a in last], [b"200"] * 30)
+            # A second SIGTERM while it ends would count as its reason.
+            self.assertEqual(proc.wait(timeout=12), 0)
 
     def test_requests_go_on_to_another_server(self):
         """passOn hands over headers, bodies, streams and WebSockets, and nothing that belongs to one connection."""
@@ -3828,6 +3832,7 @@ fn main() uses net, args, console, connect, files, clock, random {
         threading.Thread(target=accept, daemon=True).start()
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         for secure in False, True:
             with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, proc):
                 more.clear()
