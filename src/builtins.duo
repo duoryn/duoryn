@@ -213,6 +213,11 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         runtime("__requestHeaders")
         return typeOf(1, 4)
     }
+    if named(id, "requestSecure") && sig == 0 {
+        effect(128)
+        runtime("__requestSecure")
+        return 2
+    }
     if named(id, "requestHeaderLines") && sig == 0 {
         effect(128)
         runtime("__requestHeaderLines")
@@ -238,6 +243,11 @@ fn dispatch(id: Int, sig: Int, args: Int, count: Int) -> Int uses workspace, con
         }
         runtime("__responseHeader")
         return 0
+    }
+    if named(id, "startStream") && sig == 131 {
+        effect(128)
+        runtime("__startSized")
+        return 2
     }
     if named(id, "startStream") && sig == 13 {
         effect(128)

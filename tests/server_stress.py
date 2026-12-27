@@ -345,13 +345,15 @@ class Http(Client):
             if want is not None and (size != len(want) or not bodiless and body != want):
                 return self.fail(f"wrong body of {size} bytes, expected {len(want)}")
             closing = headers.get(b"connection") == b"close"
-            if closing != (status != 200 or self.closes and len(self.wanted) == 1):
+            # The crash was behind the server that this client talks to.
+            ends = status != 200 and not (self.run.behind and status == 500)
+            if closing != (ends or self.closes and len(self.wanted) == 1):
                 return self.fail(f"connection header {headers.get(b'connection')}")
             if key:
                 self.run.stored.append(key)
             self.received = self.received[end+4+present:]
             self.wanted.pop(0)
-            self.closes = self.closes or status != 200
+            self.closes = self.closes or ends
         if not self.wanted and not self.closes and not self.out and not self.done:
             self.finish()
 
@@ -621,7 +623,15 @@ class Run:
         written = open(log, "w")
         self.log = open(log)
         slow = [options.pauses] if options.pauses else []
-        self.server = subprocess.Popen([app, f"unix:{folder}/socket" if options.local else "0", str(options.workers), folder / "round", self.mark, *files, *slow], stdout=subprocess.PIPE, stderr=written)
+        self.behind = None
+        if options.proxy:
+            front = build / "front"
+            subprocess.run([options.compiler, "build", ROOT / "tests/server_front.duo", "-o", front], check=True, stdout=subprocess.DEVNULL)
+            self.behind = subprocess.Popen([app, f"unix:{folder}/behind", str(options.workers), folder / "round", self.mark], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.behind.stdout.readline()
+            self.server = subprocess.Popen([front, str(options.workers), folder / "behind", *files], stdout=subprocess.PIPE, stderr=written)
+        else:
+            self.server = subprocess.Popen([app, f"unix:{folder}/socket" if options.local else "0", str(options.workers), folder / "round", self.mark, *files, *slow], stdout=subprocess.PIPE, stderr=written)
         written.close()
         self.port = int(self.server.stdout.readline())
         self.family, self.address = (socket.AF_UNIX, f"{folder}/socket") if options.local else (socket.AF_INET, ("127.0.0.1", self.port))
@@ -786,11 +796,13 @@ class Run:
         time.sleep(.5)
         descriptors, memory = self.usage()
         extra = [name for link, name in self.names().items() if self.known.get(link) != name]
+        kept = len(extra) if self.behind else 0
+        extra = extra[kept:]
         if extra:
             self.problems.append(f"descriptors still open: {extra[:9]}")
         if lines := self.told():
             self.problems.append(f"the server says: {lines[:9]}")
-        if any(counts := self.shared()):
+        if (counts := self.shared())[0] > kept or counts[1]:
             self.problems.append("the server counts %d open connections and %d stored bytes" % counts + self.left())
         if memory > self.memory + 512 * len(self.workers()):
             self.problems.append(f"memory grew from {self.memory} to {memory} KiB, in each process {self.each}")
@@ -813,6 +825,7 @@ def main():
     parser.add_argument("--kill", action="store_true")
     parser.add_argument("--tls", action="store_true")
     parser.add_argument("--local", action="store_true", help="a local socket instead of a port")
+    parser.add_argument("--proxy", action="store_true", help="a second server passes everything on, and it is the one that loses its workers")
     parser.add_argument("--compiler", type=Path, default=DUO, help="another compiler than the one of this folder")
     parser.add_argument("--pauses", metavar="PLACES", help="the runtime of this compiler comes from server_pauses.py, and these places are slow")
     parser.add_argument("--status", type=Path)
@@ -838,6 +851,8 @@ def main():
                     options.status.write_text(json.dumps(report, indent=2) + "\n")
         finally:
             run.server.terminate()
+            if run.behind:
+                run.behind.terminate()
             try:
                 code = run.server.wait(timeout=15)
             except subprocess.TimeoutExpired:

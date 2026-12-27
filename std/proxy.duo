@@ -18,25 +18,31 @@ private const CLOSED = "the connection was closed before the answer"
 // A longer answer goes on while it comes, and so does one without a length.
 private const WHOLE = 1048576
 
+// A connection to the server: what still goes out, what has come in and nobody has read, and
+// the moment after which nobody waits for more, or 0. `sent` is -1 when the server takes no more.
+private record ProxyLink { id: Int, out: Bytes, sent: Int = 0, data: Bytes = "", over: Bool = false, end: Int }
+
 /// Let another server answer this request, with all headers and the body. Long answers
 /// and event streams go to the visitor as they come, and a WebSocket stays connected as
 /// long as both sides want. The server learns the address of the visitor in
-/// `X-Forwarded-For` and the name that the visitor has asked for in `Host` and
-/// `X-Forwarded-Host`. Return the Response from the handler. An error says why there is
-/// none, usually for the status 502.
+/// `X-Forwarded-For`, the name that the visitor has asked for in `Host` and
+/// `X-Forwarded-Host`, and http or https in `X-Forwarded-Proto`. All headers of the
+/// answer together have at most 8 KiB. Return the Response from the handler. An error
+/// says why there is none, usually for the status 502.
 fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, files, clock, random {
+    if bodyTooLarge() { return Err("the body of the request is larger than bodyLimit allows") }
     let place = hostAndPort(to.server, 80)?
     let end = clientEnd(to.timeoutMillis)?
-    let socket = request.method == "GET" && requestHeader("upgrade").lower() == "websocket" && proxyWords(requestHeaders("connection")).contains("upgrade")
-    let message = proxyHead(request, to, socket)?
+    let socket = request.method == "GET" && request.body.len == 0 && requestHeader("upgrade").lower() == "websocket" && proxyWords(requestHeaders("connection")).contains("upgrade")
+    let message = proxyHead(request, to, socket)? + request.body
     let name = "proxy " + (if to.server.len > 100 { hexText(sha256(to.server)) } else { to.server })
     let safe = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"].contains(request.method)
     var kept = keptConnection(name, 65536, 0)?
     while true {
         let id = if kept != 0 { kept } else { dial(place.host, place.port, name, end)? }
-        match proxyBegins(id, message, request.body, end) {
-            Ok(data) {
-                match proxyAnswer(request, id, data, socket, end) {
+        match proxyFills(ProxyLink { id: id, out: message, end: end }) {
+            Ok(link) {
+                match proxyAnswer(request, to, link, socket) {
                     Ok(response) { return Ok(response) }
                     Err(reason) {
                         closeConnection(id)
@@ -63,57 +69,67 @@ private fn proxyWords(values: List<Bytes>) -> List<Text> {
 private fn proxyName(line: Bytes) -> Text { return lossyText(line.take(line.indexOf(58, 0))).lower() }
 
 private fn proxyHead(request: Request, to: PassTo, socket: Bool) -> Result<Bytes> uses net {
-    // These belong to one connection, or the proxy writes them itself.
-    var without = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "expect", "x-forwarded-for", "x-forwarded-host"]
+    // These belong to one connection, or the proxy writes them itself. The last ones say what
+    // only a proxy can know, so a visitor who sends them wants to deceive.
+    let without = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "expect", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "forwarded"]
+    var own = emptyList<Text>()
     for line in to.headers {
         let data = line.asBytes()
         if data.indexOf(58, 0) == data.len || data.indexOf(13, 0) < data.len || data.indexOf(10, 0) < data.len || data.indexOf(0, 0) < data.len { return Err("expected a header such as \"Name: value\", found " + quoted(line)) }
-        without.push(proxyName(data).trim().replace("_", "-"))
+        own.push(proxyName(data).trim().replace("_", "-"))
     }
     let named = proxyWords(requestHeaders("connection")).filter(word => word != "host")
     var out = (request.method + " " + requestTarget() + " HTTP/1.1\r\n").asBytes()
     for line in requestHeaderLines() {
-        let name = proxyName(line)
         // Some servers take X_Gate for X-Gate.
-        if without.contains(name.replace("_", "-")) || named.contains(name) { continue }
+        let name = proxyName(line).replace("_", "-")
+        if without.contains(name) || own.contains(name) || named.contains(name) { continue }
         out += line
         out += "\r\n".asBytes()
     }
+    let host = requestHeader("host")
+    // HTTP/1.0 knows requests without a host, and HTTP/1.1 does not.
+    if host == "" && !own.contains("host") { out += ("host: " + (if to.server.startsWith("unix:") { "localhost" } else { to.server }) + "\r\n").asBytes() }
     for line in to.headers { out += (line + "\r\n").asBytes() }
-    if requestAddress() != "" && !without.slice(13).contains("x-forwarded-for") { out += ("x-forwarded-for: " + requestAddress() + "\r\n").asBytes() }
-    if requestHeader("host") != "" && !without.slice(13).contains("x-forwarded-host") { out += ("x-forwarded-host: " + requestHeader("host") + "\r\n").asBytes() }
+    for told in [["x-forwarded-for", requestAddress()], ["x-forwarded-host", host], ["x-forwarded-proto", if requestSecure() { "https" } else { "http" }]] {
+        if told[1] != "" && !own.contains(told[0]) { out += (told.join(": ") + "\r\n").asBytes() }
+    }
     if socket { out += "connection: upgrade\r\nupgrade: websocket\r\n".asBytes() }
     if request.body.len > 0 || request.method == "POST" || request.method == "PUT" || request.method == "PATCH" { out += ("content-length: " + intText(request.body.len) + "\r\n").asBytes() }
     return Ok(out + "\r\n".asBytes())
 }
 
-// The next bytes from the server, none at its end. A moment of 0 is no limit. Each second
-// it looks whether the visitor still waits.
-private fn proxyNext(id: Int, end: Int) -> Result<Bytes> uses net, connect, clock {
+// Wait until more has come from the server or it has ended. The rest of the request goes out
+// meanwhile, because a server may answer before it has read everything. Each second it looks
+// whether the visitor still waits.
+private fn proxyNext(from: ProxyLink) -> Result<ProxyLink> uses net, connect, clock {
+    var link = from
     while true {
-        let left = if end == 0 { 1000 } else { min(1000, clientTime(end)) }
-        if waitConnections([id], emptyList<Int>(), left).len > 0 { return receiveData(id, 65536, 1000) }
-        if clientGone() { return Err(GONE) }
-        if end != 0 && monotonicNanos() >= end { return Err("the server has not answered in time") }
+        if link.end != 0 && monotonicNanos() >= link.end { return Err("the server has not answered in time") }
+        if link.sent >= 0 && link.sent < link.out.len { link.sent = sendSome(link.id, link.out, link.sent).getOr(-1) }
+        let sending = if link.sent >= 0 && link.sent < link.out.len { [link.id] } else { emptyList<Int>() }
+        if waitConnections([link.id], sending, if link.end == 0 { 1000 } else { min(1000, clientTime(link.end)) }).len > 0 {
+            match receiveData(link.id, 65536, 0) {
+                Ok(more) {
+                    link.over = more.len == 0
+                    link.data = if link.data.len == 0 { more } else { link.data + more }
+                    return Ok(link)
+                }
+                Err(reason) { if reason != "timed out" { return Err(if link.data.len == 0 { CLOSED } else { reason }) } }
+            }
+        } else if clientGone() { return Err(GONE) }
     }
 }
 
-// Send the request and wait until the head of an answer is complete.
-private fn proxyBegins(id: Int, message: Bytes, body: Bytes, end: Int) -> Result<Bytes> uses net, connect, clock {
-    // A server may answer before it has read everything.
-    match sendData(id, message, clientTime(end)) { Ok(_) { if body.len > 0 { let _ = sendData(id, body, clientTime(end)) } } Err(_) { return Err(CLOSED) } }
-    return proxyFills(id, bytes(0), end)
-}
-
-private fn proxyFills(id: Int, before: Bytes, end: Int) -> Result<Bytes> uses net, connect, clock {
-    var data = before
-    while clientHeadEnd(data, 0) == 0 {
-        if data.len > 65536 { return Err("the headers of the answer are larger than 64 KiB") }
-        let more = match proxyNext(id, end) { Ok(found) { found } Err(reason) { if reason == "connection lost" && data.len == 0 { return Err(CLOSED) } return Err(reason) } }
-        if more.len == 0 { return Err(if data.len == 0 { CLOSED } else { "the connection was closed within the headers of the answer" }) }
-        data = if data.len == 0 { more } else { data + more }
+// Wait until the head of an answer is complete.
+private fn proxyFills(from: ProxyLink) -> Result<ProxyLink> uses net, connect, clock {
+    var link = from
+    while clientHeadEnd(link.data, 0) == 0 {
+        if link.data.len > 65536 { return Err("the headers of the answer are larger than 64 KiB") }
+        link = proxyNext(link)?
+        if link.over { return Err(if link.data.len == 0 { CLOSED } else { "the connection was closed within the headers of the answer" }) }
     }
-    return Ok(data)
+    return Ok(link)
 }
 
 private record ProxyHead { status: Int, kind: Text = "", length: Int = -1, chunked: Bool = false, keep: Bool = true, lines: List<Bytes> = [] }
@@ -151,6 +167,7 @@ private fn proxyReads(head: Bytes) -> Result<ProxyHead> {
         }
         at = stop + 2
     }
+    for c in found.kind.asBytes() { if c < 32 || c > 126 || found.kind.len > 1024 { return Err("the answer has a wrong Content-Type") } }
     // Two lengths in one answer are a known trick, so nothing else comes over this connection.
     if found.chunked && found.length >= 0 { found.keep = false }
     return Ok(found)
@@ -166,50 +183,48 @@ private fn proxyDigits(value: Bytes) -> Int {
     return all
 }
 
-private fn proxyEnds(id: Int, keep: Bool) uses connect { if keep { keepConnection(id) } else { closeConnection(id) } }
-
-private fn proxyAnswer(request: Request, id: Int, start: Bytes, socket: Bool, end: Int) -> Result<Response> uses net, connect, clock {
-    var data = start
-    var stop = clientHeadEnd(data, 0)
-    var head = proxyReads(data.take(stop))?
+private fn proxyAnswer(request: Request, to: PassTo, begun: ProxyLink, socket: Bool) -> Result<Response> uses net, connect, clock {
+    var link = begun
+    var stop = clientHeadEnd(link.data, 0)
+    var head = proxyReads(link.data.take(stop))?
+    if head.status != 101 { link.data = link.data.slice(stop) }
     // Answers such as 103 come before the real one.
     while head.status < 200 && head.status != 101 {
-        data = proxyFills(id, data.slice(stop), end)?
-        stop = clientHeadEnd(data, 0)
-        head = proxyReads(data.take(stop))?
+        link = proxyFills(link)?
+        stop = clientHeadEnd(link.data, 0)
+        head = proxyReads(link.data.take(stop))?
+        if head.status != 101 { link.data = link.data.slice(stop) }
     }
     if head.status == 101 {
         if !socket { return Err("the server changes the protocol, and nobody has asked for it") }
-        joinConnection(id, data)
-        closeConnection(id)
+        if !joinConnection(link.id, link.data) { return Err(if clientGone() { GONE } else { "too many visitors stay connected, see waitLimit" }) }
+        closeConnection(link.id)
         return Ok(Response { body: "" })
     }
-    for line in head.lines {
-        let colon = line.indexOf(58, 0)
-        tryResponseHeader(lossyText(line.take(colon)), line.slice(colon + 2))?
+    let empty = request.method == "HEAD" || head.status == 204 || head.status == 205 || head.status == 304
+    let short = empty || !head.chunked && head.length >= 0 && head.length <= WHOLE
+    let size = if empty { 0 } else { head.length }
+    while short && link.data.len < size {
+        link.end = clientEnd(to.timeoutMillis)?
+        link = proxyNext(link)?
+        if link.over { return Err("the connection was closed within the answer") }
     }
-    let rest = data.slice(stop)
-    if request.method == "HEAD" || head.status == 204 || head.status == 205 || head.status == 304 {
-        proxyEnds(id, head.keep && rest.len == 0)
-        let length = if request.method == "HEAD" && !head.chunked { max(head.length, 0) } else { 0 }
-        if request.method == "HEAD" && (head.chunked || length > WHOLE) && head.status != 204 && head.status != 205 && head.status != 304 { startStream(head.status, head.kind) }
-        return Ok(Response { status: head.status, contentType: head.kind, body: bytes(if length > WHOLE { 0 } else { length }) })
+    // Only now, so that an answer in place of a failed one has none of its headers.
+    responseHeaderLines(head.lines)?
+    if short {
+        proxyEnds(link, head.keep && link.data.len == size)
+        if !empty { return Ok(Response { status: head.status, contentType: head.kind, body: link.data.take(size) }) }
+        // The answer to HEAD tells the length of the one to GET.
+        let told = request.method == "HEAD" && head.status != 204 && head.status != 205 && head.status != 304
+        if told && head.length > WHOLE { startStream(head.status, head.kind, head.length) } else if told && head.length < 0 { startStream(head.status, head.kind) }
+        return Ok(Response { status: head.status, contentType: head.kind, body: bytes(if told && !head.chunked && head.length <= WHOLE { max(head.length, 0) } else { 0 }) })
     }
-    if !head.chunked && head.length >= 0 && head.length <= WHOLE {
-        var body = rest
-        while body.len < head.length {
-            let more = proxyNext(id, end)?
-            if more.len == 0 { return Err("the connection was closed within the answer") }
-            body += more
-        }
-        proxyEnds(id, head.keep && body.len == head.length)
-        return Ok(Response { status: head.status, contentType: head.kind, body: body.take(head.length) })
-    }
-    if !startStream(head.status, head.kind) { return Err(GONE) }
-    match proxyStreams(id, rest, head) {
-        Ok(clean) { proxyEnds(id, head.keep && clean) }
+    if !(if head.chunked || head.length < 0 { startStream(head.status, head.kind) } else { startStream(head.status, head.kind, head.length) }) { return Err(GONE) }
+    link.end = 0
+    match proxyStreams(link, head) {
+        Ok(last) { proxyEnds(last, head.keep && !last.over && last.data.len == 0) }
         Err(reason) {
-            closeConnection(id)
+            closeConnection(link.id)
             // Nobody may take the part for the whole. A handler that fails ends the connection.
             assert(reason == GONE, reason)
         }
@@ -217,42 +232,50 @@ private fn proxyAnswer(request: Request, id: Int, start: Bytes, socket: Bool, en
     return Ok(Response { status: head.status, contentType: head.kind, body: "" })
 }
 
-// Whether nothing is left of the answer that somebody could take for the next one.
-private fn proxyStreams(id: Int, start: Bytes, head: ProxyHead) -> Result<Bool> uses net, connect, clock {
-    var data = start
+// Use the connection again only when nothing is left on it in either direction. Otherwise the
+// next request would become a part of this one, or get its answer.
+private fn proxyEnds(link: ProxyLink, clean: Bool) uses connect { if clean && link.sent == link.out.len { keepConnection(link.id) } else { closeConnection(link.id) } }
+
+private fn proxyStreams(from: ProxyLink, head: ProxyHead) -> Result<ProxyLink> uses net, connect, clock {
+    var link = from
     var left = if head.chunked { 0 } else { head.length }
     while true {
         if head.chunked && left == 0 {
             // The size of the next chunk stands in a line of its own.
-            while data.indexOf(10, 0) == data.len {
-                if data.len > 4096 { return Err("the answer has a broken chunk") }
-                data += proxyMore(id)?
+            while link.data.indexOf(10, 0) == link.data.len {
+                if link.data.len > 4096 { return Err("the answer has a broken chunk") }
+                link = proxyMore(link)?
             }
-            let line = data.indexOf(10, 0)
-            if line == 0 || data[line - 1] != 13 { return Err("the answer has a broken chunk") }
-            left = clientHex(data.take(line - 1))
+            let line = link.data.indexOf(10, 0)
+            if line == 0 || link.data[line - 1] != 13 { return Err("the answer has a broken chunk") }
+            left = clientHex(link.data.take(line - 1))
             if left < 0 { return Err("the answer has a broken chunk") }
-            data = data.slice(line + 1)
-            if left == 0 { return Ok(data == "\r\n".asBytes()) }
+            link.data = link.data.slice(line + 1)
+            if left == 0 {
+                // Lines behind the last chunk are rare, and the connection ends with them.
+                while link.data.len < 2 { link = proxyMore(link)? }
+                if link.data == "\r\n".asBytes() { link.data = "" }
+                return Ok(link)
+            }
         }
         while left != 0 {
-            if data.len == 0 {
-                data = proxyNext(id, 0)?
-                if data.len == 0 { return if left < 0 { Ok(false) } else { Err("the connection was closed within the answer") } }
+            if link.data.len == 0 {
+                link = proxyNext(link)?
+                if link.over { return if left < 0 { Ok(link) } else { Err("the connection was closed within the answer") } }
             }
-            let now = if left < 0 { data.len } else { min(left, data.len) }
-            if !sendPart(data.take(now)) { return Err(GONE) }
-            data = data.slice(now)
+            let now = if left < 0 { link.data.len } else { min(left, link.data.len) }
+            if !sendPart(link.data.take(now)) { return Err(GONE) }
+            link.data = link.data.slice(now)
             if left > 0 { left -= now }
         }
-        if !head.chunked { return Ok(data.len == 0) }
-        while data.len < 2 { data += proxyMore(id)? }
-        if data[0] != 13 || data[1] != 10 { return Err("the answer has a broken chunk") }
-        data = data.slice(2)
+        if !head.chunked { return Ok(link) }
+        while link.data.len < 2 { link = proxyMore(link)? }
+        if link.data[0] != 13 || link.data[1] != 10 { return Err("the answer has a broken chunk") }
+        link.data = link.data.slice(2)
     }
 }
 
-private fn proxyMore(id: Int) -> Result<Bytes> uses net, connect, clock {
-    let more = proxyNext(id, 0)?
-    return if more.len == 0 { Err("the connection was closed within the answer") } else { Ok(more) }
+private fn proxyMore(from: ProxyLink) -> Result<ProxyLink> uses net, connect, clock {
+    let link = proxyNext(from)?
+    return if link.over { Err("the connection was closed within the answer") } else { Ok(link) }
 }

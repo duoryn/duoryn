@@ -1,0 +1,14 @@
+// Stands before the server of server_stress.py and passes everything on.
+use http
+use https
+use proxy
+
+fn handle(req: Request) -> Response uses net, args, connect, files, clock, random {
+    return match passOn(req, PassTo { server: "unix:" + arg(1) }) { Ok(answer) { answer } Err(reason) { Response { status: 502, body: reason } } }
+}
+
+fn main() uses net, args, console, connect, files, clock, random {
+    print(listen(0)?)
+    if argCount() > 2 { useCertificate(arg(2), arg(3))? }
+    serveHttp(handle, parseInt(arg(0))?, 10)
+}
