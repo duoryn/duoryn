@@ -56,14 +56,13 @@ healthy answers in each group, each within 500 ms.
   `"unix:/run/app/app.sock"` with the port 0. Both return the bound port, or an
   error such as a port that is in use.
 - `serveHttp(handle, workers, seconds)` accepts 1–512 isolated workers and
-  a handler deadline of 1–3,600 seconds, defaulting to 30. On timeout the
+  a handler deadline of 1–86,400 seconds, defaulting to 30. On timeout the
   client gets a 504 and the supervisor replaces the worker. A client that
   disconnects may receive no response. Handlers should tolerate retries.
   SIGTERM or SIGINT starts a ten-second drain.
-- Use as many workers as the machine has processors when handlers only
-  compute, and about as many as `db.connections` when almost every request
-  asks PostgreSQL. Use 64 or more when they wait for other services. A pool of 256
-  idle workers took 23 MiB including kernel memory.
+- Use as many workers as the machine has processors. A request that waits for
+  a database or another service holds no worker, see
+  [requests that wait](language.md#requests-that-wait).
 - `requestHeaders(name)` returns a `List<Bytes>` of trimmed field values in
   arrival order. An empty list means absent. `requestHeader(name)` retains
   its first-value text behavior. The path and query remain encoded.

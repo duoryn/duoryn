@@ -468,6 +468,12 @@ fn callWith(name: Int, receiver: Int, origin: Int) -> Int uses workspace, consol
         runtime("__waitConnections")
         return typeOf(1, 1)
     }
+    if count == 1 && named(id, "responseHeaderLines") {
+        checkType(workGet(args), typeOf(1, 4))
+        effect(128)
+        runtime("__responseHeaderLines")
+        return typeOf(2, 2)
+    }
     if count == 1 && named(id, "keepCertificates") {
         checkType(workGet(args), typeOf(1, 4))
         effect(128)

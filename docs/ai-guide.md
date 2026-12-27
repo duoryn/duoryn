@@ -188,7 +188,7 @@ fn main() {
 | `items.reduce(...)`, `items.forEach(...)` | `items.sum(x => x.price)` or a `for` loop |
 | A function in a variable, a field or a list, `return x => ...` | Only a parameter can be a function: `fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T>`, called as `retry(3, () => load(id))` or with a name. It can be called and handed on. `?` in it ends only the function behind `=>`. Write `fn(Text) uses files` when it needs more than `console`. |
 | `a ?? b`, `value.unwrap_or(b)` | `value.getOr(b)` for an `Option` or a `Result` |
-| `await`, `async` | Nothing. A call waits, and other workers go on. `fetchAll` sends several requests at once. |
+| `await`, `async` | Nothing. Write the call. While it waits, the server answers other requests, thousands at the same time. `fetchAll` sends several requests at once. |
 | `Buffer.from(text)`, `text.encode()` | Nothing. A `Text` can stand wherever `Bytes` are wanted, without a copy. The way back is `tryText(bytes)?`. |
 | `load::<User>(x)`, `load[User](x)` | `load<User>(x)` for `fn load<T>(x: Text) -> Result<T>` |
 | Methods inside a type | Functions. `a.f(b)` calls `f(a, b)`. |
@@ -423,7 +423,7 @@ fn main() uses net, clock, console {
 }
 ```
 
-Every worker is a process with its own memory and handles one request at a time. They share the store, `addCounter`, and nothing else. A handler that waits for another server occupies its worker, so give such a service 64 or more. If it mainly asks its own database, about as many workers as database connections (16) are fastest. Waiting clients cost no worker.
+Every worker is a process with its own memory and handles one request at a time. They share the store, `addCounter`, and nothing else. While a handler waits for another server or a database, another process stands in for its worker, so take one worker for each processor. Waiting clients cost no worker.
 
 Work that must not delay an answer belongs into a job. `runEvery(60000, cleanUp)` before `serveHttp` calls `fn cleanUp() uses database { … }` at once and then every minute, in a process of its own.
 
@@ -484,6 +484,7 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | `jobs`, `pgjobs` | `addJob(queue, job)?`, `addJobs(queue, jobs)?`, `scheduleJob(queue, cron, zone, job)?`, `takeJob(queue)?`, `finishJob(queue, job, outcome)?`, `retryJob(queue, job, reason, runAt)?`, `dropJob(queue, job, reason)?`, `keepJob(queue, job)?`, `failedJobs(queue, limit)?`, `restartJob(queue, id)?`, `countJobs(queue)?`. In PostgreSQL also `createJobs(queue)?`, `addJobOn(id, queue, job)?` and `doneJobOn(id, queue, job)?`. |
 | `crypto` | `passwordHash(password)?` for a text to store, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256(bytes)`, `blake2b(bytes, size)`, `hmacSha256(key, bytes)`, `pbkdf2Sha256(password, salt, rounds)`, `argon2id(password, salt, kib, rounds, lanes, size)`, `encryptBytes(key, bytes)?`, `decryptBytes(key, bytes)?`, `sameSecret(a, b)`, `uuid()`, `timeUuid()`, `signToken(payload, key)`, `tokenPayload(token, key, now)?`, `verifyToken(token, keys, TokenRules { issuer: url, audience: name }, now)?` for tokens of an OpenID provider with the text of its JWKS document, `hexText(bytes)`, `base64(bytes)`, `fromBase64(text)?`. With a private key: `privateKey(pem)?`, `signTokenWith(payload, key, kid)?`, `signWith(key, bytes)?`, `publicJson(key, kid)?`, `ed25519Key(secret)?`, `ed25519Sign(secret, bytes)?`, `ed25519Signed(key, bytes, seal)`. Between two sides: `exchangeKey(secret)?`, `sharedSecret(secret, theirs)?`, `hkdfSha256(secret, salt, info, size)?`. For a second step at a login: `loginCodeStep(secret, code, seconds, last)` gives the number to pass as `last` next time, or `None` |
 | `redis` | `redisAt(url)?`, `redisCommand(db, ["HGET", key, field])?` gives a `RedisAnswer`: Nothing, Number(value), Data(value), Items(items) or Refused(reason), `redisAll(db, commands)`, `redisTransaction(db, commands)?`, `redisGet(db, key)?` as an `Option<Bytes>`, `redisSet(db, key, value, expireMillis)?` with 0 for no end, `redisSetNew(db, key, value, expireMillis)?`, `redisDelete(db, key)?`, `redisIncrement(db, key, by)?`, `redisExpire(db, key, millis)?`, `redisPublish(db, channel, bytes)?`, `redisSubscribe(db, channels)?` gives an id for `redisReceive(id, db, millis)?` |
+| `proxy` | `passOn(req, PassTo { server: "127.0.0.1:3000" })?` lets another server answer, with headers, streams and WebSockets |
 | `udp` | `openUdp(host, port)?`, then `nextPacket(id, millis)?` gives a Packet with `sender` and `data`, or `None` when the time is over. `sendPacket(id, address, data)?` with `packet.sender` answers it, and `packetPlace(address)` is for a log |
 | `websocket` | A client: `var s = connectSocket(SocketRequest { url: url })?`, then in a loop `s = nextMessage(s, millis)?` and a `match` on `s.event`, which is Quiet, Message(text), Binary(data) or Closed(code, reason). `sendMessage(s, text)?`, `sendBinary(s, bytes)?`, `pingServer(s)?`, `endSocket(s, 1000, "")?` |
 | `mail` | `mailServer("smtps://user:password@host:465")?`, `sendMail(server, MailMessage { from: a, to: [b], subject: s, text: t })?` gives `answer` and `rejected`. A message also has `html`, `cc`, `bcc`, `replyTo`, `headers`, an `id` against second copies and `files` with `MailFile { name: n, data: bytes }`. `mailUnclear(reason)` |
@@ -521,5 +522,6 @@ fn main() {}
 
 - Native programs run on Linux x86-64. The [portable edition](../portable/README.md) runs console programs on other systems. There `build FILE --library -o NAME.js` makes the public functions of a file without `main` callable from JavaScript, with types for TypeScript. Their values travel as JSON.
 - A request body has at most 1 MiB. `bodyLimit(bytes)` before `serveHttp` changes that, and a larger request gets the status 413. What waits for slow clients has at most 64 MiB, which `bufferLimit(bytes)` changes. Bodies from `staticFile` and `fileBytes` do not count.
+- `workers` in `serveHttp(handle, workers)` is how many requests compute at the same time. One for each processor is right. Requests that wait for a database, another server or the clock do not count, up to 1,024 at once or what `waitLimit(requests)` says before `serveHttp`.
 - An answer of `fetch` has at most 8 MiB unless `maxBytes` says otherwise, and one of PostgreSQL or MySQL 64 MiB. A store has at most 240 MiB of current data, and a function at most 16 parameters.
 - Only a parameter can hold a function. There are no threads with shared memory and there is no debugger yet.

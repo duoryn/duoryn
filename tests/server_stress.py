@@ -263,7 +263,7 @@ class Http(Client):
         self.count["requests"] += 1
         method, path, query, key = rng.choice(METHODS), "/" + "".join(rng.choice("abcXYZ019-._~!$&'()*+,;=:@/") for _ in range(rng.randrange(12))), "", None
         want, choice, program = None, rng.random(), False
-        if path in ("/ws", "/crash", "/big", "/store", "/load", "/program", "/ticks"):
+        if path in ("/ws", "/crash", "/big", "/store", "/load", "/program", "/ticks", "/late"):
             path = "/x"
         if choice < .1:
             size = rng.choice([0, 1, 100, 20000, 32768, 40000, 70000, 300000, rng.randrange(3000000)])
@@ -276,6 +276,9 @@ class Http(Client):
         elif choice < .52:
             method, path, program = "POST", "/program", True
             self.count["other programs"] += 1
+        elif choice < .6:
+            path, query = "/late", str(rng.choice([0, 1, 20, 300, 900]))
+            self.count["requests that wait"] += 1
         headers = [rng.choice(["Host", "host", "HOST"]) + ": x" + " " * rng.randrange(3)]
         headers += [f"X-{rng.randrange(99)}:{rng.choice(['', ' ', chr(9)])}{'v' * rng.randrange(60)}" for _ in range(rng.randrange(6))]
         if rng.random() < .03:
@@ -342,13 +345,17 @@ class Http(Client):
             if want is not None and (size != len(want) or not bodiless and body != want):
                 return self.fail(f"wrong body of {size} bytes, expected {len(want)}")
             closing = headers.get(b"connection") == b"close"
-            if closing != (status != 200 or self.closes and len(self.wanted) == 1):
+            # The crash was behind the server that this client talks to, unless its own worker was killed just then.
+            if closing and self.run.behind and self.run.kill and status == 500 and not self.closes:
+                return self.lose()
+            ends = status != 200 and not (self.run.behind and status == 500)
+            if closing != (ends or self.closes and len(self.wanted) == 1):
                 return self.fail(f"connection header {headers.get(b'connection')}")
             if key:
                 self.run.stored.append(key)
             self.received = self.received[end+4+present:]
             self.wanted.pop(0)
-            self.closes = self.closes or status != 200
+            self.closes = self.closes or ends
         if not self.wanted and not self.closes and not self.out and not self.done:
             self.finish()
 
@@ -618,7 +625,15 @@ class Run:
         written = open(log, "w")
         self.log = open(log)
         slow = [options.pauses] if options.pauses else []
-        self.server = subprocess.Popen([app, f"unix:{folder}/socket" if options.local else "0", str(options.workers), folder / "round", self.mark, *files, *slow], stdout=subprocess.PIPE, stderr=written)
+        self.behind = None
+        if options.proxy:
+            front = build / "front"
+            subprocess.run([options.compiler, "build", ROOT / "tests/server_front.duo", "-o", front], check=True, stdout=subprocess.DEVNULL)
+            self.behind = subprocess.Popen([app, f"unix:{folder}/behind", str(options.workers), folder / "round", self.mark], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.behind.stdout.readline()
+            self.server = subprocess.Popen([front, str(options.workers), folder / "behind", *files], stdout=subprocess.PIPE, stderr=written)
+        else:
+            self.server = subprocess.Popen([app, f"unix:{folder}/socket" if options.local else "0", str(options.workers), folder / "round", self.mark, *files, *slow], stdout=subprocess.PIPE, stderr=written)
         written.close()
         self.port = int(self.server.stdout.readline())
         self.family, self.address = (socket.AF_UNIX, f"{folder}/socket") if options.local else (socket.AF_INET, ("127.0.0.1", self.port))
@@ -665,8 +680,8 @@ class Run:
                         table = at(268438912, 1)[0]
                         head = at(table, 14)
                         capacity = head[5]
-                        return (f"{known}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * capacity + 128 * fd, 16)}, "
-                                f"lock {at(table + 135168 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(table + 4096 + 256 * i, 5) for i in range(head[10])]}")
+                        return (f"{known}, record {at(table + 2232320 + 128 * fd, 16)}, outbox {at(table + 2232320 + 512 * capacity + 128 * fd, 16)}, "
+                                f"lock {at(table + 2232320 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(table + 4096 + 256 * i, 5) for i in range(head[10])]}")
         return ", unknown to the server"
 
     def left(self):
@@ -677,8 +692,8 @@ class Run:
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = at(268438912, 1)[0]
             head = at(table, 6)
-            found = [fd for fd in range(head[4] + 1) if at(table + 135168 + 128 * fd, 1)[0]]
-            return "".join(f"\n  descriptor {fd}, record {at(table + 135168 + 128 * fd, 16)}, outbox {at(table + 135168 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
+            found = [fd for fd in range(head[4] + 1) if at(table + 2232320 + 128 * fd, 1)[0]]
+            return "".join(f"\n  descriptor {fd}, record {at(table + 2232320 + 128 * fd, 16)}, outbox {at(table + 2232320 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
 
     def standing(self):
         """Which system call each process of the server is in, for a server that hangs."""
@@ -740,9 +755,9 @@ class Run:
                 memory.seek(place)
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = words(268438912, 1)[0]
-            head = words(table, 135168 // 8)
-            stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(512))
-            return sum(owner != 0 for owner in words(table + 135168, 16 * (head[4] + 1))[::16]), stored
+            head = words(table, 2232320 // 8)
+            stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(8704))
+            return sum(owner != 0 for owner in words(table + 2232320, 16 * (head[4] + 1))[::16]), stored
 
     def cut(self):
         """How many clients the server has dropped for which reason. Those that take nothing are among them."""
@@ -783,11 +798,13 @@ class Run:
         time.sleep(.5)
         descriptors, memory = self.usage()
         extra = [name for link, name in self.names().items() if self.known.get(link) != name]
+        kept = len(extra) if self.behind else 0
+        extra = extra[kept:]
         if extra:
             self.problems.append(f"descriptors still open: {extra[:9]}")
         if lines := self.told():
             self.problems.append(f"the server says: {lines[:9]}")
-        if any(counts := self.shared()):
+        if (counts := self.shared())[0] > kept or counts[1]:
             self.problems.append("the server counts %d open connections and %d stored bytes" % counts + self.left())
         if memory > self.memory + 512 * len(self.workers()):
             self.problems.append(f"memory grew from {self.memory} to {memory} KiB, in each process {self.each}")
@@ -810,6 +827,7 @@ def main():
     parser.add_argument("--kill", action="store_true")
     parser.add_argument("--tls", action="store_true")
     parser.add_argument("--local", action="store_true", help="a local socket instead of a port")
+    parser.add_argument("--proxy", action="store_true", help="a second server passes everything on, and it is the one that loses its workers")
     parser.add_argument("--compiler", type=Path, default=DUO, help="another compiler than the one of this folder")
     parser.add_argument("--pauses", metavar="PLACES", help="the runtime of this compiler comes from server_pauses.py, and these places are slow")
     parser.add_argument("--status", type=Path)
@@ -835,6 +853,8 @@ def main():
                     options.status.write_text(json.dumps(report, indent=2) + "\n")
         finally:
             run.server.terminate()
+            if run.behind:
+                run.behind.terminate()
             try:
                 code = run.server.wait(timeout=15)
             except subprocess.TimeoutExpired:

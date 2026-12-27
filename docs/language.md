@@ -658,6 +658,7 @@ The compiler carries these modules. Load one with `use NAME`.
 | `postgres` | `postgresAt(url)`, `pgSelect<T>(db, sql, values)` for rows as records, `pgQuery(db, sql, values)`, `pgValue(rows, row, column)`, `pgQueryAll(db, statements)` with `pgStatement(sql, values)` and `pgRecords<T>(answer)` for several statements in one round trip, and `pgBegin(db)`, `pgSelectOn<T>(id, db, sql, values)`, `pgQueryOn(id, db, sql, values)`, `pgFinish(id, db)` for transactions. See [PostgreSQL](#postgresql). |
 | `mysql` | `mysqlAt(url)`, `mysqlSelect<T>(db, sql, values)` for rows as records, `mysqlQuery(db, sql, values)`, `mysqlValue(rows, row, column)`, and `mysqlBegin(db)`, `mysqlSelectOn<T>(id, db, sql, values)`, `mysqlQueryOn(id, db, sql, values)`, `mysqlFinish(id, db)` for transactions, also for MariaDB. See [MySQL and MariaDB](#mysql-and-mariadb). |
 | `redis` | `redisAt(url)`, `redisCommand(db, words)`, `redisAll(db, commands)`, `redisGet`, `redisSet` and more, see [Redis](#redis) |
+| `proxy` | Let another server answer a request: `passOn(request, PassTo { server: "127.0.0.1:3000" })`, see [passing requests on](#passing-requests-on) |
 | `udp` | Packets over UDP: `openUdp(host, port)`, `nextPacket(id, millis)`, `sendPacket(id, address, data)`, `packetPlace(address)`, see [UDP packets](#udp-packets) |
 | `websocket` | A client: `connectSocket(SocketRequest { url: url })`, `nextMessage(socket, millis)`, `sendMessage(socket, text)`, see [WebSocket connections to others](#websocket-connections-to-others) |
 | `mail` | `mailServer(url)` and `sendMail(server, message)`, see [sending mail](#sending-mail) |
@@ -675,6 +676,67 @@ The compiler carries these modules. Load one with `use NAME`.
 The [server](../examples/server.duo) shows how to separate a handler from the listener. `listen(port)?` takes a port of this machine and returns its number, a free one for 0. `serveHttp(handler, workers)` then answers with a supervised pool of 1 to 512 workers. The handler is the name of a function that takes a `Request` and returns a `Response`. Inside of it, `requestQuery()` is the raw query without the question mark, `requestTarget()` the path and the query exactly as sent, and `requestHeader(name)` finds a header whatever the case of its letters. `responseHeader(name, value)` adds a header to the answer. It stops the request when HTTP does not allow the name or the value, and `tryResponseHeader` returns the reason instead, for a value that comes from outside. A Text value holds printable ASCII. A Bytes value may also hold tabs and bytes from 128 on, for headers in Latin-1. See [deployment limits](architecture.md#limits-and-deployment).
 
 A server for other programs on the same machine needs no port. `listenOn("unix:/run/app/app.sock", 0)?` listens on a local socket, a file that nobody reaches over the network, and gives 0. `fetch` calls such a server with `gateway: "unix:/run/app/app.sock"` in its request, and nginx with `proxy_pass http://unix:/run/app/app.sock`. Only who may write to the file can connect. Its rights follow the umask, so usually this is its owner, and a folder of its own keeps everybody else out. The file stays when the server ends, and the next start replaces it. While another server still answers there, or when the file is no socket, `listenOn` gives an error. `requestAddress()` is empty for these clients.
+
+### Requests that wait
+
+There is no `async` and no `await`. A handler calls `fetch`, a database or `sleepMillis` like any other function, and while the call waits, the server answers other requests:
+
+```duoryn
+use client
+use http
+
+fn handle(_req: Request) -> Response uses net, connect, files, clock, random {
+    // Two seconds of waiting here hold up nobody else.
+    return match fetch(FetchRequest { url: "https://ai.example.com/answer" }) {
+        Ok(answer) { Response { body: answer.body } }
+        Err(reason) { Response { status: 502, body: reason } }
+    }
+}
+
+fn main() uses net, connect, files, clock, random {
+    listen(8080)?
+    serveHttp(handle, 8)
+}
+```
+
+`workers` says how many requests compute at the same time, so one for each processor is right. When a request begins to wait, another process stands in for its worker, and it leaves some seconds after it is no longer needed. Every request still has a process and a memory of its own: one that fails, or that takes too long, ends no other.
+
+Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to 8,192, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. Programs that `runProgram` starts and `parallelMap` need processors, so they keep their worker. All requests together still open at most `db.connections` connections to a database. `poolState()` and `metricsText()` tell how many wait.
+
+### Passing requests on
+
+With the module `proxy`, a Duoryn server answers some paths itself and lets another server, in any language, answer the rest:
+
+```duoryn
+use http
+use proxy
+
+fn handle(req: Request) -> Response uses net, connect, files, clock, random, console {
+    if req.path == "/health" { return Response { body: "ok" } }
+    return match passOn(req, PassTo { server: "127.0.0.1:3000" }) {
+        Ok(response) { response }
+        Err(reason) {
+            eprint(reason)
+            Response { status: 502, body: "The application does not answer." }
+        }
+    }
+}
+
+fn main() uses net, connect, files, clock, random, console {
+    listen(8080)?
+    serveHttp(handle, 8)
+}
+```
+
+`server` can also be a local socket such as `"unix:/run/app.sock"`. Headers, body and answer go through as they are. A long answer or an event stream reaches the visitor while it comes, and a WebSocket stays connected as long as both sides want. An event stream ends with the time limit of the handler, which `serveHttp(handle, 8, 86400)` sets to a day.
+
+The other server gets the address of the visitor in `X-Forwarded-For`, the name that the visitor asked for in `Host` and `X-Forwarded-Host`, and `http` or `https` in `X-Forwarded-Proto`. What a visitor sends under these names is dropped, and so are `X-Forwarded-Port`, `X-Real-IP` and `Forwarded`. Only the host stays the choice of the visitor. The same holds for each line in `headers`, as in `PassTo { server: "127.0.0.1:3000", headers: ["X-Gate: " + secret] }`. The connection between the servers has no TLS, so both belong on one machine or into a network of your own. When the other server stops in the middle of an answer, the connection of the visitor ends too, so nobody takes half an answer for a whole one.
+
+`Err` comes when the server cannot be reached, when its answer does not begin within `timeoutMillis` or an answer of up to 1 MiB pauses for longer, when that answer breaks the rules of HTTP or has more than 8 KiB of headers, and when the body of the request is larger than `bodyLimit`. None of the headers of a failed answer stays, so you can write one of your own.
+
+Each WebSocket holds a process while it is open, about 135 KiB, and counts towards `waitLimit`. One process in eight stays free for ordinary requests, and further WebSockets get `Err`. With the usual limit about 900 fit.
+
+An event stream holds a process in the same way, whether `passOn` or your own handler sends it, and no process stays free for others there. When all of them wait for five seconds, the server says so on standard error. So choose a `waitLimit` above the number of streams that you expect, and let the proxy in front of a public server limit the connections of each address, or one visitor can take them all.
 
 What slow clients have not taken yet waits in the server, for all of them together up to 64 MiB. `bufferLimit(bytes)` before `serveHttp` changes that. Above it the client with the most bytes loses its connection, and the server says so on standard error. To many WebSocket clients, send with `sendSocket(id, text)` without a thought about slow ones, because it does not wait for them. When every message replaces the one before, such as prices or positions, leave it out for a client that is behind:
 
@@ -833,7 +895,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.13.0.vsix
+code --install-extension duoryn-0.14.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1373,12 +1435,12 @@ A connection goes back to the others as it is. A setting that you change with
 64 MiB. Ask for more rows in parts, for example with
 `where id > $1 order by id limit 1000`.
 
-If almost every request needs the database, take about as many workers as
-connections, since more of them only wait for each other. In a trial on one
-machine with 12 processors, 64 clients and 16 connections, 16 workers answered
-102,000 requests per second with one query each, and 64 workers 67,000.
+Requests that wait for the database [hold no worker](#requests-that-wait), so one
+worker for each processor is right here too. More connections than the database has
+processors rarely make it faster. Requests that find all connections in use wait for
+the next free one.
 
-On the same machine, a local socket saves a quarter of the time of a small
+On one machine, a local socket saves a quarter of the time of a small
 query: `postgres://app@/shop?host=/run/postgresql`, with `&port=5433` for
 another port than 5432. For encryption see
 [encrypted connections](#encrypted-connections).

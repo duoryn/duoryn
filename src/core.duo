@@ -2109,8 +2109,10 @@ fn __lockAs(path: Int, write: Bool, now: Int) -> Int {
     while true {
         let fd = __open(__dup(path), flags)
         if fd < 0 { return __createError(path, fd) }
+        if now == 0 { __handlerWaits() }
         var locked = __sys(73, fd, kind + now, 0, 0, 0, 0)
         while locked == -4 { locked = __sys(73, fd, kind + now, 0, 0, 0, 0) }
+        __handlerGoesOn()
         if locked != 0 {
             __close(fd)
             if locked == -11 {
@@ -2603,8 +2605,8 @@ fn __copyFile(file: Int) -> Int {
 // The workers of a pool share one descriptor table, and nothing is closed when one of
 // them dies. So behind the pages of the shared region stands a word for each number. It
 // says to whom the file belongs: 0 for nobody or a connection, 1 + i for worker i and
-// 1023 for what was open before serveHttp. 1024 more says that the worker writes it or
-// locks it. From 4096 on it counts how often this has changed. The word at +1120 of the
+// 16383 for what was open before serveHttp. 16384 more says that the worker writes it or
+// locks it. From 65536 on it counts how often this has changed. The word at +1120 of the
 // region has the highest number that a worker has had.
 //
 // Who opens, passes on or closes a file does it between two calls of __httpMark. The
@@ -2617,7 +2619,7 @@ fn __fileUse(fd: Int) -> Int {
 fn __fileBelongs(fd: Int, owner: Int) {
     if fd >= __word(__word(268438912) + 40) { return }
     let use = __fileUse(fd)
-    __store(use, (__word(use) / 4096 + 1) * 4096 + owner)
+    __store(use, (__word(use) / 65536 + 1) * 65536 + owner)
 }
 
 // The result of opening a file. From now on it belongs to this worker.
@@ -2631,7 +2633,7 @@ fn __ownFile(fd: Int, writes: Bool) -> Int {
     var top = __word(pool + 1120)
     while fd > top && !__cas(pool + 1120, top, fd) { top = __word(pool + 1120) }
     var owner = __word(268438928) / 2
-    if writes { owner += 1024 }
+    if writes { owner += 16384 }
     __fileBelongs(fd, owner)
     return fd
 }
@@ -2655,7 +2657,7 @@ fn __filesBefore(capacity: Int) {
     let n = __min(1024, capacity)
     for fd in 0..n { __store(list + 8 * fd, fd) }
     __sys(7, list, n, 0, 0, 0, 0)
-    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), 1023) } }
+    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), 16383) } }
 }
 
 fn __close(fd: Int) -> Int {
@@ -2826,7 +2828,9 @@ fn __workSleep(p: Int, value: Int, end: Int) -> Bool {
         let until = __min(end, now + 100000000)
         __store(268438256, until / 1000000000)
         __store(268438264, until % 1000000000)
+        __handlerWaits()
         __sys(202, p, 9, __and(value, 4294967295), 268438256, 0, 4294967295)
+        __handlerGoesOn()
     }
     return true
 }
@@ -4695,7 +4699,9 @@ fn __dbWait(fd: Int, state: Int) -> Bool {
     }
     if now - __word(state + 8) >= 2000000000 || now - __word(state) >= 30000000000 { return false }
     let pause = __word(state + 32)
+    __handlerWaits()
     __pause(pause)
+    __handlerGoesOn()
     if pause < 500000 { __store(state + 32, 2 * pause) }
     return true
 }
@@ -6007,6 +6013,38 @@ fn __requestHeaders(name: Int) -> Int {
     return values
 }
 
+// Every header as it came, with its name in lower case: `name: value`.
+fn __requestHeaderLines() -> Int {
+    var lines = __references(0)
+    if __word(268435528) != 0 {
+        var p = __word(268438104)
+        let end = __word(268438112)
+        while p < end {
+            let next = __find(p, end, 13)
+            let colon = __find(p, next, 58)
+            let first = __space(colon + 1, next)
+            var last = next
+            while last > first && (__byte(last - 1) == 32 || __byte(last - 1) == 9) { last -= 1 }
+            let size = colon - p
+            if colon < next {
+                let line = __bytes(size + 2 + last - first, 0)
+                let to = __addr(line, 0)
+                for i in 0..size {
+                    var c = __byte(p + i)
+                    if c >= 65 && c <= 90 { c += 32 }
+                    __writeByte(to + i, c)
+                }
+                __writeByte(to + size, 58)
+                __writeByte(to + size + 1, 32)
+                __copy(to + size + 2, first, last - first)
+                lines = __listPush(lines, line)
+            }
+            p = next + 2
+        }
+    }
+    return lines
+}
+
 fn __requestHeader(name: Int) -> Int {
     var value = ""
     if __word(268435528) != 0 {
@@ -6066,6 +6104,40 @@ fn __tryResponseHeader(name: Int, value: Int, wide: Int) -> Int {
     __addHeader(name, value)
     return __success(1, 0)
 }
+
+// Add all of these lines or none, each as `Name: value`.
+fn __responseHeaderLines(lines: Int) -> Int {
+    let size = __word(268438120)
+    let date = __word(268439040)
+    for i in 0..__word(lines) {
+        let line = __word(lines + 32 + 8 * i)
+        let n = __word(line)
+        var colon = 0
+        while colon < n && __byte(__addr(line, colon)) != 58 { colon += 1 }
+        var problem = 0
+        if colon == n { problem = __join("expected a header such as \"Name: value\", found ", __quote(__excerpt(__dup(line), 0))) } else {
+            var from = colon + 1
+            while from < n && (__byte(__addr(line, from)) == 32 || __byte(__addr(line, from)) == 9) { from += 1 }
+            let name = __slice(__dup(line), 0, colon)
+            let value = __slice(__dup(line), from, n)
+            problem = __badHeader(name, value, 1)
+            if problem == 0 { __addHeader(name, value) } else {
+                __drop(name)
+                __drop(value)
+            }
+        }
+        if problem != 0 {
+            __store(268438120, size)
+            __store(268439040, date)
+            __drop(lines)
+            return __error(problem)
+        }
+    }
+    __drop(lines)
+    return __success(1, 0)
+}
+
+fn __requestSecure() -> Bool { return __word(268435528) != 0 && __word(268500592) != 0 }
 
 fn __responseHeader(name: Int, value: Int, wide: Int) {
     let problem = __badHeader(name, value, wide)
@@ -6232,7 +6304,9 @@ fn __streamPush(fd: Int, p: Int, n: Int, flags: Int) -> Bool {
         done += k
         if done == n { return true }
         __store(268438256, 17179869184 + fd)
+        __handlerWaits()
         let ready = __sys(7, 268438256, 1, 500, 0, 0, 0)
+        __handlerGoesOn()
         if ready < 0 && ready != -4 || __streamYields(fd) { return false }
         if ready > 0 {
             look = -1
@@ -6272,9 +6346,11 @@ fn __streamYields(fd: Int) -> Bool {
     __store(box + 40, __word(box + 40) + 1)
     let since = __word(e + 104)
     if __word(box + 40) < 2 || since > tick - 4 { return false }
-    let workers = __word(pool + 80)
+    // While the pool can grow, a slow reader keeps nobody waiting.
+    let workers = __word(pool + 1136)
+    if workers < __word(pool + 1152) { return false }
     var waiting = 0
-    for i in 0..workers {
+    for i in 0..__word(pool + 1168) {
         let other = __word(__httpSlot(i) + 24) % 4294967296 - 1
         if other >= 0 && __word(__httpEntry(other) + 24) != 6 && __word(__outboxAt(pool, other) + 48) >= tick - 1 {
             waiting += 1
@@ -6288,7 +6364,15 @@ fn __streamYields(fd: Int) -> Bool {
     return true
 }
 
-fn __startStream(status: Int, mime: Int) -> Bool {
+fn __startStream(status: Int, mime: Int) -> Bool { return __streamBegins(status, mime, -1) }
+
+fn __startSized(status: Int, mime: Int, length: Int) -> Bool {
+    if length < 0 { __tooSmallOrLarge("expected a length of at least 0 bytes", length) }
+    return __streamBegins(status, mime, length)
+}
+
+// With a length the parts go out as they are, in mode 5, and 268502024 counts what is left.
+fn __streamBegins(status: Int, mime: Int, length: Int) -> Bool {
     if status < 200 || status > 599 || status == 204 || status == 205 || status == 304 { __tooSmallOrLarge("expected the status of an answer with a body, from 200 to 599 without 204, 205 and 304", status) }
     if !__httpMime(mime) { __end(__badMime(mime)) }
     if __word(268439024) != 0 { __end("this answer has started already") }
@@ -6297,10 +6381,13 @@ fn __startStream(status: Int, mime: Int) -> Bool {
         if __word(__word(268438912)) != 0 { __store(268438992, 0) }
         __httpDue(__word(268435528) - 1, false)
         var mode = 1
-        if __word(268439000) == 0 { mode = 2 __store(268438992, 0) }
+        if length >= 0 { mode = 5 } else if __word(268439000) == 0 { mode = 2 __store(268438992, 0) }
+        __store(268502024, length)
         __httpGives(__word(268435528) - 1, __httpEntry(__word(268435528) - 1))
         let out = __map(16384)
-        let n = __httpHead(out, status, mime, -mode, __word(268438992) != 0)
+        var size = length
+        if length < 0 { size = -mode }
+        let n = __httpHead(out, status, mime, size, __word(268438992) != 0)
         ok = __streamWrite(out, n, 0)
         __free(out, 16384)
         if !ok { mode = 3 }
@@ -6313,7 +6400,12 @@ fn __startStream(status: Int, mime: Int) -> Bool {
 fn __sendPart(part: Int) -> Bool {
     let mode = __word(268439024)
     let n = __word(part)
-    if __word(268435528) != 0 && mode != 1 && mode != 2 && mode != 3 { __end("sendPart needs startStream before it") }
+    if __word(268435528) != 0 && mode != 1 && mode != 2 && mode != 3 && mode != 5 { __end("sendPart needs startStream before it") }
+    if mode == 5 && __word(268437576) == 0 {
+        let left = __word(268502024) - n
+        if left < 0 { __end(__join(__join("this answer has ", __intText(-left)), " bytes more than startStream has announced")) }
+        __store(268502024, left)
+    }
     var ok = __word(268435528) != 0 && mode != 3
     if ok && n > 0 && __word(268437576) == 0 {
         var p = 268439120
@@ -6366,10 +6458,148 @@ fn __clientGone() -> Bool {
     return n == 0 || n < 0 && n != -11 && n != -4
 }
 
+// Tie the client to another server: first come these bytes for the client, and then
+// whatever one of them sends goes to the other, until one ends. This is for what follows
+// a change of the protocol, such as WebSocket. The time limit of the handler does not
+// count here. A side whose bytes still wait gives no more, so nothing piles up. One that
+// takes nothing for 30 seconds is cut off. False means that nothing has begun.
+fn __joinConnection(id: Int, first: Int) -> Bool {
+    let fd = __word(268435528) - 1
+    let slot = __word(268438920)
+    if __word(268439024) != 0 { __end("this answer has started already") }
+    let link = __linkEntry(id)
+    if fd < 0 || slot == 0 || link == 0 || __word(link + 40) != 0 || !__joinFits(slot) {
+        __drop(first)
+        return false
+    }
+    __timeLimit(0)
+    __store(268439024, 3)
+    __store(268438992, 0)
+    __httpDue(fd, false)
+    let e = __httpEntry(fd)
+    let other = id % 4294967296
+    var done = 0
+    var ok = true
+    while ok && done < __word(first) {
+        let size = __chunk(first, done)
+        ok = __clientPush(fd, __addr(first, done), size, 0, true)
+        done += size
+    }
+    __drop(first)
+    // A client that has gone without a word is found out after two minutes.
+    __store(268438256, 1)
+    __sys(54, fd, 1, 9, 268438256, 4, 0)
+    __store(268438256, 60)
+    __sys(54, fd, 6, 4, 268438256, 4, 0)
+    __store(268438256, 15)
+    __sys(54, fd, 6, 5, 268438256, 4, 0)
+    __store(268438256, 4)
+    __sys(54, fd, 6, 6, 268438256, 4, 0)
+    // What waits for the server lies at `out`, and what waits for the client at `back`.
+    // An early message of the client has come with the request.
+    let room = __room(131072)
+    var out = __word(268438936) + __word(268439008)
+    var outs = __word(268439016) - __word(268439008)
+    __store(268439016, __word(268439008))
+    var back = 0
+    var backs = 0
+    // When each side has taken something, or had nothing to take.
+    var outMoved = __nanos()
+    var backMoved = outMoved
+    var deaf = false
+    var ends = false
+    while ok && !(ends && outs == 0 && backs == 0) && !__stopping() {
+        let now = __nanos()
+        if outs == 0 && !ends && !deaf {
+            out = room
+            outMoved = now
+            var n = __tlsRest(out, 16384)
+            if n == 0 { n = __clientRead(fd, e, out, 65536) }
+            if n > 0 { outs = n } else if n != -11 && n != -4 { ends = true }
+        }
+        if backs == 0 && !ends {
+            backMoved = now
+            let n = __sys(45, other, room + 65536, 65536, 64, 0, 0)
+            if n > 0 {
+                back = room + 65536
+                backs = n
+                if __word(268500592) != 0 {
+                    backs = __tlsSeal(fd, room + 65536, n, -1, __word(268500592) + 70656)
+                    back = __word(268500592) + 70656
+                }
+            } else if n != -11 && n != -4 || deaf { ends = true }
+        }
+        var goes = false
+        if outs > 0 {
+            let n = __httpPush(other, out, outs, 0)
+            if n > 0 {
+                out += n
+                outs -= n
+                outMoved = now
+                goes = true
+            } else if n < 0 {
+                // The server has closed. What it has sent before is still for the client.
+                outs = 0
+                deaf = true
+                goes = true
+            }
+        }
+        if backs > 0 {
+            let n = __httpPush(fd, back, backs, 0)
+            if n > 0 {
+                back += n
+                backs -= n
+                backMoved = now
+                goes = true
+            } else if n < 0 { ok = false }
+        }
+        if outs > 0 && now - outMoved > 30000000000 || backs > 0 && now - backMoved > 30000000000 { ok = false }
+        if ok && !goes && !(ends && outs == 0 && backs == 0) {
+            // 1 stands for input and 4 for room. A side of which nothing is asked stays out
+            // with the number -1, or its end would wake this process again and again.
+            var client = 0
+            var server = 0
+            if outs == 0 && !ends && !deaf { client = 1 }
+            if backs > 0 { client += 4 }
+            if backs == 0 && !ends { server = 1 }
+            if outs > 0 { server += 4 }
+            __store(268438256, 4294967295)
+            __store(268438264, 4294967295)
+            if client != 0 { __store(268438256, client * 4294967296 + fd) }
+            if server != 0 { __store(268438264, server * 4294967296 + other) }
+            __handlerWaits()
+            __sys(7, 268438256, 2, 1000, 0, 0, 0)
+            __handlerGoesOn()
+        }
+    }
+    __free(room, 131072)
+    return true
+}
+
+// Mark this process as joined, unless too few would stay for other requests: one in eight.
+fn __joinFits(slot: Int) -> Bool {
+    let pool = __word(268438912)
+    let most = __word(pool + 1152)
+    __store(slot + 48, 1)
+    var joined = 0
+    for i in 0..__word(pool + 1168) { if __word(__httpSlot(i) + 48) == 1 { joined += 1 } }
+    if joined <= most - __httpLater(most / 8, 1) { return true }
+    __store(slot + 48, 0)
+    if __httpSeldom(pool + 1064) { __eprint(__join(__join("a visitor was not joined with another server, because ", __intText(joined - 1)), " others are and the rest of the processes stays for requests, see waitLimit")) }
+    return false
+}
+
 // The returned response supplies an optional last part.
 fn __endStream(response: Int) -> Bool {
     if !__sendPart(__dup(__word(response + 48))) { return false }
     if __word(268439024) == 2 || __word(268437576) != 0 { return true }
+    if __word(268439024) == 5 {
+        // The client goes on waiting for the rest, so only the end of the connection tells it.
+        // When it has gone itself, nothing is wrong with the handler.
+        if __word(268502024) > 0 && __clientGone() { return false }
+        if __word(268502024) > 0 { __end(__join(__join("this answer lacks ", __intText(__word(268502024))), " of the bytes that startStream has announced")) }
+        return true
+    }
     return __streamWrite("0\r\n\r\n" + 24, 5, 0)
 }
 
@@ -6400,7 +6630,7 @@ fn __endStream(response: Int) -> Bool {
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
 // half, number of requests, from +64 on the length
 // and the text of what it answers, at +184 the number that __httpMark raises, and behind
-// it the words of __httpTotal. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +135168: owner,
+// it the words of __httpTotal. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +2232320: owner,
 // generation, deadline, phase, store, stored
 // bytes, header length, end, four chunk fields, keep, start, reserved bytes
 // and flags. In phase 4 the store holds what waits in memory, from +40 to +56,
@@ -6412,9 +6642,9 @@ fn __endStream(response: Int) -> Bool {
 // 7 outgoing and 8 the handshake of TLS.
 fn __httpEntry(fd: Int) -> Int { return __recordAt(__word(268438912), fd) }
 fn __httpSlot(index: Int) -> Int { return __word(268438912) + 4096 + 256 * index }
-fn __recordAt(table: Int, fd: Int) -> Int { return table + 135168 + 128 * fd }
+fn __recordAt(table: Int, fd: Int) -> Int { return table + 2232320 + 128 * fd }
 fn __nameAt(table: Int, fd: Int) -> Int { return __recordAt(table, __word(table + 40) + fd) }
-fn __outboxAt(table: Int, fd: Int) -> Int { return table + 135168 + 512 * __word(table + 40) + 128 * fd }
+fn __outboxAt(table: Int, fd: Int) -> Int { return table + 2232320 + 512 * __word(table + 40) + 128 * fd }
 
 fn __atomicAdd(p: Int, change: Int) {
     var old = __word(p)
@@ -6562,7 +6792,7 @@ fn __httpStored() -> Int { return __httpSum(0) }
 fn __httpSum(kind: Int) -> Int {
     let pool = __word(268438912)
     var total = __word(pool + 24 + 1056 * kind)
-    for i in 0..__word(pool + 80) + __word(268499984) { total += __word(__httpSlot(i) + 216 + 8 * kind) }
+    for i in 0..__word(pool + 1168) { total += __word(__httpSlot(i) + 216 + 8 * kind) }
     return total
 }
 
@@ -7366,6 +7596,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
         // The supervisor may have answered an overdue request already. It
         // ends this process next, so do not touch the connection again.
         while !__cas(slot + 8, tick, 0) { __pause(1000000000) }
+        __store(slot + 48, 0)
         __turnOver()
         let stream = __word(268439024)
         var keep = __word(268438992) != 0 && __word(pool) == 0
@@ -7448,6 +7679,8 @@ fn __httpAccept(callback: Int) {
     let pool = __word(268438912)
     let listener = __word(268435520) - 1
     var held = 0
+    // Somebody else may have the number of the listener once the server stops.
+    if __stopping() { return }
     while true {
         __httpMark()
         let fd = __sys(288, listener, 0, 0, 526336, 0, 0)
@@ -7473,7 +7706,7 @@ fn __httpAccept(callback: Int) {
                 __sys(233, __word(268439032), 3, listener, 268438976, 0, 0)
                 return
             }
-        } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 {
+        } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 || fd == -95 {
             if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
             return
         }
@@ -7688,13 +7921,19 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
     let listener = __word(268435520) - 1
     let queue = __word(268439032)
     let event = 268438960
+    let extra = index >= __word(__word(268438912) + 80) + __word(268499984)
     // A predecessor may have died between two clients.
     __httpAccept(callback)
     while true {
         var wait = -1
+        if extra { wait = 500 }
         if __canTrim() || __word(268439360) != 0 || __word(268500632) != 0 { wait = 100 }
         let n = __sys(232, queue, event, 1, wait, 0, 0)
         if n == 0 {
+            if extra && __httpLeaves() {
+                __store(__httpSlot(index) + 40, -1)
+                __quit(0)
+            }
             __trimPages()
             __store(268501976, __word(268437536))
             if __word(268439360) != 0 { __sys(28, __word(268439168), 1187840, 4, 0, 0, 0) }
@@ -7773,7 +8012,7 @@ fn __httpOverdue(workers: Int, limit: Int) {
     for i in 0..workers {
         let slot = __httpSlot(i)
         let since = __word(slot + 8)
-        if since > 0 && tick - since > limit && __cas(slot + 8, since, -1) {
+        if since > 0 && tick - since > limit && __word(slot + 48) == 0 && __cas(slot + 8, since, -1) {
             let fd = __word(slot + 24) % 4294967296 - 1
             var ending = " s and was ended"
             // The answer follows in __httpBury, when nobody else can write any more.
@@ -7836,14 +8075,14 @@ fn __httpMissing(seen: Int, processes: Int) {
         var number = 0
         var family = 0
         // What was open before serveHttp belongs to the program.
-        if fd != __word(268435520) - 1 && __word(__fileUse(fd)) != 1023 { family = __httpHome(fd) }
+        if fd != __word(268435520) - 1 && __word(__fileUse(fd)) != 16383 { family = __httpHome(fd) }
         if family > 0 {
             let e = __httpEntry(fd)
             __store(note + 8, __word(e + 8))
             if __word(e) == 0 { number = __httpNumber(fd) }
         } else if family == -88 {
             let use = __word(__fileUse(fd))
-            if use % 1024 == 0 && (use != 0 || fd < 1024) && __httpIsFile(fd) {
+            if use % 16384 == 0 && (use != 0 || fd < 1024) && __httpIsFile(fd) {
                 __store(note + 8, use)
                 number = -1
             }
@@ -7931,12 +8170,93 @@ fn __httpScrap(fd: Int, process: Int) {
 // Whether a descriptor belongs to a living process that no other worker has started.
 fn __httpStarts(slot: Int, fd: Int) -> Bool {
     if __askProcess(fd) != 0 { return false }
-    for i in 0..__word(__word(268438912) + 80) + __word(268499984) {
+    for i in 0..__word(__word(268438912) + 1168) {
         let other = __httpSlot(i)
         let ends = __programEnds(other)
         if other != slot && __word(ends + 32) != 0 && __number32(ends + 24) == fd { return false }
     }
     return true
+}
+
+// A handler that waits, for another server, a store, a lock, a program, a slow reader or
+// the clock, needs no processor. So another process stands in for its worker meanwhile,
+// and `workers` of them are always there to compute. The word at +40 of a record is 1
+// while its process waits and -1 when it leaves because there are too many.
+//
+// The words of the pool: how many wait at +1128, workers with those that stand in at
+// +1136, 1 at +1144 when the supervisor has been called, the most processes at +1152, how
+// many may leave at +1160 and the records in use at +1168. A process can die between its
+// own word and the sum, so the supervisor counts again at every tick. A wrong sum starts
+// one process too many or too late, and nothing else depends on it.
+fn __handlerWaits() {
+    let slot = __word(268438920)
+    if slot == 0 || __word(268500448) != 0 || __word(slot + 40) != 0 { return }
+    let pool = __word(268438912)
+    __store(slot + 40, 1)
+    __atomicAdd(pool + 1128, 1)
+    let all = __word(pool + 1136)
+    if all - __word(pool + 1128) < __word(pool + 80) && all < __word(pool + 1152) && __cas(pool + 1144, 0, 1) { __httpCalls(pool) }
+}
+
+// SIGURG only wakes the supervisor, which then counts for itself.
+fn __httpCalls(pool: Int) { __sys(62, __word(pool + 56), 23, 0, 0, 0, 0) }
+
+fn __handlerGoesOn() {
+    let slot = __word(268438920)
+    if slot == 0 || __word(slot + 40) != 1 { return }
+    __store(slot + 40, 0)
+    __atomicAdd(__word(268438912) + 1128, -1)
+}
+
+// The processes that can compute now. Jobs stand between `workers` and `all`.
+fn __httpAwake(workers: Int, all: Int) -> Int {
+    let pool = __word(268438912)
+    let sum = __word(pool + 1128)
+    var here = 0
+    var waiting = 0
+    for i in 0..__word(pool + 1168) {
+        let slot = __httpSlot(i)
+        if (i < workers || i >= all) && __word(slot) > 0 {
+            here += 1
+            if __word(slot + 40) == 1 { waiting += 1 }
+        }
+    }
+    __store(pool + 1136, here)
+    if waiting != sum { __cas(pool + 1128, sum, waiting) }
+    return here - waiting
+}
+
+// Whether this process, which has nothing to do, leaves.
+fn __httpLeaves() -> Bool {
+    let place = __word(268438912) + 1160
+    var left = __word(place)
+    while left > 0 {
+        if __cas(place, left, left - 1) { return true }
+        left = __word(place)
+    }
+    return false
+}
+
+// The record of a process that stood in for others is free. What it has counted moves to
+// the pool, and the records in use end with the last one that somebody has.
+fn __httpFreeSlot(index: Int, all: Int) {
+    let pool = __word(268438912)
+    let slot = __httpSlot(index)
+    for kind in 0..2 {
+        let sum = pool + 24 + 1056 * kind
+        __store(sum, __word(sum) + __word(slot + 216 + 8 * kind))
+        __store(slot + 216 + 8 * kind, 0)
+    }
+    var top = __word(pool + 1168)
+    while top > all && __word(__httpSlot(top - 1)) == 0 { top -= 1 }
+    __store(pool + 1168, top)
+}
+
+// The most requests that wait at the same time beside the workers.
+fn __waitLimit(limit: Int) {
+    if limit < 0 || limit > 8192 { __tooSmallOrLarge("expected a wait limit of 0 to 8192 requests", limit) }
+    if __word(268438920) != 0 { __fail("waitLimit belongs in main, before serveHttp\n") }
+    __store(268500960, limit + 1)
 }
 
 // Release what a dead worker held in the shared descriptor table. The client gets
@@ -7962,9 +8282,9 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     }
     __endProgram(ends)
     for fd in 3..__word(__word(268438912) + 1120) + 1 {
-        let use = __word(__fileUse(fd)) % 4096
-        if use % 1024 == index + 1 {
-            if use > 1024 { __httpScrap(fd, __word(slot)) }
+        let use = __word(__fileUse(fd)) % 65536
+        if use % 16384 == index + 1 {
+            if use > 16384 { __httpScrap(fd, __word(slot)) }
             __fileBelongs(fd, 0)
             __sys(3, fd, 0, 0, 0, 0, 0)
         }
@@ -7973,7 +8293,7 @@ fn __httpBury(index: Int, late: Int) -> Bool {
         let e = __httpEntry(fd)
         // It may have died within a frame. Nobody closes a connection while its lock
         // is taken.
-        if __cas(__socketTag(fd), tag, 1026) {
+        if __cas(__socketTag(fd), tag, 17410) {
             if __word(e + 24) == 6 { __socketBreak(fd, e) }
             __store(__socketTag(fd), 0)
         }
@@ -8026,7 +8346,7 @@ fn __httpAgain(number: Int) {
 }
 
 fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
-    if seconds < 1 || seconds > 3600 { __tooSmallOrLarge("expected a time limit of 1 to 3600 seconds for each request", seconds) }
+    if seconds < 1 || seconds > 86400 { __tooSmallOrLarge("expected a time limit of 1 to 86400 seconds for each request", seconds) }
     let listener = __word(268435520) - 1
     if listener < 0 { __fail("a server needs listen(port) or listenOn(host, port) before serveHttp\n") }
     if workers < 1 || workers > 512 { __tooSmallOrLarge("expected 1 to 512 workers", workers) }
@@ -8060,7 +8380,7 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     let queue = __sys(291, 524288, 0, 0, 0, 0, 0)
     if pool <= 0 || queue < 0 { __fail("cannot allocate server state\n") }
     __store(268438912, pool)
-    __store(268438928, 1026)
+    __store(268438928, 17410)
     __store(268438936, buffers)
     __store(268438944, buffers + 32768)
     __store(268438952, buffers + 49152)
@@ -8070,10 +8390,15 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     __store(pool + 40, capacity)
     __store(pool + 56, parent)
     __store(pool + 80, workers)
+    __store(pool + 1168, all)
+    var most = workers + 1024
+    if __word(268500960) > 0 { most = workers + __word(268500960) - 1 }
+    __store(pool + 1152, most)
     __filesBefore(capacity)
     __httpClock()
     __store(pool + 48, 1)
-    __store(mask, 81922)
+    // SIGINT, SIGTERM, SIGCHLD and SIGURG, with which a worker calls.
+    __store(mask, 4276226)
     __store(delay, 1)
     // Accepted sockets inherit the no-delay option from the listener.
     __store(268438976, 2147483649)
@@ -8088,6 +8413,8 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
         __store(268500592, secure)
     }
     var stopped = 0
+    var ending = false
+    var full = 0
     var deadline = 0
     var running = 0
     var quiet = 0
@@ -8095,7 +8422,10 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     var retry = 0
     var looks = 0
     var again = false
-    let seen = __sys(9, 0, 17 * capacity + 4096, 3, 34, -1, 0)
+    var later = 0
+    var spare = -1
+    var ticks = 0
+    let seen = __sys(9, 0, 17 * capacity + 69632, 3, 34, -1, 0)
     if seen <= 0 { __fail("cannot allocate server state\n") }
     while stopped == 0 || running > 0 {
         var missing = false
@@ -8115,9 +8445,44 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
             }
             if missing && running == 0 { __fail("cannot start server workers\n") }
         }
+        var lacks = false
+        for i in 0..all { if __word(__httpSlot(i)) == 0 { lacks = true } }
+        // A call that comes from here on is for the next turn.
+        __cas(pool + 1144, 1, 0)
+        let awake = __httpAwake(workers, all)
+        // While the server stops, those who have connected already still get their answers.
+        if (stopped == 0 && !lacks || stopped > 0 && !ending) && awake < workers && __nanos() >= later {
+            let here = __word(pool + 1136)
+            __store(pool + 1160, 0)
+            __store(pool + 1152, most)
+            // Many that wait are often followed by more.
+            var want = __min(workers - awake + (here - awake) / 8, most - here)
+            var i = all
+            while want > 0 {
+                let slot = __httpSlot(i)
+                if __word(slot) == 0 {
+                    if i >= __word(pool + 1168) { __store(pool + 1168, i + 1) }
+                    let child = __sys(56, 1041, 0, 0, 0, 0, 0)
+                    if child == 0 { __httpWorker(callback, parent, i) }
+                    if child > 0 {
+                        __store(slot, child)
+                        __atomicAdd(pool + 1136, 1)
+                        running += 1
+                    } else {
+                        // The system gives no more. Ask again in a second.
+                        later = __nanos() + 1000000000
+                        __store(pool + 1152, __word(pool + 1136))
+                        if __httpSeldom(pool + 1064) { __eprint(__join(__join("the system starts no more processes than the ", __intText(running)), " of this server, so requests that wait keep their worker")) }
+                        want = 0
+                    }
+                    want -= 1
+                }
+                i += 1
+            }
+        }
         var pause = -1
         if __word(pool + 48) != 0 { pause = __httpLater(next - __nanos(), 0) }
-        if (stopped > 0 || running < all || looks > 0 || again) && (pause < 0 || pause > 20000000) { pause = 20000000 }
+        if (stopped > 0 || lacks || looks > 0 || again) && (pause < 0 || pause > 20000000) { pause = 20000000 }
         var timer = 0
         if pause >= 0 {
             __store(delay, 0)
@@ -8148,28 +8513,38 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
         }
         var done = __sys(61, -1, status, 1, 0, 0, 0)
         while done > 0 {
-            for i in 0..all {
+            for i in 0..__word(pool + 1168) {
                 let slot = __httpSlot(i)
-                if __word(slot) == done {
+                if __word(slot) == done && __word(slot + 40) == -1 && __number32(status) == 0 {
+                    // It had nothing any more.
+                    running -= 1
+                    for k in 0..9 { __store(slot + 8 * k, 0) }
+                    __httpFreeSlot(i, all)
+                } else if __word(slot) == done {
+                    var job = i - workers
+                    if i >= all { job = -1 }
                     // The supervisor itself ends workers that are overdue or
                     // that a stopping server needs no more.
-                    if __word(slot + 8) != -1 && (stopped == 0 || __number32(status) % 128 != 9) { __httpEnded(status, slot, __httpLater(i - workers, -1)) }
+                    if __word(slot + 8) != -1 && (stopped == 0 || __number32(status) % 128 != 9) { __httpEnded(status, slot, __httpLater(job, -1)) }
+                    // A time limit of the handler itself is one of its request.
+                    if __number32(status) % 128 == 14 && __word(slot + 8) > 0 { __store(slot + 8, -1) }
                     // Do not restart in a tight loop when workers cannot start.
-                    if __word(slot + 32) == 0 { retry = __nanos() + 20000000 }
+                    if __word(slot + 32) == 0 { if i < all { retry = __nanos() + 20000000 } else { later = __nanos() + 20000000 } }
                     running -= 1
                     __store(pool + 88, __word(pool + 88) + 1)
                     if __word(slot + 184) % 2 == 1 { looks = 3 }
-                    if __httpBury(i, seen + 16 * capacity + 4096) { again = true }
+                    if __httpBury(i, seen + 16 * capacity + 69632) { again = true }
+                    if i >= all { __httpFreeSlot(i, all) }
                 }
             }
             done = __sys(61, -1, status, 1, 0, 0, 0)
         }
-        if again { again = __httpAskLate(seen + 16 * capacity + 4096) }
+        if again { again = __httpAskLate(seen + 16 * capacity + 69632) }
         if looks == 3 {
-            __httpMissing(seen, all)
+            __httpMissing(seen, __word(pool + 1168))
             looks = 2
-        } else if looks > 0 && __httpMoved(seen, all) {
-            if looks == 2 { __httpAdopt(seen, all) } else { __httpLost(seen) }
+        } else if looks > 0 && __httpMoved(seen, __word(pool + 1168)) {
+            if looks == 2 { __httpAdopt(seen, __word(pool + 1168)) } else { __httpLost(seen) }
             looks -= 1
         }
         if __word(pool + 48) == 0 {
@@ -8183,20 +8558,32 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
             next = __nanos() + 500000000
             __store(pool + 16, __word(pool + 16) + 1)
             __httpClock()
-            __httpOverdue(workers, 2 * seconds)
+            __httpOverdue(__word(pool + 1168), 2 * seconds)
             __httpSweep(stopped)
+            // What was too many in each of the last six ticks may leave.
+            let over = __httpAwake(workers, all) - workers
+            if spare < 0 || over < spare { spare = __httpLater(over, 0) }
+            // Nobody has been there for a new request for five seconds.
+            if over + workers == 0 { full += 1 } else { full = 0 }
+            if full == 10 { __eprint(__join(__join("all ", __intText(__word(pool + 1136))), " processes of this server wait, so further requests wait for one of them, see waitLimit")) }
+            ticks += 1
+            if ticks == 6 {
+                __store(pool + 1160, spare)
+                spare = -1
+                ticks = 0
+            }
             quiet += 1
-            if __httpOpen() > 0 { quiet = 0 }
+            if __httpOpen() > 0 || __word(pool + 1168) > all { quiet = 0 }
             // Stop the clock when nobody is connected. A worker enters a client
             // with an exchange and then looks at the clock. This is the other
             // way round, so one of the two sees the other.
             if quiet >= 4 && __cas(pool + 48, 1, 0) && __httpOpen() > 0 { __store(pool + 48, 1) }
         } else if stopped > 0 { __httpSweep(stopped) }
-        if stopped > 0 && (looks == 0 && __httpAlone(all) || __nanos() >= deadline) {
-            var last = workers
-            if __nanos() >= deadline { last = all }
-            for i in 0..last {
-                if __word(__httpSlot(i)) > 0 { __sys(62, __word(__httpSlot(i)), 9, 0, 0, 0, 0) }
+        if stopped > 0 && (looks == 0 && __httpAlone(__word(pool + 1168)) || __nanos() >= deadline) {
+            let late = __nanos() >= deadline
+            ending = true
+            for i in 0..__word(pool + 1168) {
+                if (late || i < workers || i >= all) && __word(__httpSlot(i)) > 0 { __sys(62, __word(__httpSlot(i)), 9, 0, 0, 0, 0) }
             }
         }
     }
@@ -8208,7 +8595,7 @@ fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
     __sys(14, 2, mask + 128, 0, 8, 0, 0)
     let failed = __word(pool + 104)
     __sys(11, pool, size, 0, 0, 0, 0)
-    __sys(11, seen, 17 * capacity + 4096, 0, 0, 0, 0)
+    __sys(11, seen, 17 * capacity + 69632, 0, 0, 0, 0)
     __sys(11, buffers, 86016, 0, 0, 0, 0)
     if __word(268500592) != 0 { __sys(11, __word(268500592), 143360, 0, 0, 0, 0) }
     __store(268500592, 0)
@@ -8307,17 +8694,19 @@ fn __readCounters() -> Int {
 // lost their connection because they were slow, because too much waited or
 // because they did not answer a ping.
 fn __poolState() -> Int {
-    let out = __packed(15)
+    let out = __packed(16)
     let pool = __word(268438912)
     var workers = 0
     var busy = 0
     var open = 0
     var lost = 0
+    var waiting = 0
     if pool != 0 {
-        workers = __word(pool + 80)
+        workers = __word(pool + 1136)
         open = __httpOpen()
         lost = __word(pool + 88)
-        for i in 0..workers { if __word(__httpSlot(i) + 8) != 0 { busy += 1 } }
+        for i in 0..__word(pool + 1168) { if __word(__httpSlot(i) + 8) != 0 { busy += 1 } }
+        waiting = __word(pool + 1128)
     }
     __add(out, workers)
     __add(out, busy)
@@ -8333,7 +8722,8 @@ fn __poolState() -> Int {
     __add(out, __poolCount(1048))
     __add(out, __poolCount(1072))
     __add(out, __poolCount(1088))
-    return __add(out, __poolCount(1096))
+    __add(out, __poolCount(1096))
+    return __add(out, waiting)
 }
 
 fn __poolCount(place: Int) -> Int {
@@ -8405,7 +8795,9 @@ fn __socketPush(fd: Int, p: Int, n: Int, flags: Int, patience: Int) -> Bool {
             var ready = -4
             while ready == -4 {
                 __store(268438256, 17179869184 + fd)
+                __handlerWaits()
                 ready = __sys(7, 268438256, 1, patience, 0, 0, 0)
+                __handlerGoesOn()
             }
             if ready <= 0 { return false }
         }
@@ -8615,7 +9007,10 @@ fn __socketPatience(fd: Int, e: Int) {
             quiet = 0
         } else if state == 0 {
             __store(268438256, 17179869184 + fd)
-            if __sys(7, 268438256, 1, 1000, 0, 0, 0) == 0 {
+            __handlerWaits()
+            let ready = __sys(7, 268438256, 1, 1000, 0, 0, 0)
+            __handlerGoesOn()
+            if ready == 0 {
                 let left = __httpLeft(fd)
                 if look < 0 || left + 4096 <= look { quiet = 0 } else { quiet += 1 }
                 look = left
@@ -8999,7 +9394,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
     let until = __word(e + 16)
     let soon = __httpLater(until, tick + 2)
     let box = __outboxAt(__word(268438912), fd)
-    if !__cas(__socketTag(fd), 0, 1026) {
+    if !__cas(__socketTag(fd), 0, 17410) {
         __httpWait(fd, e, soon)
         return
     }
@@ -9037,7 +9432,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
         __outboxClear(box)
         __store(e + 24, 5)
     }
-    __cas(__socketTag(fd), 1026, 0)
+    __cas(__socketTag(fd), 17410, 0)
     if over { __httpLeave(fd, e) } else { __httpWait(fd, e, next) }
 }
 
@@ -9067,13 +9462,14 @@ fn __socketBury(fd: Int, e: Int) {
 // of its page, plus one. Handlers that wait for a free connection count at
 // +104 of the table and sleep on the word at +96, which changes when somebody
 // gives one back. The supervisor clears the count after the death of a worker,
-// and nobody sleeps for more than 20 milliseconds without another look.
+// and nobody sleeps for more than 20 milliseconds, and one more for each that waits,
+// without another look.
 fn __tablePages(capacity: Int) -> Int { return __min(1024, capacity / 4) }
 
 fn __tableSize(capacity: Int) -> Int { return __fileUses(capacity) + 8 * capacity }
-fn __fileUses(capacity: Int) -> Int { return 167936 + 640 * capacity + 2056 * __tablePages(capacity) }
+fn __fileUses(capacity: Int) -> Int { return 2789376 + 640 * capacity + 2056 * __tablePages(capacity) }
 
-fn __pageOwners(table: Int) -> Int { return table + 167936 + 640 * __word(table + 40) }
+fn __pageOwners(table: Int) -> Int { return table + 2789376 + 640 * __word(table + 40) }
 
 fn __linkTable() -> Int {
     var table = __word(268438912)
@@ -9114,7 +9510,9 @@ fn __linkReady(fd: Int, events: Int, end: Int) -> Bool {
         let left = end - __nanos()
         if left <= 0 { return false }
         __store(268438256, events * 4294967296 + fd)
+        __handlerWaits()
         let n = __sys(7, 268438256, 1, left / 1000000 + 1, 0, 0, 0)
+        __handlerGoesOn()
         if n > 0 { return true }
         if n < 0 && n != -4 { return false }
     }
@@ -9164,11 +9562,19 @@ fn __linkFreed(table: Int, group: Int) {
     }
 }
 
-fn __linkSleep(table: Int, seen: Int, group: Int, end: Int) {
-    let until = __min(end, __nanos() + 20000000)
+// One that comes back soon goes to a handler that waits here already. Another process would
+// only wait for it too, so this counts as waiting after 20 milliseconds.
+fn __linkSleep(table: Int, seen: Int, group: Int, end: Int, began: Int) {
+    let now = __nanos()
+    let short = now - began < 20000000
+    // The more there are, the less often each looks, or their looks would be all that is done.
+    var until = __min(end, now + 20000000 + 1000000 * __word(table + 104))
+    if short { until = __min(until, began + 20000000) }
     __store(268438256, until / 1000000000)
     __store(268438264, until % 1000000000)
+    if !short { __handlerWaits() }
     __sys(202, table + 96, 9, seen % 4294967296, 268438256, 0, group)
+    __handlerGoesOn()
 }
 
 // Enter a descriptor under a name and return its handle.
@@ -9498,7 +9904,8 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
         let id = __linkClaim(table, last, text, n)
         if id != 0 { return __success(id, 0) }
     }
-    let end = __nanos() + wait * 1000000
+    let began = __nanos()
+    let end = began + wait * 1000000
     let group = __linkGroup(text, n)
     var waits = false
     while true {
@@ -9506,7 +9913,7 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
         let seen = __word(table + 96)
         let id = __linkFind(table, text, n, limit)
         if waits {
-            if id < 0 { __linkSleep(table, seen, group, end) }
+            if id < 0 { __linkSleep(table, seen, group, end, began) }
             __linkWaits(table, -1)
         }
         if id >= 0 { return __success(id, 0) }
@@ -9527,7 +9934,8 @@ fn __linkFind(table: Int, text: Int, n: Int, limit: Int) -> Int {
             if __word(e) != 0 { count += 1 }
         }
     }
-    if count < limit && __linkReserve(table, text, n, limit) { return 0 }
+    // Without a limit of its own the descriptors of the program are the limit.
+    if limit >= __word(table + 40) || count < limit && __linkReserve(table, text, n, limit) { return 0 }
     return -1
 }
 
@@ -9698,7 +10106,9 @@ fn __waitConnections(receiving: Int, sending: Int, wait: Int) -> Int {
             if watch < 0 { left = 0 }
             __store(set + 8 * i, watch)
         }
+        if left > 0 { __handlerWaits() }
         count = __sys(7, set, n, left, 0, 0, 0)
+        __handlerGoesOn()
     }
     for i in 0..n {
         let watch = __word(set + 8 * i)
@@ -9912,8 +10322,10 @@ fn __sleepMillis(delay: Int) {
     }
     __store(t, delay / 1000)
     __store(t + 8, delay % 1000 * 1000000)
+    __handlerWaits()
     var status = __sys(35, t, t, 0, 0, 0, 0)
     while status == -4 { status = __sys(35, t, t, 0, 0, 0, 0) }
+    __handlerGoesOn()
 }
 
 fn __nanos() -> Int {
@@ -13549,7 +13961,7 @@ fn __forkWait() -> Int {
 // and 64 KiB for reading.
 fn __programEnds(slot: Int) -> Int {
     let pool = __word(268438912)
-    return pool + 135168 + 640 * __word(pool + 40) + (slot - pool - 4096) / 4
+    return pool + 2232320 + 640 * __word(pool + 40) + (slot - pool - 4096) / 4
 }
 
 // This process can die at every step, and the supervisor then does the rest. So
@@ -15222,7 +15634,7 @@ fn __pemBlocks(data: Int, label: Int) -> Int {
 // rest of the handshake and 2 is for data.
 fn __vault(fd: Int) -> Int {
     let table = __linkTable()
-    return table + 135168 + 256 * (__word(table + 40) + fd)
+    return table + 2232320 + 256 * (__word(table + 40) + fd)
 }
 
 fn __suiteBits(suite: Int) -> Int {

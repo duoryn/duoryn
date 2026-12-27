@@ -1,12 +1,12 @@
-# Open points after 0.13.0
+# Open points after 0.14.0
 
-Duoryn 0.13.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.14.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 
 | Point | State | Done when |
 | --- | --- | --- |
-| A full day under load with the newest version | Both servers of 0.6.0, 0.8.0 and 0.9.0 ran for 24 hours without a problem. The same test of 0.10.0, 0.11.1 and 0.12.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
+| A full day under load with the newest version | Both servers of 0.6.0, 0.8.0, 0.9.0 and 0.10.0 ran for 24 hours without a problem. The same test of 0.11.1, 0.12.0 and 0.13.0 is running. [The website](https://www.duoryn.com/docs/production#a-day-under-load) shows the numbers. | The version that is called ready for production has passed the same day. |
 | A review from outside | Only the project itself has attacked TLS, the cryptography, the HTTP server, the clients and the stores, most thoroughly before 0.12.0. The [changelog](CHANGELOG.md) names what it found. | Somebody independent has reviewed `std/tls.duo`, `std/https.duo`, `std/crypto.duo`, `std/quantum.duo`, `scripts/ciphers.s` and the parts of `src/core.duo` that read from the network, and the findings are fixed. |
 | Real operation | No service outside of the tests runs on Duoryn yet. | Three services have run for 60 days without a fault of the compiler or the runtime. |
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.0
+
+Released on 27 December 2026. Before the release we attacked the new parts twice, and what came out is repaired.
+
+- **Requests that wait hold up nobody.** While a handler waits for a database, another server, an AI service, a lock or a slow reader of a stream, the server answers other requests, up to 1,024 waiting ones at the same time and up to 8,192 with the new `waitLimit(requests)`. Until now each of them kept its worker. With 4 workers, 100 requests that each wait two seconds took 50 seconds, and now they take two. The code stays the same: there is no `async` and no `await`, and each request still has a process of its own. `workers` is now the number of requests that compute at once, so one for each processor is right. See [requests that wait](docs/language.md#requests-that-wait).
+- **Another server can answer.** The new module `proxy` passes a request on with `passOn(request, PassTo { server: "127.0.0.1:3000" })`, to a server in any language. Headers, bodies, long answers, event streams and WebSockets go through, and a visitor cannot forge the headers that you add. See [passing requests on](docs/language.md#passing-requests-on).
+- `requestHeaderLines()` gives all headers of a request, `responseHeaderLines(lines)` adds several to the answer or none, and `requestSecure()` tells whether a request has come with TLS. `joinConnection` ties the visitor to an open connection, for protocols such as WebSocket.
+- `startStream(status, type, length)` announces the length of an answer in parts, so a browser can show how much of a download is left.
+- A handler may take up to a day, `serveHttp(handler, workers, 86400)`. An hour was the limit, also for an event stream.
+- A handler that ends at its own `timeLimit` is answered with 504. It was 500.
+- `poolState()` has a sixteenth number, the requests that wait at this moment, and `metricsText()` shows it as `http_workers_waiting`.
+- `fetch` opens as many connections to one server as there are requests. More than 1,024 at once failed with `no free connection`.
+
 ## 0.13.0
 
 Released on 27 December 2026. Before the release we attacked all new parts, and what came out is repaired.
