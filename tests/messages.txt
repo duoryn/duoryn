@@ -174,9 +174,6 @@ fn main() { }
 fn main() { let a = true + false }
 => 1:26 E206 Bool has only the operators ==, !=, &&, || and !
 
-fn main() { let a = 1.5 % 2.0 }
-=> 1:25 E206 Float has the operators +, -, * and / and the comparisons
-
 fn main() { let a = "a" - "b" }
 => 1:25 E206 a Text has no -, parseInt(text) and parseFloat(text) read a number
 

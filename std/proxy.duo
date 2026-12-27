@@ -35,7 +35,7 @@ fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, f
     if bodyTooLarge() { return Err("the body of the request is larger than bodyLimit allows") }
     let place = hostAndPort(to.server, 80)?
     let end = clientEnd(to.timeoutMillis)?
-    let socket = request.method == "GET" && request.body.len == 0 && requestHeader("upgrade").lower() == "websocket" && proxyWords(requestHeaders("connection")).contains("upgrade")
+    let socket = request.method == "GET" && request.body.len == 0 && requestHeader("upgrade").asciiLower() == "websocket" && proxyWords(requestHeaders("connection")).contains("upgrade")
     // A small body goes out in one packet with the head, and a large one is not copied.
     let small = request.body.len < 16384
     let head = proxyHead(request, to, socket)?
@@ -67,11 +67,11 @@ fn passOn(request: Request, to: PassTo) -> Result<Response> uses net, connect, f
 
 private fn proxyWords(values: List<Bytes>) -> List<Text> {
     var words = emptyList<Text>()
-    for value in values { for word in lossyText(value).lower().split(",") { words.push(word.trim()) } }
+    for value in values { for word in lossyText(value).asciiLower().split(",") { words.push(word.trim()) } }
     return words
 }
 
-private fn proxyName(line: Bytes) -> Text { return lossyText(line.take(line.indexOf(58, 0))).lower() }
+private fn proxyName(line: Bytes) -> Text { return lossyText(line.take(line.indexOf(58, 0))).asciiLower() }
 
 private fn proxyHead(request: Request, to: PassTo, socket: Bool) -> Result<Bytes> uses net {
     // These belong to one connection, or the proxy writes them itself. The last ones say what
@@ -167,7 +167,7 @@ private fn proxyReads(head: Bytes) -> Result<ProxyHead> {
                 found.length = length
             }
             "transfer-encoding" {
-                if found.chunked || lossyText(value).lower() != "chunked" { return Err("the answer has an unknown Transfer-Encoding") }
+                if found.chunked || lossyText(value).asciiLower() != "chunked" { return Err("the answer has an unknown Transfer-Encoding") }
                 found.chunked = true
             }
             "connection" { if proxyWords([value]).contains("close") { found.keep = false } }

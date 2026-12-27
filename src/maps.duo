@@ -290,6 +290,12 @@ fn textCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__otherCase")
         return 3
     }
+    if sig == 3 && (named(id, "asciiLower") || named(id, "asciiUpper")) {
+        effect(64)
+        if named(id, "asciiLower") { emit("6a 41") } else { emit("6a 61") }
+        runtime("__asciiCase")
+        return 3
+    }
     if sig == 3 && named(id, "lines") {
         effect(64)
         runtime("__lines")

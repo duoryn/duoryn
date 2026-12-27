@@ -9,7 +9,7 @@ use scanner
 use constants
 use commands
 use enums
-use json
+use schema
 use linker
 use modules
 use names

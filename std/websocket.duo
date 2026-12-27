@@ -278,7 +278,7 @@ private fn socketHead(r: SocketRequest, authority: Text, target: Text, key: Text
         let fault = socketFault(line)
         if fault != "" { return Err(fault) }
         let name = line.slice(0, line.indexOf(":"))
-        match name.lower() {
+        match name.asciiLower() {
             "host" {
                 if named { return Err("a request has only one header Host") }
                 named = true
@@ -325,9 +325,9 @@ private fn socketGreets(id: Int, r: SocketRequest, head: Text, key: Text, end: I
         if fault != "" { return Err("invalid answer: " + fault) }
     }
     let upgrade = socketField(lines, "upgrade")
-    if upgrade.lower() != "websocket" { return Err("expected \"websocket\" in the header Upgrade of the answer, found " + quoted(upgrade)) }
+    if upgrade.asciiLower() != "websocket" { return Err("expected \"websocket\" in the header Upgrade of the answer, found " + quoted(upgrade)) }
     let connection = socketField(lines, "connection")
-    if !connection.lower().split(",").any(word => word.trim() == "upgrade") { return Err("expected \"Upgrade\" in the header Connection of the answer, found " + quoted(connection)) }
+    if !connection.asciiLower().split(",").any(word => word.trim() == "upgrade") { return Err("expected \"Upgrade\" in the header Connection of the answer, found " + quoted(connection)) }
     let proof = base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
     let accept = socketField(lines, "sec-websocket-accept")
     if accept != proof { return Err("expected " + quoted(proof) + " in the header Sec-WebSocket-Accept of the answer, found " + quoted(accept)) }
@@ -343,7 +343,7 @@ private fn socketField(lines: List<Text>, name: Text) -> Text {
     var values = emptyList<Text>()
     for line in lines.slice(1) {
         let colon = line.indexOf(":")
-        if colon == name.len && line.slice(0, colon).lower() == name { values.push(line.slice(colon + 1).trim()) }
+        if colon == name.len && line.slice(0, colon).asciiLower() == name { values.push(line.slice(colon + 1).trim()) }
     }
     return values.join(", ")
 }

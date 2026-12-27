@@ -1,0 +1,173 @@
+/// Positions and order of texts as JavaScript, Java, Windows and editors count them: in
+/// units of 16 bits. A character such as `é` or `中` is one unit, and `😀` is two.
+/// Duoryn itself counts bytes, which is faster, so take this module only for numbers
+/// that come from such a program or go to one. Each call reads the text from its start.
+///
+/// How many units a text has, like `text.length` in JavaScript.
+fn utf16Length(text: Text) -> Int { return unitsBefore(text.asBytes(), text.len) }
+
+private fn unitsBefore(data: Bytes, end: Int) -> Int {
+    var units = 0
+    for i in 0..end {
+        let c = data[i]
+        // The later bytes of a character count nothing, and four of them make two units.
+        if c < 128 || c >= 192 { units += if c >= 240 { 2 } else { 1 } }
+    }
+    return units
+}
+
+/// The unit at a position, like `text.charCodeAt(at)`, or None outside of the text.
+fn utf16At(text: Text, at: Int) -> Option<Int> {
+    if at < 0 { return None }
+    let data = text.asBytes()
+    let i = unitPlace(data, at)
+    if i < data.len {
+        let code = characterAt(data, i)
+        return Some(if code < 65536 { code } else { firstHalf(code) })
+    }
+    // The second half of a character begins nowhere.
+    let start = unitPlace(data, at - 1)
+    return if start < data.len && data[start] >= 240 { Some(secondHalf(characterAt(data, start))) } else { None }
+}
+
+// The place in bytes where the unit with this number starts, or data.len when none does:
+// behind the end and in the middle of a character.
+private fn unitPlace(data: Bytes, units: Int) -> Int {
+    var left = units
+    var i = 0
+    while i < data.len {
+        if left == 0 { return i }
+        let size = characterSize(data[i])
+        left -= if size == 4 { 2 } else { 1 }
+        if left < 0 { return data.len }
+        i += size
+    }
+    return i
+}
+
+private fn characterSize(first: Int) -> Int { return if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 } }
+
+// The number of the character that starts here.
+private fn characterAt(data: Bytes, i: Int) -> Int {
+    let first = data[i]
+    if first < 128 { return first }
+    if first < 224 { return (first - 192) * 64 + data[i + 1] - 128 }
+    if first < 240 { return (first - 224) * 4096 + (data[i + 1] - 128) * 64 + data[i + 2] - 128 }
+    return (first - 240) * 262144 + (data[i + 1] - 128) * 4096 + (data[i + 2] - 128) * 64 + data[i + 3] - 128
+}
+
+// The two units of a character from U+10000 on.
+private fn firstHalf(code: Int) -> Int { return 55296 + (code - 65536) / 1024 }
+private fn secondHalf(code: Int) -> Int { return 56320 + code % 1024 }
+
+/// All units of a text. For a loop over positions, since this reads the text only once.
+fn utf16Units(text: Text) -> List<Int> {
+    let data = text.asBytes()
+    var units = emptyList<Int>()
+    var i = 0
+    while i < data.len {
+        let code = characterAt(data, i)
+        if code < 65536 { units.push(code) } else {
+            units.push(firstHalf(code))
+            units.push(secondHalf(code))
+        }
+        i += characterSize(data[i])
+    }
+    return units
+}
+
+/// The text of these units. Half of a character becomes `�`, as when JavaScript writes it.
+fn utf16Text(units: List<Int>) -> Text {
+    // No unit needs more than three bytes.
+    var out = bytes(3 * units.len)
+    var end = 0
+    var i = 0
+    while i < units.len {
+        var code = units[i]
+        assert(code >= 0 && code < 65536, "expected units from 0 to 65535, found " + intText(code))
+        i += 1
+        if code >= 55296 && code < 57344 {
+            if code < 56320 && i < units.len && units[i] >= 56320 && units[i] < 57344 {
+                code = 65536 + (code - 55296) * 1024 + units[i] - 56320
+                i += 1
+            } else { code = 65533 }
+        }
+        if code < 128 { out[end] = code } else {
+            let size = if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 }
+            for k in 1..size {
+                out[end + size - k] = 128 + code % 64
+                code /= 64
+            }
+            out[end] = code + if size == 2 { 192 } else if size == 3 { 224 } else { 240 }
+            end += size - 1
+        }
+        end += 1
+    }
+    return out.take(end).asText()
+}
+
+/// The part between two positions, like `text.slice(from, to)` for positions from 0 on.
+/// Those outside of the text count as its ends. A character that is cut in two becomes `�`.
+fn utf16Slice(text: Text, from: Int, to: Int) -> Text {
+    let data = text.asBytes()
+    let first = max(from, 0)
+    if to <= first { return "" }
+    var units = 0
+    var i = 0
+    while i < data.len && units < first {
+        units += if data[i] >= 240 { 2 } else { 1 }
+        i += characterSize(data[i])
+    }
+    let start = i
+    let before = if units > first && first < to { "\ufffd" } else { "" }
+    var end = i
+    while i < data.len && units < to {
+        units += if data[i] >= 240 { 2 } else { 1 }
+        i += characterSize(data[i])
+        if units <= to { end = i }
+    }
+    return before + text.slice(start, end) + if i > end { "\ufffd" } else { "" }
+}
+
+/// The position in units of a place in bytes, for example of `text.indexOf(part)`.
+/// A place behind the end counts as the end.
+fn utf16Position(text: Text, place: Int) -> Int { return unitsBefore(text.asBytes(), min(place, text.len)) }
+
+/// The order of two texts by their units, as `<` and `sort()` in JavaScript have it: -1,
+/// 0 or 1. It differs from the order of Duoryn only for characters such as `😀`.
+fn utf16Compare(a: Text, b: Text) -> Int {
+    if a == b { return 0 }
+    let left = a.asBytes()
+    let right = b.asBytes()
+    var i = 0
+    while i < left.len && i < right.len && left[i] == right[i] { i += 1 }
+    if i == left.len { return -1 }
+    if i == right.len { return 1 }
+    // Characters from U+10000 on begin with units below those of U+E000 to U+FFFF.
+    let x = left[i]
+    let y = right[i]
+    if x >= 240 != y >= 240 && x >= 238 && y >= 238 { return if x >= 240 { -1 } else { 1 } }
+    return if x < y { -1 } else { 1 }
+}
+
+/// A text that stands in the order of Duoryn where the given one stands in that of
+/// JavaScript, for sorting: `names.sortedBy(name => utf16Key(name))`.
+fn utf16Key(text: Text) -> Text {
+    let data = text.asBytes()
+    let highest = utf16Text([56319, 57343]).asBytes()
+    var out = bytes(0)
+    var done = 0
+    for i in 0..data.len {
+        // U+E000 to U+FFFF come last in JavaScript, so they go behind the highest character.
+        // That one gets a zero, so that nothing else looks like it.
+        let c = data[i]
+        if c == 238 || c == 239 {
+            out += data.slice(done, i) + highest
+            done = i
+        } else if c == 244 && data.slice(i, i + 4) == highest {
+            out += data.slice(done, i + 4) + bytes(1)
+            done = i + 4
+        }
+    }
+    return if out.len == 0 { text } else { (out + data.slice(done, data.len)).asText() }
+}

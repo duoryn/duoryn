@@ -34,7 +34,7 @@ Names use ASCII letters, digits and underscores and start with a letter or under
 | Type | Semantics |
 | --- | --- |
 | `Int` | Signed 64-bit integer. Checked arithmetic. Division truncates toward zero. |
-| `Float` | IEEE 754 binary64. No implicit conversion between integer and floating-point values. |
+| `Float` | IEEE 754 binary64. No implicit conversion between integer and floating-point values. `x % y` is exact and has the sign of `x`, as in C and JavaScript. |
 | `Bool` | `true` and `false`. Both `&&` and `||` short-circuit. |
 | `Text` | Immutable UTF-8. `.len` is a byte count. |
 | `Bytes` | Binary payload. Byte elements are integers from 0 through 255. A `Text` can stand wherever `Bytes` are wanted, and a `List<Text>` for a `List<Bytes>`. The other way needs `tryText(data)`. |
@@ -463,6 +463,26 @@ fn main() {
 
 This prints `{"level":"high","event":{"kind":"login","user":"ada","time":5}}` and `expected login or logout at /kind`. The field that tells the variant may stand at any place in the object.
 
+When nobody knows the form before, `use json` gives the type `Json`. It is an enum with the variants `Null`, `Bool`, `Int`, `Float`, `Text`, `List` and `Map`, and a field of a record can have it too:
+
+```duoryn
+use json
+
+record Event { kind: Text, data: Json }
+
+fn main() {
+    let event = fromJson<Event>("{\"kind\":\"order\",\"data\":{\"items\":[{\"name\":\"tea\"}]}}")?
+    print(event.data.jsonAt("/items/0/name")?.jsonText()?)
+    match event.data {
+        Map(fields) { print(fields.keys().join(", ")) }
+        else { print("no object") }
+    }
+    print(toJson(Json.List([Json.Int(5), Json.Null, event.data])))
+}
+```
+
+This prints `tea`, `items` and `[5,null,{"items":[{"name":"tea"}]}]`. A record is still better where you know the form: it checks everything and is faster. A value with all 128 levels that JSON may have does not fit into another one, so `toJson(Event { data: value })` ends the request then.
+
 ### Changing values
 
 ```duoryn
@@ -650,6 +670,8 @@ The compiler carries these modules. Load one with `use NAME`.
 | `web` | `staticFile(root, request)` with validators, byte ranges and compression, `compressed(response)`, `negotiated(type)`, `queryValue(name)`, `formFields(text)`, `formValues(text, name)`, `formParts(request)` for a `List<FormPart>`, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for texts in a page, `lossyText(bytes)`, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(cookie)`, `headerList(name)`, `headerHas(name, word)`, `sameOrigin()`, `openSocket(request, tag)`, `httpDate(seconds)`, `mimeType(name)`, `publicPath(path)` |
 | `https` | `useCertificate(chain, key)` before `serveHttp` lets a server answer `https` and `wss` requests itself, see [a server with https](#a-server-with-https) |
 | `csv` | `csvRows(text, separator)`, `csvMaps(text, separator)`, `csvText(rows, separator)`, `csvLine(fields, separator)`. See [CSV files](#csv-files). |
+| `utf16` | Positions, lengths and order of texts as JavaScript, Java and editors count them: `utf16Length(text)`, `utf16Slice(text, from, to)`, `utf16At(text, at)`, `utf16Position(text, place)`, `utf16Units(text)`, `utf16Text(units)` and `utf16Compare(a, b)`. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript. |
+| `json` | The type `Json` for [JSON](#json) whose form nobody knows before, `jsonAt(value, place)`, `jsonText`, `jsonInt`, `jsonFloat` and `jsonBool`. `toJson` and `fromJson` need no module. |
 | `cron` | `parseCron(text)` and `nextRun(cron, zone, after)` tell when a cron expression comes up next. For work at such times see [schedules](#schedules). |
 | `jobs` | Work in the background that survives a restart: `addJob(queue, job)`, `takeJob(queue)`, `finishJob(queue, job, outcome)` and more. See [background jobs](#background-jobs). |
 | `pgjobs` | The same functions for jobs in a table of PostgreSQL, see [jobs in PostgreSQL](#jobs-in-postgresql). `Job` and `JobCounts` come from `jobrules`, which both modules load. |
@@ -701,7 +723,7 @@ fn main() uses net, connect, files, clock, random {
 
 `workers` says how many requests compute at the same time, so one for each processor is right. When a request begins to wait, another process stands in for its worker, and it leaves some seconds after it is no longer needed. Every request still has a process and a memory of its own: one that fails, or that takes too long, ends no other.
 
-Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to 8,192, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. Programs that `runProgram` starts and `parallelMap` need processors, so they keep their worker. All requests together still open at most `db.connections` connections to a database. `poolState()` and `metricsText()` tell how many wait.
+Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to 8,192, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. When no process is free any more and more than half of them wait for slow readers, the server cuts off the slowest one that has taken less than 64 KiB in two seconds. An answer whose length `startStream` has announced may take longer than the time limit of `serveHttp`, since that starts anew with each part, but then its reader has to make room as well. Programs that `runProgram` starts and `parallelMap` need processors, so they keep their worker. All requests together still open at most `db.connections` connections to a database. `poolState()` and `metricsText()` tell how many wait.
 
 ### Passing requests on
 
@@ -895,7 +917,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.14.0.vsix
+code --install-extension duoryn-0.15.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:

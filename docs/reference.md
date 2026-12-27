@@ -53,7 +53,8 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `text.trySlice(from: Int) -> Result<Text>`, `text.trySlice(from: Int, to: Int) -> Result<Text>` | The same with an error for positions outside or within a character |
 | `text.replace(old: Text, new: Text) -> Text` | With every match replaced, from the start to the end. An empty `old` stops the program. |
 | `text.trim() -> Text` | Without blanks, tabs, line ends and form feeds at both ends. Other white space of Unicode stays. |
-| `text.lower() -> Text`, `text.upper() -> Text` | With the letters A to Z changed and everything else kept |
+| `text.lower() -> Text`, `text.upper() -> Text` | With all letters changed, in every script, by the rules of Unicode and with the same result as in JavaScript. The length can change: `"Straße".upper()` is `STRASSE`. |
+| `text.asciiLower() -> Text`, `text.asciiUpper() -> Text` | With the letters A to Z changed and everything else kept. Take these for names in protocols, for addresses and for logins, since `lower()` makes a `k` out of the Kelvin sign `K` too. |
 | `text.repeat(n: Int) -> Text` | The text `n` times |
 | `text.padStart(n: Int) -> Text`, `text.padStart(n: Int, fill: Text) -> Text`, `text.padEnd(n: Int) -> Text`, `text.padEnd(n: Int, fill: Text) -> Text` | Filled up to `n` characters at the start or at the end, with blanks or another text that repeats itself: `"7".padStart(6, "ab")` is `ababa7` |
 | `quoted(text: Text) -> Text` | The text in quotes for a message such as `"expected a color, found " + quoted(word)`. Line breaks and other control characters appear as escapes, and a long text is cut. |
@@ -249,7 +250,7 @@ Start with `use http`. `handler` is the name of a function `(Request) -> Respons
 | `bodyLimit(bytes: Int) uses net`, `bodyLimit(bytes: Int, answered: Bool) uses net` | Before `serveHttp`: the largest body of a request, 1 MiB without this call and up to 256 MiB. The pool answers a larger one with 413. With `true` the handler gets the request without its body. |
 | `bufferLimit(bytes: Int) uses net` | Before `serveHttp`: how many bytes the server keeps for slow clients in all, 64 MiB without this call. They are parts of requests that still come in, and the rest of answers and messages. Above the limit the client with the most bytes loses its connection, and the server says so in its log. Bodies from `fileBytes` do not count. |
 | `bodyTooLarge() -> Bool uses net` | Whether the current request is such a one |
-| `startStream(status: Int, type: Text) -> Bool uses net`, `startStream(status: Int, type: Text, length: Int) -> Bool uses net` | Starts a response in parts. False when the client is gone. With the length of all parts together, a browser can show how much is left. An answer of another length then ends with an error. |
+| `startStream(status: Int, type: Text) -> Bool uses net`, `startStream(status: Int, type: Text, length: Int) -> Bool uses net` | Starts a response in parts. False when the client is gone. With the length of all parts together, a browser can show how much is left, and the time limit of `serveHttp` starts anew with each part, so a slow client can load a large file. An answer of another length then ends with an error. |
 | `sendPart(data: Bytes) -> Bool uses net` | Sends the next part. False when the client is gone. |
 | `clientGone() -> Bool uses net` | Whether the client has closed the connection |
 | `sockets(tag: Text) -> List<Int> uses net` | The open WebSocket connections with this tag in all workers. `openSocket(request, tag)` of the module `web` accepts them. A connection that has ended is no longer in the list, so it also tells who is still there. |

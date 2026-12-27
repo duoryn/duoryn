@@ -23,7 +23,7 @@ record Cron {
 /// has to fit. "@hourly", "@daily", "@weekly", "@monthly" and "@yearly" are
 /// short forms for the start of each.
 fn parseCron(text: Text) -> Result<Cron> {
-    let fields = cronForm(text.replace("\t", " ").trim().lower()).split(" ").filter(part => part != "")
+    let fields = cronForm(text.replace("\t", " ").trim().asciiLower()).split(" ").filter(part => part != "")
     if fields.len != 5 { return Err("a cron expression has five fields, not " + intText(fields.len) + ": " + text) }
     let minutes = cronField("minute", fields[0], 0, 59, "")?
     let hours = cronField("hour", fields[1], 0, 23, "")?

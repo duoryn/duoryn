@@ -10,5 +10,7 @@ fn handle(req: Request) -> Response uses net, args, connect, files, clock, rando
 fn main() uses net, args, console, connect, files, clock, random {
     print(listen(0)?)
     if argCount() > 2 { useCertificate(arg(2), arg(3))? }
-    serveHttp(handle, parseInt(arg(0))?, 10)
+    // The time counts until a client has read a long answer, and some of them read slowly on purpose.
+    // server_stress.py itself notices when nothing goes on for 20 seconds.
+    serveHttp(handle, parseInt(arg(0))?, 120)
 }

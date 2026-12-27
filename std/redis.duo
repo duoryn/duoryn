@@ -345,9 +345,9 @@ private const REDIS_OWN: List<Text> = ["SELECT", "AUTH", "HELLO", "RESET", "QUIT
 private fn redisRefusal(words: List<Bytes>) -> Text {
     if words.len == 0 { return "expected a command such as GET with its values, found an empty list" }
     if words[0].len > 12 { return "" }
-    let name = redisShown(words[0]).upper()
+    let name = redisShown(words[0]).asciiUpper()
     if REDIS_OWN.contains(name) { return name + " changes a connection that other commands use as well, so expected the user and the database in redisAt(), redisTransaction() or redisSubscribe() instead" }
-    let second = if words.len > 1 { redisShown(words[1].take(20)).upper() } else { "" }
+    let second = if words.len > 1 { redisShown(words[1].take(20)).asciiUpper() } else { "" }
     if name == "CLIENT" && second == "REPLY" { return "CLIENT REPLY leaves commands without an answer, so expected another command" }
     if name == "SCRIPT" && second == "DEBUG" { return "SCRIPT DEBUG changes a connection that other commands use as well, so expected another command" }
     return ""
@@ -388,7 +388,7 @@ private fn redisTalk(db: Redis, commands: List<List<Bytes>>, together: Bool) -> 
         if fault == "" { fault = redisRefusal(words) }
         if fault == "" {
             message += redisPacked(words)
-            if words[0].len == 6 && redisShown(words[0]).upper() == "CLIENT" { keep = false }
+            if words[0].len == 6 && redisShown(words[0]).asciiUpper() == "CLIENT" { keep = false }
         }
     }
     if together { message += redisPacked(["EXEC"]) }

@@ -14,6 +14,7 @@
 //         each of them the node of its values, the number of words of its record or 0,
 //         the place of ,"name": and its length. Behind them, with values, the place of {"type": and its length
 //         and then a node like that of a record for each variant.
+//   Json of the module json: 15 and the same, but only the value of the variant is written
 // The results of parallelMap use the same description, with two types more:
 //   Bytes: 13
 //   Result: 14, item node, managed item
@@ -26,7 +27,7 @@ fn jsonShape(t: Int) -> Int uses workspace {
     if k == 3 { return 8 }
     if k == 6 { return 9 }
     if k == 7 { return 10 }
-    if k == 8 { return 12 }
+    if k == 8 { return if t == workGet(ANY_JSON) { 15 } else { 12 } }
     if enumOf(t) != 0 { return 11 }
     // A type parameter gets its type when the function is used.
     if k == 4 { return 1 }
@@ -132,7 +133,7 @@ fn typesWithin(root: Int, whole: Bool) -> List<Int> uses workspace {
     while i < types.len {
         let t = types[i]
         let shape = if whole { wholeShape(t) } else { jsonShape(t) }
-        if shape == 8 { types = withFields(types, workGet(t + 3), workGet(t + 2)) } else if shape == 12 {
+        if shape == 8 { types = withFields(types, workGet(t + 3), workGet(t + 2)) } else if shape == 12 || shape == 15 {
             for v in 0..workGet(enumOf(t) + 2) { types = withFields(types, variantValues(enumOf(t), v) + 1, workGet(variantValues(enumOf(t), v))) }
         } else if shape > 5 && shape < 11 || shape == 14 { types = withType(types, workGet(t + 1)) }
         i += 1
@@ -234,10 +235,10 @@ fn jsonSchema(root: Int, whole: Bool) -> List<Int> uses workspace, console {
         }
         places[t] = size
         size += 8
-        if shape == 8 { size += 8 + fieldsSize(workGet(t + 2), 0) } else if shape == 11 || shape == 12 {
+        if shape == 8 { size += 8 + fieldsSize(workGet(t + 2), 0) } else if shape == 11 || shape == 12 || shape == 15 {
             let e = enumOf(t)
             size += 8 + 32 * workGet(e + 2)
-            if shape == 12 {
+            if shape != 11 {
                 size += 16
                 for v in 0..workGet(e + 2) { size += 16 + fieldsSize(workGet(variantValues(e, v)), 1) }
             }
@@ -249,7 +250,7 @@ fn jsonSchema(root: Int, whole: Bool) -> List<Int> uses workspace, console {
         let shape = if whole { wholeShape(t) } else { jsonShape(t) }
         if shape == 8 {
             names = describeFields(workGet(t + 3), workGet(t + 2), 0, workGet(t + 3) + 2 * workGet(t + 2), workGet(workGet(t + 3) - 1), places[t], size, names, places, numbers, transparentRecord(t), describeType(t), whole)
-        } else if shape == 11 || shape == 12 {
+        } else if shape == 11 || shape == 12 || shape == 15 {
             names = describeVariants(t, places[t], size, names, places, whole)
         } else {
             bits(shape, 8)

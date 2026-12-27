@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.0
+
+Released on 27 December 2026. Before the release we attacked the new parts, and what came out is repaired.
+
+- **Upper and lower case for all letters.** `"é".upper()` is `É` now, and so are Cyrillic, Greek and all other scripts, with the same results as in JavaScript. `upper()` and `lower()` changed only A to Z before. The new `asciiUpper()` and `asciiLower()` do that, for names in protocols and for logins.
+- **JSON of unknown form.** The new module `json` has the type `Json` for texts whose fields nobody knows before. `fromJson<Json>(text)` reads it, a field of a record can have this type, and `value.jsonAt("/users/0/name")?.jsonText()?` takes one part out. See [JSON](docs/language.md#json).
+- **Positions as JavaScript counts them.** The new module `utf16` has the length, the parts and the order of a text in units of 16 bits, which is how JavaScript, Java, Windows and editors count. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript.
+- **`%` for numbers with decimals.** `5.5 % 2.0` is `1.5`. The rest is exact and has the sign of the first number. It was the error E206.
+- **A slow visitor can load a large file through `passOn`.** The time limit of `serveHttp` starts anew with each part of an answer whose length is known, also of your own ones with `startStream(status, type, length)`. The limit cut such a download off before. When requests wait and slow readers hold most of the processes, those beyond the limit still have to go.
+
 ## 0.14.0
 
 Released on 27 December 2026. Before the release we attacked the new parts twice, and what came out is repaired.
