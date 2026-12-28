@@ -8,12 +8,29 @@ fn utf16Length(text: Text) -> Int { return unitsBefore(text.asBytes(), text.len)
 
 private fn unitsBefore(data: Bytes, end: Int) -> Int {
     var units = 0
-    for i in 0..end {
-        let c = data[i]
-        // The later bytes of a character count nothing, and four of them make two units.
-        if c < 128 || c >= 192 { units += if c >= 240 { 2 } else { 1 } }
+    var i = 0
+    while i + 8 <= end {
+        units += unitsOfEight(data.intAt(i))
+        i += 8
+    }
+    while i < end {
+        units += unitsOf(data[i])
+        i += 1
     }
     return units
+}
+
+// The first byte of a character counts for its units, and the later ones count nothing.
+private fn unitsOf(byte: Int) -> Int { return if byte >= 240 { 2 } else if byte < 128 || byte >= 192 { 1 } else { 0 } }
+
+// The same for eight bytes at once: a 1 in each byte that is below 128 or from 192 on, and
+// one more from 240 on. The rest of a division by 255 is the sum of the bytes.
+private fn unitsOfEight(word: Int) -> Int {
+    if bitAnd(word, -9187201950435737472) == 0 { return 8 }
+    let second = shiftRight(word, 6)
+    let first = bitOr(shiftRight(bitXor(word, -1), 7), second)
+    let four = bitAnd(bitAnd(shiftRight(word, 7), second), bitAnd(shiftRight(word, 5), shiftRight(word, 4)))
+    return (bitAnd(first, 72340172838076673) + bitAnd(four, 72340172838076673)) % 255
 }
 
 /// The unit at a position, like `text.charCodeAt(at)`, or None outside of the text.
@@ -30,19 +47,31 @@ fn utf16At(text: Text, at: Int) -> Option<Int> {
     return if start < data.len && data[start] >= 240 { Some(secondHalf(characterAt(data, start))) } else { None }
 }
 
+// Twice the place in bytes of the first character that starts so many units behind this one,
+// or of the end. In the middle of a character it is the next one, and the number is odd.
+private fn unitSpot(data: Bytes, start: Int, units: Int) -> Int {
+    var left = units
+    var i = start
+    while i + 8 <= data.len {
+        let more = unitsOfEight(data.intAt(i))
+        if more > left { break }
+        left -= more
+        i += 8
+    }
+    while i < data.len {
+        let more = unitsOf(data[i])
+        if more > 0 && left <= 0 { break }
+        left -= more
+        i += 1
+    }
+    return 2 * i + if left < 0 { 1 } else { 0 }
+}
+
 // The place in bytes where the unit with this number starts, or data.len when none does:
 // behind the end and in the middle of a character.
 private fn unitPlace(data: Bytes, units: Int) -> Int {
-    var left = units
-    var i = 0
-    while i < data.len {
-        if left == 0 { return i }
-        let size = characterSize(data[i])
-        left -= if size == 4 { 2 } else { 1 }
-        if left < 0 { return data.len }
-        i += size
-    }
-    return i
+    let spot = unitSpot(data, 0, units)
+    return if spot % 2 == 0 { spot / 2 } else { data.len }
 }
 
 private fn characterSize(first: Int) -> Int { return if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 } }
@@ -63,17 +92,27 @@ private fn secondHalf(code: Int) -> Int { return 56320 + code % 1024 }
 /// All units of a text. For a loop over positions, since this reads the text only once.
 fn utf16Units(text: Text) -> List<Int> {
     let data = text.asBytes()
-    var units = emptyList<Int>()
+    // No text has more units than bytes.
+    var units = filledList(data.len, 0)
+    var n = 0
     var i = 0
     while i < data.len {
-        let code = characterAt(data, i)
-        if code < 65536 { units.push(code) } else {
-            units.push(firstHalf(code))
-            units.push(secondHalf(code))
+        let first = data[i]
+        if first < 128 {
+            units[n] = first
+            i += 1
+        } else {
+            let code = characterAt(data, i)
+            if code < 65536 { units[n] = code } else {
+                units[n] = firstHalf(code)
+                n += 1
+                units[n] = secondHalf(code)
+            }
+            i += characterSize(first)
         }
-        i += characterSize(data[i])
+        n += 1
     }
-    return units
+    return if n == data.len { units } else { units.slice(0, n) }
 }
 
 /// The text of these units. Half of a character becomes `�`, as when JavaScript writes it.
@@ -112,21 +151,22 @@ fn utf16Slice(text: Text, from: Int, to: Int) -> Text {
     let data = text.asBytes()
     let first = max(from, 0)
     if to <= first { return "" }
-    var units = 0
-    var i = 0
-    while i < data.len && units < first {
-        units += if data[i] >= 240 { 2 } else { 1 }
-        i += characterSize(data[i])
-    }
-    let start = i
-    let before = if units > first && first < to { "\ufffd" } else { "" }
-    var end = i
-    while i < data.len && units < to {
-        units += if data[i] >= 240 { 2 } else { 1 }
-        i += characterSize(data[i])
-        if units <= to { end = i }
-    }
-    return before + text.slice(start, end) + if i > end { "\ufffd" } else { "" }
+    let start = unitSpot(data, 0, first)
+    let end = unitSpot(data, start / 2, to - first - start % 2)
+    let part = if end % 2 == 0 { text.slice(start / 2, end / 2) } else { text.slice(start / 2, end / 2 - 4) + "\ufffd" }
+    return if start % 2 == 0 { part } else { "\ufffd" + part }
+}
+
+/// The same, with an error instead of `�` when a position is in the middle of a character.
+fn tryUtf16Slice(text: Text, from: Int, to: Int) -> Result<Text> {
+    let data = text.asBytes()
+    let first = max(from, 0)
+    if to <= first { return Ok("") }
+    let start = unitSpot(data, 0, first)
+    if start % 2 != 0 { return Err("the position " + intText(first) + " is in the middle of a character") }
+    let end = unitSpot(data, start / 2, to - first)
+    if end % 2 != 0 { return Err("the position " + intText(to) + " is in the middle of a character") }
+    return Ok(text.slice(start / 2, end / 2))
 }
 
 /// The position in units of a place in bytes, for example of `text.indexOf(part)`.

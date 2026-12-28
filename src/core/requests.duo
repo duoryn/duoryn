@@ -8,6 +8,7 @@ fn __find(p: Int, end: Int, byte: Int) -> Int {
 
 fn __httpBad() -> Int { return "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nBad Request" }
 fn __httpLate() -> Int { return "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nRequest Timeout" }
+fn __httpHeadLarge() -> Int { return "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 31\r\n\r\nRequest Header Fields Too Large" }
 fn __httpLarge() -> Int { return "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 17\r\n\r\nPayload Too Large" }
 fn __httpBroken() -> Int { return "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 21\r\n\r\nInternal Server Error" }
 fn __httpBusy() -> Int { return "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nService Unavailable" }
@@ -173,21 +174,6 @@ fn __httpParse(data: Int, header: Int) -> Int {
 }
 
 // The most bytes in a request body: 1 MiB, or what bodyLimit says.
-fn __bodyMost() -> Int {
-    let limit = __word(__BODY_LIMIT)
-    if limit == 0 { return 1048576 }
-    return limit
-}
-
-// With `answers` a request with a larger body reaches the handler without it,
-// and the word at __TOO_LARGE tells so. Otherwise the pool answers 413 itself.
-fn __bodyLimit(limit: Int, answers: Int) {
-    if limit < 1 || limit > 268435456 { __tooSmallOrLarge("expected a body limit of 1 to 268435456 bytes", limit) }
-    if __word(__WORKER) != 0 { __fail("bodyLimit belongs in main, before serveHttp\n") }
-    __store(__BODY_LIMIT, limit)
-    __store(__LARGE_ANSWERS, answers)
-}
-
 fn __bodyTooLarge() -> Bool { return __word(__TOO_LARGE) != 0 }
 
 fn __httpRequest(body: Int) -> Int {
@@ -226,7 +212,8 @@ fn __httpChunks(record: Int, input: Int, from: Int, end: Int, output: Int) -> In
             let c = __byte(input + pos)
             pos += 1
             frames += 1
-            if frames > 65536 + __bodyMost() / 16 { result = -3 }
+            // Chunks of one byte have five more around it. Whatever goes beyond that is no body.
+            if frames > 65536 + 5 * __bodyMost() { result = -1 }
             if state == 0 || state == 7 {
                 // Size digits. State 7 has at least one, state 8 is an extension.
                 var v = -1
@@ -578,6 +565,11 @@ fn __httpForget() {
 // Tell whoever looks after the server what it did on its own. The place is the
 // call of serveHttp, and the request follows.
 fn __httpNotice(problem: Int) { __printFailure(__join(problem, "\n"), false) }
+
+// Tell which limit has refused somebody, at most every five seconds for each place in the pool.
+fn __httpRefused(place: Int, why: Int, limit: Int) {
+    if __httpSeldom(__word(__POOL) + place) { __eprint(__join(__join(why, __intText(limit)), ")")) }
+}
 
 // Messages about a full server would fill the log as well, so there is one
 // every five seconds. The shared word keeps the tick of the last one.

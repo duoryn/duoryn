@@ -64,14 +64,24 @@ fn fetch(r: FetchRequest) -> Result<FetchResponse> uses connect, files, clock, r
 /// others. The time limit of each request counts from its own start. Up to 32
 /// are under way at once. The next one starts as soon as another is done.
 fn fetchAll(requests: List<FetchRequest>) -> List<Result<FetchResponse>> uses connect, files, clock, random {
+    return fetchAllWith(requests, 32)
+}
+
+/// The same with up to `atOnce` requests under way, at least one. Each of them
+/// takes a connection and the memory for its answer, here and at the other server.
+fn fetchAllWith(requests: List<FetchRequest>, atOnce: Int) -> List<Result<FetchResponse>> uses connect, files, clock, random {
     var results = filledList(requests.len, Err<FetchResponse>("timed out"))
     var open = emptyList<Errand>()
     var next = 0
+    var most = max(atOnce, 1)
     while true {
-        while next < requests.len && open.len < 32 {
+        while next < requests.len && open.len < most {
             let e = errandBegins(requests[next], next)
-            if e.stage == Stage.Over { results[next] = e.result } else { open.push(e) }
-            next += 1
+            // When the system allows no more, the rest waits until one is done.
+            if e.stage == Stage.Over && open.len > 0 && errandCrowded(e.result) { most = open.len } else {
+                if e.stage == Stage.Over { results[next] = e.result } else { open.push(e) }
+                next += 1
+            }
         }
         if open.len == 0 { return results }
         var receiving = emptyList<Int>()
@@ -147,6 +157,8 @@ private fn errandReceives(e: Errand) -> Bool {
     if e.stage == Stage.Looking { return e.way.lookup.sent == e.way.lookup.out.len }
     return e.stage == Stage.Greeting || e.stage == Stage.Talking
 }
+
+private fn errandCrowded(result: Result<FetchResponse>) -> Bool { return match result { Ok(_) { false } Err(reason) { reason.contains("too many open connections") } } }
 
 private fn errandBegins(r: FetchRequest, place: Int) -> Errand uses connect, files, clock, random {
     match errandFor(r, place) {

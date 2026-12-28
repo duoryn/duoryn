@@ -31,7 +31,7 @@
 // which it gets only as a WebSocket, holds the state between two greetings and then
 // the last message that has to come, followed by the secret for what comes behind it.
 fn __answerHandshakes(answer: Int) {
-    if __word(__WORKER) != 0 { __fail("useCertificate belongs in main, before serveHttp\n") }
+    __beforeServer("useCertificate")
     __store(__TLS_ANSWER, answer)
 }
 
@@ -194,7 +194,7 @@ fn __clientPush(fd: Int, p: Int, n: Int, flags: Int, stream: Bool) -> Bool {
             done += part
             if done < n { more = 32768 }
         }
-        if stream { ok = __streamPush(fd, from, size, more) } else { ok = __socketPush(fd, from, size, more, 10000) }
+        if stream { ok = __streamPush(fd, from, size, more) } else { ok = __socketPush(fd, from, size, more, 500 * __slowTicks()) }
     }
     if !ok && k != 0 { __store(__tlsBox(fd) + 56, 1) }
     return ok
@@ -445,7 +445,7 @@ fn __tlsShake(fd: Int, e: Int) -> Bool {
                 return false
             }
             __store(e + 40, used)
-            __httpWait(fd, e, __word(e + 104) + 20)
+            __httpWait(fd, e, __word(e + 104) + __slowTicks())
             return false
         }
         if n <= 0 {

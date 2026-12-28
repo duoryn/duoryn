@@ -192,7 +192,7 @@ fn __listenAt(host: Int, port: Int) -> Int {
                 }
             }
         }
-        if code == 0 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+        if code == 0 { code = __sys(50, fd, 2147483647, 0, 0, 0, 0) }
         if lock >= 0 { __sys(3, lock, 0, 0, 0, 0, 0) }
         if busy && tries == 100 { problem = "another program holds a lock on its folder" }
         if code != -98 || problem != 0 || tries == 100 { break }
@@ -249,7 +249,8 @@ fn __bindOn(host: Int, port: Int, kind: Int) -> Int {
         if !bound { code = __sys(49, fd, addr, size, 0, 0, 0) }
         if code == 0 {
             bound = true
-            if kind == 1 { code = __sys(50, fd, 512, 0, 0, 0, 0) }
+            // The system shortens the queue of new connections to its own limit, net.core.somaxconn.
+            if kind == 1 { code = __sys(50, fd, 2147483647, 0, 0, 0, 0) }
         }
         if code != -98 || tries == 100 { break }
         tries += 1

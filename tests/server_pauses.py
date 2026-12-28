@@ -10,6 +10,7 @@ and again, while the test sends its requests and kills workers.
 
     python3 -B tests/server_pauses.py --seconds 60
     python3 -B tests/server_pauses.py --seconds 60 --at 17,204,311
+    python3 -B tests/server_pauses.py --seconds 60 --joined
 """
 import argparse
 import random
@@ -26,7 +27,7 @@ import runtime
 ROOT = Path(__file__).resolve().parents[1]
 DUO = ROOT / "duoryn"
 # The functions that share something with other processes.
-SHARED = r"fn (__(?:http|tls|client|socket|outbox|link|close|open|accept|program|endProgram|putEnd|follow|memoryFile|copyFile|ownFile|leaveFile|fileBelongs|atomicAdd|sendFile|saveAt|wake|counter)\w*)\("
+SHARED = r"fn (__(?:http|tls|client|socket|joined|outbox|link|close|open|accept|program|endProgram|putEnd|follow|memoryFile|copyFile|ownFile|leaveFile|fileBelongs|atomicAdd|sendFile|saveAt|wake|counter)\w*)\("
 SHARE = 48
 PAUSES = """
 // The last argument of the server has a 1 for each place that is slow.
@@ -83,7 +84,7 @@ def slow(source):
         if name:
             # Call 56 starts a child on the stack of its parent, so no function may return around it.
             lines[number - 1] = re.sub(r"\b__(cas|store|sys)\((?!56,)", later, line)
-        if re.match(r"fn __(http|tls|client|socket)\w*\(fd: Int, e: Int.*\{$", line):
+        if re.match(r"fn __(http|tls|client|socket|joined)\w*\(fd: Int, e: Int.*\{$", line):
             lines[number - 1] += f" __trace(fd, e, {number})"
         if line.startswith("fn __httpAdmit("):
             lines[number - 1] += f" __trace(fd, 0, {number})"
@@ -105,6 +106,7 @@ def main():
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(10**6))
     parser.add_argument("--servers", type=int, default=12, help="how many run side by side")
     parser.add_argument("--at", help="numbers of slow places for every server, as a failure prints them")
+    parser.add_argument("--joined", action="store_true", help="WebSockets behind passOn, with joined_fuzz.py")
     options = parser.parse_args()
     end, seed, failed, slept = time.monotonic() + options.seconds, options.seed, 0, set()
     with tempfile.TemporaryDirectory(prefix="duoryn-pauses-") as folder:
@@ -116,10 +118,13 @@ def main():
             runs = []
             for i in range(options.servers):
                 chosen = random.Random(seed).sample(range(len(places)), len(places) // SHARE)
+                if options.joined:
+                    own = [i for i, place in enumerate(places) if place.startswith("__joined")]
+                    chosen = sorted({*chosen[::2], *random.Random(seed).sample(own, len(own) // 6)})
                 if options.at:
                     chosen = [int(word) for word in options.at.split(",")]
                 slept.update(chosen)
-                command = [sys.executable, "-B", ROOT / "tests/server_stress.py", "--compiler", compiler, "--seconds", str(options.each), "--seed", str(seed),
+                command = [sys.executable, "-B", ROOT / "tests" / ("joined_fuzz.py" if options.joined else "server_stress.py"), "--compiler", compiler, "--seconds", str(options.each), "--seed", str(seed),
                            "--pauses", "".join("01"[i in chosen] for i in range(len(places)))] + ["--kill"] * (i % 4 > 0) + ["--tls"] * (i % 2)
                 runs.append((seed, chosen, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
                 seed += 1

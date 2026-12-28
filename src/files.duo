@@ -63,6 +63,11 @@ fn fileCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__fileInfo")
         return typeOf(2, typeOf(1, 1))
     }
+    if named(id, "fileInfo") && sig == 4 {
+        effect(4)
+        runtime("__openedInfo")
+        return typeOf(2, typeOf(1, 1))
+    }
     return -1
 }
 

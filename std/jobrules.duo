@@ -44,8 +44,6 @@ const JOB_MARGIN = 5000
 /// The last moment with 13 digits.
 const JOB_LAST = 9999999999999
 
-private const JOB_BYTES = 1048576
-
 /// The pause after a failed attempt in milliseconds: `delay` after the first,
 /// twice as much after each further one, and `maxDelay` at most. Chance takes
 /// off up to half of it, so that jobs that failed together come back apart.
@@ -57,9 +55,9 @@ fn jobPause(attempt: Int, delay: Int, maxDelay: Int) -> Int uses random {
 }
 
 /// A job with everything that its queue fills in, after a check of the rest.
-fn newJob(name: Text, job: Job) -> Result<Job> uses clock, random {
+fn newJob(name: Text, maxBytes: Int, job: Job) -> Result<Job> uses clock, random {
     if name == "" { return Err("a queue needs a name") }
-    if job.payload.len > JOB_BYTES { return Err("the payload of a job has at most " + intText(JOB_BYTES) + " bytes, found " + intText(job.payload.len)) }
+    if job.payload.len > maxBytes { return Err("the payload of a job has " + intText(job.payload.len) + " bytes, and maxBytes of its queue allows " + intText(maxBytes)) }
     if job.key.len > 1000 { return Err("the key of a job has at most 1000 bytes, found " + intText(job.key.len)) }
     if job.runAt < 0 || job.runAt > JOB_LAST { return Err("expected runAt in Unix milliseconds of at most 13 digits, found " + intText(job.runAt)) }
     var ready = job
@@ -78,12 +76,12 @@ fn newJob(name: Text, job: Job) -> Result<Job> uses clock, random {
 
 /// The job of a schedule as its queue keeps it, once the time `slot` has come.
 /// Its key makes sure that there is one at a time.
-fn slotJob(name: Text, cron: Text, zone: Text, job: Job, slot: Int) -> Result<Job> uses clock, random {
+fn slotJob(name: Text, maxBytes: Int, cron: Text, zone: Text, job: Job, slot: Int) -> Result<Job> uses clock, random {
     var its = job
     if job.key == "" { its.key = cron + " " + zone }
     its.runAt = 0
     its.createdAt = slot
-    return newJob(name, its)
+    return newJob(name, maxBytes, its)
 }
 
 /// The last time at which a schedule came up after `seen` and until `now`, or

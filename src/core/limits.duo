@@ -1,0 +1,108 @@
+// The limits of a server that a program may choose, each with one function for main.
+
+// The word of a limit is 0 until the program sets it.
+fn __chosen(place: Int, usual: Int) -> Int { return if __word(place) == 0 { usual } else { __word(place) } }
+
+// The shared table has its size from what main has set, so nothing of it may change later.
+fn __beforeServer(name: Int) {
+    if __word(__WORKER) != 0 { __fail(__join(name, " belongs in main, before serveHttp\n")) }
+}
+
+fn __setLimit(place: Int, name: Int, value: Int, least: Int, most: Int, what: Int) {
+    if value < least || value > most {
+        let from = __join(__join(name, " expects "), __intText(least))
+        __tooSmallOrLarge(__join(__join(__join(from, " to "), __intText(most)), what), value)
+    }
+    __beforeServer(name)
+    __store(place, value)
+}
+
+// The largest value in memory has 1 GiB, so a body or a message cannot have more.
+fn __bodyMost() -> Int { return __chosen(__BODY_LIMIT, 1048576) }
+
+// With `answers` a request with a larger body reaches the handler without it,
+// and the word at __TOO_LARGE tells so. Otherwise the pool answers 413 itself.
+fn __bodyLimit(limit: Int, answers: Int) {
+    __setLimit(__BODY_LIMIT, "bodyLimit", limit, 1, 1073741824, " bytes")
+    __store(__LARGE_ANSWERS, answers)
+}
+
+// How many bytes may wait for slow clients in the whole pool.
+fn __httpMost() -> Int { return __chosen(__BUFFER_LIMIT, __max(67108864, 4 * __max(__bodyMost(), __messageMost()))) }
+fn __bufferLimit(limit: Int) { __setLimit(__BUFFER_LIMIT, "bufferLimit", limit, 1048576, 1099511627776, " bytes") }
+
+// How many processes with a request a server may have, those that wait included. Here 0 is a
+// choice as well, so the word has one more.
+fn __mostProcesses(workers: Int) -> Int { return workers + __chosen(__WAIT_LIMIT, 1025) - 1 }
+fn __waitLimit(limit: Int) {
+    __setLimit(__WAIT_LIMIT, "waitLimit", limit, 0, 1000000, " requests")
+    __store(__WAIT_LIMIT, limit + 1)
+}
+
+// The first line and all headers of a request.
+fn __headerMost() -> Int { return __chosen(__HEADER_LIMIT, 16384) }
+fn __headerLimit(limit: Int) { __setLimit(__HEADER_LIMIT, "headerLimit", limit, 1024, 1048576, " bytes") }
+
+// A message that a WebSocket client sends.
+fn __messageMost() -> Int { return __chosen(__MESSAGE_LIMIT, 1048576) }
+fn __messageLimit(limit: Int) { __setLimit(__MESSAGE_LIMIT, "messageLimit", limit, 125, 1073741824, " bytes") }
+
+// Half seconds in which a client may stay connected between two requests.
+fn __idleTicks() -> Int { return 2 * __chosen(__IDLE_LIMIT, 75) }
+fn __idleLimit(seconds: Int) { __setLimit(__IDLE_LIMIT, "idleLimit", seconds, 1, 86400, " seconds") }
+
+// The patience with a client that owes something: its first request, the rest of its headers or
+// of a handshake, the answer to a ping, or 4 KiB of what waits for it.
+fn __slowTicks() -> Int { return 2 * __chosen(__SLOW_LIMIT, 10) }
+fn __slowLimit(seconds: Int) { __setLimit(__SLOW_LIMIT, "slowLimit", seconds, 1, 86400, " seconds") }
+
+// The time for a whole request, to which each 64 KiB that arrive add a second.
+fn __uploadTicks() -> Int { return 2 * __chosen(__UPLOAD_LIMIT, 60) }
+fn __uploadLimit(seconds: Int) { __setLimit(__UPLOAD_LIMIT, "uploadLimit", seconds, 1, 86400, " seconds") }
+
+// After how long a quiet WebSocket client is asked for a sign of life.
+fn __pingTicks() -> Int { return 2 * __chosen(__PING_LIMIT, 30) }
+fn __pingLimit(seconds: Int) { __setLimit(__PING_LIMIT, "pingLimit", seconds, 1, 3600, " seconds") }
+
+// How long a connection to another server stays open for the next request.
+fn __keepTicks() -> Int { return 2 * __chosen(__KEEP_LIMIT, 60) }
+fn __keepLimit(seconds: Int) { __setLimit(__KEEP_LIMIT, "keepLimit", seconds, 1, 86400, " seconds") }
+
+// What everybody has to finish after SIGTERM.
+fn __stopNanos() -> Int { return 1000000000 * __chosen(__STOP_LIMIT, 10) }
+fn __stopLimit(seconds: Int) { __setLimit(__STOP_LIMIT, "stopLimit", seconds, 1, 86400, " seconds") }
+
+// Connections take seven eighths of the descriptors without 32, see __httpPlaces. Eight more
+// are for the server itself.
+fn __connectionLimit(limit: Int) { __setLimit(__CONNECTION_LIMIT, "connectionLimit", limit, 16, 900000, " connections") }
+
+// One table of descriptors serves the whole pool. Without a choice use what the system
+// permits, up to 65,536.
+fn __mostDescriptors(limits: Int) -> Int {
+    var wanted = 65536
+    let chosen = __word(__CONNECTION_LIMIT)
+    if chosen > 0 { wanted = (chosen + 40) * 8 / 7 }
+    let most = __descriptors(limits, wanted)
+    if chosen > 0 && most < wanted { __end(__join(__join(__join(__join(__join("connectionLimit(", __intText(chosen)), ") needs "), __intText(wanted)), " descriptors, and the system allows this program "), __join(__intText(most), ", see ulimit -n"))) }
+    return most
+}
+
+// How many files and connections this process may have open, up to a number. It asks the
+// system for more when it has less than that.
+fn __descriptors(limits: Int, wanted: Int) -> Int {
+    var most = 1024
+    if __sys(97, 7, limits, 0, 0, 0, 0) == 0 {
+        // -1 stands for no limit.
+        most = __word(limits)
+        let hard = __word(limits + 8)
+        if most >= 0 && most < wanted {
+            __store(limits, if hard < 0 { wanted } else { __min(hard, wanted) })
+            if __sys(160, 7, limits, 0, 0, 0, 0) == 0 {
+                if __word(__FILE_LIMIT) == 0 { __store(__FILE_LIMIT, most) }
+                most = __word(limits)
+            }
+        }
+        if most < 0 { most = wanted }
+    }
+    return __min(most, wanted)
+}

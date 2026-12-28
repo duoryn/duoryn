@@ -38,9 +38,9 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     }
     __endProgram(ends)
     for fd in 3..__word(__word(__POOL) + 1120) + 1 {
-        let use = __word(__fileUse(fd)) % 65536
-        if use % 16384 == index + 1 {
-            if use > 16384 { __httpScrap(fd, __word(slot)) }
+        let use = __word(__fileUse(fd)) % __USES
+        if use % __WRITES == index + 1 {
+            if use > __WRITES { __httpScrap(fd, __word(slot)) }
             __fileBelongs(fd, 0)
             __sys(3, fd, 0, 0, 0, 0, 0)
         }
@@ -49,12 +49,22 @@ fn __httpBury(index: Int, late: Int) -> Bool {
         let e = __httpEntry(fd)
         // It may have died within a frame. Nobody closes a connection while its lock
         // is taken.
-        if __cas(__socketTag(fd), tag, 17410) {
+        if __cas(__socketTag(fd), tag, __SUPERVISOR) {
             if __word(e + 24) == 6 { __socketBreak(fd, e) }
             __store(__socketTag(fd), 0)
         }
         let owner = __word(e)
-        if owner == tag && __word(e + 24) == 7 { __linkDrop(__word(__POOL), fd, e) } else if owner == tag && __word(e + 24) == 6 { __socketBury(fd, e) } else if owner == tag {
+        if owner == tag && __word(e + 24) == 7 { __linkDrop(__word(__POOL), fd, e) } else if owner == tag && __word(e + 24) == 6 { __socketBury(fd, e) } else if __word(e + 24) == 9 {
+            // Nobody knows how much of a step has arrived. A pair of somebody else may lack an event.
+            if owner == tag {
+                // Something may be missing, so TLS says no goodbye.
+                __store(__tlsBox(fd) + 56, 1)
+                __httpClose(fd, e)
+            } else {
+                __joinedAll(e)
+                __httpAsk(fd, e, 1)
+            }
+        } else if owner == tag {
             if __word(slot + 16) == fd + 1 {
                 var message = __httpBroken()
                 if __word(slot + 8) == -1 { message = __httpSlow() }
@@ -168,14 +178,14 @@ fn __httpMissing(seen: Int, processes: Int) {
         var number = 0
         var family = 0
         // What was open before serveHttp belongs to the program.
-        if fd != __word(__LISTENER) - 1 && __word(__fileUse(fd)) != 16383 { family = __httpHome(fd) }
+        if fd != __word(__LISTENER) - 1 && __word(__fileUse(fd)) != __OPEN_BEFORE { family = __httpHome(fd) }
         if family > 0 {
             let e = __httpEntry(fd)
             __store(note + 8, __word(e + 8))
             if __word(e) == 0 { number = __httpNumber(fd) }
         } else if family == -88 {
             let use = __word(__fileUse(fd))
-            if use % 16384 == 0 && (use != 0 || fd < 1024) && __httpIsFile(fd) {
+            if use % __WRITES == 0 && (use != 0 || fd < 1024) && __httpIsFile(fd) {
                 __store(note + 8, use)
                 number = -1
             }
@@ -231,7 +241,7 @@ fn __httpAdopt(seen: Int, processes: Int) {
         if number == -1 {
             if __word(__fileUse(fd)) != __word(note + 8) || !__httpIsFile(fd) { __store(note, 0) }
         } else if number != 0 && __word(__httpEntry(fd)) == 0 && __word(__httpEntry(fd) + 8) == __word(note + 8) && __httpNumber(fd) == number {
-            if __httpHome(fd) == __httpHome(__word(__LISTENER) - 1) { __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + 20) } else { __sys(3, fd, 0, 0, 0, 0, 0) }
+            if __httpHome(fd) == __httpHome(__word(__LISTENER) - 1) { __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + __slowTicks()) } else { __sys(3, fd, 0, 0, 0, 0, 0) }
         }
     }
     __httpSteps(seen, processes)

@@ -666,11 +666,11 @@ The compiler carries these modules. Load one with `use NAME`.
 
 | Module | Contents |
 | --- | --- |
-| `http` | The records `Request`, `Response` and `Message`, and `jsonResponse(status, text)`. `Response { body: text }` has the status 200 and the type `text/plain`. The body is `Bytes`, where a `Text` can stand as well. In a test `Request { path: "/orders" }` is a `GET` without a body. |
+| `http` | The records `Request`, `Response` and `Message`, `jsonResponse(status, text)`, and `serverState()` with the state of the server. `Response { body: text }` has the status 200 and the type `text/plain`. The body is `Bytes`, where a `Text` can stand as well. In a test `Request { path: "/orders" }` is a `GET` without a body. |
 | `web` | `staticFile(root, request)` with validators, byte ranges and compression, `compressed(response)`, `negotiated(type)`, `queryValue(name)`, `formFields(text)`, `formValues(text, name)`, `formParts(request)` for a `List<FormPart>`, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for texts in a page, `lossyText(bytes)`, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(cookie)`, `headerList(name)`, `headerHas(name, word)`, `sameOrigin()`, `openSocket(request, tag)`, `httpDate(seconds)`, `mimeType(name)`, `publicPath(path)` |
 | `https` | `useCertificate(chain, key)` before `serveHttp` lets a server answer `https` and `wss` requests itself, see [a server with https](#a-server-with-https) |
 | `csv` | `csvRows(text, separator)`, `csvMaps(text, separator)`, `csvText(rows, separator)`, `csvLine(fields, separator)`. See [CSV files](#csv-files). |
-| `utf16` | Positions, lengths and order of texts as JavaScript, Java and editors count them: `utf16Length(text)`, `utf16Slice(text, from, to)`, `utf16At(text, at)`, `utf16Position(text, place)`, `utf16Units(text)`, `utf16Text(units)` and `utf16Compare(a, b)`. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript. |
+| `utf16` | Positions, lengths and order of texts as JavaScript, Java and editors count them: `utf16Length(text)`, `utf16Slice(text, from, to)`, `tryUtf16Slice(text, from, to)`, `utf16At(text, at)`, `utf16Position(text, place)`, `utf16Units(text)`, `utf16Text(units)` and `utf16Compare(a, b)`. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript. |
 | `json` | The type `Json` for [JSON](#json) whose form nobody knows before, `jsonAt(value, place)`, `jsonText`, `jsonInt`, `jsonFloat` and `jsonBool`. `toJson` and `fromJson` need no module. |
 | `cron` | `parseCron(text)` and `nextRun(cron, zone, after)` tell when a cron expression comes up next. For work at such times see [schedules](#schedules). |
 | `jobs` | Work in the background that survives a restart: `addJob(queue, job)`, `takeJob(queue)`, `finishJob(queue, job, outcome)` and more. See [background jobs](#background-jobs). |
@@ -695,7 +695,9 @@ The compiler carries these modules. Load one with `use NAME`.
 
 `staticFile` serves what its folder contains and follows symbolic links in it, as nginx does. Keep the folder out of reach for programs and people that you do not trust. A file goes to the client straight from the disk and takes no memory, so a slow download of 2 GB costs as little as a small page. `fileBytes(path)` does the same for a file of your own: `Response { contentType: "video/mp4", body: fileBytes(path)? }`.
 
-The [server](../examples/server.duo) shows how to separate a handler from the listener. `listen(port)?` takes a port of this machine and returns its number, a free one for 0. `serveHttp(handler, workers)` then answers with a supervised pool of 1 to 512 workers. The handler is the name of a function that takes a `Request` and returns a `Response`. Inside of it, `requestQuery()` is the raw query without the question mark, `requestTarget()` the path and the query exactly as sent, and `requestHeader(name)` finds a header whatever the case of its letters. `responseHeader(name, value)` adds a header to the answer. It stops the request when HTTP does not allow the name or the value, and `tryResponseHeader` returns the reason instead, for a value that comes from outside. A Text value holds printable ASCII. A Bytes value may also hold tabs and bytes from 128 on, for headers in Latin-1. See [deployment limits](architecture.md#limits-and-deployment).
+### The HTTP server
+
+The [server](../examples/server.duo) shows how to separate a handler from the listener. `listen(port)?` takes a port of this machine and returns its number, a free one for 0. `serveHttp(handler, workers)` then answers with a supervised pool of 1 to 65,536 workers. The handler is the name of a function that takes a `Request` and returns a `Response`. Inside of it, `requestQuery()` is the raw query without the question mark, `requestTarget()` the path and the query exactly as sent, and `requestHeader(name)` finds a header whatever the case of its letters. `responseHeader(name, value)` adds a header to the answer. It stops the request when HTTP does not allow the name or the value, and `tryResponseHeader` returns the reason instead, for a value that comes from outside. A Text value holds printable ASCII. A Bytes value may also hold tabs and bytes from 128 on, for headers in Latin-1. See [deployment limits](architecture.md#limits-and-deployment).
 
 A server for other programs on the same machine needs no port. `listenOn("unix:/run/app/app.sock", 0)?` listens on a local socket, a file that nobody reaches over the network, and gives 0. `fetch` calls such a server with `gateway: "unix:/run/app/app.sock"` in its request, and nginx with `proxy_pass http://unix:/run/app/app.sock`. Only who may write to the file can connect. Its rights follow the umask, so usually this is its owner, and a folder of its own keeps everybody else out. The file stays when the server ends, and the next start replaces it. While another server still answers there, or when the file is no socket, `listenOn` gives an error. `requestAddress()` is empty for these clients.
 
@@ -723,9 +725,57 @@ fn main() uses net, connect, files, clock, random {
 
 `workers` says how many requests compute at the same time, so one for each processor is right. When a request begins to wait, another process stands in for its worker, and it leaves some seconds after it is no longer needed. Every request still has a process and a memory of its own: one that fails, or that takes too long, ends no other.
 
-Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to 8,192, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. When no process is free any more and more than half of them wait for slow readers, the server cuts off the slowest one that has taken less than 64 KiB in two seconds. An answer whose length `startStream` has announced may take longer than the time limit of `serveHttp`, since that starts anew with each part, but then its reader has to make room as well. All requests together still open at most `db.connections` connections to a database. `poolState()` and `metricsText()` tell how many wait.
+Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to a million, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. When no process is free any more and more than half of them wait for slow readers, the server cuts off the slowest one that has taken less than 64 KiB in two seconds. An answer whose length `startStream` has announced may take longer than the time limit of `serveHttp`, since that starts anew with each part, but then its reader has to make room as well. All requests together still open at most `db.connections` connections to a database. `serverState().waiting` and `metricsText()` tell how many wait.
 
-A request that computes for long gives up its place in the same way, so short ones still get through. The server notices it after about half a second at most, or after 50 milliseconds when others compute already. That also holds for `parallelMap` and for programs that `runProgram` starts. The processors do not get more by that: long calculations share them, and each one takes longer. So the next ones are given more and more time before another process stands in for them. With eight workers, the first eight that compute for long give up their place soon, the next eight after 200 milliseconds, then after 0.8 and 3.2 seconds, and so on up to half of the time limit of `serveHttp`. Until then a short request can have to wait. These requests count towards `waitLimit` and appear in `poolState()` as waiting. At the limit they keep their worker, and with `waitLimit(0)` they always do. While a request computes, the time limit of `serveHttp` leaves out the time in which it had to wait for a processor, except with `waitLimit(0)`. So it does not fail because others compute too, but it can take longer than the limit, up to twenty times as long when the processors are very busy. All other waiting counts, also for a disk, for `parallelMap` or for a program. For calculations of many seconds, a job with `runEvery` is the better place.
+A request that computes for long gives up its place in the same way, so short ones still get through. The server notices it after about half a second at most, or after 50 milliseconds when others compute already. That also holds for `parallelMap` and for programs that `runProgram` starts. The processors do not get more by that: long calculations share them, and each one takes longer. So when more than eight of them compute for each processor, the next ones are given more time before another process stands in for them. On four processors the first 32 give up their place soon, the next four after 200 milliseconds, then after 0.8 and 3.2 seconds, and so on up to half of the time limit of `serveHttp`. Until then a short request can have to wait. These requests count towards `waitLimit` and appear in `serverState()` as waiting. At the limit they keep their worker, and with `waitLimit(0)` they always do. While a request computes, the time limit of `serveHttp` leaves out the time in which it had to wait for a processor, except with `waitLimit(0)`. So it does not fail because others compute too, but it can take longer than the limit, up to twenty times as long when the processors are very busy. All other waiting counts, also for a disk, for `parallelMap` or for a program. For calculations of many seconds, a job with `runEvery` is the better place.
+
+### Limits of a server
+
+Without a word from you, a server protects itself with limits that fit most programs. When yours needs others, say so in `main`, before `serveHttp`:
+
+```duoryn
+use http
+
+fn handle(req: Request) -> Response { return Response { body: "hello" } }
+
+fn main() uses net, console {
+    // The load balancer in front keeps its connections for ten minutes.
+    idleLimit(620)
+    // Large uploads may come to their end when a new version is started.
+    stopLimit(120)
+    // The cookies of a login with many groups are long.
+    headerLimit(65536)
+    print(listen(8080)?)
+    serveHttp(handle, 4)
+}
+```
+
+| Function | Limit | Without it | Choose |
+| --- | --- | --- | --- |
+| `idleLimit(seconds)` | A client that stays connected between two requests | 75 seconds | 1 to 86,400 |
+| `slowLimit(seconds)` | A client that sends no request, does not end its headers, or takes nothing of its answer | 10 seconds | 1 to 86,400 |
+| `uploadLimit(seconds)` | A whole request with its body, and one second more for each 64 KiB | 60 seconds | 1 to 86,400 |
+| `pingLimit(seconds)` | A quiet WebSocket client, before the server asks whether it is still there | 30 seconds | 1 to 3,600 |
+| `keepLimit(seconds)` | A connection to another server that waits for the next request | 60 seconds | 1 to 86,400 |
+| `stopLimit(seconds)` | Everything that still goes on after SIGTERM | 10 seconds | 1 to 86,400 |
+| `headerLimit(bytes)` | The first line and all headers of a request | 16 KiB | 1 KiB to 1 MiB |
+| `bodyLimit(bytes)` | The body of a request | 1 MiB | up to 1 GiB |
+| `messageLimit(bytes)` | A message of a WebSocket client | 1 MiB | 125 bytes to 1 GiB |
+| `connectionLimit(connections)` | Connections that are open at the same time | up to 57,312 | 16 to 900,000 |
+| `waitLimit(requests)` | Requests that wait at the same time | 1,024 | 0 to 1,000,000 |
+| `bufferLimit(bytes)` | What waits for all slow clients together | 64 MiB, or four times `bodyLimit` or `messageLimit` when that is more | from 1 MiB |
+
+The time for one request is the third argument of `serveHttp`, in seconds. A value outside of these ranges ends the program at the start with a message such as `idleLimit expects 1 to 86400 seconds, found 0`. Larger limits also let one visitor use more of the server, so raise only what you need. A body and a message are in memory while they arrive, and for a moment twice when the handler gets them.
+
+When a request or a message is too large, or a body too slow for `uploadLimit`, a line on standard error names the limit with its value, at most every five seconds for each kind: `a request was refused with 413, because its body is larger than bodyLimit(1048576)`. `serverState()` and `metricsText()` count the answers with 408, 413 and 431. A client that does not end its headers gets a 408 without a line, because programs that search the internet for open ports do that all day.
+
+Some numbers stay fixed, each for a reason:
+
+- **One place in eight** is not for WebSockets and joined connections. They stay for long, and without it nobody could load a page any more.
+- **A quarter of the places** at most is for TLS handshakes that have not ended. Whoever opens thousands of them and says nothing would otherwise lock out everybody.
+- **A TLS greeting** has at most 16 KiB. Those of browsers have up to about 2 KiB.
+- **One value in memory** has at most 1 GiB, and so has a body or a message. A file that `fileBytes` sends can be larger.
+- **1 MiB for the client of a message**: when the function that handles its message has sent it more than that, `sendSocket` waits until it has taken a part.
 
 ### Passing requests on
 
@@ -758,11 +808,11 @@ The other server gets the address of the visitor in `X-Forwarded-For`, the name 
 
 `Err` comes when the server cannot be reached, when its answer does not begin within `timeoutMillis` or an answer of up to 1 MiB pauses for longer, when that answer breaks the rules of HTTP or has more than 32 KiB of headers, and when the body of the request is larger than `bodyLimit`. None of the headers of a failed answer stays, so you can write one of your own. `notSent(reason)` tells whether the other server got nothing at all of the request, for example because it is just starting. Then you can call `passOn` again, also for a `POST`. After any other error it may have done the work already.
 
-Each WebSocket holds a process while it is open and counts towards `waitLimit`. That is about 190 KiB with everything that the kernel keeps for it, and about 120 KiB more once a large message has gone through. One process in eight stays free for ordinary requests, and further WebSockets get `Err`. With the usual limit about 900 fit. When the server is asked to stop, they go on, so that both sides can say goodbye. Each ends when one side closes it or nobody has sent anything for three seconds, and at the latest with the server after ten seconds.
+An open WebSocket holds no process and does not count towards `waitLimit`. Any worker that is free moves what has come. One that is quiet takes about 9 KiB with everything that the kernel keeps for it, and two descriptors, one for each side. A part of the descriptors stays free for ordinary requests, and further WebSockets get `Err`. With 65,536 descriptors, the most that a server uses without `connectionLimit`, about 25,000 fit. When one side does not take what the other has sent, nothing more is read from the other, and after 30 seconds, three times `slowLimit`, in which it has not even taken 4 KiB both connections end. When the server is asked to stop, they go on, so that both sides can say goodbye. Each ends when one side closes it or nobody has sent anything for three seconds, and at the latest with the server at the end of `stopLimit`.
 
-An event stream holds a process in the same way, whether `passOn` or your own handler sends it, and no process stays free for others there. When all of them wait for five seconds, the server says so on standard error. So choose a `waitLimit` above the number of streams that you expect, and let the proxy in front of a public server limit the connections of each address, or one visitor can take them all.
+An event stream holds a process while it is open, whether `passOn` or your own handler sends it. That is about 190 KiB with everything that the kernel keeps for it, and it counts towards `waitLimit`. No process stays free for others there. When all of them wait for five seconds, the server says so on standard error. So choose a `waitLimit` above the number of streams that you expect, and let the proxy in front of a public server limit the connections of each address, or one visitor can take them all.
 
-What slow clients have not taken yet waits in the server, for all of them together up to 64 MiB. `bufferLimit(bytes)` before `serveHttp` changes that. Above it the client with the most bytes loses its connection, and the server says so on standard error. To many WebSocket clients, send with `sendSocket(id, text)` without a thought about slow ones, because it does not wait for them. When every message replaces the one before, such as prices or positions, leave it out for a client that is behind:
+What slow clients have not taken yet waits in the server, for all of them together up to 64 MiB, or four times the limit for bodies or messages when that is more. `bufferLimit(bytes)` before `serveHttp` changes that. Above it the client with the most bytes loses its connection, and the server says so on standard error. To many WebSocket clients, send with `sendSocket(id, text)` without a thought about slow ones, because it does not wait for them. When every message replaces the one before, such as prices or positions, leave it out for a client that is behind:
 
 ```duoryn
 use http
@@ -795,6 +845,29 @@ prices = { path = "../prices", uses = ["files", "clock"] }
 ```
 
 A function of the package that the program needs and that reaches more is the error [E307](errors.md#e307-a-package-uses-more-than-it-may). So an update that suddenly wants to use the network does not compile until you allow it. The packages that a package loads itself get no more than it has. `duoryn add prices ../prices files clock` writes such a line.
+
+When you write a package for others, somebody will need another limit, time or size than you do. Put each such number into a record with a default, so that nobody has to change your file:
+
+```duoryn
+/// How notices are cut. Every field can be left out.
+record NoticeRules {
+    words: Int = 20
+    ending: Text = "..."
+}
+
+fn notice(text: Text, rules: NoticeRules) -> Text {
+    let words = text.split(" ")
+    if words.len <= rules.words { return text }
+    return words.slice(0, rules.words).join(" ") + rules.ending
+}
+
+fn main() {
+    print(notice("Your parcel is on its way", NoticeRules {}))
+    print(notice("Your parcel is on its way", NoticeRules { words: 2 }))
+}
+```
+
+The second line prints `Your parcel...`. The modules of the compiler do the same, such as `maxBytes` and `timeoutMillis` in a `FetchRequest`. The [limits of a server](#limits-of-a-server) belong to the program, so a package names those that it needs in its description and leaves the call to `main`.
 
 Use a simple `[dependencies]` section with one line for each package. Each file is loaded once, and two packages may contain files of the same name. Your program may use names that a standard module has too: your code then means yours, and the standard modules keep their own. A package cannot take the place of anything that way. When a package and a standard module have the same name, the compiler asks which one you mean, as in `prices.total(...)`, and an operation of the language goes before a function of a package that takes the same values. Imports never download packages or run setup scripts.
 
@@ -919,7 +992,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.16.0.vsix
+code --install-extension duoryn-0.17.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1264,7 +1337,7 @@ fn main() uses connect, files, clock, random, console {
 }
 ```
 
-`fetch(request)` sends one request and returns the whole answer as a `Result`. Any status is an `Ok`. `fetchAll(requests)` sends several at the same time, so three calls of 50 ms take about 50 ms. The results stand in the order of the requests. Each one is a `Result` of its own, and a slow or broken server does not touch the answers of the others. Name lookup, connection, TLS handshake and large bodies all go on side by side. Up to 32 requests of one call are under way at once, and the next one starts as soon as another is done.
+`fetch(request)` sends one request and returns the whole answer as a `Result`. Any status is an `Ok`. `fetchAll(requests)` sends several at the same time, so three calls of 50 ms take about 50 ms. The results stand in the order of the requests. Each one is a `Result` of its own, and a slow or broken server does not touch the answers of the others. Name lookup, connection, TLS handshake and large bodies all go on side by side. Up to 32 requests of one call are under way at once, and the next one starts as soon as another is done. `fetchAllWith(requests, 200)` sets another number.
 
 A `FetchRequest` needs a `url`. The other fields are `method`, `"GET"` if you leave it out, `headers` with entries such as `"Accept: text/plain"`, `body`, `timeoutMillis`, `maxBytes` for the answer, 8 MiB unless you choose another limit, `gateway` and `roots`. `fetchRequest(method, url, body)` is the short form for a request with a body. The time limit covers everything from the start of this request to the last byte of its answer, ten seconds unless you choose another one.
 
@@ -2005,6 +2078,7 @@ A job is in the store before `addJob` returns, and it leaves the store when `fin
 | `attempts` | 3 | After so many attempts a job becomes a dead letter. An attempt counts when it starts. |
 | `delay`, `maxDelay` | 10 s, 1 h | The pause after a failed attempt in milliseconds. It doubles each time up to `maxDelay`, and chance takes off up to half of it. |
 | `timeout` | 60 s | A process that needs longer for one job is ended. The job comes up again five seconds later. `keepJob(queue, job)` gives a long job its full time once more. |
+| `maxBytes` | 1 MiB | The largest payload of a job. |
 
 `Job { payload: text }` starts at once. These fields change that:
 
@@ -2419,7 +2493,7 @@ app.duo:9: the private key in /etc/app/api.key does not belong to the first cert
 - **One port speaks one protocol.** The answer to plain HTTP on this port is a 400 with the text `This port speaks HTTPS, not plain HTTP`. A second small server on port 80 can send browsers to the `https` address.
 - **What it speaks.** TLS 1.3 with AES-GCM and ChaCha20-Poly1305, keys from ML-KEM-768 together with X25519, from X25519 or from P-256, and HTTP/1.1. Browsers since 2020 and current programs know all this. There is no TLS 1.2, no HTTP/2, no client certificate, no early data, and no short second handshake for clients that come back.
 - **Choose a key for P-256 or Ed25519.** A new connection with its handshake and one request then takes about 0.8 milliseconds of processor time. With RSA of 2,048 bits it takes almost 7.
-- **Limits.** A client has ten seconds for its handshake, a greeting has at most 16 KiB, and unfinished handshakes hold at most a quarter of the places for connections. `poolState()` and `metricsText()` count finished and failed handshakes. A flood of complete greetings still costs processor time, so a server that is open to everybody needs a limit for new connections of one address in the firewall.
+- **Limits.** A client has ten seconds for its handshake, or what `slowLimit` says, a greeting has at most 16 KiB, and unfinished handshakes hold at most a quarter of the places for connections. `serverState()` and `metricsText()` count finished and failed handshakes. A flood of complete greetings still costs processor time, so a server that is open to everybody needs a limit for new connections of one address in the firewall.
 - **Keys** leave the shared memory when a connection ends. The [architecture](architecture.md#tls-for-clients-of-the-server) says what stays in the memory of a worker.
 
 The operations `sealBytes`, `openBytes`, `curveKey`, `curveShared`,

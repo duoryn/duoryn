@@ -76,7 +76,7 @@ fn noteTraits() uses workspace, console {
     giveTrait(QUIET, "__field __record __group __packed __references __add __bytes __len __at __tryByte __tryToInt")
     giveTrait(QUIET, "__isText __same __sameDrop __sameValues __orderText __checkedDivision __arithmeticError __lesserFloat __wholeFloat __floatRest __wholeInt __intText __floatText __fixed")
     giveTrait(STEADY, "__put __retain __retainOne __join __joinAll __slice __trySlice __textPart __tryTextPart __take __trim __split __lines __chars __replaceAll __repeat __pad __otherCase __asciiCase __joinList")
-    giveTrait(STEADY, "__indexOf __findPart __contains __hasEdge __utf8 __tryText __parseInt __parseFloat __quote __quoted __sorted __sortedBy __listSeek")
+    giveTrait(STEADY, "__indexOf __findPart __contains __hasEdge __isAscii __utf8 __tryText __parseInt __parseFloat __quote __quoted __sorted __sortedBy __listSeek")
     giveTrait(STEADY, "__emptyMap __mapPut __mapRemove __mapSize __mapHas __mapGet __mapItem __mapValue __mapEither __mapList __mapRows")
     // The result has the content, or only the length, of the first argument, or this
     // argument is its length.

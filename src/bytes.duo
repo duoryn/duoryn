@@ -51,6 +51,10 @@ fn bufferCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__tryByte")
         return typeOf(2, 1)
     }
+    if named(id, "isAscii") && sig == 4 {
+        runtime("__isAscii")
+        return 2
+    }
     if named(id, "intAt") && sig == 41 {
         runtime("__intAt")
         return 1

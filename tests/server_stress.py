@@ -704,8 +704,8 @@ class Run:
                         table = at(268438912, 1)[0]
                         head = at(table, 14)
                         capacity = head[5]
-                        return (f"{known}, record {at(table + 2232320 + 128 * fd, 16)}, outbox {at(table + 2232320 + 512 * capacity + 128 * fd, 16)}, "
-                                f"lock {at(table + 2232320 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(table + 4096 + 256 * i, 5) for i in range(head[10])]}")
+                        return (f"{known}, record {at(table + 4096 + 128 * fd, 16)}, outbox {at(table + 4096 + 512 * capacity + 128 * fd, 16)}, "
+                                f"lock {at(table + 4096 + 128 * (capacity + fd), 1)[0]}, table {head}, workers {[at(at(table + 1184, 1)[0] + 256 * i, 5) for i in range(head[10])]}")
         return ", unknown to the server"
 
     def left(self):
@@ -716,8 +716,8 @@ class Run:
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = at(268438912, 1)[0]
             head = at(table, 6)
-            found = [fd for fd in range(head[4] + 1) if at(table + 2232320 + 128 * fd, 1)[0]]
-            return "".join(f"\n  descriptor {fd}, record {at(table + 2232320 + 128 * fd, 16)}, outbox {at(table + 2232320 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
+            found = [fd for fd in range(head[4] + 1) if at(table + 4096 + 128 * fd, 1)[0]]
+            return "".join(f"\n  descriptor {fd}, record {at(table + 4096 + 128 * fd, 16)}, outbox {at(table + 4096 + 512 * head[5] + 128 * fd, 16)}, time {head[2]}{self.past(0, fd)}" for fd in found[:3])
 
     def standing(self):
         """Which system call each process of the server is in, for a server that hangs."""
@@ -779,9 +779,9 @@ class Run:
                 memory.seek(place)
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = words(268438912, 1)[0]
-            head = words(table, 2232320 // 8)
-            stored = head[3] + sum(head[(4096 + 256 * i + 216) // 8] for i in range(8704))
-            return sum(owner != 0 for owner in words(table + 2232320, 16 * (head[4] + 1))[::16]), stored
+            head = words(table, 150)
+            stored = head[3] + sum(words(head[148], 32 * head[146])[27::32])
+            return sum(owner != 0 for owner in words(table + 4096, 16 * (head[4] + 1))[::16]), stored
 
     def system(self):
         """What the kernel has counted since the start of this test, in a network of its own or not."""
@@ -802,6 +802,9 @@ class Run:
         """What the server has written since the last look, without the crashes that belong to the test."""
         lines = self.log.read().splitlines()
         known = r"server_stress\.duo:\d+: assertion failed|  (called from server_stress\.duo:\d+|while answering GET /crash|while answering a message from t\d+x*)$"
+        # Some clients send too much, and the log names the limit. A 408 would be a fault here.
+        known += r"|a request was refused with (413|431), because its (body is larger than bodyLimit|headers are larger than headerLimit)\(\d+\)$"
+        known += r"|a WebSocket was closed with 1009, because a message of the client is larger than messageLimit\(\d+\)$"
         if self.kill:
             known += r"|.* was ended from outside, perhaps because the system had no memory left$"
         return [line for line in lines if not re.match(known, line)]
