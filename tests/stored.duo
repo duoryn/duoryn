@@ -1,0 +1,264 @@
+// Functions that are kept as values, in all places where one can stand and where its
+// variables could go wrong. The program is a test: duoryn test tests/stored.duo
+record Route { path: Text, handle: fn(Text) -> Text }
+record Step { name: Text, run: fn(Int) -> Result<Int> }
+record Tool { name: Text, run: fn(Int) -> Int = x => x + 1, test: fn(Text) -> Bool = t => t != "" }
+record Node { name: Text, next: Option<fn(Text) -> Text>, children: List<Node> }
+enum Rule { Always  When(test: fn(Text) -> Bool)  Both(a: fn(Text) -> Bool, b: fn(Text) -> Bool) }
+
+const TABLE: List<fn(Int) -> Int> = [x => x + 1, twice]
+const ONE: fn(Int) -> Int = twice
+
+fn twice(n: Int) -> Int { return n * 2 }
+fn shout(t: Text) -> Text { return t + "!" }
+fn half(n: Int) -> Result<Int> { if n % 2 == 1 { return Err("odd " + intText(n)) } return Ok(n / 2) }
+fn adder(n: Int) -> fn(Int) -> Int { return x => x + n }
+fn longer(n: Int) -> fn(Text) -> Bool { return t => t.len > n }
+fn curry(a: Int) -> fn(Int) -> fn(Int) -> Int { return b => c => a * 100 + b * 10 + c }
+fn compose(a: fn(Int) -> Int, b: fn(Int) -> Int) -> fn(Int) -> Int { return x => b(a(x)) }
+fn route(path: Text, handle: fn(Text) -> Text) -> Route { return Route { path: path, handle: handle } }
+fn later<T>(f: fn(T) -> T, x: T) -> fn() -> T { return () => f(x) }
+fn apply<T>(items: List<T>, f: fn(T) -> T) -> List<T> { return items.map(x => f(x)) }
+fn keep(items: List<Int>, test: fn(Int) -> Bool) -> List<Int> {
+    var out = emptyList<Int>()
+    for i in items { if test(i) { out.push(i) } }
+    return out
+}
+fn pick(up: Bool) -> fn(Int) -> Int { return if up { x => x + 1 } else { x => x - 1 } }
+fn answer(routes: List<Route>, path: Text) -> Text {
+    for r in routes { if r.path == path { return r.handle(path) } }
+    return "404"
+}
+fn all(steps: List<Step>, n: Int) -> Result<Int> {
+    var x = n
+    for s in steps { x = s.run(x)? }
+    return Ok(x)
+}
+fn holds(r: Rule, t: Text) -> Bool {
+    match r { Always { return true } When(test) { return test(t) } Both(a, b) { return a(t) && b(t) } }
+}
+
+use crypto
+use math
+use web
+
+test "in records and lists" {
+    let greeting = "hello "
+    var routes = [Route { path: "/a", handle: p => greeting + p }, Route { path: "/b", handle: shout }]
+    routes.push(route("/c", p => p + greeting))
+    routes.push(route("/d", shout))
+    assert(["/a", "/b", "/c", "/d", "/e"].map(p => answer(routes, p)) == ["hello /a", "/b!", "/chello ", "/d!", "404"])
+    assert(routes[0].handle("x") + greeting == "hello xhello ")
+    assert(Tool { name: "t" }.run(1) == 2)
+    assert(!Tool { name: "t" }.test(""))
+}
+
+test "in variables, constants, maps, options and enums" {
+    var f: fn(Int) -> Int = x => x + 1
+    assert(f(4) == 5)
+    f = twice
+    assert(f(4) == 8)
+    let same = f
+    assert(same(5) + f(5) == 20)
+    assert(TABLE[0](4) + TABLE[1](4) + ONE(4) == 21)
+    assert([1, 2].map(ONE) == [2, 4])
+    var commands = emptyMap<Text, fn(Text) -> Text>()
+    commands["up"] = shout
+    commands["same"] = t => t
+    assert(commands["up"]("x") + commands["same"]("y") == "x!y")
+    let maybe: Option<fn(Int) -> Int> = Some(twice)
+    match maybe { Some(h) { assert(h(21) == 42) } None { assert(false) } }
+    assert(holds(Rule.When(t => t.len > 1), "ab"))
+    assert(!holds(Rule.Both(longer(1), t => t == "x"), "ab"))
+    let tree = Node { name: "a", next: Some(t => t + "?"), children: [Node { name: "b", next: None, children: [] }] }
+    match tree.next { Some(h) { assert(h(tree.name) == "a?") } None { assert(false) } }
+}
+
+test "as results and arguments" {
+    assert(adder(7)(1) == 8)
+    assert(curry(1)(2)(3) == 123)
+    assert(pick(true)(1) + pick(false)(1) == 2)
+    assert(later(x => x + 1, 4)() == 5)
+    assert(later(x => x + "!", "a")() == "a!")
+    assert(compose(twice, adder(100))(1) == 102)
+    var steps = [compose(twice, twice), compose(adder(1), x => x * x)]
+    steps.push(compose(steps[0], steps[1]))
+    assert(steps.map(s => s(1)) == [4, 4, 25])
+    let limit = 3
+    let test: fn(Int) -> Bool = x => x > limit
+    assert(keep([1, 2, 3, 4, 5], test) == [4, 5])
+    let tool = Tool { name: "t", run: adder(5), test: longer(2) }
+    assert(apply([1, 2], tool.run) == [6, 7])
+    assert(apply([1, 2], adder(9)) == [10, 11])
+    let none = emptyList<Int>()
+    assert(none.len > 0 && apply([1], adder(2))[0] == 3 || none.len == 0)
+}
+
+test "for the items of a list" {
+    let words = ["a", "abc", "abcd"]
+    let tool = Tool { name: "t", run: adder(5), test: longer(2) }
+    assert([1, 2, 3].map(tool.run) == [6, 7, 8])
+    assert([1, 2, 3].map(adder(1)) == [2, 3, 4])
+    assert(words.filter(tool.test) == ["abc", "abcd"])
+    assert(words.count(tool.test) == 2)
+    assert(words.any(tool.test) && !words.all(tool.test))
+    assert(words.find(longer(3)).getOr("") == "abcd")
+    assert(words.find(longer(9)).getOr("none") == "none")
+    let back: fn(Int) -> Int = x => 0 - x
+    assert([1, 5, 3].sortedBy(back) == [5, 3, 1])
+    assert([1, 5, 3].sum(back) == 0 - 9)
+}
+
+test "failures come through" {
+    let steps = [Step { name: "half", run: half }, Step { name: "more", run: n => Ok(n + 3) }, Step { name: "half", run: half }]
+    assert(all(steps, 6) == Ok(3))
+    assert(all(steps, 8) == Err<Int>("odd 7"))
+    assert(all(steps, 5) == Err<Int>("odd 5"))
+}
+
+test "what a function takes along stays as it was" {
+    var text = "a"
+    var list = [1, 2]
+    let f: fn() -> Text = () => text + intText(list.len)
+    text = "b"
+    list.push(3)
+    assert(f() == "a2")
+    assert(f() == "a2")
+    var fs = emptyList<fn(Int) -> Int>()
+    for i in 0..100 { fs.push(adder(i)) }
+    var copy = fs
+    copy[3] = adder(1000)
+    assert(fs[3](0) == 3 && copy[3](0) == 1000 && copy[4](0) == 4)
+    let a = 1 let b = 2 let c = 3 let d = 4 let e = 5 let g = 6 let h = 7 let i = 8 let j = 9 let k = 10
+    let l = 11 let m = 12 let n = 13 let o = 14 let p = 15 let q = 16 let r = 17 let s = 18
+    let sum: fn() -> Int = () => a + b + c + d + e + g + h + i + j + k + l + m + n + o + p + q + r + s
+    assert(sum() == 171)
+    let scale = 2.5
+    let mix: fn(Float, Int, Text, Bool) -> Float = (x, y, t, z) => x * scale + toFloat(y) + toFloat(t.len) + if z { 1.0 } else { 0.0 }
+    assert(mix(2.0, 3, "four", true) == 13.0)
+}
+
+test "values that nobody else has change in place" {
+    let grow: fn(List<Int>) -> List<Int> = list => list.push(1)
+    var list = emptyList<Int>()
+    for i in 0..200000 { list = grow(list) }
+    assert(list.len == 200000)
+}
+
+test "a long chain is released without using up the stack" {
+    var chain: fn(Int) -> Int = x => x
+    for i in 0..1000 {
+        let before = chain
+        chain = x => before(x) + 1
+    }
+    assert(chain(1) == 1001)
+    for i in 0..300000 {
+        let before = chain
+        chain = x => before(x) + 1
+    }
+    chain = twice
+    assert(chain(5) == 10)
+}
+
+fn hand(f: fn(Text) -> Text) -> fn(Text) -> Text { return f }
+
+fn grows(f: fn(List<Int>, Int) -> List<Int>) -> fn(List<Int>, Int) -> List<Int> { return f }
+
+// Keeps its parameter and calls it afterwards.
+fn keepsAndCalls(times: Int, tell: fn(Text) -> Text) -> Text {
+    let kept: fn(Text) -> Text = t => tell(t + "k")
+    let first = kept("a")
+    return first + tell("b") + if times > 0 { keepsAndCalls(times - 1, tell) } else { "" }
+}
+
+test "as an expression for the items of a list, and with the value in front" {
+    let end = "!"
+    assert(["a", "b"].map(hand(t => t + end)).join(",") == "a!,b!")
+    assert(["a", "b"].map(if end.len == 1 { hand(t => t) } else { hand(t => end) }).join(",") == "a,b")
+    let loud: fn(Text, Int) -> Text = (t, n) => t + end.repeat(n)
+    assert("hey".loud(2) == "hey!!")
+    assert(["x"].map(t => t.loud(3)) == ["x!!!"])
+}
+
+test "a parameter that is kept and called again" {
+    var word = "z"
+    assert(keepsAndCalls(2, t => t + word) == "akzbzakzbzakzbz")
+    word += "y"
+    assert(keepsAndCalls(0, t => t + word) == "akzybzy")
+}
+
+test "a push whose value goes on changes nothing" {
+    var list = [1, 2]
+    let more = grows((_, n) => list.push(n))
+    assert(more([], 5) == [1, 2, 5])
+    list = [3]
+    assert(list.len == 1 && more([], 6) == [1, 2, 6])
+}
+
+fn same<T>(x: T) -> T { return x }
+
+fn tally(limit: Text) -> Result<List<Int>> {
+    let kept = bytes(100000)
+    return [1, 2].parallelMap(n => n + kept.len, parseInt(limit)?)
+}
+
+test "parallelMap takes what map takes, and an early end releases it" {
+    let start = memoryLive()
+    for i in 0..5 { assert(tally("x") == Err<List<Int>>("expected an Int, found \"x\"")) }
+    assert(memoryLive() == start)
+    assert(tally("9000") == Ok([100001, 100002]))
+    assert(["  a ", "b"].parallelMap(trim) == Ok(["a", "b"]))
+    assert([3, 4].parallelMap(same) == Ok([3, 4]))
+}
+
+test "memory goes back" {
+    let start = memoryLive()
+    for i in 0..1000 {
+        let text = "text " + intText(i)
+        let f: fn() -> Text = () => text
+        let g: fn(Int) -> Int = compose(adder(i), adder(text.len))
+        assert(f().len + g(1) == text.len * 2 + i + 1)
+        assert([1, 2].map(adder(i)).len + ["a"].filter(longer(i)).len + [2, 1].sortedBy(adder(i)).len > 3)
+    }
+    assert(memoryLive() == start)
+}
+
+// Functions of standard modules and operations that nothing else in this file calls.
+const OPERATIONS: List<fn(Text) -> Text> = [lower, escapeHtml, upper]
+
+test "functions of modules and operations are values" {
+    let digest: fn(Bytes) -> Bytes = sha512
+    let curve: fn(Float) -> Float = tan
+    assert(digest("a").len == 64 && curve(0.0) == 0.0)
+    assert(OPERATIONS[0]("A") + OPERATIONS[1]("<") + OPERATIONS[2]("b") == "a&lt;B")
+}
+
+fn pair(f: fn(Int) -> Int, g: fn(Int) -> Int) -> Int { return f(1) * 1000 + g(1) }
+fn pairs(p: fn(Int) -> Int, q: fn(Int) -> Int) -> Int { return pair(p, p) * 1000000 + pair(p, q) }
+fn first(f: fn(Int) -> Int, _n: Int) -> Int { return f(1) }
+
+test "an argument is what the variable held when it was read" {
+    var f: fn(Int) -> Int = x => x + 1
+    let g: fn(Int) -> Int = x => x + 7
+    assert(first(f, if true { f = x => x * 100 5 } else { 5 }) == 2)
+    assert([pair(f, f), pair(f, g), pair(g, g), pair(g, f)] == [100100, 100008, 8008, 8100])
+    assert(pair(x => x, g) == 1008 && pair(g, x => x + f(1)) == 8101)
+    assert(pairs(g, f) == 8008008100)
+}
+
+fn walk(n: Int, f: fn(Int) -> Int) -> Int {
+    if n == 0 { return f(0) }
+    let k: fn(Int) -> Int = f
+    return k(n) + walk(n - 1, k)
+}
+
+test "a kept function goes through a recursion" { assert(walk(4, x => x * 10) == 100) }
+
+record Keeper { f: fn(Int) -> Int }
+fn keeps(f: fn(Int) -> Int) -> Keeper uses none { return Keeper { f: f } }
+fn keepsBoth(f: fn(Int) -> Int) -> List<Keeper> uses none { return [keeps(f), keeps(x => f(x) + 1)] }
+fn keepsAny<T>(f: fn(Int) -> Int, _value: T) -> Keeper uses none { return Keeper { f: f } }
+
+test "who only keeps a function needs none of its permissions" {
+    assert(keepsBoth(x => x * 2)[0].f(4) == 8 && keepsBoth(x => x * 2)[1].f(4) == 9 && keepsAny(x => x, "").f(3) == 3)
+}

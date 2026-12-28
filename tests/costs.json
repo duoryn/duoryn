@@ -46,6 +46,11 @@
    "program": 4476683724,
    "kernel": 118027170,
    "why": "First numbers, of 0.15.0"
+  },
+  {
+   "program": 4687094783,
+   "kernel": 119207695,
+   "why": "Since 0.15.0: 1.7 % until 0.17.0, 2.6 % for the source of functions as values, 0.4 % more work on the same program"
   }
  ],
  "a request": [
@@ -77,6 +82,13 @@
    "program": 82828,
    "kernel": 83533,
    "why": "passOn and the headers of an answer check and copy headers where they stand, and no longer cut each one into small texts"
+  }
+ ],
+ "borrowing beside 800 visitors": [
+  {
+   "program": 6754,
+   "kernel": 26441,
+   "why": "New case. It took 43005 while keptConnection looked at the records of all visitors"
   }
  ]
 }

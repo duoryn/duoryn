@@ -1,7 +1,15 @@
 // The process that starts and watches all others of a server: its clock, the time limits,
 // how many processes there are, and the end of a server. It runs no code of the program.
 
-fn __serveHttp(callback: Int, workers: Int, seconds: Int, receive: Int) {
+fn __serveHttp(block: Int, code: Int, workers: Int, seconds: Int, messageBlock: Int, messageCode: Int) {
+    let callback = __pairOf(block, code)
+    let receive = __pairOf(messageBlock, messageCode)
+    __serve(callback, workers, seconds, receive)
+    __dropPair(callback)
+    __dropPair(receive)
+}
+
+fn __serve(callback: Int, workers: Int, seconds: Int, receive: Int) {
     if seconds < 1 || seconds > 86400 { __tooSmallOrLarge("expected a time limit of 1 to 86400 seconds for each request", seconds) }
     let listener = __word(__LISTENER) - 1
     if listener < 0 { __fail("a server needs listen(port) or listenOn(host, port) before serveHttp\n") }
@@ -320,13 +328,15 @@ fn __serverEnds() {
     __store(__LISTENER, 0)
     __sys(14, 2, __word(__SIGNALS) + 128, 0, 8, 0, 0)
     // The program goes on without the pool and still knows which files have failed.
-    __store(__DISKS_FAILED, __or(__word(__DISKS_FAILED), __word(pool + 104)))
+    __store(__DISKS_FAILED, __or(__word(__DISKS_FAILED), __word(pool + 112)))
     __sys(11, __word(__SEEN), __seenSize(), 0, 0, 0, 0)
     __sys(11, pool, __poolSize(__word(pool + 40), __word(pool + 1192)), 0, 0, 0, 0)
     __sys(11, __word(__INPUT_BUFFER), __buffersSize(), 0, 0, 0, 0)
     if __word(__TLS) != 0 { __sys(11, __word(__TLS), 143360, 0, 0, 0, 0) }
     __store(__TLS, 0)
     __store(__POOL, 0)
+    // What the program has opened before the server belongs to it again.
+    __store(__OWNER, 0)
 }
 
 // Copy the current date to the unused slot, then switch to it.

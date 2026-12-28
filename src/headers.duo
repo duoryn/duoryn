@@ -1,8 +1,6 @@
 // Primitive signatures encode one digit per parameter. Unit, Int, Bool,
 // Text, Bytes and Float use codes 0..5. Compound types use interned slots.
 fn parseType() -> Int uses workspace, console {
-    let direct = workGet(OF_PARAMETER)
-    workSet(OF_PARAMETER, 0)
     if keyword("Int") {
         return 1
     }
@@ -37,10 +35,7 @@ fn parseType() -> Int uses workspace, console {
         advance()
         return mapType()
     }
-    if named(current(), "fn") {
-        if direct == 0 { stop("E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives") }
-        return functionType()
-    }
+    if named(current(), "fn") { return functionType() }
     if current() == 40 {
         let next = closing(cursor(), 40, 41)
         stop("E104 expected a type, found (, " + if arrow(next) || token(next) == 45 * 256 + 62 { "a parameter that is a function has a type such as fn(Int) -> Bool" } else { "several values together are a record with a name for each" })
@@ -340,7 +335,6 @@ fn parameters(f: Int) -> Int uses workspace, console {
             }
             workSet(f + 16 + count * 2, identifier())
             want(58)
-            if workGet(f + 48) == 0 { workSet(OF_PARAMETER, 1) }
             let t = parseType()
             if kind(t) == 10 { workSet(f + 49, TAKES_FUNCTIONS) }
             workSet(f + 17 + count * 2, t)
@@ -418,7 +412,6 @@ fn functionHeader() uses workspace, console {
                 expected("E105 expected { or one of uses, noalloc, retains and peak")
             }
         }
-        if takesFunctions(f) { checkGiven(f) }
         // The program starts in its entry file. Other files keep theirs to themselves.
         if named(name, "main") && fileAt(begin(workGet(f + 15))) == workGet(1012) {
             if workGet(f + 3) != 0 || workGet(f + 4) != 0 {

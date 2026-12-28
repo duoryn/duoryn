@@ -176,3 +176,26 @@ fn __tryText(v: Int) -> Int {
     }
     return __success(v, 1)
 }
+
+// Other processes call a function by its address. A stored function has variables as well, so it
+// stands in the runtime as a pair: the address of the code that calls it, and its block. A pair is
+// a number below 0. The compiler hands both over one by one, see workers.duo.
+fn __pairOf(block: Int, code: Int) -> Int {
+    if block == 0 { return code }
+    let pair = __packed(2)
+    __store(pair + 32, code)
+    __store(pair + 40, block)
+    return -pair
+}
+
+fn __call(callback: Int, value: Int) -> Int {
+    if callback > 0 { return __apply(callback, value) }
+    __store(__CALLED_BLOCK, __word(40 - callback))
+    return __apply(__word(32 - callback), value)
+}
+
+fn __dropPair(callback: Int) {
+    if callback >= 0 { return }
+    __drop(__word(40 - callback))
+    __drop(-callback)
+}

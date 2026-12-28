@@ -484,7 +484,7 @@ fn compileUser(first: Int) uses workspace, console {
         var i = first
         while i < workGet(6) {
             let f = func(i)
-            if !template(f) && workGet(f + 13) == 0 && !unneeded(f) {
+            if !template(f) && workGet(f + 13) == 0 && !unneeded(f) && !isChooser(f) {
                 compileFunction(f)
                 workSet(irTable(f) + 18, workGet(f + 62))
                 more = true
@@ -495,11 +495,16 @@ fn compileUser(first: Int) uses workspace, console {
             // What no call has given a function still gets a check of its body.
             for j in first..workGet(6) {
                 let f = func(j)
-                if template(f) && workGet(f + 50) == 0 && workGet(f + 60) == 0 && !unneeded(f) {
+                if lacksStandIn(f) {
                     let _ = standIn(f)
                     more = true
                 }
             }
+            // Now all functions are known that a stored value can mean.
+            if !more { for j in first..workGet(6) { if isChooser(func(j)) {
+                compileFunction(func(j))
+                workSet(irTable(func(j)) + 18, workGet(func(j) + 62))
+            } } }
         }
     }
     for j in first..workGet(6) {

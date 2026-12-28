@@ -1,12 +1,12 @@
-# Production readiness of 0.17.0
+# Production readiness of 0.18.0
 
 Checked on 28 December 2026 with the compiler of the release on Linux x86-64 with 4 KiB pages.
 
 ## Decision
 
-**Duoryn 0.17.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
+**Duoryn 0.18.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
 
-| Use | With 0.17.0 |
+| Use | With 0.18.0 |
 | --- | --- |
 | Command-line tools and jobs on Linux x86-64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |

@@ -1,7 +1,12 @@
 fn primary() -> Int uses workspace, console {
     workSet(16, -1)
+    if functionWanted() {
+        let stored = storedFunction()
+        if stored >= 0 { return stored }
+    }
     let literal = plainLiteral()
     if literal >= 0 { return literal }
+    if arrowHere(cursor()) { stop("E205 " + arrowAdvice(cursor())) }
     if eat(40) { return inParentheses() }
     let place = cursor()
     if sign() { return negated(place) }
@@ -11,11 +16,14 @@ fn primary() -> Int uses workspace, console {
         return 2
     }
     if named(current(), "if") || named(current(), "match") { return chosenValue() }
-    if arrow(cursor() + 1) { stop("E205 " + arrowAdvice(cursor())) }
     let id = nameFor(true)
     let made = typedOperation(id)
     if made >= 0 { return made }
-    if current() == 40 || lookup(id) == 0 && typesFollow(id) {
+    if current() == 40 && lookup(id) != 0 && called(id) == 0 && !builtin(id) && !holdsFunction(id) {
+        workSet(2, cursor() - 1)
+        stop("E205 " + spelling(id) + " is a variable of the type " + describeType(workGet(lookup(id) + 1)) + " and no function")
+    }
+    if current() == 40 && !holdsFunction(id) || lookup(id) == 0 && typesFollow(id) {
         let prepared = patternEntry(cursor() - 1)
         if prepared != 0 {
             workSet(2, cursor() + 3)
@@ -262,7 +270,7 @@ fn expression(minimum: Int) -> Int uses workspace, console {
     let first = cursor()
     let asked = exactAsked()
     var t = primary()
-    while current() == 91 || current() == 46 || current() == 63 { t = behindValue(t, first) }
+    while current() == 91 || current() == 46 || current() == 63 || kind(t) == 10 && current() == 40 && line(cursor()) == line(cursor() - 1) { t = behindValue(t, first) }
     if asked { t = becomesExact(t, minimum) }
     while precedence(current()) >= minimum { t = combined(t, first, start, edges) }
     exitLevel()
@@ -273,12 +281,15 @@ fn expression(minimum: Int) -> Int uses workspace, console {
 fn behindValue(t: Int, first: Int) -> Int uses workspace, console {
     if t == 0 { givesNothing() }
     if eat(63) { return passFailure(t) }
+    if kind(t) == 10 && current() == 40 { return callStored(t) }
     if isMap(t) && eat(91) { return mapItem(t, 1) }
     if eat(91) { return itemOf(t) }
     want(46)
-    if workGet(54) != 0 { probed(1, t, current()) }
+    let held = token(cursor() + 1) == 40 && holdsFunction(current()) && !fieldWithFunction(t, current())
+    if workGet(54) != 0 { probed(if held { 2 } else { 1 }, t, current()) }
+    if held { return callHeld(t) }
     let name = identifier()
-    if current() == 40 || typesFollow(name) && !(kind(t) == 3 && hasField(t, name)) {
+    if current() == 40 && !fieldWithFunction(t, name) || typesFollow(name) && !(kind(t) == 3 && hasField(t, name)) {
         let entry = callEntry(name, t, cursor() - 1)
         let receiver = receiverFor(entry, t, first)
         return callArgs(entry, receiver, argumentIR(first, receiver, cursor() - 2))
@@ -379,6 +390,7 @@ fn assign() -> Bool uses workspace, console {
         stop("E205 unknown variable: " + spelling(id))
     }
     if workGet(p + 2) != 1 { needsVar(id) }
+    showChange(p)
     let t = workGet(p + 1)
     if workGet(40) == 1 && managed(t) {
         var element = 0
@@ -849,8 +861,8 @@ fn lastPlaces(f: Int) uses workspace {
     for i in workGet(f + 1)..workGet(f + 2) {
         let id = token(i)
         if given && id >= 1120000 { lastPlacesOf(f, id, i) }
-        // A field or a function of the same name is not the variable.
-        if id >= 1120000 && token(i - 1) != 46 && token(i + 1) != 40 { workSet(id + 3, i) }
+        // A field of the same name is not the variable. A call can be one of the function in it.
+        if id >= 1120000 && (token(i - 1) != 46 || token(i + 1) == 40) { workSet(id + 3, i) }
     }
     // A variable that goes back to the caller lives to the end.
     for i in 0..workGet(f + 3) { if comesBack(f, i) { workSet(workGet(f + 16 + 2 * i) + 3, workGet(f + 2)) } }
@@ -864,6 +876,8 @@ fn compileFunction(f: Int) uses workspace, console {
     lastPlaces(f)
     workSet(13, 0)
     workSet(14, 0)
+    // No type is wanted yet, whatever the function before has left.
+    workSet(95, 0)
     openBlock(ARM_BLOCK, 0, false)
     workSet(f + 5, label())
     workSet(BEHIND_ARROW, 0)

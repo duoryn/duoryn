@@ -160,7 +160,7 @@ fn readArguments(start: Call) -> Call uses workspace, console {
     var more = current() != 41
     while more {
         let formal = argumentType(call.id, call.args, call.count, call.wanted)
-        call = if kind(formal) == 10 { readFunction(call) } else { readValue(call, formal) }
+        call = if kind(formal) == 10 && called(call.id) != 0 && takesFunctions(called(call.id)) { readFunction(call) } else { readValue(call, formal) }
         more = eat(44)
     }
     if current() != 41 { expected("E100 expected a comma or ) behind an argument") }
@@ -252,6 +252,10 @@ fn callFunction(call: Call) -> Int uses workspace, console {
     let own = givenNamed(active(), id)
     let given = if own != 0 { [0, workGet(own + 1), workGet(own + 2)] } else { call.given }
     let variables = variablesOf(given)
+    if variables.len > 0 && workGet(40) == 1 {
+        let changed = variablesWith(given, true)
+        for i in 0..changed.len / 2 { if changed[2 * i + 1] != 0 { showChange(lookup(changed[2 * i])) } }
+    }
     giveVariables(variables)
     releaseTarget()
     workSet(16, workGet(f + 9))

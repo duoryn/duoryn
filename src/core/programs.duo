@@ -162,7 +162,7 @@ fn __forkWait() -> Int {
 
 // Other programs. The ends of a run are 64 bytes: both ends of three pipes for
 // input, output and errors, the descriptor of the process, its number at +28
-// and at +32 whether they are in use. A pool keeps them in its shared memory,
+// and at +32 whether they are in use. The word at +56 belongs to __linkWaits. A pool keeps them in its shared memory,
 // since its processes share their descriptors as well. When one of them dies
 // during a run, the supervisor closes them and ends the program with
 // everything that it has started.

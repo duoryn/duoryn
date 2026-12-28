@@ -2,6 +2,8 @@
 """Random programs whose functions take functions. What stands behind => reads and changes the
 variables around it, fails, ends early, calls the functions that its own function got, and stands
 in another =>. Functions hand their parameter on, call themselves with it, or call it in a loop.
+Others are kept: in variables, records, lists, Options and results, with the values that the
+variables around them have at that moment.
 Python runs the same program with real functions. Every program also checks that its memory is
 free again.
 
@@ -111,6 +113,9 @@ class Program:
 
     def __init__(self, rng):
         self.r, self.n, self.takers, self.plain, self.out, self.steps = rng, 0, [], [], [], 0
+        # What a program declares for each type of function that it keeps, and whether it also keeps
+        # its parameters. Then nothing behind => may change a variable around it.
+        self.keepers, self.keeps = {}, rng.random() < .5
 
     def fresh(self, prefix):
         self.n += 1
@@ -139,12 +144,16 @@ class Program:
             found = [self.value(part, scope, depth - 1) for part in kind[0]]
             codes = [code for code, _ in found]
 
+            # The first value can stand in front, as with every function. The function is read where it stands.
+            front = bool(codes) and r.random() < .3
+
             def given(env):
-                values = [run(env) for _, run in found]
+                first = [found[0][1](env)] if front else []
+                f = env[name][0]
+                values = first + [run(env) for _, run in found[len(first):]]
                 self.step()
-                return env[name][0](*values)
-            # The first value can stand in front, as with every function.
-            if codes and r.random() < .3: return f"same({codes[0]}).{name}({', '.join(codes[1:])})", given
+                return f(*values)
+            if front: return f"same({codes[0]}).{name}({', '.join(codes[1:])})", given
             return f"{name}({', '.join(codes)})", given
         found = [f for f in self.takers if (f["result"], f["fails"]) == (t, fails)]
         if not found or not depth: return None
@@ -153,11 +162,27 @@ class Program:
 
     def callOf(self, f, scope, depth):
         parts = [self.functionFor(kind, scope, depth - 1) if isinstance(kind, tuple) else self.value(self.r.choice(list(TYPES)) if kind == "G" else kind, scope, depth - 1) for _, kind in f["parameters"]]
+        self.changeLater([kind for _, kind in f["parameters"]], parts, scope, depth)
 
         def taker(env):
             values = [run(env) for _, run in parts]
             return self.call(f, values)
         return f"{f['name']}({', '.join(code for code, _ in parts)})", taker
+
+    def changeLater(self, kinds, parts, scope, depth):
+        """Sometimes one argument is a variable with a function, and a later argument gives it another one."""
+        r = self.r
+        ways = [(i, j, n) for i, one in enumerate(kinds) for j in range(i + 1, len(kinds)) if not isinstance(kinds[j], tuple) and kinds[j] != "G"
+                for n, (k, writable) in scope.items() if writable and k == one and isinstance(k, tuple)]
+        if not ways or depth <= 0 or r.random() < .5: return
+        i, j, name = r.choice(ways)
+        (code, run), (new, make), (other, _) = parts[j], self.kept(kinds[i], scope, depth - 1), self.value(kinds[j], scope, 0)
+        parts[i] = name, lambda env: env[name][0]
+
+        def change(env):
+            env[name][0] = make(env)
+            return run(env)
+        parts[j] = f"if true {{\n    {name} = {new}\n    same({code})\n}} else {{ {other} }}", change
 
     def call(self, f, values):
         self.step()
@@ -307,6 +332,7 @@ class Program:
     def functionFor(self, kind, scope, depth, operation=False):
         """An argument for a parameter with this type, and what makes the function in Python."""
         r = self.r
+        if r.random() < .15: return self.kept(kind, scope, depth)
         # The only operation of the language with a name of its own that suits a type here
         if kind == (("Int",), "Text", False) and r.random() < .5: return "intText", lambda env: str
         own = [name for name, (k, _) in scope.items() if k == kind]
@@ -319,8 +345,61 @@ class Program:
             return f["name"], lambda env: lambda *values: self.call(f, values)
         return self.lambdaFor(kind, scope, depth, operation)
 
+    def kept(self, kind, scope, depth):
+        """An expression that gives a function as a value."""
+        r = self.r
+        if kind not in self.keepers: self.keepers[kind] = self.fresh("K")
+        name = self.keepers[kind]
+
+        def one():
+            names = [n for n, (k, _) in scope.items() if k == kind and (self.keeps or n[0] == "s")]
+            if names and r.random() < .4:
+                own = r.choice(names)
+                return own, lambda env: env[own][0]
+            plain = [f for f in self.plain if f["kind"] == kind]
+            if plain and r.random() < .5:
+                f = r.choice(plain)
+                return f["name"], lambda env: lambda *values: self.call(f, values)
+            if depth > 0 and r.random() < .3: return self.kept(kind, scope, depth - 1)
+            still = {n: (k, False) for n, (k, _) in scope.items() if self.keeps or not isinstance(k, tuple) or n[0] == "s"}
+            code, make = self.lambdaFor(kind, still, depth - 1)
+            return code, lambda env: make({n: [v[0]] for n, v in env.items()})
+        (a, x), form = one(), r.randrange(6)
+        if form == 0: return f"hand{name}({a})", x
+        if form == 1: return f"{name} {{ f: {a}, n: 1 }}.f", x
+        if form == 2: return f"later{name}({a})", x
+        (b, y), first = one(), r.random() < .5
+
+        def either(env):
+            one, two = x(env), y(env)
+            return one if first else two
+        if form == 3: return f"pick{name}([{a}, {b}], {0 if first else 1})", either
+        if form == 4: return f"maybe{name}({f'Some({a})' if first else 'None()'}, {b})", lambda env: (x if first else y)(env)
+        return f"change{name}({a}, {b}, {str(first).lower()})", either
+
+    def declared(self):
+        """The records and functions for the functions that are kept."""
+        code = ""
+        for kind, name in self.keepers.items():
+            t, values = written(kind), ", ".join("abc"[:len(kind[0])])
+            code += f"""record {name} {{ f: {t}, n: Int }}
+fn hand{name}(f: {t}) -> {t} {{ return f }}
+fn later{name}(f: {t}) -> {t} {{ return {values if len(kind[0]) == 1 else f"({values})"} => f({values}) }}
+fn pick{name}(all: List<{t}>, i: Int) -> {t} {{ return all[i] }}
+fn maybe{name}(f: Option<{t}>, other: {t}) -> {t} {{ return match f {{ Some(own) {{ own }} None {{ other }} }} }}
+fn change{name}(one: {t}, two: {t}, first: Bool) -> {t} {{
+    var kept = {name} {{ f: two, n: 0 }}
+    if first {{ kept.f = one }}
+    var all = [kept]
+    all.push(kept)
+    return all[1].f
+}}
+"""
+        return code
+
     def lambdaFor(self, kind, scope, depth, operation=False):
         r = self.r
+        if self.keeps: scope = {n: (t, False) for n, (t, _) in scope.items()}
         parts, result, fails = kind
         names = [self.fresh("x") for _ in parts]
         inner = {**scope, **{name: (t, False) for name, t in zip(names, parts)}}
@@ -402,6 +481,11 @@ class Program:
         names = [(name, t) for name, (t, writable) in scope.items() if writable]
         if not names: return None
         name, t = r.choice(names)
+        if isinstance(t, tuple):
+            code, make = self.kept(t, scope, depth)
+
+            def another(env): env[name][0] = make(env)
+            return f"{name} = {code}", another
         if t == "List<Text>" and r.random() < .6:
             code, run = self.value("Text", scope, depth)
 
@@ -551,6 +635,15 @@ class Program:
                 try: run(env)
                 except Fail: pass
             return [f"let _ = {code}"], ignored, True
+        if k < .26:
+            kinds = [kind for kind in self.keepers] + [f["kind"] for f in self.plain]
+            kind = r.choice(kinds) if kinds and r.random() < .7 else self.kind()
+            code, make = self.kept(kind, scope, 1)
+            name, writable = self.fresh("s"), r.random() < .5
+            scope[name] = (kind, writable)
+
+            def keep(env): env[name] = [make(env)]
+            return [f"{'var' if writable else 'let'} {name}: {written(kind)} = {code}"], keep, True
         if k < .4:
             t = r.choice(list(TYPES))
             return self.let(scope, t, *self.value(t, scope))
@@ -706,6 +799,14 @@ class Program:
             lines += more
             runs.append(run)
         for f in self.takers * 2:
+            kinds = [kind for _, kind in f["parameters"]]
+            if self.r.random() < .5 and any(isinstance(one, tuple) and any(not isinstance(k, tuple) for k in kinds[i:]) for i, one in enumerate(kinds)):
+                kind = next(k for k in kinds if isinstance(k, tuple))
+                first, make = self.kept(kind, scope, 1)
+                name = self.fresh("s")
+                scope[name] = (kind, True)
+                lines += f"var {name}: {written(kind)} = {first}".split("\n")
+                runs.append(lambda env, name=name, make=make: env.__setitem__(name, [make(env)]))
             call, run = self.callOf(f, scope, 3)
             t = f["result"]
             if f["fails"]:
@@ -722,10 +823,11 @@ class Program:
                 lines.append(f"print({TYPES[t]}({call}))")
                 runs.append(lambda env, run=run, t=t: self.out.append(shown(t, run(env))))
             for name, (kind, _) in list(scope.items()):
+                if isinstance(kind, tuple): continue
                 lines.append(f"print({TYPES[kind]}({name}))")
                 runs.append(lambda env, name=name, kind=kind: self.out.append(shown(kind, env[name][0])))
         rest, last, _ = self.block(self.r.randint(1, 4), scope, 2, None, False, False)
-        code += "fn work() {\n" + "".join(f"    {x}\n" for line in lines for x in line.split("\n")) + "\n".join(rest) + "\n}\n"
+        code += self.declared() + "fn work() {\n" + "".join(f"    {x}\n" for line in lines for x in line.split("\n")) + "\n".join(rest) + "\n}\n"
         code += "fn main() {\n    let before = memoryLive()\n    work()\n    print(memoryLive() - before)\n}\n"
         env = {}
         for run in runs: run(env)

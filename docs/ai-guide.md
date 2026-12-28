@@ -186,7 +186,8 @@ fn main() {
 | `x & 1`, `1 << 3`, `0xff` | `bitAnd(x, 1)`, `shiftLeft(1, 3)`, `255` |
 | `(x) => x.price`, `x => { ... }` | `x => x.price`, without parentheses for one name, in the operations of a list and as the argument of a function with a parameter such as `price: fn(Item) -> Int`. It can use all variables around it, and change those with `var`. Several steps stand in braces, and the last line is the value without `return`: `x => { let net = x.price * 80 net / 100 }`. |
 | `items.reduce(...)`, `items.forEach(...)` | `items.sum(x => x.price)` or a `for` loop |
-| A function in a variable, a field or a list, `return x => ...` | Only a parameter can be a function: `fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T>`, called as `retry(3, () => load(id))` or with a name. It can be called and handed on. `?` in it ends only the function behind `=>`. Write `fn(Text) uses files` when it needs more than `console`. |
+| A callback as a parameter | `fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T>`, called as `retry(3, () => load(id))` or with a name. `?` in it ends only the function behind `=>`. Write `fn(Text) uses files` when it needs more than `console`. |
+| `const f = x => x + 1`, a closure in a field or a list | The type has to be known: `let f: fn(Int) -> Int = x => x + 1`, `record Route { path: Text, handle: fn(Request) -> Response }`, `fn adder(n: Int) -> fn(Int) -> Int { return x => x + n }`. It keeps the variables as they were when it was made and cannot change them. |
 | `a ?? b`, `value.unwrap_or(b)` | `value.getOr(b)` for an `Option` or a `Result` |
 | `await`, `async` | Nothing. Write the call. While it waits, the server answers other requests, thousands at the same time. `fetchAll` sends several requests at once. |
 | `Buffer.from(text)`, `text.encode()` | Nothing. A `Text` can stand wherever `Bytes` are wanted, without a copy. The way back is `tryText(bytes)?`. |
@@ -527,4 +528,4 @@ fn main() {}
 - Other limits of a server also stand before `serveHttp`: `idleLimit(seconds)`, 75 for a client between two requests, `stopLimit(seconds)`, 10 for what goes on after SIGTERM, `slowLimit(seconds)`, 10 for a client that sends or takes nothing, `uploadLimit(seconds)`, 60 for a request with its body, `pingLimit(seconds)`, 30 for a quiet WebSocket client, `keepLimit(seconds)`, 60 for a kept connection to another server, `headerLimit(bytes)`, 16 KiB, `messageLimit(bytes)`, 1 MiB for a message of a WebSocket client, and `connectionLimit(connections)`.
 - `workers` in `serveHttp(handle, workers)` is how many requests compute at the same time. One for each processor is right. Requests that wait for a database, another server or the clock do not count, up to 1,024 at once or what `waitLimit(requests)` says before `serveHttp`.
 - An answer of `fetch` has at most 8 MiB unless `maxBytes` says otherwise, and one of PostgreSQL or MySQL 64 MiB. A store has at most 240 MiB of current data, and a function at most 16 parameters.
-- Only a parameter can hold a function. There are no threads with shared memory and there is no debugger yet.
+- There are no threads with shared memory and there is no debugger yet.

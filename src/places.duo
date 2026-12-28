@@ -334,8 +334,9 @@ fn takesPlace(p: Int, end: Int) -> Int uses workspace, console {
     return t
 }
 
+// A stored function among the values of a call has gone already.
 fn releaseKeys(floor: Int) uses workspace, console {
-    for i in floor..locals() { if managed(workGet(local(i) + 1)) { dropLocal(local(i)) } }
+    for i in floor..locals() { if managed(workGet(local(i) + 1)) && workGet(local(i) + 3) == 1 { dropLocal(local(i)) } }
 }
 
 fn storeAt(address: Int, value: Int) uses workspace, console {
@@ -349,6 +350,7 @@ fn storeAt(address: Int, value: Int) uses workspace, console {
 fn needsVar(id: Int) uses workspace, console {
     let name = spelling(id)
     if lookup(id) == 0 { stop("E208 " + name + " is a constant and cannot change, copy it into a var first") }
+    if keptAlong(id) { keepsNoChange(id) }
     let at = declaredAt(id)
     if named(token(at - 1), "let") { stop("E208 " + name + " cannot change, declare it with var in line " + intText(line(at))) }
     stop("E208 " + name + " cannot change here, copy it first: var other = " + name)
@@ -418,7 +420,10 @@ fn changeable() -> Int uses workspace, console {
     let start = cursor()
     let id = identifier()
     let p = lookup(id)
-    if p != 0 && workGet(p + 2) == 1 { return p }
+    if p != 0 && workGet(p + 2) == 1 {
+        showChange(p)
+        return p
+    }
     workSet(2, start)
     if p != 0 || constantNamed(id) != 0 { needsVar(id) }
     stop("E205 unknown variable: " + spelling(id))

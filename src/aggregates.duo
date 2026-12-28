@@ -73,37 +73,36 @@ fn recordBody() uses workspace, console {
     let t = typeOf(3, id)
     if current() == 60 { noTypesFor(spelling(id)) }
     if workGet(t + 3) != 0 || workGet(id + 4) != 0 || reservedType(id) || enumNamed(id) != 0 { typeTaken(cursor() - 1) }
-    // The word before the fields is the place of the declaration.
-    let layout = workGet(1010) + 1 + workGet(68)
-    workSet(t + 3, layout)
-    workSet(layout - 1, cursor())
+    let start = cursor()
     want(123)
-    var n = 0
-    // The name and the type of every field, and behind them the entries of
-    // their default values or 0.
+    var names = emptyList<Int>()
+    var types = emptyList<Int>()
     var defaults = emptyList<Int>()
     while !eat(125) {
-        if layout + 3 * n + 3 > workGet(1011) { tooLarge("E410", "fields and variants", 1010, 3) }
         let field = identifier()
-        for i in 0..n {
-            if field == workGet(workGet(t + 3) + 2 * i) {
-                workSet(2, cursor() - 1)
-                stop("E210 the field " + spelling(field) + " stands twice")
-            }
+        if position(names, field) >= 0 {
+            workSet(2, cursor() - 1)
+            stop("E210 the field " + spelling(field) + " stands twice")
         }
         want(58)
-        workSet(layout + n * 2, field)
-        workSet(layout + 1 + n * 2, parseType())
+        names.push(field)
+        types.push(parseType())
         skipJsonName()
-        var value = 0
-        if eat(61) { value = defaultHeader(field, workGet(layout + 1 + n * 2)) }
-        defaults = defaults.push(value)
-        n += 1
+        defaults.push(if eat(61) { defaultHeader(field, types[types.len - 1]) } else { 0 })
         eat(44)
     }
-    for i in 0..n { workSet(layout + 2 * n + i, defaults[i]) }
+    // The place of the declaration, the name and the type of every field, and behind them the
+    // entries of their default values or 0.
+    let n = names.len
+    let layout = keepCells(1 + 3 * n) + 1
+    workSet(layout - 1, start)
+    for i in 0..n {
+        workSet(layout + 2 * i, names[i])
+        workSet(layout + 2 * i + 1, types[i])
+        workSet(layout + 2 * n + i, defaults[i])
+    }
     workSet(t + 2, n)
-    workSet(68, workGet(68) + 1 + n * 3)
+    workSet(t + 3, layout)
 }
 
 // The entry for the default value of a field, or 0.

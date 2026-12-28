@@ -55,6 +55,8 @@ record Each {
     list: Int
     index: Int
     result: Int
+    // The variable with a stored function for the items, or 0
+    stored: Int
 }
 
 // What stands between the parentheses: its first token, the variable of the item, the type of
@@ -72,6 +74,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     let words = rowWords(item)
     let floor = locals()
     let list = holdValue(t)
+    let stored = if storedRound() { storedForEach(id, what, item, list) } else { 0 }
     // The first pass finds the type of the results.
     let note = noteIR()
     let made = if what == MAP { rowWords(workGet(note)) } else { 0 }
@@ -81,7 +84,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     let limit = holdValue(1)
     immediate(0)
     let index = holdValue(1)
-    let each = Each { what: what, item: item, words: words, made: made, list: list, index: index, result: result }
+    let each = Each { what: what, item: item, words: words, made: made, list: list, index: index, result: result, stored: stored }
     let outer = workGet(56)
     workSet(56, locals())
     openLoop()
@@ -94,7 +97,7 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     loadInto(1, list)
     if words > 0 { rowRead(words) } else { elementRead(t, true) }
     openBlock(LOOP_BLOCK, 0, true)
-    var round = readRound(id, what, item)
+    var round = if stored != 0 { roundOfStored(what, item, stored) } else { readRound(id, what, item) }
     closeBlock()
     if what == SORTED_BY && isExact(round.got) {
         // Texts stand for the numbers, in the same order.
@@ -111,8 +114,16 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     bind(done)
     workSet(60, workGet(60) - 1)
     workSet(56, outer)
-    if what == ANY || what == ALL || what == FIND { answerEarly(each, round) } else if what == SORTED_BY { sortByKeys(each, round) } else {
+    if what == ANY || what == ALL || what == FIND { answerEarly(each, round) } else if what == SORTED_BY {
+        sortByKeys(each, round)
+        if stored != 0 {
+            pushValue()
+            dropLocal(stored)
+            emit("58")
+        }
+    } else {
         dropLocal(list)
+        if stored != 0 { dropLocal(stored) }
         load(result)
     }
     label()
@@ -304,7 +315,32 @@ fn answerEarly(each: Each, round: Round) uses workspace, console {
     bind(end)
     pushValue()
     dropLocal(each.list)
+    if each.stored != 0 { dropLocal(each.stored) }
     emit("58")
+}
+
+// A stored function between the parentheses is worked out once, in front of the loop.
+fn storedForEach(id: Int, what: Int, item: Int, list: Int) -> Int uses workspace, console {
+    let at = cursor()
+    let t = expression(1)
+    if kind(t) != 10 || partCount(t) != 1 || !suits(item, partType(t, 0)) || resultOf(t) == 0 || asks(what) && resultOf(t) != 2 {
+        workSet(2, at)
+        if kind(t) != 10 { needsEach(id, what, item) }
+        stop("E206 " + spelling(id) + " needs a function such as fn(" + describeType(item) + ") -> " + if asks(what) { "Bool" } else { "Int" } + ", got " + functionTypeText(t))
+    }
+    want(41)
+    let stored = holdValue(t)
+    // The list stands in RAX again, as in front of the function.
+    load(list)
+    return stored
+}
+
+fn roundOfStored(what: Int, item: Int, stored: Int) -> Round uses workspace, console {
+    let element = eachVariable(0, item)
+    let got = storedForItem(stored, element, item)
+    var sites = emptyList<Int>()
+    if asks(what) { sites = [branch(leavesWhenTrue(what))] }
+    return Round { at: cursor() - 1, element: element, got: got, sites: sites }
 }
 
 // The list in the order of the values that the rounds have written.

@@ -284,6 +284,7 @@ fn separate(i: Int) -> Bool uses workspace {
         return false
     }
     if b == 40 && a >= 1120000 { return !endsValue(a) }
+    if b == 40 && (a == 41 || a == 93 || a == 63) { return false }
     if b == 91 && (a >= 1120000 && endsValue(a) || a == 41 || a == 93 || a == 63) { return false }
     if a == SIGN || a == 45 && (i < 2 || !endsValue(token(i - 2))) {
         return false

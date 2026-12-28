@@ -30,6 +30,10 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     // a moment after the end of the worker that has started it, and a longer one when
     // the machine is busy.
     let ends = __programEnds(slot)
+    if __word(ends + 56) != 0 {
+        __store(ends + 56, 0)
+        __linkCount(__word(__POOL), -1)
+    }
     let until = __nanos() + 1000000000
     var looks = 0
     while __word(ends + 32) != 0 && __number32(ends + 28) == 4294967295 && __number32(ends + 24) != 4294967295 && (looks < 20 || __nanos() < until && __httpStarts(slot, __number32(ends + 24))) {

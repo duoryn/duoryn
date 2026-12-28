@@ -53,7 +53,6 @@ A sign or a word of the language stands where a name or a value has to be.
 | `a & b`, `a << 2` | `bitAnd(a, b)`, `shiftLeft(a, 2)` |
 | `let match = 4` | another name, `match` is a word of the language |
 | `{"a": 1}` | `emptyMap<Text, Int>()` and `m["a"] = 1` |
-| `record Job { run: fn() }`, `List<fn(Int)>` | a function type only for a parameter, as in `fn repeat(times: Int, body: fn())` |
 
 ## E105 The head of a function or a test is not complete
 
@@ -215,7 +214,7 @@ fn load(path: Text) -> Result<Text> uses files {
 }
 ```
 
-A parameter such as `body: fn(Text) uses files` names what its function may use, and the function that has this parameter declares it as well.
+A parameter such as `body: fn(Text) uses files` names what its function may use, and the function that has this parameter declares it as well. The same holds for a function in a variable or a field: whoever calls it declares what its type allows.
 
 ## E304 A part of a buffer cannot go
 

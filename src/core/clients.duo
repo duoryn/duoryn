@@ -16,8 +16,8 @@
 //
 // Shared region: stopping, tick at +16, bytes that the supervisor has stored,
 // highest descriptor, capacity, clock running, supervisor, index of the current
-// date and the owner of the lock that counts outgoing connections. The word at +104
-// has a bit for each open file that could not be synced.
+// date and the owner of the lock that counts outgoing connections. The word at +112
+// has a bit for each open file that could not be synced. Those at +96 and +104 belong to connections.duo.
 // Two dates start at +128. From +192 on, the pool counts its own answers with
 // the statuses from 400 to 504, then at +1040 clients that took too little and
 // at +1048 those that it cut off because too many bytes waited, and at +1072 those
@@ -1014,7 +1014,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
         __store(slot + 64, size)
         __store(slot + 56, tick + __word(pool + 1176))
         __store(slot + 8, tick)
-        let response = __apply(callback, request)
+        let response = __call(callback, request)
         // The supervisor may have answered an overdue request already. It
         // ends this process next, so do not touch the connection again.
         // sendPart may have set it anew, and -1 means that the supervisor ends this process.

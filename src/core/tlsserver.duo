@@ -30,9 +30,9 @@
 // too early, and later 1 while the key for sending changes. The name of a connection,
 // which it gets only as a WebSocket, holds the state between two greetings and then
 // the last message that has to come, followed by the secret for what comes behind it.
-fn __answerHandshakes(answer: Int) {
+fn __answerHandshakes(block: Int, code: Int) {
     __beforeServer("useCertificate")
-    __store(__TLS_ANSWER, answer)
+    __store(__TLS_ANSWER, __pairOf(block, code))
 }
 
 fn __keepCertificates(list: Int) {
@@ -523,7 +523,7 @@ fn __tlsGreet(fd: Int, e: Int, input: Int, size: Int) -> Int {
     let tick = __word(pool + 16)
     __store(slot + 64, __httpPut(slot + 72, "a TLS handshake") - slot - 72)
     __store(slot + 8, tick)
-    let answer = __apply(__word(__TLS_ANSWER), both)
+    let answer = __call(__word(__TLS_ANSWER), both)
     while !__cas(slot + 8, tick, 0) { __pause(1000000000) }
     __turnOver()
     __store(slot + 64, 0)

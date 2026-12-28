@@ -1383,6 +1383,43 @@ fn hexOf(data: Bytes) -> Text { var out = "" for b in data { out += intText(b) +
                            (own + "fn wide(f: fn(Int) -> Int uses files, clock) -> Int uses files, clock { return f(1) }\nfn go() -> Int uses files, clock { return wide(own) }", "print(go())")]:
             self.assertRegex(run(shop, uses), r"E307  a package may use only what duoryn.toml allows it, and \S.* uses files\. When", shop)
 
+    def test_editor_knows_kept_functions(self):
+        code = '''// One page of the program.
+record Route { path: Text, handle: fn(Text) -> Text }
+
+fn adder(n: Int) -> fn(Int) -> Int { return x => x + n }
+
+fn call(route: Route, name: Text) -> Text { return route.handle(name) }
+
+fn main() {
+    let greeting = "Hello "
+    let plus = adder(2)
+    let twice: fn(Int) -> Int = number => number * 2
+    let route = Route { path: "/", handle: name => greeting + name }
+    print(call(route, "Ada"), plus(1), twice(4), [1].map(plus).len, 4.twice())
+}
+'''
+        e = self.editor(main=code)
+        self.assertEqual(e.findings("main.duo"), [])
+        def hover(mark): return e.at("hover", "main.duo", mark)["contents"]["value"].split("\n")[1]
+        for mark, told in [("let |plus", "let plus: fn(Int) -> Int"), (", |plus(1)", "let plus: fn(Int) -> Int"), ("|twice(4)", "let twice: fn(Int) -> Int"), ("=> |number *", "number: Int"),
+                           ("route.|handle(name)", "handle: fn(Text) -> Text"), ("=> |greeting", "let greeting: Text"), ("+ |name }", "name: Text"), (".map(|plus)", "let plus: fn(Int) -> Int"), ("x + |n }", "n: Int"), ("4.|twice()", "let twice: fn(Int) -> Int")]:
+            with self.subTest(mark): self.assertEqual(hover(mark), told)
+        def leads(mark):
+            found = e.at("definition", "main.duo", mark)["range"]["start"]
+            return found["line"] + 1, found["character"] + 1
+        for mark, place in [(", |plus(1)", (10, 9)), ("route.|handle(name)", (2, 28)), ("=> |greeting", (9, 9)), ("x + |n }", (4, 10)), ("=> |x +", (4, 45))]:
+            with self.subTest(mark): self.assertEqual(leads(mark), place)
+        def renamed(mark, new): return changed(code, e.at("rename", "main.duo", mark, newName=new)["changes"][e.uri("main.duo")])
+        for mark, new, want in [("let |plus", "more", code.replace("plus", "more")), ("Text, |handle", "answer", code.replace("handle", "answer")), ("let |greeting", "word", code.replace("greeting", "word")), ("4.|twice()", "double", code.replace("twice", "double"))]:
+            with self.subTest(mark): self.assertEqual(renamed(mark, new), want)
+        def labels(before, typed):
+            e.change("main.duo", code.replace(before, before + typed, 1))
+            return [x["label"] for x in sorted(e.at("completion", "main.duo", before + typed + "|")["items"], key=lambda x: x["sortText"])]
+        self.assertEqual(labels("let plus = adder(2)\n", "    let y = pl")[0], "plus")
+        self.assertEqual(labels("-> Text { ", "route.ha")[0], "handle")
+        self.assertEqual(labels("let plus = adder(2)\n", "    let y: fn(Int) -> Int = z => gree")[0], "greeting")
+
     def test_editor_knows_functions_as_arguments(self):
         code = '''// Calls it for each item.
 fn each<T>(items: List<T>, body: fn(T, Int) -> Bool uses clock, console, limit: Int) -> Int uses clock, console {
@@ -1465,6 +1502,156 @@ fn main() uses clock, console {
         path = self.source(code + "fn main() {\n    let before = memoryLive()\n" + "".join(f"    part{i}()\n" for i in range(len(names))) + "    print(memoryLive() - before)\n}\n", "parts.duo")
         self.assertEqual(self.cli("run", path).stdout, b"0\n")
 
+    def test_functions_that_are_kept(self):
+        """All rules of tests/stored.duo, with a compiler as it is."""
+        told = self.cli("test", ROOT/"tests/stored.duo").stdout.decode()
+        self.assertRegex(told, r"(?m)^\d+ passed, 0 failed$")
+
+    def test_kept_functions_and_the_compiler(self):
+        """A variable with the name of functions in two modules, 16 parameters, the spaces of a call, and a wrong name that costs next to nothing."""
+        for name in ("orders", "users"): (self.dir / f"{name}.duo").write_text("fn total(n: Int) -> Int { return n }\n")
+        use = "use orders\nuse users\n"
+        code = use + "fn ap(total: fn(Int) -> Int) -> Int { return total(4) }\nfn main() {\n    let total: fn(Int) -> Int = x => x * 3\n    print(total(1), ap(x => x + 1))\n}\n"
+        self.assertEqual(self.cli("run", self.source(code)).stdout, b"3 5\n")
+        self.assertIn(b"E211  total stands in several modules (orders, users)", self.cli("check", self.source(use + "fn main() { print(total(1)) }\n"), status=1).stderr)
+        names = [f"a{i}" for i in range(16)]
+        types = ", ".join(["Int"] * 16)
+        code = f"fn t({', '.join(n + ': Int' for n in names)}) -> Int {{ return a0 }}\nfn main() {{\n    let f: fn({types}) -> Int = t\n    print(f({', '.join('1' * 16)}))\n}}\n"
+        self.assertIn(b"E105  a function that is kept as a value has at most 15 parameters", self.cli("check", self.source(code), status=1).stderr)
+        path = self.source("fn main() { print(mk (2) (3), l[0] (1)) }\n")
+        self.cli("fmt", path)
+        self.assertEqual(Path(path).read_text(), "fn main() { print(mk(2)(3), l[0](1)) }\n")
+        path = self.source("fn mk() -> fn(Int) -> Int { return x => x }\nfn main() { print(mk()(1) + nope(4)) }\n")
+        with subprocess.Popen([DUO, "check", path], stderr=subprocess.PIPE) as process:
+            self.assertIn(b"E205  unknown function: nope", process.stderr.read())
+            _, status, used = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+        self.assertLess(used.ru_maxrss, 200000)
+
+    def test_waiting_for_a_connection_is_no_disk_failure(self):
+        """Handlers that wait for a connection are counted, and a file that cannot be saved is noted. Both once stood in one place."""
+        code = '''use http
+fn handle(req: Request) -> Response uses net, connect, files, clock {
+    if req.path == "/hold" {
+        let _ = keptConnection("one", 1, 1000)
+        sleepMillis(1500)
+    }
+    if req.path == "/wait" { let _ = keptConnection("one", 1, 1200) }
+    return Response { body: match syncFile(1) { Ok(_x) { "synced" } Err(why) { why } } }
+}
+fn main() uses net, console, connect, files, clock {
+    assert(openFile("data", true)? == 1)
+    print(listen(0)?)
+    serveHttp(handle, 6)
+}'''
+        (self.dir / "data").write_text("x")
+        with self.serving(code) as (port, _), concurrent.futures.ThreadPoolExecutor(8) as many:
+            def ask(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=20) as r: return r.read()
+            hold = many.submit(ask, "/hold")
+            time.sleep(.2)
+            others = [many.submit(ask, "/wait") for _ in range(3)]
+            time.sleep(.2)
+            self.assertEqual([ask("/sync") for _ in range(12)], [b"synced"] * 12)
+            for one in [hold, *others]: self.assertEqual(one.result(), b"synced")
+
+    def test_connections_of_main_outlive_its_server(self):
+        code = '''use http
+fn handle(_r: Request) -> Response { return Response { body: "" } }
+fn main() uses net, console, connect, clock, args {
+    let door = openListener("127.0.0.1", 0)?
+    print(listen(0)?)
+    serveHttp(handle, 1)
+    print(listenerPort(door) > 0, closeConnection(door), closeConnection(door))
+}'''
+        path = self.source(code, "after.duo")
+        self.cli("build", path, "-o", "after")
+        process = subprocess.Popen(["./after"], cwd=self.dir, stdout=subprocess.PIPE)
+        with process:
+            try: urllib.request.urlopen(f"http://127.0.0.1:{int(process.stdout.readline())}/", timeout=10).close()
+            finally: process.terminate()
+            self.assertEqual(process.stdout.read(), b"true true false\n")
+
+    def test_sockets_of_main_outlive_workers(self):
+        """The search for connections that a dead worker has left behind takes none of main, whatever its number is."""
+        code = '''use http
+fn handle(_r: Request) -> Response { return Response { body: "" } }
+fn main() uses net, console, connect, clock, args {
+    for i in 0..1100 { let _ = openListener("127.0.0.1", 0)? }
+    print(listenerPort(openListener("127.0.0.1", 0)?))
+    print(listen(0)?)
+    serveHttp(handle, 2)
+}'''
+        path = self.source(code, "many.duo")
+        self.cli("build", path, "-o", "many")
+        process = subprocess.Popen(["bash", "-c", "ulimit -n 4096; exec ./many"], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with process:
+            try:
+                door, port = int(process.stdout.readline()), int(process.stdout.readline())
+                until = time.monotonic() + 2.5
+                def visit():
+                    while time.monotonic() < until:
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), 1) as c:
+                                c.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                                c.recv(200)
+                        except OSError: pass
+                with concurrent.futures.ThreadPoolExecutor(8) as many:
+                    for _ in range(8): many.submit(visit)
+                    while time.monotonic() < until:
+                        time.sleep(.03)
+                        for child in Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()[:1]:
+                            with contextlib.suppress(OSError): os.kill(int(child), signal.SIGKILL)
+                socket.create_connection(("127.0.0.1", door), 2).close()
+            finally: process.terminate()
+
+    def test_kept_functions_in_other_processes(self):
+        path = self.source('''use http
+use client
+record Route { path: Text, handle: fn(Request) -> Response }
+fn answer(routes: List<Route>, r: Request) -> Response {
+    for route in routes { if route.path == r.path { return route.handle(r) } }
+    return Response { status: 404, body: "nothing at " + r.path }
+}
+fn site(routes: List<Route>) -> Text uses console, net { return testServer(r => answer(routes, r)) }
+fn start(handle: fn(Request) -> Response) -> Text uses console, net { return testServer(handle) }
+fn adder(n: Int) -> fn(Int) -> Int uses none { return x => x + n }
+fn hello(r: Request) -> Response { return Response { body: "hello" } }
+test "servers" uses console, net, connect, clock, random, files {
+    let name = "Ada"
+    let a = site([Route { path: "/a", handle: r => Response { body: "A " + name } }, Route { path: "/h", handle: hello }])
+    assert(fetch(FetchRequest { url: a + "/a" })?.body == "A Ada")
+    assert(fetch(FetchRequest { url: a + "/h" })?.body == "hello")
+    assert(fetch(FetchRequest { url: a + "/x" })?.status == 404)
+    let word = "bye"
+    assert(fetch(FetchRequest { url: start(r => Response { body: word }) + "/a" })?.body == "bye")
+    let kept = Route { path: "/", handle: r => Response { body: word + word } }
+    assert(fetch(FetchRequest { url: testServer(kept.handle) + "/a" })?.body == "byebye")
+}
+test "parallel" {
+    let k = 10
+    let start = memoryLive()
+    for i in 0..3 {
+        assert([1, 2, 3].parallelMap(x => x * k + i) == Ok([10 + i, 20 + i, 30 + i]))
+        assert([1, 2, 3].parallelMap(adder(i)) == Ok([1 + i, 2 + i, 3 + i]))
+        assert(["a", "b"].parallelMap(t => t + intText(k)) == Ok(["a10", "b10"]))
+    }
+    assert(memoryLive() == start)
+}
+test "jobs" uses console, net, connect, clock, random, files {
+    for name in ["a", "b"] { runEvery(20, () => { let _ = writeFile("ran-" + name, "ran " + name) }) }
+    let url = testServer(r => Response { body: "x" })
+    assert(fetch(FetchRequest { url: url + "/" })?.body == "x")
+    var left = 200
+    while left > 0 && (readText("ran-a") != Ok("ran a") || readText("ran-b") != Ok("ran b")) {
+        sleepMillis(20)
+        left -= 1
+    }
+    assert(left > 0)
+}
+''', "kept.duo")
+        self.assertIn(b"3 passed, 0 failed", self.cli("test", path, seconds=30).stdout)
+
     def test_functions_as_arguments_in_other_processes(self):
         path = self.source('''use http
 use client
@@ -1481,9 +1668,9 @@ test "processes" uses console, net, connect, clock, random, files {
 ''', "p.duo")
         self.assertIn(b"1 passed, 0 failed", self.cli("test", path).stdout)
         head = "fn spread(items: List<Int>, f: fn(Int) -> Int"
-        for code, told in [(head + " uses none) -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() {\n    let k = 2\n    print(toJson(spread([1], x => x + k).getOr([])))\n}\n",
-                            "1:106  E206  parallelMap calls f in another process, so what stands behind => in line 4 cannot use the variable k"),
-                           (head + ") -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() { }\n", "1:29  E305  parallelMap needs a function without permissions, but f can use console, so write uses none behind its type")]:
+        path = self.source(head + " uses none) -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() {\n    let k = 2\n    print(toJson(spread([1], x => x + k).getOr([])))\n}\n", "taken.duo")
+        self.assertEqual(self.cli("run", path).stdout, b"[3]\n")
+        for code, told in [(head + ") -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() { }\n", "1:29  E305  parallelMap needs a function without permissions, but f can use console, so write uses none behind its type")]:
             path = self.source(code, "wrong.duo")
             self.assertEqual(self.cli("check", path, status=1).stderr.decode(), f"{path}:{told}\n")
 
@@ -2161,7 +2348,7 @@ fn main() uses console {
             self.assertEqual((done.stdout.split("\n")[:-1], done.stderr), (want, ""))
         for code, message in [
             ("fn f(n: Int) -> Int uses console { print(n) return n }\nfn main() { print([1].parallelMap(f)?.len) }", "E305  parallelMap needs a function without permissions, but f uses console"),
-            ("fn f(n: Int) { }\nfn main() { print([1].parallelMap(f)?.len) }", "E206  parallelMap needs a function from Int with a result, got fn f(n: Int)"),
+            ("fn f(n: Int) { }\nfn main() { print([1].parallelMap(f)?.len) }", "E206  parallelMap needs a function from Int with a result, its name or x => ..., got fn f(n: Int)"),
             ("fn f(n: Int) -> Int { return n }\nfn main() { print(5.parallelMap(f)?.len) }", "E206  parallelMap needs a list, got Int"),
             ("fn f(n: Int) -> Text noalloc { return intText(n) }\nfn main() { print(f(1)) }", "E302  the function f is noalloc, but it takes memory"),
             ("fn f(n: Int) -> Int noalloc uses clock { return monotonicNanos() }\nfn main() uses clock, console { print(f(1)) }", "E302  the function f is noalloc, but it uses clock"),
@@ -5410,7 +5597,7 @@ fn main() {
             ("fn main() { for i in 0..=3 { } }", "E104", 1, 25, "expected a value, found =, a range excludes its end, so write 0..n + 1"),
             ("fn main() { let x = 1 << 3 }", "E104", 1, 24, "expected a value, found <, bits are combined with bitAnd, bitOr, bitXor, shiftLeft and shiftRight"),
             ("fn main() { let x = [] }", "E206", 1, 21, "an empty list needs its type here, such as emptyList<Int>()"),
-            ("fn main() { let f = (x) => x + 1 }", "E205", 1, 22, "unknown variable: x, => stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int"),
+            ("fn main() { let f = (x) => x + 1 }", "E205", 1, 21, "nothing tells the types of this function, write them behind the name, such as let f: fn(Int) -> Int = x => ..."),
             ('fn main() { let x = match parseInt("5") { Ok(v) { v } Err(e) { e } } }', "E206", 1, 64, "type mismatch: expected Int, got Text, parseInt(text) reads a number"),
             ('fn main() { let x = match parseInt("5") { Ok(v) { return } Err(e) { return } } }', "E206", 1, 21, "every part of this match leaves, so it gives no value"),
             ('fn main() { let x = match parseInt("5") { Ok(v) { let y = v } Err(e) { 0 } } }', "E206", 1, None,
@@ -13312,7 +13499,7 @@ fn main() {
                               ("ps.map(p => { return p.name })", b"return leaves the whole function and not only what stands behind =>, where the last line gives the value without return"),
                               ("ps.map(limit => 1)", b":2:69  E205  limit is the name of another variable of this function, choose a new one"),
                               ("ps.map(p => p.name, 3)", b"map takes one expression"), ("ps.sum(p => p.name)", b"sum adds Int or Float values, got Text"),
-                              ("ps.sortedBy(p => p)", b"sortedBy needs Int, Float or Text values, got P"), ("limit.max(p => p)", b"=> stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int"),
+                              ("ps.sortedBy(p => p)", b"sortedBy needs Int, Float or Text values, got P"), ("limit.max(p => p)", b"=> stands where a function is needed: in an argument as in items.map(item => item.price), or for a variable, a field or a result with a type such as fn(Int) -> Int"),
                               ("if limit > 2 { 1 }", b"an if that gives a value needs an else"), ("if limit > 2 { 1 } else { ps }", b"expected Int, got List<P>"),
                               ("if limit > 2 { let a = 1 } else { 2 }", b"this part needs a value, so its last line has to be an expression"),
                               ("if limit > 2 { ps } else { ps }.len", b"put parentheses around the whole if whose value goes on"),
@@ -14008,7 +14195,7 @@ fn message(m: Message) uses net { sendSocket(m.socket, m.data) }'''
         self.assertIn(b"  while running broken\n", text)
         # Every run that had started came to its end.
         self.assertIn(done.read_text().count("done"), runs(.9))
-        for wrong, reason in (("runEvery(5, main)", None), ("runEvery(5, takes)", b"without parameters and result"), ("runEvery(5, gives)", b"without parameters and result"), ("runEvery(5, unknown)", b"without parameters and result"), ("setInterval(5, tick)", b"runEvery")):
+        for wrong, reason in (("runEvery(5, main)", None), ("runEvery(5, takes)", b"without parameters and result"), ("runEvery(5, gives)", b"without parameters and result"), ("runEvery(5, unknown)", b"unknown function: unknown"), ("runEvery(5, 7)", b"without parameters and result, such as cleanUp or () => ..."), ("setInterval(5, tick)", b"runEvery")):
             src = self.source(f"fn takes(n: Int) {{ }}\nfn gives() -> Int {{ return 1 }}\nfn tick() {{ }}\nfn main() uses net {{ {wrong} }}")
             result = self.cli("check", src, status=1 if reason else 0)
             if reason: self.assertIn(reason, result.stderr)

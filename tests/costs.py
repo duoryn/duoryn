@@ -25,6 +25,19 @@ fn handle(req: Request) -> Response uses files, net, random, clock, connect {
     return passOn(req, PassTo { server: "unix:behind.sock" }).getOr(Response { status: 502, body: "" })
 }
 fn main() uses files, net, random, clock, connect, console { print(listen(0)?) serveHttp(handle, 64) }'''
+# Two connections to another server for each request. This process kept the second one last, so it has to look for the first.
+BORROWS = '''use http
+fn borrow() -> Int uses connect, net, clock {
+    let id = keptConnection("behind", 8, 1000).getOr(-1)
+    return if id == 0 { openConnection("\\u0001\\u0000behind.sock\\u0000".asBytes(), false, "behind", 1000).getOr(-1) } else { id }
+}
+fn handle(_req: Request) -> Response uses connect, net, clock {
+    let a = borrow()
+    let b = borrow()
+    let both = keepConnection(a) && keepConnection(b)
+    return Response { status: if both { 200 } else { 500 }, body: "" }
+}
+fn main() uses files, net, clock, connect, console { waitLimit(0) print(listen(0)?) serveHttp(handle, 1) }'''
 # What a browser sends with a click, and what a server in front of a program answers to it.
 BROWSER = b"""Connection: keep-alive
 sec-ch-ua: "Chromium";v="143", "Not A(Brand";v="24"
@@ -140,6 +153,11 @@ class Costs:
         passes = self.build("passes", PASSES)
         yield "a request that is passed on", [passes], self.ask
         yield "a click that is passed on", [passes], lambda port: self.ask(port, BROWSER)
+        def crowd(port):
+            idle = [socket.create_connection(("127.0.0.1", port)) for _ in range(800)]
+            self.ask(port)
+            for client in idle: client.close()
+        yield "borrowing beside 800 visitors", [self.build("borrows", BORROWS)], crowd
 
     def measure(self, only=None):
         found = {}
@@ -148,7 +166,7 @@ class Costs:
             rows = [self.under(command, work) for _ in range(3)]
             parts = 16000 if work else 1
             found[name] = {"program": round(statistics.median(r[0] for r in rows) / parts), "kernel": round(statistics.median(r[1] for r in rows) / parts)}
-            print(f"{name:28} program {found[name]['program']:>13,}  kernel {found[name]['kernel']:>12,}", flush=True)
+            print(f"{name:30} program {found[name]['program']:>13,}  kernel {found[name]['kernel']:>12,}", flush=True)
         return found
 
     def profile(self, case):

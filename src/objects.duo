@@ -136,7 +136,8 @@ fn wordOfFixed(n: Int, j: Int) -> Int uses workspace, console {
 // What stands in a variable whose object has gone elsewhere, or in one without a value
 fn isNobody(n: Int) -> Bool uses workspace { return workGet(n) == UNKNOWN || isConstant(n) && workGet(n + 5) == NOTHING }
 
-fn isObject(n: Int) -> Bool uses workspace { return workGet(n + 14) == 1 }
+// The address of a word of the program has no object, so there n is 0.
+fn isObject(n: Int) -> Bool uses workspace { return n != 0 && workGet(n + 14) == 1 }
 
 fn isOpen(n: Int) -> Bool uses workspace { return isObject(n) && workGet(groupOf(n) + 1) == 1 }
 

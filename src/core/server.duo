@@ -86,7 +86,7 @@ fn __jobWords(job: Int) -> Int {
     return __word(pool + 1184) + 320 * __word(pool + 1192) + 80 * job
 }
 
-fn __runEvery(pause: Int, job: Int, name: Int) {
+fn __runEvery(pause: Int, block: Int, code: Int, name: Int) {
     let n = __word(__JOB_COUNT)
     __beforeServer("runEvery")
     if pause < 1 || pause > 86400000 { __tooSmallOrLarge("expected a pause of 1 to 86400000 ms", pause) }
@@ -94,7 +94,7 @@ fn __runEvery(pause: Int, job: Int, name: Int) {
     // The system gives a page only when it is used.
     if n == 0 { __store(__JOBS, __map(1572864)) }
     let place = __jobAt(n)
-    __store(place, job)
+    __store(place, __pairOf(block, code))
     __store(place + 8, 1000000 * pause)
     __store(place + 16, name)
     __store(__JOB_COUNT, n + 1)
@@ -242,7 +242,7 @@ fn __httpJob(number: Int, parent: Int, index: Int) {
         if !__cas(shared + 8, 0, 1) && !__cas(shared + 8, 3, 1) { __quit(0) }
         for i in 1..8 { __store(names + 8 * i, 0) }
         __store(__WAKE_SEEN, -1)
-        __apply(__word(place), 0)
+        __call(__word(place), 0)
         __turnOver()
         __cas(shared + 8, 1, 0)
         if __word(pool) != 0 { __quit(0) }
