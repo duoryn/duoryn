@@ -589,7 +589,9 @@ fn __testRandom(seed: Int) {
 
 // The address of a server that answers with this handler until the test ends. All servers of
 // a test are one process group, which its parent ends before it removes the folder.
-fn __testServer(callback: Int, receive: Int) -> Int {
+fn __testServer(block: Int, code: Int, messageBlock: Int, messageCode: Int) -> Int {
+    let callback = __pairOf(block, code)
+    let receive = __pairOf(messageBlock, messageCode)
     let page = __testPage("testServer")
     let own = __word(__LISTENER)
     __store(__LISTENER, 0)
@@ -605,11 +607,13 @@ fn __testServer(callback: Int, receive: Int) -> Int {
     if pid == 0 {
         __followParent(parent)
         __sys(109, 0, group, 0, 0, 0, 0)
-        __serveHttp(callback, 2, 30, receive)
+        __serve(callback, 2, 30, receive)
         __quit(0)
     }
     __sys(109, pid, group, 0, 0, 0, 0)
     if group == 0 { __store(page + 48, pid) }
+    __dropPair(callback)
+    __dropPair(receive)
     __sys(3, listener, 0, 0, 0, 0, 0)
     __store(__LISTENER, own)
     // Certificates are for names.

@@ -43,6 +43,7 @@ use calls
 use workers
 use parser
 use given
+use stored
 use linker
 use aggregates
 use modules

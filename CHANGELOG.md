@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.18.0
+
+Released on 28 December 2026. Two reviews went through the new parts before that, and what came out is repaired.
+
+- **Functions are values.** A variable, a field, a list, a map, an enum, an Option or a result can hold a function: `record Route { path: Text, handle: fn(Request) -> Response }`. It is what stands behind `=>`, a name, or another such value, and it keeps the variables around it as they were at that moment. Its type tells the permissions, so nobody can hide what a function does. In memory there is only the number of a function and never an address of code. See [functions as values](docs/language.md#functions-as-values).
+- `serveHttp`, `testServer`, `runEvery` and `parallelMap` take functions with variables: `serveHttp(request => answer(routes, request), 8)`. Before, they took only names. So a library can offer a router or its own way to set up a server.
+- `items.map(f)`, `filter`, `sortedBy` and the other operations of a list take a function from a variable or from any expression. `parallelMap` also takes operations such as `trim` and generic functions by their name.
+- **Kept connections are found at once beside many visitors.** When the connection that a process had kept last was in use, `keptConnection` looked at the record of every visitor to find another. With 10,000 idle visitors and all connections in use, one request took 281 microseconds of processor time, and now 78. `fetch`, `passOn` and the databases search in the same way.
+- `duoryn lint` and the editor know functions in variables and fields: what they are, where they come from, and that a call uses them.
+- **`syncFile` in a server tells the truth again beside `keptConnection`.** Two counters shared one place in memory: the handlers that wait for a free connection, and the files that the disk could not save. While handlers waited, `syncFile` could report a healthy file as failed. A real failure of the disk could also be forgotten, so that a later `syncFile` said that all was well. Versions 0.16.0 and 0.17.0 have this fault. It is the reason to update when your server saves files with `syncFile` and also waits for connections, with `keptConnection` or in the modules `postgres`, `mysql` and `redis`. A review before this release found it.
+- A worker that ends suddenly while it waits for a kept connection no longer counts as waiting, and one that ends while it opens such a connection no longer blocks its place.
+- After the end of `serveHttp`, `main` can use the connections and listeners again that it had opened before.
+- When a worker ends suddenly, a socket that `main` had opened before the server stays open also with a number of 1,024 or more.
+- A parameter that is a function can have a name that also stands in several modules. Before, its call was refused with E211.
+- A function that only keeps its parameter, such as `fn route(path: Text, handle: fn(Request) -> Response uses files) -> Route`, needs none of the permissions of its type. Whoever calls it still does.
+- `parallelMap` says first that its function may use no permission, and which one it uses. Before, a message about the function around it could come first and send you the wrong way.
+- The optimizer read a wrong word of its own notes when a program stores a new record at a fixed place, as functions behind `=>` do that change variables around them. In rare programs the compiler then stopped with a message about its workspace. Random programs found it.
+
 ## 0.17.0
 
 Released on 28 December 2026. Two reviews went through the new parts before that, and what came out is repaired.

@@ -589,19 +589,19 @@ fn main() { print(f(x => x)) }
 => 2:13 E205 b is a function and no value, call it with b(...) or hand it on as an argument
 
 record R { f: fn(Int) -> Int }
-fn main() { print(1) }
-=> 1:15 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+fn main() { let r = R { f: (a, b) => a } print(r.f(1)) }
+=> 2:28 E206 fn(Int) -> Int is needed here, such as x => ..., got 2 names in front of =>
 
 fn f() -> fn(Int) -> Int { return 1 }
-fn main() { print(1) }
-=> 1:11 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+fn main() { print(f()(1)) }
+=> 1:28 E206 type mismatch: expected fn(Int) -> Int, got Int
 
-fn f(b: List<fn(Int)>) { }
-fn main() { print(1) }
-=> 1:14 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+fn f(b: List<fn(Int) -> Int>) -> Int { return b[0](1, 2) }
+fn main() { print(f([x => x])) }
+=> 1:55 E206 this function takes only 1 value, it is fn(Int) -> Int
 
 fn main() { let f: fn(Int) = 1 }
-=> 1:20 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+=> 1:30 E206 type mismatch: expected fn(Int), got Int
 
 fn f(b: fn(x: Int) -> Int) -> Int { return b(1) }
 fn main() { print(f(x => x)) }
@@ -613,16 +613,51 @@ fn main() { f(x => print(x)) }
 
 fn f(b: fn(Int)) { b(1) }
 fn main() uses console, files { f(x => { let _ = readText("a") }) }
-=> 2:35 E303 readText in line 2 needs files, but the type fn(Int) of this argument does not allow it. Write uses console, files behind that type
+=> 2:35 E303 readText in line 2 needs files, but the type fn(Int) does not allow it here. Write uses console, files behind that type
 
 fn f(b: fn(Int)) { b(1) }
 fn load(n: Int) uses files, console { let _ = readText("a") }
 fn main() uses console, files { f(load) }
-=> 3:35 E303 load needs files, but the type fn(Int) of this argument does not allow it. Write uses console, files behind that type
+=> 3:35 E303 load needs files, but the type fn(Int) does not allow it here. Write uses console, files behind that type
 
 fn f(b: fn(Int) uses none) { b(1) }
 fn main() { f(x => print(x)) }
-=> 2:15 E303 print in line 2 needs console, but the type fn(Int) uses none of this argument does not allow it. Write uses console behind that type
+=> 2:15 E303 print in line 2 needs console, but the type fn(Int) uses none does not allow it here. Write uses console behind that type
+
+record R { f: fn(Text) -> Bool }
+fn mk() -> R { return R { f: x => deleteFile(x).isOk() } }
+fn main() { print(mk().f("a")) }
+=> 2:30 E303 deleteFile in line 2 needs files, but the type fn(Text) -> Bool does not allow it here. Write uses console, files behind that type
+
+fn deep(f: fn(Int) -> Int) -> Int { return f(2) }
+fn low(f: fn(Int) -> Int) -> Int uses none { return deep(f) }
+fn main() { }
+=> 2:8 E303 f can use console, so low, which calls it, needs uses console as well, or write less behind the type, such as uses none
+
+fn low<T>(f: fn(T) -> T, x: T) -> T uses none { return f(x) }
+fn main() { print(low(x => x + 1, 2)) }
+=> 1:11 E303 f can use console, so low, which calls it, needs uses console as well, or write less behind the type, such as uses none
+
+fn a<T>(f: fn(T) -> T uses files, x: T) -> T uses none { return x.f() }
+fn main() uses console { print(1) }
+=> 1:9 E303 f can use files, so a, which calls it, needs uses files as well, or write less behind the type, such as uses none
+
+record K { f: fn(Int) -> Int uses files }
+fn g(f: fn(Int) -> Int uses files) -> Int uses none { let k = K { f: f } return k.f(1) }
+fn main() uses console, files { print(g(x => x)) }
+=> 2:4 E303 missing permission files in function g. Write uses files
+
+fn main() { let m: fn(Int, Int) -> Int = max print(m(1, 2)) }
+=> 1:42 E206 fn(Int, Int) -> Int is needed here, write (a, b) => max(a, b)
+
+fn main() { print([1].parallelMap(n => readText("a").getOr("").len + n).isOk()) }
+=> 1:35 E305 parallelMap needs a function without permissions, but what stands behind this => uses files, readText in line 1 needs files
+
+fn main() {
+    let g: fn(Int) -> Int = n => n + 1
+    print([1].parallelMap(g).isOk())
+}
+=> 3:27 E305 parallelMap needs a function without permissions, but g can use console, so write uses none behind its type
 
 fn f(b: fn(Int) -> Int) -> Int { return b(1) }
 fn main() { print(f((a, b) => a + b)) }
@@ -630,7 +665,7 @@ fn main() { print(f((a, b) => a + b)) }
 
 fn f(b: fn(Int) -> Int) -> Int { return b(1) }
 fn main() { print(f(3)) }
-=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function
+=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function, got an Int
 
 fn f(b: fn(Int) -> Int) -> Int { return b(1) }
 fn main() { print(f(x => "a")) }
@@ -737,10 +772,31 @@ fn main() { print(f(x => x)) }
 => 2:9 E205 b is the name of another variable of this function, choose a new one
 
 test "a" (b: fn(Int)) { }
-=> 1:14 E104 only a parameter of a function has a function type, because nothing can keep a function, so call it or hand it on, and keep what it gives
+=> 1:14 E206 fn(Int) has no JSON form
+
+fn main() { var n = 1 let f: fn(Int) = x => { n += x } f(1) print(n) }
+=> 1:49 E206 a function that is kept as a value cannot change n, a variable around it, because it can run when that is gone. Give the new value back as the result, or keep it in a store
+
+fn main() { let f: fn(Int) -> Int = x => x print(f == f) }
+=> 1:56 E206 functions have no equality, compare a name or a number that stands beside the function
+
+record R { f: fn(Int) -> Int }
+fn main() { let a = [R { f: x => x }] print(a.contains(a[0])) }
+=> 2:47 E206 functions have no equality, and R has one inside, compare a name or a number that stands beside the function
+
+fn main() { let n = 5 print(n(3)) }
+=> 1:29 E205 n is a variable of the type Int and no function
+
+fn low(f: fn() uses files) uses files { f() }
+fn main() uses files, console { let a: fn() = () => { print("x") } low(a) }
+=> 2:72 E303 this function can use console, but the type of f in low allows only files
+
+fn total(items: List<Int>, f: fn(Int) -> Int) -> Int { return items.map(f).sum() }
+fn main() { let t: fn(List<Int>, fn(Int) -> Int) -> Int = total print(t([1], x => x)) }
+=> 2:59 E206 fn(List<Int>, fn(Int) -> Int) -> Int is needed here, got fn total(items: List<Int>, f: fn(Int) -> Int) -> Int, write (items, f) => total(items, f)
 
 fn main() { let g = x => x + 1 }
-=> 1:21 E205 => stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int
+=> 1:21 E205 nothing tells the types of this function, write them behind the name, such as let g: fn(Int) -> Int = x => ...
 
 fn f(b: fn(Int) -> Int) -> Int { return b(1) }
 fn main() { print(f(x => x) + f(y => y, 2)) }
@@ -779,8 +835,15 @@ fn main() {
 => 4:27 E304 data belongs to the function around this =>, write retains there
 
 use http
-fn main() uses net, console { serveHttp(r => jsonResponse(200, "x"), 80) }
-=> 2:41 E206 serveHttp needs the name of a function here, because another process calls it
+fn main() uses net, console { serveHttp(r => 5, 80) }
+=> 2:46 E206 a Response is needed behind =>, got Int
+
+use http
+fn main() uses net { serveHttp(5, 80) }
+=> 2:32 E206 serveHttp needs a function from Request to Response, its name or x => ...
+
+fn main() { print([1].parallelMap(x => { print(x) x }).getOr([]).len) }
+=> 1:35 E305 parallelMap needs a function without permissions, but what stands behind this => uses console, print in line 1 needs console
 
 fn even(n: Int) -> Bool { return n % 2 == 0 }
 fn main() { print([1, 2].map(even).len) let k = even(b: 3) }
@@ -797,7 +860,7 @@ fn main() { print(f(x => x)) }
 
 fn f(b: fn(Int) -> Int, n: Int) -> Int { return b(n) }
 fn main() { print(f(5, x => x)) }
-=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function
+=> 2:21 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function, got an Int
 
 fn f(b: fn(Int -> Int)) { }
 fn main() { }
@@ -827,7 +890,7 @@ fn main() { apply(3, n => print(n)) }
 
 fn f(b: fn(Int) -> Int) -> Int { return b(1) }
 fn main() { print(f(x => f(y => x + y))) print(f(f(x => x))) }
-=> 2:50 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function
+=> 2:50 E206 b of f needs fn(Int) -> Int, such as x => ... or the name of a function, got an Int
 
 fn f(b: fn(Int)) { b(1) }
 fn main() {
@@ -1156,7 +1219,7 @@ fn area(width: Int, height: Int) -> Int { return width * height }
 fn main() uses console {
     let n = 3 print(n => 5)
 }
-=> 4:21 E205 => stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int
+=> 4:21 E205 => stands where a function is needed: in an argument as in items.map(item => item.price), or for a variable, a field or a result with a type such as fn(Int) -> Int
 
 const LIMIT = 5
 fn area(width: Int, height: Int) -> Int { return width * height }

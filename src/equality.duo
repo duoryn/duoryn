@@ -87,6 +87,7 @@ fn describeShape(root: Int) -> Bool uses workspace, console {
     var size = 8
     var i = 0
     while i < types.len {
+        if kind(types[i]) == 10 { stop("E206 functions have no equality" + if root == types[i] { "" } else { ", and " + describeType(root) + " has one inside" } + ", compare a name or a number that stands beside the function") }
         places = places.push(size)
         floats = floats.push(0)
         var rounds = choices(types[i])

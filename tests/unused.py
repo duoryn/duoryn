@@ -108,6 +108,15 @@ class Reads:
         return self.taken(i, end)
 
 
+def stands(words, i, j):
+    """Whether word j is the variable that word i declares. One with a function can be called, also behind a dot."""
+    if words[j][0] != words[i][0]:
+        return False
+    if words[j + 1][0] == "(":
+        return words[i + 1][0] == ":" and words[i + 2][0] == "fn"
+    return words[j - 1][0] != "." and words[j + 1][0] != ":"
+
+
 def names(code):
     """The place in the text of every new variable that its block does not read again."""
     words = [m for m in TOKEN.finditer(code) if not m[0].startswith("//")]
@@ -121,7 +130,7 @@ def names(code):
     for i, m in enumerate(words[:-1]):
         if m[0] not in ("let", "var") or not re.match(r"[A-Za-z]", words[i + 1][0]):
             continue
-        name, start = words[i + 1][0], i + 2
+        start = i + 2
         while words[start][0] != "=":
             start += 1
         # The value of the variable cannot use it. The same word there is a module or a field.
@@ -129,7 +138,7 @@ def names(code):
             if depths[j] < depths[i]:
                 found.append(words[i + 1].start())
                 break
-            if words[j][0] == name and words[j - 1][0] != "." and words[j + 1][0] not in (":", "(") and reads.at(j):
+            if stands(words, i + 1, j) and reads.at(j):
                 break
     return found
 
@@ -146,7 +155,7 @@ def quiet(code):
             depth += (words[j][0] == "{") - (words[j][0] == "}")
             if depth < 0:
                 break
-            if words[j][0] == m[0] and (j == i or words[j - 1][0] != "." and words[j + 1][0] not in (":", "(")):
+            if j == i or stands(words, i, j):
                 places.add(words[j].start())
     for at in sorted(places, reverse=True):
         code = code[:at] + "_" + code[at:]

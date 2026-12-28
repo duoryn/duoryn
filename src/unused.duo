@@ -199,8 +199,12 @@ fn mentioned(id: Int, from: Int, last: Int) -> Bool uses workspace {
     return false
 }
 
-// Whether a variable stands at a token.
-fn standsAt(id: Int, at: Int) -> Bool uses workspace { return token(at) == id && token(at - 1) != 46 && token(at + 1) != 58 && token(at + 1) != 40 }
+// Whether a variable stands at a token. Lint knows no variables any more, so there each call
+// may be that of a function in a variable.
+fn standsAt(id: Int, at: Int) -> Bool uses workspace {
+    if token(at) != id || token(at + 1) == 58 { return false }
+    return if token(at + 1) == 40 { locals() == 0 || holdsFunction(id) } else { token(at - 1) != 46 }
+}
 
 // Whether push, put, remove, dropLast or insert of the language changes the
 // variable at a token, when nothing uses the value of the line.

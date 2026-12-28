@@ -152,7 +152,7 @@ fn knownNames(what: Text) -> List<Text> uses workspace {
     if what == "E205 unknown variable" { for i in 0..locals() { if workGet(local(i)) != 0 { names.push(spelling(workGet(local(i)))) } } }
     for i in workGet(32)..workGet(6) {
         let id = workGet(func(i))
-        if id != 0 && workGet(func(i) + 48) != 4 && !privateEntry(id) { names.push(spelling(id)) }
+        if id != 0 && workGet(func(i) + 48) < 4 && !privateEntry(id) { names.push(spelling(id)) }
     }
     for word in ["return", "while", "for", "if", "else", "let", "var", "match", "break", "continue", "true", "false"] { names.push(word) }
     for name in operationNames() { names.push(name) }
@@ -250,7 +250,10 @@ fn arrowAdvice(at: Int) -> Text uses workspace {
         if method != "" { return "unknown function: " + spelling(token(p)) + ", " + method }
         if called(token(p)) == 0 && eachKind(token(p)) == 0 && formsOf(spelling(token(p))) == "" { return "unknown function: " + spelling(token(p)) + ", a list has map, filter, find, any, all, count, sum and sortedBy" }
     }
-    return "=> stands only in an argument, as in items.map(item => item.price), or in a call of an own function with a parameter such as body: fn(Int) -> Int"
+    let several = token(at) == 40 && token(at + 2) != 41
+    let names = if several { "(a, b)" } else if token(at) == 40 { spelling(token(at + 1)) } else { spelling(token(at)) }
+    if token(p) == 61 && token(p - 1) >= 1120000 && (named(token(p - 2), "let") || named(token(p - 2), "var")) { return "nothing tells the types of this function, write them behind the name, such as " + spelling(token(p - 2)) + " " + spelling(token(p - 1)) + ": " + if several { "fn(Int, Int) -> Int" } else { "fn(Int) -> Int" } + " = " + names + " => ..." }
+    return "=> stands where a function is needed: in an argument as in items.map(item => item.price), or for a variable, a field or a result with a type such as fn(Int) -> Int"
 }
 
 fn adviceHere(message: Text) -> Text uses workspace {

@@ -227,7 +227,7 @@ One file keeps texts by their keys. Every operation is atomic and on the disk wh
 
 ## HTTP server
 
-Start with `use http`. `handler` is the name of a function `(Request) -> Response`.
+Start with `use http`. `handler` is a function `fn(Request) -> Response`.
 
 | Operation | Meaning |
 | --- | --- |

@@ -99,12 +99,19 @@ fn analyze() uses workspace, console {
     }
     let limits = fileLimits()
     ownEffects()
-    for i in 0..workGet(6) {
-        let f = func(i)
+    // First of all the functions behind => and in parameters, or the functions around them would
+    // be told to allow what no type allows.
+    for i in 0..workGet(6) { refusedParallel(func(i)) }
+    for i in 0..workGet(6) { refusedCaller(func(i)) }
+    for i in 0..workGet(6) { refusedUnnamed(func(i)) }
+    // Versions come before the functions that call them.
+    for i in 0..2 * workGet(6) {
+        let f = func(i % workGet(6))
+        if (workGet(f + 59) != 0) != (i < workGet(6)) { continue }
         let file = fileAt(begin(workGet(f + 15)))
         let limit = limits.getOr(file, 0)
         // A module of the compiler acts for the file that calls it.
-        if workGet(f + 12) == 1 && workGet(f + 10) != 1 && !standardFile(file) && merge(limit, 65) != merge(merge(limit, 65), workGet(f + 14)) {
+        if workGet(f + 12) == 1 && workGet(f + 10) != 1 && !isChooser(f) && !standardFile(file) && merge(limit, 65) != merge(merge(limit, 65), workGet(f + 14)) {
             workSet(2, workGet(f + 15))
             let missing = permissionNames(workGet(f + 14), limit)
             problem("E307 a package may use only what duoryn.toml allows it, and " + if workGet(f + 48) == 1 { "this test" } else { functionName(f) } + " uses " + missing + ". When that is right, add it there: " + spelling(workGet(file + 4)) + " = { path = \"...\", uses = [\"" + permissionNames(workGet(f + 14), 1).replace(", ", "\", \"") + "\"] }")
@@ -113,22 +120,13 @@ fn analyze() uses workspace, console {
         if workGet(f + 48) < 3 { advance() }
         let actual = workGet(f + 7)
         let allowed = workGet(f + 6)
-        if unnamed(f) && merge(allowed + 64, actual) != allowed + 64 {
-            let missing = permissionNames(actual, allowed)
-            let target = workGet(givenOf(f) + 6)
-            let where = neededBy(f)
-            let what = if target != 0 { spelling(workGet(f)) + " needs " + missing } else if where == "" { "what stands behind this => needs " + missing } else { where.slice(2) }
-            problem("E303 " + what + ", but the type " + functionTypeText(workGet(givenOf(f) + 5)) + " of this argument does not allow it. Write uses " + permissionNames(merge(allowed, actual), 0) + " behind that type")
-        } else if merge(allowed + 64, actual) != allowed + 64 {
+        if !unnamed(f) && !needsForGiven(f) && merge(allowed + 64, actual) != allowed + 64 {
             var what = ""
             if workGet(f + 48) == 1 {
                 let title = workGet(f + 15) + 1
                 what = " in test " + spanText(begin(title), end(title))
             } else if workGet(f + 48) == 2 { what = " in constant " + fullName(workGet(f)) } else { what = " in function " + fullName(workGet(f)) }
             problem("E303 missing permission " + permissionNames(actual, allowed) + what + neededBy(f) + ". Write uses " + permissionNames(actual, 0))
-        }
-        if (workGet(f + 49) == 1 || givenOf(f) != 0 && workGet(givenOf(f) + 8) == 1) && merge(actual, 64) != 64 {
-            problem("E305 parallelMap needs a function without permissions, but " + functionName(f) + if unnamed(f) && workGet(givenOf(f) + 6) == STAND_IN { " can use " + permissionNames(actual, 0) + ", so write uses none behind its type" } else { " uses " + permissionNames(actual, 0) })
         }
         if workGet(f + 8) == 1 && (actual != 0 || managed(workGet(f + 4))) {
             let used = permissionNames(actual, 0)
@@ -141,11 +139,43 @@ fn analyze() uses workspace, console {
         if takesFunctions(f) {
             for j in 0..workGet(f + 3) {
                 let t = workGet(f + 17 + 2 * j)
-                if kind(t) == 10 { workSet(f + 7, merge(workGet(f + 7), allowedBy(t))) }
+                if kind(t) == 10 && merge(workGet(f + 6), allowedBy(t)) == workGet(f + 6) { workSet(f + 7, merge(workGet(f + 7), allowedBy(t))) }
             }
         }
     }
     tellLost()
+}
+
+// What stands behind => in parallelMap and uses a permission.
+fn behindParallel(f: Int) -> Bool uses workspace {
+    return unnamed(f) && isUnsettled(resultOf(workGet(givenOf(f) + 5))) && workGet(givenOf(f) + TAKEN_ALONG) != 0 && workGet(f + 6) == 0 && merge(64, workGet(f + 7)) != 64
+}
+
+// What stands behind => or in the place of a name, and needs more than its type allows.
+fn refusedUnnamed(f: Int) uses workspace, console {
+    let allowed = merge(64, workGet(f + 6))
+    let actual = workGet(f + 7)
+    if !unnamed(f) || behindParallel(f) || merge(allowed, actual) == allowed { return }
+    workSet(2, workGet(f + 15))
+    let missing = permissionNames(actual, allowed)
+    let where = neededBy(f)
+    let what = if workGet(givenOf(f) + 6) != 0 { spelling(workGet(f)) + " needs " + missing } else if where == "" { "what stands behind this => needs " + missing } else { where.slice(2) }
+    problem("E303 " + what + ", but the type " + functionTypeText(workGet(givenOf(f) + 5)) + " does not allow it here. Write uses " + permissionNames(merge(workGet(f + 6), actual), 0) + " behind that type")
+}
+
+fn refusedParallel(f: Int) uses workspace, console {
+    let actual = workGet(f + 7)
+    let start = "E305 parallelMap needs a function without permissions, but "
+    if behindParallel(f) {
+        workSet(2, workGet(f + 15))
+        if workGet(f + 48) < 3 { advance() }
+        problem(start + "what stands behind this => uses " + permissionNames(actual, 0) + neededBy(f))
+    } else if (workGet(f + 49) == 1 || givenOf(f) != 0 && workGet(givenOf(f) + 8) == 1) && merge(actual, 64) != 64 {
+        workSet(2, workGet(f + 15))
+        if workGet(f + 48) < 3 { advance() }
+        let byType = unnamed(f) && (workGet(givenOf(f) + 6) == STAND_IN || workGet(givenOf(f) + 6) == FROM_RUNTIME)
+        problem(start + functionName(f) + if byType { " can use " + permissionNames(actual, 0) + ", so write uses none behind its type" } else { " uses " + permissionNames(actual, 0) })
+    }
 }
 
 // What a function is responsible for: a package that calls its parameter does not use the
@@ -162,7 +192,7 @@ fn ownEffects() uses workspace {
         for i in 0..workGet(10) {
             let caller = workGet(callCells(i))
             let callee = workGet(callCells(i) + 1)
-            if caller != 0 && !callsGiven(caller, callee) { changed = takesEffects(caller, callee) || changed }
+            if caller != 0 && !callsGiven(caller, callee) && !isChooser(callee) { changed = takesEffects(caller, callee) || changed }
         }
         for i in 0..workGet(6) {
             let f = func(i)

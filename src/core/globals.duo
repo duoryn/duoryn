@@ -80,6 +80,9 @@ const __DISKS_FAILED = 268500944 // a bit for each file that failed
 const __ALLOCATIONS_SEEN = 268501976 // ALLOCATIONS when the worker last gave memory back
 const __FILE_LIMIT = 268502200 // how many files the program could have open before it asked for more, or 0
 
+// objects.duo
+const __CALLED_BLOCK = 268502208 // what the stored function has taken along that __call calls next
+
 // start.duo
 const __STACK_LIMIT = 268438224 // the lowest place that the stack may reach
 const __NO_ITEMS_KIND = 268438336 // its word for the kind

@@ -15,6 +15,7 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [moves.duo](../src/moves.duo) | Which read of a variable is its last one on every way through a function, so that the value moves on without a copy |
 | [reads.duo](../src/reads.duo) | Reads of a part of a variable, comparisons of texts and stores of single bytes, without counting owners |
 | [given.duo](../src/given.duo) | Functions as arguments: what stands behind `=>`, the variables that it takes along, and the versions of the functions that get it |
+| [stored.duo](../src/stored.duo) | Functions as values: their memory, their numbers, and the hidden function for each type that calls the right one |
 | [inline.duo](../src/inline.duo) | Small functions in the place of their calls |
 | [cache.duo](../src/cache.duo) | Embedding and restoring relocatable runtime code |
 | [parser.duo](../src/parser.duo) and [locals.duo](../src/locals.duo) | Typed expressions, control flow, retention checks and consumer lifetimes |

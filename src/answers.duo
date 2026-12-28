@@ -443,12 +443,13 @@ fn meantBy(what: Int, t: Int, id: Int, at: Int) -> Int uses workspace {
             return variantOf(e, id)
         }
         MEMBER {
-            if !callAt(at) { return fieldOf(t, id) }
+            if !callAt(at) || fieldWithFunction(t, id) { return fieldOf(t, id) }
+            if holdsFunction(id) { return variableBefore(id, at) }
             return functionPlace(functionOf(t, id, at))
         }
         else {
             if givenNamed(active(), id) != 0 { return variableBefore(id, at) }
-            if callAt(at) { return functionPlace(called(id)) }
+            if callAt(at) && !holdsFunction(id) { return functionPlace(called(id)) }
             if lookup(id) != 0 { return variableBefore(id, at) }
             if called(id) != 0 { return functionPlace(called(id)) }
             return typePlace(id)
@@ -606,7 +607,9 @@ fn meantByTokens(at: Int) -> Int uses workspace {
         let place = variableBefore(id, at)
         if place >= 0 { return place }
     }
-    return declaredPlace(id)
+    // Without types a call means the declaration, and only then a variable with a function.
+    let place = declaredPlace(id)
+    return if place < 0 && callAt(at) && token(at - 1) != 46 && !builtin(id) { variableBefore(id, at) } else { place }
 }
 
 // The token of a name in its declaration, or -1.
@@ -631,7 +634,7 @@ fn aboutToken(what: Int, t: Int, id: Int, at: Int) -> Text uses workspace, conso
     let place = meantBy(what, t, id, at)
     if place >= 0 {
         if what == VARIABLE { return asCode(variableText(place, t)) }
-        if what == NAME && !callAt(at) && lookup(id) != 0 { return asCode(variableText(place, workGet(lookup(id) + 1))) }
+        if (what == NAME && !callAt(at) || callAt(at) && holdsFunction(id) && (what == NAME || what == MEMBER && !fieldWithFunction(t, id))) && lookup(id) != 0 { return asCode(variableText(place, workGet(lookup(id) + 1))) }
         return aboutPlace(place)
     }
     if what == MEMBER && kind(t) == 3 && !callAt(at) { return "" }

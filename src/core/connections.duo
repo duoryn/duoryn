@@ -18,12 +18,47 @@
 // descriptors of their owners, plus one, and word +112 of a record the number
 // of its page, plus one. Handlers that wait for a free connection count at
 // +104 of the table and sleep on the word at +96, which changes when somebody
-// gives one back. The supervisor clears the count after the death of a worker,
-// and nobody sleeps for more than 20 milliseconds, and one more for each that waits,
-// without another look.
+// gives one back. A process that waits also says so at +56 of what __programEnds names, and
+// the supervisor takes one that has died out of the count. Nobody sleeps for more than
+// 20 milliseconds, and one more for each that waits, without another look.
 fn __tablePages(capacity: Int) -> Int { return __min(1024, capacity / 4) }
 
-fn __tableSize(capacity: Int) -> Int { return __fileUses(capacity) + 8 * capacity }
+//
+// After the word for each open file comes a bit for each descriptor, 32 in a word. It is set
+// while a connection to another server has this descriptor, so who looks for one does not
+// have to go through the records of all visitors.
+fn __tableSize(capacity: Int) -> Int { return __linkBits(capacity) + capacity / 32 * 8 + 8 }
+
+fn __linkBits(capacity: Int) -> Int { return __fileUses(capacity) + 8 * capacity }
+
+// Only one process at a time changes the bit of a descriptor, the one that opens or closes it.
+// After a sudden end it can already be what it should become.
+fn __linkMark(table: Int, fd: Int, on: Bool) {
+    let place = table + __linkBits(__word(table + 40)) + fd / 32 * 8
+    var bit = 1
+    for i in 0..fd % 32 { bit += bit }
+    if (__word(place) / bit % 2 == 1) != on { __atomicAdd(place, if on { bit } else { -bit }) }
+}
+
+// The first descriptor from this one on with a connection to another server, or -1.
+fn __nextLink(table: Int, from: Int) -> Int {
+    let bits = table + __linkBits(__word(table + 40))
+    let last = __word(table + 32)
+    var fd = from
+    while fd <= last {
+        var rest = __word(bits + fd / 32 * 8)
+        for i in 0..fd % 32 { rest = rest / 2 }
+        if rest != 0 {
+            while rest % 2 == 0 {
+                rest = rest / 2
+                fd += 1
+            }
+            return fd
+        }
+        fd = fd / 32 * 32 + 32
+    }
+    return -1
+}
 
 // Behind that a pool has the records of its processes, 256 bytes for each, then 64 bytes
 // for the ends of a program that the process has started, and 80 for each job, see __jobWords.
@@ -98,6 +133,7 @@ fn __linkDrop(table: Int, fd: Int, e: Int) {
     if __word(e + 112) != 0 { __cas(__pageOwners(table) + 8 * __word(e + 112) - 8, fd + 1, 0) }
     let group = __linkGroupOf(table, fd)
     __store(e + 24, 0)
+    __linkMark(table, fd, false)
     __httpMark()
     __cas(e, __word(e), 0)
     __sys(3, fd, 0, 0, 0, 0, 0)
@@ -120,6 +156,13 @@ fn __linkGroupOf(table: Int, fd: Int) -> Int {
 }
 
 fn __linkWaits(table: Int, change: Int) {
+    let slot = __word(__WORKER)
+    if slot != 0 && change < 0 { __store(__programEnds(slot) + 56, 0) }
+    __linkCount(table, change)
+    if slot != 0 && change > 0 { __store(__programEnds(slot) + 56, 1) }
+}
+
+fn __linkCount(table: Int, change: Int) {
     var old = __word(table + 104)
     while old + change >= 0 && !__cas(table + 104, old, old + change) { old = __word(table + 104) }
 }
@@ -167,9 +210,11 @@ fn __linkSocket(table: Int, family: Int, kind: Int) -> Int {
 fn __linkOldest(table: Int) -> Bool {
     while true {
         var oldest = -1
-        for fd in 0..__word(table + 32) + 1 {
+        var fd = __nextLink(table, 0)
+        while fd >= 0 {
             let e = __recordAt(table, fd)
             if __word(e) == 1 && __word(e + 24) == 7 && (oldest < 0 || __word(e + 8) < __word(__recordAt(table, oldest) + 8)) { oldest = fd }
+            fd = __nextLink(table, fd + 1)
         }
         if oldest < 0 { return false }
         let e = __recordAt(table, oldest)
@@ -192,9 +237,11 @@ fn __linkEnter(table: Int, fd: Int, text: Int, n: Int) -> Int {
     __store(place + 8, n)
     __copy(place + 16, text, n)
     __store(e + 24, 7)
-    if !__cas(e, 0, __linkOwner()) { __fail("a connection has two owners\n") }
+    __linkMark(table, fd, true)
+    // The number comes first, for the reason that __httpAdmit names.
     var top = __word(table + 32)
     while fd > top && !__cas(table + 32, top, fd) { top = __word(table + 32) }
+    if !__cas(e, 0, __linkOwner()) { __fail("a connection has two owners\n") }
     __store(__LINKS_OPEN, __word(__LINKS_OPEN) + 1)
     return fd + generation * 4294967296
 }
@@ -231,8 +278,10 @@ fn __linkReserve(table: Int, text: Int, n: Int, limit: Int) -> Bool {
     var free = fd >= 0
     if free {
         var count = 0
-        for i in 0..__word(table + 32) + 1 {
-            if __word(__recordAt(table, i)) != 0 && __linkNamed(table, i, text, n) { count += 1 }
+        var other = __nextLink(table, 0)
+        while other >= 0 {
+            if __word(__recordAt(table, other)) != 0 && __linkNamed(table, other, text, n) { count += 1 }
+            other = __nextLink(table, other + 1)
         }
         free = count < limit
         if free { __store(__RESERVED, __linkEnter(table, fd, text, n)) }
@@ -257,9 +306,11 @@ fn __linkYield(table: Int) {
 // Close everything that the last handler left open.
 fn __linkEnd() {
     let table = __linkTable()
-    for fd in 0..__word(table + 32) + 1 {
+    var fd = __nextLink(table, 0)
+    while fd >= 0 {
         let e = __recordAt(table, fd)
         if __word(e) == __linkOwner() && __word(e + 24) == 7 { __linkDrop(table, fd, e) }
+        fd = __nextLink(table, fd + 1)
     }
     __store(__LINKS_OPEN, 0)
 }
@@ -530,13 +581,15 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
 // -1 if all are in use.
 fn __linkFind(table: Int, text: Int, n: Int, limit: Int) -> Int {
     var count = 0
-    for fd in 0..__word(table + 32) + 1 {
+    var fd = __nextLink(table, 0)
+    while fd >= 0 {
         let e = __recordAt(table, fd)
         if __word(e) != 0 && __linkNamed(table, fd, text, n) {
             let id = __linkClaim(table, fd, text, n)
             if id != 0 { return id }
             if __word(e) != 0 { count += 1 }
         }
+        fd = __nextLink(table, fd + 1)
     }
     // Without a limit of its own the descriptors of the program are the limit.
     if limit >= __word(table + 40) || count < limit && __linkReserve(table, text, n, limit) { return 0 }

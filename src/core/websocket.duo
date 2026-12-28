@@ -451,7 +451,7 @@ fn __socketDeliver(fd: Int, e: Int, data: Int, text: Int) {
     __store(slot + 32, __word(slot + 32) + 1)
     __store(slot + 8, tick)
     __store(__SOCKET_SENT, 0)
-    __apply(__word(__RECEIVE), message)
+    __call(__word(__RECEIVE), message)
     while !__cas(slot + 8, tick, 0) { __pause(1000000000) }
     __handlerEnds(slot)
     __turnOver()

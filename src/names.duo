@@ -713,9 +713,6 @@ fn meantHere(file: Int, at: Int, open: Bool, variants: Bool) -> Int uses workspa
         // A call behind a value means a function.
         if !call && !(token(at + 1) == 60 && typesHere(at + 1)) { return id }
         if workGet(answer + 6) != 0 && answer != id && workGet(workGet(answer + 6) + 3) != 1 { return id }
-    } else if call && answer != id && answer == workGet(shared + 5) {
-        workSet(2, at)
-        problem(unclearText(shared))
     }
     return answer
 }

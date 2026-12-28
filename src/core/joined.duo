@@ -45,6 +45,7 @@ fn __joinConnection(id: Int, first: Int) -> Bool {
     let group = __linkGroupOf(pool, other)
     __store(__nameAt(pool, other) + 8, 0)
     __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
+    __linkMark(pool, other, false)
     __cas(far, __word(__OWNER), __JOINED)
     __linkFreed(pool, group)
     var done = 0

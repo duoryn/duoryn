@@ -42,7 +42,14 @@ fn __followParent(parent: Int) {
 //            them the texts. This room takes memory only where somebody writes.
 // The items are rows of so many words, or with 0 single words. The answers are plain words
 // with the form 0, texts with 1, and otherwise it is the description of the whole list.
-fn __parallel(items: Int, callback: Int, timeoutMs: Int, form: Int, words: Int) -> Int {
+fn __parallel(items: Int, block: Int, code: Int, timeoutMs: Int, form: Int, words: Int) -> Int {
+    let callback = __pairOf(block, code)
+    let out = __parallelRun(items, callback, timeoutMs, form, words)
+    __dropPair(callback)
+    return out
+}
+
+fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: Int) -> Int {
     let texts = __min(form, 1)
     var item = 0
     var fields = 0
@@ -199,7 +206,7 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
                 __store(mine, i + 1)
                 var item = 0
                 if words > 0 { item = __rowRecord(items + 32 + 8 * words * i, words) } else { item = __child(items, i) }
-                var answer = __apply(callback, item)
+                var answer = __call(callback, item)
                 if answers != 0 { answer = __written(answer, answers - 24, true) }
                 if room == 0 { __store(shared + 8192 + 8 * i, answer) } else {
                     let length = __word(answer)

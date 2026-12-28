@@ -1,24 +1,69 @@
-// Operations that get a function of the program by its name, because another process
+// Operations that get a function of the program, because another process
 // calls it: the answers of a server, repeated jobs and parallelMap. They read their
 // arguments themselves.
 
 // What a function for parallelMap may give: any value.
 const ANSWER = -1
 
-// A function of the program that an operation such as serveHttp gets by its
-// name, with one parameter and a result of these types.
-fn workerAt(id: Int, from: Int, to: Int) -> Int uses workspace, console {
+// A function with parameters and a result of these types, as two values for the runtime: its
+// variables wait on the stack, 0 when it has none, and the address of its code is in RAX. The
+// answer is the function whose address it is.
+fn workerAt(id: Int, from: List<Int>, to: Int) -> Int uses workspace, console {
     let at = cursor()
-    if arrowHere(at) { stop("E206 " + spelling(id) + " needs the name of a function here, because another process calls it") }
-    let word = if current() >= 1120000 { identifier() } else { 0 }
-    let f = if word == 0 { 0 } else { calledAlone(id, word) }
-    if f != 0 && !template(f) && workGet(f + 3) == 1 && workGet(f + 17) == from && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0) { return f }
+    let word = current()
+    let alone = word >= 1120000 && lookup(word) == 0 && (token(at + 1) == 44 || token(at + 1) == 41)
+    let given = givenNamed(active(), word)
+    if !alone || given != 0 && workGet(given + 2) != 0 || holdsFunction(word) { return storedWorker(id, from, to) }
+    advance()
+    let f = called(word)
+    if f == 0 && builtin(word) || f != 0 && template(f) {
+        workSet(2, at)
+        return storedWorker(id, from, to)
+    }
+    if f != 0 && !template(f) && workGet(f + 48) != 2 && workGet(f + 3) == from.len && (from.len == 0 || workGet(f + 17) == from[0]) && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0) {
+        immediate(0)
+        waits(false)
+        codeAddress(f)
+        return f
+    }
     workSet(2, at)
-    if f == 0 && word != 0 { unknownName("E205 unknown function", word) }
-    let gives = if to == 0 { " without a result" } else if to == ANSWER { " with a result" } else { " to " + describeType(to) }
-    let got = if f == 0 { " by its name here" } else { ", got " + signatureText(f) }
-    stop("E206 " + spelling(id) + " needs a function from " + describeType(from) + gives + got)
+    if f == 0 { unknownName("E205 unknown function", word) }
+    needsWorker(id, from, to, ", got " + signatureText(f))
     return 0
+}
+
+fn needsWorker(id: Int, from: List<Int>, to: Int, got: Text) uses workspace, console {
+    if from.len == 0 { stop("E206 " + spelling(id) + " needs a function without parameters and result, such as cleanUp or () => ..." + got) }
+    let gives = if to == 0 { " without a result" } else if to == ANSWER { " with a result" } else { " to " + describeType(to) }
+    stop("E206 " + spelling(id) + " needs a function from " + describeType(from[0]) + gives + ", its name or x => ..." + got)
+}
+
+// Any other function: names with =>, or an expression that gives a stored one.
+fn storedWorker(id: Int, from: List<Int>, to: Int) -> Int uses workspace, console {
+    let at = cursor()
+    let note = noteIR()
+    // The function around needs the permissions of this one as well.
+    let allowed = if to == ANSWER { 0 } else { workGet(active() + 6) }
+    var t = 0
+    if arrowHere(at) || current() >= 1120000 && (givenNamed(active(), current()) != 0 || !holdsFunction(current()) && (token(at + 1) == 44 || token(at + 1) == 41)) {
+        workSet(94, functionTypeOf(from, if to == ANSWER { typeOf(4, 0) } else { to }, allowed))
+        workSet(95, at)
+        t = storedFunction()
+    } else if current() < 1120000 && current() != 40 { needsWorker(id, from, to, "") } else { t = expression(1) }
+    var fits = kind(t) == 10 && partCount(t) == from.len && (resultOf(t) == to || to == ANSWER && resultOf(t) != 0)
+    for i in 0..from.len { if fits && partType(t, i) != from[i] { fits = false } }
+    if !fits {
+        workSet(2, at)
+        needsWorker(id, from, to, if t == 0 { "" } else { ", got " + oneOf(t) })
+    }
+    waits(true)
+    if workGet(40) == 1 {
+        let made = addedFunction(at, functionTypeOf(from, resultOf(t), allowedBy(t)), FROM_RUNTIME)
+        workSet(givenOf(made) + TAKEN_ALONG, t)
+        workSet(note, made)
+    }
+    codeAddress(workGet(note))
+    return workGet(note)
 }
 
 // The address of the code of a function in RAX.
@@ -29,7 +74,10 @@ fn codeAddress(f: Int) uses workspace, console {
 
 // The function of a server for the messages of its WebSockets, which can be missing.
 fn messageWorker(id: Int) uses workspace, console {
-    if eat(44) { codeAddress(workerAt(id, messageType(), 0)) } else { immediate(0) }
+    if eat(44) { let _ = workerAt(id, [messageType()], 0) } else {
+        immediate(0)
+        waits(false)
+    }
 }
 
 // The call of such an operation with the cursor behind its parenthesis, or -1 for another name.
@@ -38,15 +86,15 @@ fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
     if receiver != 0 { return -1 }
     if named(id, "runEvery") { return repeatedJob(id) }
     if named(id, "serveHttp") {
-        codeAddress(workerAt(id, httpType(true), httpType(false)))
+        let _ = workerAt(id, [httpType(true)], httpType(false))
         waits(false)
         want(44)
         typed(1, 1)
         waits(false)
         if eat(44) { typed(1, 1) } else { immediate(30) }
-        arrived(2)
-        pushValue()
+        waits(false)
         messageWorker(id)
+        arrived(5)
         want(41)
         pushValue()
         effect(128)
@@ -54,9 +102,10 @@ fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
         return 0
     }
     if named(id, "testServer") && called(id) == 0 {
-        codeAddress(workerAt(id, httpType(true), httpType(false)))
-        pushValue()
+        let _ = workerAt(id, [httpType(true)], httpType(false))
+        waits(false)
         messageWorker(id)
+        arrived(3)
         want(41)
         pushValue()
         effect(128)
@@ -64,7 +113,8 @@ fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
         return 3
     }
     if named(id, "answerHandshakes") && called(id) == 0 {
-        codeAddress(workerAt(id, typeOf(1, 4), typeOf(1, 4)))
+        let _ = workerAt(id, [typeOf(1, 4)], typeOf(1, 4))
+        arrived(1)
         want(41)
         pushValue()
         effect(128)
@@ -76,19 +126,15 @@ fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
 
 fn repeatedJob(id: Int) -> Int uses workspace, console {
     typed(1, 1)
-    pushValue()
+    waits(false)
     want(44)
     let at = cursor()
-    let job = calledAlone(id, identifier())
-    if job == 0 || template(job) || workGet(job + 3) != 0 || workGet(job + 4) != 0 {
-        workSet(2, at)
-        stop("E206 runEvery needs the name of a function without parameters and result, such as runEvery(60000, cleanUp)")
-    }
-    codeAddress(job)
+    let _ = workerAt(id, [], 0)
+    arrived(2)
     pushValue()
     // Its name for the message about a failure.
     let header = beginData()
-    for p in begin(at)..end(at) { out(source(p)) }
+    if cursor() == at + 1 { for p in begin(at)..end(at) { out(source(p)) } } else { for b in ("in line " + intText(line(at))).asBytes() { out(b) } }
     finishData(header)
     pushValue()
     want(41)
@@ -111,13 +157,12 @@ fn parallelWork(id: Int, receiver: Int, at: Int) -> Int uses workspace, console 
     }
     waits(true)
     if receiver == 0 { want(44) }
-    let worker = workerAt(id, workGet(t + 1), ANSWER)
+    let worker = workerAt(id, [workGet(t + 1)], ANSWER)
     let answer = workGet(worker + 4)
     workSet(if givenOf(worker) != 0 { givenOf(worker) + 8 } else { worker + 49 }, 1)
-    codeAddress(worker)
     waits(false)
     if eat(44) { typed(1, 1) } else { immediate(30000) }
-    arrived(2)
+    arrived(3)
     want(41)
     pushValue()
     if managed(answer) && answer != 3 && answer != 4 { jsonSchema(typeOf(1, answer), true) } else { immediate(if managed(answer) { 1 } else { 0 }) }

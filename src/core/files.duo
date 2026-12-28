@@ -429,7 +429,7 @@ fn __diskWrite(file: Int, start: Int, data: Int) -> Int {
 // After a failure the system may have forgotten what it could not write. It tells that
 // only once, and only one of the processes that share the file, so its next answer would
 // be yes to lost data. The word at __DISKS_FAILED has a bit for each file that failed in this
-// process or in the one that started it, and the word at +104 of the shared region the
+// process or in the one that started it, and the word at +112 of the shared region the
 // same for all workers. It counts from then on, whatever the system says.
 fn __diskSync(file: Int) -> Int {
     let fd = __diskOf(file)
@@ -440,14 +440,14 @@ fn __diskSync(file: Int) -> Int {
     if code != 0 {
         __store(__DISKS_FAILED, __or(__word(__DISKS_FAILED), bit))
         if __word(__POOL) != 0 {
-            let all = __word(__POOL) + 104
+            let all = __word(__POOL) + 112
             var old = __word(all)
             while !__cas(all, old, __or(old, bit)) { old = __word(all) }
         }
         return __diskError(file, code)
     }
     var failed = __word(__DISKS_FAILED)
-    if __word(__POOL) != 0 { failed = __or(failed, __word(__word(__POOL) + 104)) }
+    if __word(__POOL) != 0 { failed = __or(failed, __word(__word(__POOL) + 112)) }
     if __and(failed, bit) != 0 { return __error(__join("an earlier syncFile failed, so data can be missing on the disk: end the program and read the file again, open file ", __intText(file))) }
     return __success(1, 0)
 }
@@ -826,15 +826,19 @@ fn __leaveFile(place: Int) {
     __httpMark()
 }
 
-// Every file that is open now belongs to the program. One question to the system is
-// enough for the first 1024 numbers. When it gives no answer, they all count as open.
-// Above them, __httpMissing leaves alone what no worker has ever had.
+// Every file and connection that is open now belongs to the program. One question to the
+// system is enough for 1024 numbers. When it gives no answer, they all count as open.
 fn __filesBefore(capacity: Int) {
     let list = __SCRATCH
-    let n = __min(1024, capacity)
-    for fd in 0..n { __store(list + 8 * fd, fd) }
-    __sys(7, list, n, 0, 0, 0, 0)
-    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), __OPEN_BEFORE) } }
+    var from = 0
+    while from < capacity {
+        let n = __min(1024, capacity - from)
+        for i in 0..n { __store(list + 8 * i, from + i) }
+        let closed = __sys(7, list, n, 0, 0, 0, 0)
+        // The system names those that are not open. Mostly that is all of them.
+        if closed < n || from == 0 { for i in 0..n { if __number32(list + 8 * i + 4) / 2097152 % 2 == 0 { __store(__fileUse(from + i), __OPEN_BEFORE) } } }
+        from += n
+    }
 }
 
 fn __close(fd: Int) -> Int {

@@ -407,15 +407,56 @@ fn main() {
 
 This prints `84 after 3 attempts`. The rules:
 
-- A function is no value that lasts. A parameter with such a type can be called and handed on to another function, but no variable, field, list or result can hold it. Keep what the function gives instead.
 - `?` behind `=>` ends only the function that stands there, so its type needs a `Result` or an `Option`. In `items.map(...)` and the other operations of a list `?` ends the function around them. `return` stands in neither, and `break` cannot leave a loop around the `=>`.
-- What the body has changed stays changed, also when it fails.
+- What the body has changed stays changed, also when it fails. A function that is kept is different, see [functions as values](#functions-as-values).
 - A function that calls its parameter declares the permissions that the type allows. Without `uses` the type allows `console`, and `uses none` nothing. An argument that needs more does not compile, so nobody can hand a permission in without a word about it.
 - A `noalloc` function may take a function. The promise then holds for each call with its argument.
 - A function can call itself with its own parameter. With a new `=>` in each step it would need code without an end, which is an error.
-- `serveHttp`, `runEvery` and `parallelMap` call their function in another process. They need the name of a function or of a parameter, and what stands behind it uses no variables around it.
+- `serveHttp`, `runEvery` and `parallelMap` call their function in another process. It has the variables around it as they were at that call, and it cannot change them. A connection or a listener that `main` has opened belongs to `main` alone, so its number is of no use there. Open it in the function that needs it.
 
 The compiler makes a version of the function for each argument, so nothing is looked up while the program runs. A body that is used once stands in the place of its call and costs the same as a loop written by hand. The variables that a body uses count as parameters, and a function has at most 16 of them.
+
+### Functions as values
+
+A function can also be the value of a variable, a field, an item of a list or a map, and the result of another function. So a program can put its steps, its commands or its routes into a list, and a library can take them from the program:
+
+```duoryn
+use http
+
+record Route {
+    path: Text
+    handle: fn(Request) -> Response
+}
+
+fn answer(routes: List<Route>, request: Request) -> Response {
+    for route in routes { if route.path == request.path { return route.handle(request) } }
+    return Response { status: 404, body: "nothing here" }
+}
+
+fn health(_request: Request) -> Response { return Response { body: "fine" } }
+
+// A function that makes one: it knows the name with which it was made.
+fn greeting(name: Text) -> fn(Request) -> Response { return request => Response { body: name + " at " + request.path } }
+
+fn main() uses console, net {
+    let routes = [
+        Route { path: "/health", handle: health },
+        Route { path: "/hello", handle: greeting("Ada") },
+        Route { path: "/bye", handle: request => Response { body: "Bye from " + request.path } }
+    ]
+    print(listen(8080)?)
+    serveHttp(request => answer(routes, request), 4)
+}
+```
+
+The value is what stands behind `=>`, the name of a function, or another such value. It is called like every function: `f(x)`, `route.handle(request)`, `steps[i](text)`, `greeting("Ada")(request)`. The rules:
+
+- The type has to be known, from the field, the result, the parameter or the variable: `let f: fn(Int) -> Int = x => x + 1`.
+- What stands behind `=>` keeps the variables that it reads as they are at that moment. A later change of the variable does not reach it, and it cannot change them. Give a new value back as the result instead, as in `total = add(total, 5)`.
+- The type tells the permissions: `fn(Text) uses files`, `fn()` for `console`, `fn() uses none` for nothing. Whoever calls the function declares them. Whoever only holds it needs none.
+- Such values have no equality and no JSON. Compare a name or a number that stands beside the function.
+- The value goes wherever a function is an argument: `items.map(f)`, `items.sortedBy(f)`, `retry(3, f)`, `serveHttp(f, 8)`.
+- Taking variables along costs what a record with these values costs, and their contents are shared, not copied. A function without variables costs nothing. A call compares the number of the function with half of those of its type in each step, so with 100 functions it takes about seven comparisons.
 
 ### JSON
 
@@ -632,7 +673,7 @@ fn main() {
 }
 ```
 
-The function has a name of its own and one parameter. Its result may have any type, also a record, a list, a map or a Result, and comes back as a copy. Lists, records and variants in it can nest up to 1000 levels deep. Every processor gets a process with a copy of the program's memory, so a function sees all values that its item leads to and changes nothing outside. It can use no permission, neither files nor the network. The compiler checks this, also for the functions that it calls. The processes take items until none is left, a slow item holds up only its own process.
+The function has one parameter and is a name or stands behind `=>`, where it can use the variables around it. Its result may have any type, also a record, a list, a map or a Result, and comes back as a copy. Lists, records and variants in it can nest up to 1000 levels deep. Every processor gets a process with a copy of the program's memory, so a function sees all values that its item leads to and changes nothing outside. It can use no permission, neither files nor the network. The compiler checks this, also for the functions that it calls. The processes take items until none is left, a slow item holds up only its own process.
 
 When the function fails for one item, the others stop and the reason names it: `item 3 of parallelMap failed: report.duo:12: division by zero`. The whole work may take 30 seconds. `items.parallelMap(work, 120000)` allows two minutes, and up to 86,400,000 ms are possible.
 
@@ -697,7 +738,7 @@ The compiler carries these modules. Load one with `use NAME`.
 
 ### The HTTP server
 
-The [server](../examples/server.duo) shows how to separate a handler from the listener. `listen(port)?` takes a port of this machine and returns its number, a free one for 0. `serveHttp(handler, workers)` then answers with a supervised pool of 1 to 65,536 workers. The handler is the name of a function that takes a `Request` and returns a `Response`. Inside of it, `requestQuery()` is the raw query without the question mark, `requestTarget()` the path and the query exactly as sent, and `requestHeader(name)` finds a header whatever the case of its letters. `responseHeader(name, value)` adds a header to the answer. It stops the request when HTTP does not allow the name or the value, and `tryResponseHeader` returns the reason instead, for a value that comes from outside. A Text value holds printable ASCII. A Bytes value may also hold tabs and bytes from 128 on, for headers in Latin-1. See [deployment limits](architecture.md#limits-and-deployment).
+The [server](../examples/server.duo) shows how to separate a handler from the listener. `listen(port)?` takes a port of this machine and returns its number, a free one for 0. `serveHttp(handler, workers)` then answers with a supervised pool of 1 to 65,536 workers. The handler is a function that takes a `Request` and returns a `Response`, its name or `request => ...` with variables of `main`. Inside of it, `requestQuery()` is the raw query without the question mark, `requestTarget()` the path and the query exactly as sent, and `requestHeader(name)` finds a header whatever the case of its letters. `responseHeader(name, value)` adds a header to the answer. It stops the request when HTTP does not allow the name or the value, and `tryResponseHeader` returns the reason instead, for a value that comes from outside. A Text value holds printable ASCII. A Bytes value may also hold tabs and bytes from 128 on, for headers in Latin-1. See [deployment limits](architecture.md#limits-and-deployment).
 
 A server for other programs on the same machine needs no port. `listenOn("unix:/run/app/app.sock", 0)?` listens on a local socket, a file that nobody reaches over the network, and gives 0. `fetch` calls such a server with `gateway: "unix:/run/app/app.sock"` in its request, and nginx with `proxy_pass http://unix:/run/app/app.sock`. Only who may write to the file can connect. Its rights follow the umask, so usually this is its owner, and a folder of its own keeps everybody else out. The file stays when the server ends, and the next start replaces it. While another server still answers there, or when the file is no socket, `listenOn` gives an error. `requestAddress()` is empty for these clients.
 
@@ -826,7 +867,7 @@ fn publish(room: Text, state: Text) uses net {
 fn main() {}
 ```
 
-`runEvery(millis, job)` before `serveHttp` starts a process beside the workers. It calls the function `job` at once and then every `millis` milliseconds, from 1 through 86,400,000. The function has no parameters and no result. Two runs of the same job never overlap: after a run that took longer than the pause the next one follows directly. A job may use whatever a handler may use apart from the request, such as the store, `addCounter`, outgoing connections and `sendSocket`. When it fails, the message on standard error names it, the workers go on, and its next run begins at least a second after the failed one began, so after a long run at once. On SIGTERM a waiting job ends at once, and a running one has ten seconds to finish. A `sleepMillis` in which it is then ends early, and a later one waits as usual. A pool takes up to 16 jobs.
+`runEvery(millis, job)` before `serveHttp` starts a process beside the workers. It calls the function `job` at once and then every `millis` milliseconds, from 1 through 86,400,000. The function has no parameters and no result. It can be a name or `() => ...` with variables of `main`. Two runs of the same job never overlap: after a run that took longer than the pause the next one follows directly. A job may use whatever a handler may use apart from the request, such as the store, `addCounter`, outgoing connections and `sendSocket`. When it fails, the message on standard error names it, the workers go on, and its next run begins at least a second after the failed one began, so after a long run at once. On SIGTERM a waiting job ends at once, and a running one has ten seconds to finish. A `sleepMillis` in which it is then ends early, and a later one waits as usual. A pool takes up to 16 jobs.
 
 A run that has called `wakeOn("mail")` is followed by the next one as soon as somebody calls `wake("mail")`, or after the pause at the latest. Call `wakeOn` before you look for work, and nothing falls between: a call during the run counts too. When several functions wait for the same name, one that sleeps gets the call. A run can wait for up to seven names. A long run asks `stopping()` whether the server has been asked to stop. `timeLimit(5000)` ends the process of a run that takes longer than five seconds. The supervisor says so on standard error and starts the function again.
 
@@ -992,7 +1033,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.17.0.vsix
+code --install-extension duoryn-0.18.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1724,7 +1765,7 @@ All workers together keep up to `db.connections` connections open. `db.timeoutMi
 
 ## WebSocket connections from browsers
 
-`openSocket(request, tag)` of the module `web` turns a request into a WebSocket. From then on every message of this client goes to a second function, whose name is the last value of `serveHttp`:
+`openSocket(request, tag)` of the module `web` turns a request into a WebSocket. From then on every message of this client goes to a second function, the last value of `serveHttp`:
 
 ```duoryn
 use http

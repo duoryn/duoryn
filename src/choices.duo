@@ -154,10 +154,13 @@ fn behindStatement(start: Int) -> Int uses workspace {
             if c == 60 && typesHere(at) {
                 while token(at) != 40 { at += 1 }
                 at = closing(at, 40, 41)
-            } else if c == 40 && before >= 1120000 { at = closing(at, 40, 41) } else if c == 91 && (before >= 1120000 || before == 41 || before == 93 || before == 63) { at = closing(at, 91, 93) } else if c == 123 && opensRecordHere(at - 1) { at = closing(at, 123, 125) } else if c == 46 { at += 2 } else if c == 63 { at += 1 } else if precedence(c) > 0 || assignment(c) {
+            } else if c == 40 && (before >= 1120000 || (before == 41 || before == 93) && line(at) == line(at - 1)) { at = closing(at, 40, 41) } else if c == 91 && (before >= 1120000 || before == 41 || before == 93 || before == 63) { at = closing(at, 91, 93) } else if c == 123 && opensRecordHere(at - 1) { at = closing(at, 123, 125) } else if c == 46 { at += 2 } else if c == 63 { at += 1 } else if precedence(c) > 0 || assignment(c) {
                 whole = false
                 at += 1
             } else { return at }
+        } else if arrowHere(at) {
+            // Everything up to the end belongs to this function.
+            return behindFunction(at)
         } else {
             whole = c != 33 && c != 45 && c != SIGN
             if named(c, "if") || named(c, "match") { at = behindChoice(at) } else if c == 40 { at = closing(at, 40, 41) } else if c == 91 { at = closing(at, 91, 93) } else if c == 125 || c == 41 || c == 93 || c == 123 { return at } else { at += 1 }
