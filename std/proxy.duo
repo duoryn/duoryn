@@ -110,11 +110,12 @@ private fn proxyHead(request: Request, to: PassTo, socket: Bool) -> Result<Bytes
         own.push(lossyText(data.take(data.indexOf(58, 0))).asciiLower().trim().replace("_", "-"))
     }
     // Some servers take X_Gate for X-Gate, so both spellings are one name here.
-    let named = proxyWords(requestHeaders("connection")).map(word => word.replace("_", "-"))
+    var named = emptyMap<Text, Bool>()
+    for word in proxyWords(requestHeaders("connection")) { named[word.replace("_", "-")] = true }
     var out = (request.method + " " + requestTarget() + " HTTP/1.1\r\n").asBytes()
     for line in requestHeaderLines() {
         let name = line.take(line.indexOf(58, 0)).asText().replace("_", "-")
-        if proxyPasses(name, to.forwarded) && !own.contains(name) && (name == "host" || !named.contains(name)) { out += line + "\r\n".asBytes() }
+        if proxyPasses(name, to.forwarded) && !own.contains(name) && (name == "host" || !named.has(name)) { out += line + "\r\n".asBytes() }
     }
     let host = requestHeader("host")
     // HTTP/1.0 knows requests without a host, and HTTP/1.1 does not.
@@ -242,8 +243,7 @@ private fn proxyAnswer(request: Request, to: PassTo, begun: ProxyLink, socket: B
     }
     if head.status == 101 {
         if !socket { return Err("the server changes the protocol, and nobody has asked for it") }
-        if !joinConnection(link.id, link.data) { return Err(if clientGone() { GONE } else { "too many visitors stay connected, see waitLimit" }) }
-        closeConnection(link.id)
+        if !joinConnection(link.id, link.data) { return Err(if clientGone() { GONE } else { "too many connections stay open" }) }
         return Ok(Response { body: "" })
     }
     let empty = request.method == "HEAD" || head.status == 204 || head.status == 205 || head.status == 304

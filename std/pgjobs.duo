@@ -17,6 +17,7 @@ record JobQueue {
     delay: Int = 10000
     maxDelay: Int = 3600000
     timeout: Int = 60000
+    maxBytes: Int = 1048576
 }
 
 /// Create the table and its index unless they exist. Call it before the server
@@ -43,7 +44,7 @@ fn addJob(queue: JobQueue, job: Job) -> Result<Text> uses connect, files, clock,
 /// other changes come into being together with the commit. Call wakeJobs() then.
 fn addJobOn(id: Int, queue: JobQueue, job: Job) -> Result<Text> uses connect, files, clock, random {
     let table = tableOf(queue)?
-    let ready = newJob(queue.name, job)?
+    let ready = newJob(queue.name, queue.maxBytes, job)?
     for _round in 0..20 {
         let sql = "insert into " + table + ADDED + "values ($1, $2, $3, 'queued', 0, greatest($4::int8, " + NOW + "), 0, $5, $6, case when $7::int8 > 0 then $7::int8 else " + NOW + " end) on conflict do nothing"
         let rows = answered(pgQueryOn(id, queue.db, sql, [Some(ready.id), Some(ready.name), Some(ready.payload), Some(intText(job.runAt)), keyOf(ready), someText(ready.requestId), Some(intText(job.createdAt))]))?
@@ -62,7 +63,7 @@ fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses connect,
     let table = tableOf(queue)?
     var rows = emptyList<NewRow>()
     for i in 0..jobs.len {
-        let ready = newJob(queue.name, jobs[i])?
+        let ready = newJob(queue.name, queue.maxBytes, jobs[i])?
         rows.push(NewRow { n: i, id: ready.id, payload: ready.payload, run_at: jobs[i].runAt, job_key: keyOf(ready), request_id: someText(ready.requestId), created_at: jobs[i].createdAt })
     }
     if rows.len == 0 { return Ok([]) }
@@ -96,7 +97,7 @@ fn scheduleJob(queue: JobQueue, cron: Text, zone: Text, job: Job) -> Result<Bool
     // A wrong schedule needs no answer of the database.
     let _readable = lastSlot(cron, zone, 0, 0)?
     // The last time stands in the table as well, in a row with a state of its own.
-    let next = slotJob(queue.name, cron, zone, job, 1)?
+    let next = slotJob(queue.name, queue.maxBytes, cron, zone, job, 1)?
     let place = Some("slot " + toJson([queue.name, cron, zone, next.key]))
     let rows = answered(pgSelect<Slot>(queue.db, "select (select run_at from " + table + " where id = $1) as seen, " + NOW + " as now", [place]))?
     let now = rows[0].now

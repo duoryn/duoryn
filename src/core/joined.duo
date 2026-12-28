@@ -1,0 +1,360 @@
+// Visitors that a handler has joined with another server, such as a WebSocket behind passOn.
+
+// Such a pair can wait for days, so it holds no process. Like a WebSocket of this server
+// it stands in the table, and any worker moves what has come. The record of the visitor is
+// in phase 9 and its owner has both connections. That of the server stays in phase 7 with
+// the owner __JOINED, which no process has, so nobody else takes it.
+//
+// Both records have the handle of the visitor at +64, that of the server at +72, what the
+// readiness queue looks for at +80, and at +96 the generation in the upper half with 1
+// below it when the queue has told something. Everybody can set this 1, also while another
+// worker has the pair. The owner sees it before or right behind its last step, so no news
+// is lost. In other phases this word is 0 or 1, so a late event finds out that the pair has
+// gone. The record of the visitor also has 1 at +40 when the server takes nothing more, 1 at
+// +48 when one side has ended, 1 at +56 when the pair is of no more use, and at +104 the tick
+// of the last bytes.
+//
+// What one side does not take at once waits in its outbox. Meanwhile nobody reads from the
+// other side, so no more than one step of 64 KiB waits in each direction.
+
+// Tie the client to another server: first come these bytes for the client. What one of them
+// sends goes to the other as soon as the handler has ended, until one of them ends. False
+// means that nothing has begun.
+fn __joinConnection(id: Int, first: Int) -> Bool {
+    let fd = __word(__CLIENT) - 1
+    if __word(__ANSWER_MODE) != 0 { __end("this answer has started already") }
+    let far = __linkEntry(id)
+    let other = id % 4294967296
+    if fd < 0 || __word(__WORKER) == 0 || far == 0 || __word(far + 40) != 0 || !__joinFits(__httpLater(fd, other)) {
+        __drop(first)
+        return false
+    }
+    let pool = __word(__POOL)
+    let e = __httpEntry(fd)
+    let own = fd + __word(e + 8) * 4294967296
+    __store(__ANSWER_MODE, 6)
+    __store(__KEEP_ALIVE, 0)
+    __httpDue(fd, false)
+    for i in 5..8 { __store(e + 8 * i, 0) }
+    __joinedSide(fd, e, own, id)
+    __store(e + 104, __word(pool + 16))
+    // From here on whoever finds the record of the client closes both, also after a sudden end.
+    __store(e + 24, 9)
+    __joinedSide(other, far, own, id)
+    // It counts no longer among those that handlers borrow under this name.
+    let group = __linkGroupOf(pool, other)
+    __store(__nameAt(pool, other) + 8, 0)
+    __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
+    __cas(far, __word(__OWNER), __JOINED)
+    __linkFreed(pool, group)
+    var done = 0
+    while done < __word(first) && __word(e + 56) == 0 {
+        let size = __chunk(first, done)
+        if !__socketWrite(fd, __addr(first, done), size, 0) { __store(e + 56, 1) }
+        done += size
+    }
+    __drop(first)
+    return true
+}
+
+fn __joinedSide(fd: Int, record: Int, client: Int, server: Int) {
+    let box = __outboxAt(__word(__POOL), fd)
+    for i in 5..7 { __store(box + 8 * i, 0) }
+    __store(record + 64, client)
+    __store(record + 72, server)
+    __store(record + 80, 0)
+    __store(record + 96, __word(record + 8) * 4294967296)
+    // One that has gone without a word is found out after four times pingLimit.
+    __store(__POLL, 1)
+    __sys(54, fd, 1, 9, __POLL, 4, 0)
+    __store(__POLL, __pingTicks())
+    __sys(54, fd, 6, 4, __POLL, 4, 0)
+    __store(__POLL, __max(1, __pingTicks() / 4))
+    __sys(54, fd, 6, 5, __POLL, 4, 0)
+    __store(__POLL, 4)
+    __sys(54, fd, 6, 6, __POLL, 4, 0)
+}
+
+// Whether there is room for a pair beside other clients, see __socketFits.
+fn __joinFits(fd: Int) -> Bool {
+    if __socketFits(fd) { return true }
+    let pool = __word(__POOL)
+    if __httpSeldom(pool + 1064) { __eprint(__join(__join("a visitor was not joined with another server, because the server has ", __intText(__httpOpen())), " connections and the rest of the places stays for requests")) }
+    return false
+}
+
+// The handler has ended, and these bytes of the client have come with its request.
+fn __joinedBegin(fd: Int, e: Int, early: Int, n: Int) {
+    if n > 0 { __joinedSend(e, early, n) }
+    let data = __socketMemory()
+    var rest = __tlsRest(data, 65536)
+    while rest > 0 {
+        __joinedSend(e, data, rest)
+        rest = __tlsRest(data, 65536)
+    }
+    __joinedServe(fd, e)
+}
+
+// The queue tells something about one side. False when this is no joined connection.
+fn __joinedNews(record: Int, generation: Int) -> Bool {
+    if __word(record + 96) < 4294967296 { return false }
+    let client = __word(record + 64)
+    if !__joinedCall(record, generation) { return true }
+    let fd = client % 4294967296
+    let e = __httpEntry(fd)
+    // Whoever has the pair now looks at the news when it is done.
+    if !__cas(e, 1, __word(__OWNER)) { return true }
+    if __joinedIs(e, client / 4294967296) { __joinedServe(fd, e) } else { __httpBack(fd, e) }
+    return true
+}
+
+fn __joinedIs(e: Int, generation: Int) -> Bool { return __word(e + 24) == 9 && __word(e + 8) == generation }
+
+fn __joinedCall(record: Int, generation: Int) -> Bool {
+    let calm = generation * 4294967296
+    return calm > 0 && (__cas(record + 96, calm, calm + 1) || __word(record + 96) == calm + 1)
+}
+
+// Whether there is news, which counts as seen then. The queue tells everything once.
+fn __joinedCalled(record: Int) -> Bool {
+    let calm = __word(record + 8) * 4294967296
+    if !__cas(record + 96, calm + 1, calm) { return false }
+    __store(record + 80, 0)
+    return true
+}
+
+// Take everything for news, because somebody may have died with an event. So the owner asks
+// the queue for all of it again. Another process may have the pair now, or close it.
+fn __joinedAll(e: Int) {
+    let server = __word(e + 72)
+    __joinedCall(e, __word(e + 8))
+    if server % 4294967296 < __word(__word(__POOL) + 40) { __joinedCall(__httpEntry(server % 4294967296), server / 4294967296) }
+}
+
+// Move what has come. One busy pair must not keep a worker from the others.
+fn __joinedServe(fd: Int, e: Int) {
+    let far = __httpEntry(__word(e + 72) % 4294967296)
+    // The client before this one may have left the rest of a record.
+    __store(__TLS_REST_SIZE, 0)
+    var near = __joinedCalled(e) || __joinedKnown(fd, e, false)
+    var away = __joinedCalled(far) || __joinedKnown(fd, e, true)
+    var total = 0
+    while (near || away) && total < 2097152 && __word(e + 56) == 0 {
+        // After a large step there is probably more.
+        if near {
+            let n = __joinedStep(fd, e, false)
+            total += n
+            near = n >= 16384
+        }
+        if away {
+            let n = __joinedStep(fd, e, true)
+            total += n
+            away = n >= 16384
+        }
+        if __joinedCalled(e) || __joinedKnown(fd, e, false) { near = true }
+        if __joinedCalled(far) || __joinedKnown(fd, e, true) { away = true }
+    }
+    __joinedGoesOn(fd, e)
+}
+
+// Whether there is something to read of which the queue does not tell. TLS may have opened the
+// goodbye of the client together with its last bytes, and what the server has sent before it
+// closed is still for the client.
+fn __joinedKnown(fd: Int, e: Int, server: Bool) -> Bool {
+    let pool = __word(__POOL)
+    if __word(e + 48) != 0 { return false }
+    if server { return __word(e + 40) != 0 && !__outboxWaits(__outboxAt(pool, fd)) }
+    return __word(__TLS) != 0 && __word(__tlsBox(fd) + 40) < 0 && __word(e + 40) == 0 && !__outboxWaits(__outboxAt(pool, __word(e + 72) % 4294967296))
+}
+
+// Send to one side what waits for it, and then read from it once.
+fn __joinedStep(fd: Int, e: Int, server: Bool) -> Int {
+    let pool = __word(__POOL)
+    var here = fd
+    var there = __word(e + 72) % 4294967296
+    if server {
+        here = there
+        there = fd
+    }
+    let box = __outboxAt(pool, here)
+    if __outboxWaits(box) && __outboxFlush(here, box) < 0 {
+        if !server {
+            __store(e + 56, 1)
+            return 0
+        }
+        __joinedDeaf(e, box)
+    }
+    let deaf = __word(e + 40) != 0
+    if __word(e + 48) != 0 || __outboxWaits(__outboxAt(pool, there)) || deaf && !server { return 0 }
+    let data = __socketMemory()
+    var n = -4
+    while n == -4 { if server { n = __sys(45, here, data, 65536, 64, 0, 0) } else { n = __clientRead(fd, e, data, 65536) } }
+    if n <= 0 {
+        if n != -11 || deaf { __store(e + 48, 1) }
+        return 0
+    }
+    __store(e + 104, __word(pool + 16))
+    if !server { __joinedSend(e, data, n) } else if !__socketWrite(fd, data, n, 0) { __store(e + 56, 1) }
+    return n
+}
+
+// Send to the server, behind what waits for it.
+fn __joinedSend(e: Int, p: Int, n: Int) {
+    let other = __word(e + 72) % 4294967296
+    let box = __outboxAt(__word(__POOL), other)
+    if __word(e + 40) != 0 { return }
+    var sent = 0
+    if !__outboxWaits(box) { sent = __httpPush(other, p, n, 0) }
+    if sent < 0 { __joinedDeaf(e, box) } else if sent < n && !__outboxAdd(other, box, p + sent, n - sent) { __store(e + 56, 1) }
+}
+
+// The server takes nothing more.
+fn __joinedDeaf(e: Int, box: Int) {
+    __store(e + 40, 1)
+    __outboxClear(box)
+}
+
+// Wait for more, or end both when nothing is left to do.
+fn __joinedGoesOn(fd: Int, e: Int) {
+    let pool = __word(__POOL)
+    let waits = __outboxWaits(__outboxAt(pool, fd)) || __outboxWaits(__outboxAt(pool, __word(e + 72) % 4294967296))
+    if __word(e + 56) != 0 { __httpClose(fd, e) } else if __word(e + 48) != 0 && !waits { __joinedEnd(fd, e) } else { __joinedWait(fd, e) }
+}
+
+// The client has everything, or at least it is on its way.
+fn __joinedEnd(fd: Int, e: Int) {
+    __joinedPart(e)
+    __store(e + 24, 0)
+    __httpFinish(fd, e)
+}
+
+// Close the connection to the server. After a sudden end somebody does it again.
+fn __joinedPart(e: Int) {
+    let pool = __word(__POOL)
+    let server = __word(e + 72)
+    let other = server % 4294967296
+    let far = __httpEntry(other)
+    if __word(far) == __JOINED && __word(far + 8) == server / 4294967296 {
+        let box = __outboxAt(pool, other)
+        if __outboxUsed(box) { __outboxClear(box) }
+        __store(far + 96, 0)
+        __linkDrop(pool, other, far)
+    }
+    __store(e + 96, 0)
+}
+
+// Give the pair back. Another process may have it before this one returns.
+fn __joinedWait(fd: Int, e: Int) {
+    let pool = __word(__POOL)
+    let tag = __word(__OWNER)
+    let other = __word(e + 72) % 4294967296
+    let far = __httpEntry(other)
+    let box = __outboxAt(pool, fd)
+    let back = __outboxAt(pool, other)
+    let generation = __word(e + 8)
+    let news = generation * 4294967296 + 1
+    let farNews = __word(far + 8) * 4294967296 + 1
+    while true {
+        // 1 stands for input and 4 for room. A side of which nothing is asked stays out, or its
+        // end would come up again and again.
+        var near = 0
+        var away = 0
+        if __word(e + 48) == 0 {
+            if !__outboxWaits(back) && __word(e + 40) == 0 { near = 1 }
+            if !__outboxWaits(box) { away = 1 }
+        }
+        // For what the queue does not tell, a client that has room is a call as well.
+        if __outboxWaits(box) || __joinedKnown(fd, e, false) || __joinedKnown(fd, e, true) { near += 4 }
+        if __outboxWaits(back) { away += 4 }
+        if !__joinedAsk(fd, e, near) || !__joinedAsk(other, far, away) {
+            __httpClose(fd, e)
+            return
+        }
+        __store(e + 16, __min(__joinedLook(box), __joinedLook(back)))
+        __cas(e, tag, 1)
+        if __word(e + 96) != news && __word(far + 96) != farNews || !__cas(e, 1, tag) { return }
+        if !__joinedIs(e, generation) {
+            __httpBack(fd, e)
+            return
+        }
+    }
+}
+
+// Tell the queue what to look for, unless it does so already.
+fn __joinedAsk(fd: Int, record: Int, events: Int) -> Bool {
+    __joinedCalled(record)
+    if events == 0 || events == __word(record + 80) { return true }
+    __store(__EVENT, 1073741824 + events)
+    __store(__EVENT + 4, fd + __word(record + 8) * 4294967296)
+    __store(record + 80, events)
+    var action = 3
+    if __word(record + 120) % 2 == 0 {
+        action = 1
+        __store(record + 120, __word(record + 120) + 1)
+    }
+    let queue = __word(__QUEUE)
+    let result = __sys(233, queue, action, fd, __EVENT, 0, 0)
+    // A process that died may have stopped just before or after this step.
+    if result == -2 { return __sys(233, queue, 1, fd, __EVENT, 0, 0) == 0 }
+    if result == -17 { return __sys(233, queue, 3, fd, __EVENT, 0, 0) == 0 }
+    return result == 0
+}
+
+// The tick of the next look at a side that has not taken everything: the first after a
+// second, when the buffers on the way are full, and then after three times slowLimit.
+fn __joinedLook(box: Int) -> Int {
+    if !__outboxWaits(box) { return 1152921504606846976 }
+    if __word(box + 48) < 0 { return __word(box + 24) + 2 }
+    return __word(box + 24) + 3 * __slowTicks()
+}
+
+// Whether the supervisor has something to do for a pair. While the server stops, both sides
+// can still say goodbye, until nobody has sent a byte for three seconds.
+fn __joinedDue(e: Int, stopped: Int) -> Bool {
+    let tick = __word(__word(__POOL) + 16)
+    return __word(e + 16) <= tick || stopped > 0 && tick >= __httpLater(stopped, __word(e + 104)) + 6
+}
+
+fn __joinedSweep(fd: Int, e: Int, stopped: Int) {
+    let pool = __word(__POOL)
+    if __joinedStuck(fd) || __joinedStuck(__word(e + 72) % 4294967296) {
+        __atomicAdd(pool + 1040, 1)
+        __httpClose(fd, e)
+    } else if stopped > 0 && __word(pool + 16) >= __httpLater(stopped, __word(e + 104)) + 6 {
+        if __outboxWaits(__outboxAt(pool, fd)) { __httpClose(fd, e) } else { __joinedEnd(fd, e) }
+    } else { __joinedWait(fd, e) }
+}
+
+// Whether a side has not even taken 4 KiB since the last look. A pool that is too busy to
+// send is not its fault.
+fn __joinedStuck(fd: Int) -> Bool {
+    let pool = __word(__POOL)
+    let box = __outboxAt(pool, fd)
+    if __joinedLook(box) > __word(pool + 16) { return false }
+    if !__httpTakes(fd, box + 48) && !__httpReady(fd, 4) { return true }
+    __store(box + 24, __word(pool + 16))
+    return false
+}
+
+fn __joinedLost() -> Int { return "a visitor lost the connection to another server that a handler had joined" }
+
+// What waits for the server, beside what __httpHeld finds for the client itself.
+fn __joinedHeld(e: Int) -> Int { return __word(__joinedFarBox(e) + 32) }
+
+// The outbox of the server, for whoever does not own the pair. The record can belong to
+// another client meanwhile, and then this word is anything.
+fn __joinedFarBox(e: Int) -> Int {
+    let pool = __word(__POOL)
+    let other = __word(e + 72) % 4294967296
+    return __outboxAt(pool, if other < 0 || other >= __word(pool + 40) { 0 } else { other })
+}
+
+// Since when one side has not taken what waits for it.
+fn __joinedSince(fd: Int, e: Int) -> Int {
+    var since = __word(e + 104)
+    for i in 0..2 {
+        let box = if i == 0 { __outboxAt(__word(__POOL), fd) } else { __joinedFarBox(e) }
+        if __outboxWaits(box) { since = __min(since, __word(box + 24)) }
+    }
+    return since
+}

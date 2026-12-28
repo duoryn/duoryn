@@ -24,11 +24,12 @@
 // that did not answer a ping. At +1080 stand the unfinished handshakes that the
 // supervisor has accepted, then those that were finished and those that failed. The
 // words at +1056, +1064 and +1104 belong to __httpSeldom, and the one at +1112 has the
-// generation of the newest connection. Worker records of 256 bytes at +4096: process,
+// generation of the newest connection. Worker records of 256 bytes start where the word at
+// +1184 says, behind everything else, and the one at +1192 has their number: process,
 // tick when the handler started, connection that waits for an answer, connection with HEAD in the upper
-// half, number of requests, at +56 the tick at which its time limit was over at first, from +64 on the length
+// half, number of requests, at +48 its own end from timeLimit in nanoseconds or 0, at +56 the tick at which its time limit was over at first, from +64 on the length
 // and the text of what it answers, at +184 the number that __httpMark raises, and behind
-// it the words of __httpTotal and three of __httpLong. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +2232320: owner,
+// it the words of __httpTotal and three of __httpLong. The number of workers is at +80 and the number of those that died at +88. Connection records of 128 bytes start at +4096: owner,
 // generation, deadline, phase, store, stored
 // bytes, header length, end, four chunk fields, keep, start, reserved bytes
 // and flags. In phase 4 the store holds what waits in memory, from +40 to +56,
@@ -37,12 +38,12 @@
 // Owner 0 is free and 1 waits for an event. 2 + 2i belongs to worker i, and
 // 3 + 2i is about to wait. Phases are 0 idle, 1 header, 2 body, 3 chunked
 // body, 4 writing, 5 discarding input behind the last answer, 6 WebSocket,
-// 7 outgoing and 8 the handshake of TLS.
+// 7 outgoing, 8 the handshake of TLS and 9 joined with another server.
 fn __httpEntry(fd: Int) -> Int { return __recordAt(__word(__POOL), fd) }
-fn __httpSlot(index: Int) -> Int { return __word(__POOL) + 4096 + 256 * index }
-fn __recordAt(table: Int, fd: Int) -> Int { return table + 2232320 + 128 * fd }
+fn __httpSlot(index: Int) -> Int { return __word(__word(__POOL) + 1184) + 256 * index }
+fn __recordAt(table: Int, fd: Int) -> Int { return table + 4096 + 128 * fd }
 fn __nameAt(table: Int, fd: Int) -> Int { return __recordAt(table, __word(table + 40) + fd) }
-fn __outboxAt(table: Int, fd: Int) -> Int { return table + 2232320 + 512 * __word(table + 40) + 128 * fd }
+fn __outboxAt(table: Int, fd: Int) -> Int { return table + 4096 + 512 * __word(table + 40) + 128 * fd }
 
 fn __atomicAdd(p: Int, change: Int) {
     var old = __word(p)
@@ -62,6 +63,11 @@ fn __httpMark() {
 // before the system call returns, so nothing may touch the record afterwards.
 fn __httpWait(fd: Int, e: Int, until: Int) {
     __httpDue(fd, false)
+    if __word(e + 24) == 9 {
+        __joinedAll(e)
+        __joinedWait(fd, e)
+        return
+    }
     let tag = __word(__OWNER)
     let event = __EVENT
     let box = __outboxAt(__word(__POOL), fd)
@@ -94,6 +100,9 @@ fn __httpWait(fd: Int, e: Int, until: Int) {
         if socket && !waits && __outboxWaits(box) { __httpAsk(fd, e, 1) }
     } else if __cas(e, tag + 1, tag) { __httpClose(fd, e) }
 }
+
+// Give back a connection that somebody has claimed for nothing.
+fn __httpBack(fd: Int, e: Int) { if __word(e + 24) == 7 { __store(e, 1) } else { __httpWait(fd, e, __word(e + 16)) } }
 
 fn __httpClaim(e: Int) -> Bool {
     var state = __word(e)
@@ -131,9 +140,10 @@ fn __httpAdmit(fd: Int) -> Int {
 fn __httpClose(fd: Int, e: Int) {
     __httpDue(fd, false)
     if __word(e + 24) == 6 { __socketRefuse(fd) }
+    if __word(e + 24) == 9 { __joinedPart(e) }
     // The first message can wait before the connection counts as a WebSocket.
     let box = __outboxAt(__word(__POOL), fd)
-    if __word(box) != 0 { __outboxClear(box) }
+    if __outboxUsed(box) { __outboxClear(box) }
     if __word(__TLS) != 0 { __tlsEnd(fd, e) }
     __httpDiscard(e)
     __store(e + 24, 0)
@@ -208,19 +218,6 @@ fn __httpFresh(e: Int) {
     __store(e + 24, 0)
     __store(e + 40, 0)
     for i in 8..12 { __store(e + 8 * i, 0) }
-}
-
-// How many bytes may wait for slow clients in the whole pool.
-fn __httpMost() -> Int {
-    let most = __word(__BUFFER_LIMIT)
-    if most != 0 { return most }
-    return __httpLater(67108864, 4 * __bodyMost())
-}
-
-fn __bufferLimit(limit: Int) {
-    if limit < 1048576 { __tooSmallOrLarge("expected a buffer limit of at least 1048576 bytes", limit) }
-    if __word(__WORKER) != 0 { __fail("bufferLimit belongs in main, before serveHttp\n") }
-    __store(__BUFFER_LIMIT, limit)
 }
 
 // A memory file for what waits, noted in this place. A sixteenth of the descriptors and 16 more are not for
@@ -344,7 +341,7 @@ fn __httpPlaces(pool: Int) -> Int { return __word(pool + 40) - __word(pool + 40)
 // been idle for the longest time, if that is at least a second. Then comes the slowest
 // client: it has been silent since it came, its handshake or request has been coming in
 // for the longest time, or it has not taken 64 KiB of its answer for the longest time.
-// A WebSocket takes part when it needs a file besides, for half a message or for what
+// A WebSocket, also one of another server, takes part when it needs a file besides, for half a message or for what
 // it has not taken. The others can be as quiet as they want.
 // So nobody keeps others out with many requests or answers that never end. A handshake
 // counts as a second younger than it is: every client needs one, and all of them
@@ -362,12 +359,13 @@ fn __httpEvictOne(shaking: Bool) -> Bool {
     for fd in 0..__word(pool + 32) + 1 {
         let e = __httpEntry(fd)
         let phase = __word(e + 24)
-        if __word(e) == 1 && (!shaking || phase == 8) && (phase != 6 || __httpHeld(fd, e) > 0) {
+        if __word(e) == 1 && (!shaking || phase == 8) && (phase != 6 && phase != 9 || __httpHeld(fd, e) > 0) {
             var since = __word(e + 104)
             if phase == 6 && __word(e + 112) == 0 && __outboxWaits(__outboxAt(pool, fd)) { since = __word(__outboxAt(pool, fd) + 24) }
+            if phase == 9 { since = __joinedSince(fd, e) }
             // The patience of __keepConnection, or of __httpRead.
-            if phase == 7 { since = __word(e + 16) - 120 }
-            if phase == 0 { since = __word(e + 16) - 20 if __word(e + 120) >= 2 { since -= 130 } }
+            if phase == 7 { since = __word(e + 16) - __keepTicks() }
+            if phase == 0 { since = __word(e + 16) - (if __word(e + 120) >= 2 { __idleTicks() } else { __slowTicks() }) }
             // An upload has a second more for each 64 KiB that have come in.
             if phase > 0 && phase < 4 || phase == 6 { since += __word(e + 112) / 32768 }
             if phase == 8 { since += 2 }
@@ -395,10 +393,11 @@ fn __httpEvictOne(shaking: Bool) -> Bool {
             __pause(100000)
         } else {
             if phase == 4 { __atomicAdd(pool + 1040, 1) }
-            if phase > 0 && phase < 7 && phase != 5 && __httpSeldom(pool + 1064) {
+            if phase > 0 && phase != 5 && phase != 8 && __httpSeldom(pool + 1064) {
                 var what = "a slow request was refused with 503"
                 if phase == 4 { what = __httpHalf(fd) }
                 if phase == 6 { what = __socketLost(fd) }
+                if phase == 9 { what = __joinedLost() }
                 __eprint(__join(__join(__join(what, ", because the server has "), __intText(__httpOpen())), " connections and none of them is idle"))
             }
             if phase > 0 && phase < 4 { __httpTell(fd, __httpBusy(), false) }
@@ -486,7 +485,8 @@ fn __httpHeld(fd: Int, e: Int) -> Int {
     // An outgoing connection keeps the number of its page there.
     if __word(e + 24) == 7 { return 0 }
     let box = __outboxAt(__word(__POOL), fd)
-    return __word(e + 112) + __word(box + 32) + __word(box + 88)
+    let own = __word(e + 112) + __word(box + 32) + __word(box + 88)
+    return if __word(e + 24) == 9 { own + __joinedHeld(e) } else { own }
 }
 
 // Count a client that loses its connection because there is no room for what
@@ -501,6 +501,7 @@ fn __httpCut(fd: Int, e: Int) {
     if phase == 4 { what = __httpHalf(fd) }
     if phase == 0 && __word(e) == __word(__OWNER) && slot != 0 && __word(slot + 64) != 0 { what = __join(__httpWork(slot, -1), " was cut off in the middle of its answer") }
     if phase == 6 { what = __socketLost(fd) }
+    if phase == 7 || phase == 9 { what = __joinedLost() }
     var why = 0
     if __word(__KEEP_ERROR) < 0 { why = __reason(__word(__KEEP_ERROR)) } else { why = __join(__join("more than ", __intText(__httpMost())), " bytes waited for slow clients, see bufferLimit") }
     __eprint(__join(__join(what, ", because "), why))
@@ -576,7 +577,7 @@ fn __httpLeave(fd: Int, e: Int) {
 // How many ticks to the next look at a client that takes the last bytes.
 fn __httpPause() -> Int {
     if __word(__word(__POOL)) != 0 { return 1 }
-    return 4
+    return __max(1, __slowTicks() / 5)
 }
 
 // Throw away up to 2 MiB of what has come, then others have their turn. The kernel
@@ -596,9 +597,9 @@ fn __httpLinger(fd: Int, e: Int) {
     if __word(e + 16) <= tick { __httpLook(fd, e) } else { __httpWait(fd, e, __word(e + 16)) }
 }
 
-// Whether a client that has got its last answer may stay. It has to take 4 KiB in 10
-// seconds, or in 2.5 seconds while the server stops. Once nothing is left, it has one
-// more pause to read it. One that is still sending gets up to 10 seconds from the
+// Whether a client that has got its last answer may stay. It has to take 4 KiB in the
+// time of slowLimit, or in 2.5 seconds while the server stops. Once nothing is left, it has one
+// more pause to read it. One that is still sending gets up to that time from the
 // answer or its last 64 KiB on, because many read only after they have sent everything.
 fn __httpLook(fd: Int, e: Int) {
     let tick = __word(__word(__POOL) + 16)
@@ -607,7 +608,7 @@ fn __httpLook(fd: Int, e: Int) {
     let left = __httpLeft(fd)
     __httpGiven(fd, e)
     var stays = tick < __word(e + 48) + 5 * pause
-    if left == 0 && before <= 0 { stays = tick < __word(e + 40) + pause && tick < __word(e + 104) + 20 } else if before < 0 || left == 0 || left + 4096 <= before {
+    if left == 0 && before <= 0 { stays = tick < __word(e + 40) + pause && tick < __word(e + 104) + __slowTicks() } else if before < 0 || left == 0 || left + 4096 <= before {
         __store(e + 80, left)
         __store(e + 48, tick)
         stays = true
@@ -624,13 +625,23 @@ fn __httpFinish(fd: Int, e: Int) {
     if __httpLeft(fd) > 0 || __httpReady(fd, 5) { __httpLeave(fd, e) } else { __httpClose(fd, e) }
 }
 
+fn __httpLongHead(fd: Int, e: Int) -> Int {
+    __httpRefused(1208, "a request was refused with 431, because its headers are larger than headerLimit(", __headerMost())
+    __httpReject(fd, e, __httpHeadLarge())
+    return 0
+}
+
 // Read until one request is complete. Returns zero after handing the
 // connection back or closing it. Bytes already present come from a client
 // that sent its next request early.
 // A body above the limit. The connection ends after the answer, because the
 // rest of the body still comes in.
 fn __httpOversize(fd: Int, e: Int) -> Int {
-    if __word(__LARGE_ANSWERS) == 0 { __httpReject(fd, e, __httpLarge()) return 0 }
+    if __word(__LARGE_ANSWERS) == 0 {
+        __httpRefused(1200, "a request was refused with 413, because its body is larger than bodyLimit(", __bodyMost())
+        __httpReject(fd, e, __httpLarge())
+        return 0
+    }
     __httpFresh(e)
     __store(__TOO_LARGE, 1)
     __store(__KEEP_ALIVE, 0)
@@ -646,19 +657,23 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
     if __word(e + 24) >= 2 { return __httpBody(fd, e) }
     let stored = __word(e + 40)
     // A record of TLS comes as a whole.
-    var most = 16384
-    if __word(__TLS) != 0 { most = 32768 }
+    var most = __headerMost()
+    let limit = most
+    if __word(__TLS) != 0 { most += 16384 }
     var used = ready
     var header = 0
+    // Of a long header only the end counts while the rest of it still comes, or a client that
+    // sends it byte by byte would have all of it read again each time.
+    let skipped = if stored > 16384 { stored - 3 } else { 0 }
     if stored > 0 {
-        __httpLoad(e, input, stored, 0)
+        __httpLoad(e, input + skipped, stored - skipped, skipped)
         used = stored
     } else if ready > 0 {
         __store(e + 104, tick)
         header = __httpHeaderEnd(input, used, 0)
     }
     while header == 0 {
-        if used >= 16384 { __httpReject(fd, e, __httpLarge()) return 0 }
+        if used >= limit { return __httpLongHead(fd, e) }
         let n = __clientRead(fd, e, input + used, most - used)
         if n > 0 {
             if used == 0 {
@@ -668,31 +683,33 @@ fn __httpRead(fd: Int, e: Int, ready: Int) -> Int {
             var from = 0
             if used > 3 { from = used - 3 }
             used += n
+            if used > 16384 { __store(__HEADER_USED, 1) }
             header = __httpHeaderEnd(input, used, from)
             // A greeting of TLS would wait here for a line that never comes.
-            if __byte(input) == 22 && __word(__TLS) == 0 {
+            if stored == 0 && __byte(input) == 22 && __word(__TLS) == 0 {
                 __httpReject(fd, e, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 38\r\n\r\nThis port speaks plain HTTP, not HTTPS")
                 return 0
             }
         } else if n == -11 {
             if used == 0 {
-                // A new client gets ten seconds and a returning one 75.
-                var patience = 20
-                if __word(e + 120) >= 2 { patience = 150 }
+                // A new client gets the time of slowLimit and a returning one that of idleLimit.
+                var patience = __slowTicks()
+                if __word(e + 120) >= 2 { patience = __idleTicks() }
                 __httpWait(fd, e, tick + patience)
                 return 0
             }
             if used > stored && !(__httpKeepBytes(e, used - stored) && __httpSave(e, input + stored, used - stored, stored)) { return __httpCrowded(fd, e) }
             __store(e + 24, 1)
             __store(e + 40, used)
-            __httpWait(fd, e, __word(e + 104) + 20)
+            __httpWait(fd, e, __word(e + 104) + __slowTicks())
             return 0
         } else if n != -4 {
             if n == 0 && used > 0 { __httpReject(fd, e, __httpBad()) } else if __tlsBroken(fd, n) { __httpLeave(fd, e) } else { __httpClose(fd, e) }
             return 0
         }
     }
-    if header > 16384 { __httpReject(fd, e, __httpLarge()) return 0 }
+    if header > limit { return __httpLongHead(fd, e) }
+    if skipped > 0 { __httpLoad(e, input, skipped, 0) }
     let length = __httpParse(input, header)
     if length == -1 { __httpReject(fd, e, __httpBad()) return 0 }
     if length == -3 { return __httpOversize(fd, e) }
@@ -782,8 +799,7 @@ fn __httpBody(fd: Int, e: Int) -> Int {
             }
             if !chunked && state == 0 && have == __word(e + 56) { state = 1 }
         } else if n == -11 {
-            // A minute, and a second more for each 64 KiB that arrived.
-            __httpWait(fd, e, __word(e + 104) + 120 + have / 32768)
+            __httpWait(fd, e, __word(e + 104) + __uploadTicks() + have / 32768)
             return 0
         } else if n != -4 { state = -1 }
     }
@@ -799,6 +815,7 @@ fn __httpBody(fd: Int, e: Int) -> Int {
     }
     let copy = __word(__BODY_BUFFER)
     let body = __bytes(have - header, 0)
+    if header > 16384 { __store(__HEADER_USED, 1) }
     __httpLoad(e, copy, header, 0)
     if have > header { __httpLoad(e, __addr(body, 0), have - header, header) }
     __httpFresh(e)
@@ -959,7 +976,7 @@ fn __httpIdle(fd: Int, e: Int) {
     // The goodbye of the client may have come together with its last request.
     if __word(__TLS) != 0 && __word(__tlsBox(fd) + 40) == -1000 { __httpFinish(fd, e) return }
     if __word(e + 120) < 2 { __store(e + 120, __word(e + 120) + 2) }
-    __httpWait(fd, e, __word(__word(__POOL) + 16) + 150)
+    __httpWait(fd, e, __word(__word(__POOL) + 16) + __idleTicks())
 }
 
 fn __httpServe(fd: Int, e: Int, callback: Int) {
@@ -970,6 +987,12 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
     __store(__TLS_REST_SIZE, 0)
     if phase == 5 { __httpLinger(fd, e) return }
     if phase == 6 { __socketServe(fd, e, 0) return }
+    // Its handler joined it after the event for this worker, see __joinedNews.
+    if phase == 9 {
+        __joinedAll(e)
+        __joinedServe(fd, e)
+        return
+    }
     if phase == 8 && !__tlsShake(fd, e) { return }
     var ready = 0
     var turns = 0
@@ -1001,7 +1024,6 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             since = __word(slot + 8)
         }
         __handlerEnds(slot)
-        __store(slot + 48, 0)
         __turnOver()
         let stream = __word(__ANSWER_MODE)
         var keep = __word(__KEEP_ALIVE) != 0 && __word(pool) == 0
@@ -1015,7 +1037,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             if !__valid(first) { opcode = 2 }
             sent = 1
             if __word(first) > 0 && !__socketFrame(fd, opcode, first) { sent = -1 }
-        } else if stream != 0 {
+        } else if stream == 6 { sent = 1 } else if stream != 0 {
             sent = -1
             if __endStream(response) { sent = 1 }
             keep = __word(__KEEP_ALIVE) != 0
@@ -1038,6 +1060,10 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             // The last record of a body can have the start of the next request.
             from = 0
             ready = __tlsRest(input, 16384)
+        }
+        if stream == 6 {
+            __joinedBegin(fd, e, input + from, ready)
+            return
         }
         // Early input waits behind the rest of the answer.
         __store(__tlsBox(fd) + 32, __word(e + 56))
@@ -1070,7 +1096,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             __store(e + 96, 1)
             if !(__httpKeepBytes(e, ready) && __httpSave(e, input + from, ready, 0)) { __httpFinish(fd, e) return }
             __store(e + 24, 4)
-            __httpWait(fd, e, __word(pool + 16) + 20)
+            __httpWait(fd, e, __word(pool + 16) + __slowTicks())
             return
         }
         __copy(input, input + from, ready)

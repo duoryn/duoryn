@@ -7,7 +7,7 @@
 // (+72) and where the ping ends (+80). At +88 stands 0 for an open connection, 1 when
 // nothing more goes out, 2 when only the last frame and what is in front of it
 // still wait, and 3 when a worker died with a message of this client. The store
-// holds joined fragments from offset 0 and raw input from 2 MiB. After the
+// holds joined fragments from offset 0 and raw input from __socketRaw() on. After the
 // connection records follow 128 bytes for each descriptor: send lock, tag length
 // and tag.
 //
@@ -64,8 +64,12 @@ fn __socketBacklog(id: Int) -> Int {
 // How many ticks a client may take nothing before the next look.
 fn __outboxPatience(box: Int) -> Int {
     if __word(box + 48) < 0 { return 2 }
-    return 20
+    return __slowTicks()
 }
+
+// Whether a box has to be cleared. Bytes count before they have a file, and when there was
+// no room for them or somebody died in between, they count without one.
+fn __outboxUsed(box: Int) -> Bool { return __word(box) != 0 || __word(box + 32) != 0 }
 
 fn __outboxClear(box: Int) {
     if __word(box + 32) != 0 { __httpHold(box + 32, 0) }
@@ -222,13 +226,13 @@ fn __socketUnlock(fd: Int, e: Int) {
 // now. That worker asks itself when it is done.
 fn __httpAsk(fd: Int, e: Int, owner: Int) {
     if __cas(e, owner, __word(__OWNER)) {
-        if __word(e + 24) == 7 { __store(e, 1) } else { __httpWait(fd, e, __word(e + 16)) }
+        __httpBack(fd, e)
     }
 }
 
 // The function that handles a message can send more to this client than it takes.
 // Once it has sent 1 MiB, it waits while so much is on the way, for as long as the
-// client takes something within ten seconds. What others send does not count: the
+// client takes something within the time of slowLimit. What others send does not count: the
 // word at __SOCKET_SENT has the bytes of this run.
 fn __socketPatience(fd: Int, e: Int) {
     let pool = __word(__POOL)
@@ -239,7 +243,7 @@ fn __socketPatience(fd: Int, e: Int) {
         let from = __word(box + 8)
         var state = __outboxFlush(fd, box)
         let moved = state == 1 || __word(box + 8) != from
-        if !moved && quiet == 10 {
+        if !moved && 2 * quiet >= __slowTicks() {
             __atomicAdd(pool + 1040, 1)
             state = -1
         }
@@ -273,7 +277,7 @@ fn __socketSend(id: Int, part: Int, opcode: Int) -> Bool {
     let pool = __word(__POOL)
     let fd = id % 4294967296
     var ok = false
-    if __word(part) > 16777216 { __tooSmallOrLarge("expected a message of at most 16777216 bytes", __word(part)) }
+    if pool != 0 && __word(part) > __httpMost() { __tooSmallOrLarge(__join(__join("expected a message of at most ", __intText(__httpMost())), " bytes, which bufferLimit sets"), __word(part)) }
     if pool != 0 && id > 0 && fd < __word(pool + 40) {
         let e = __httpEntry(fd)
         if __word(e) == __word(__OWNER) {
@@ -320,7 +324,7 @@ fn __socketEnd(fd: Int, e: Int, code: Int) {
     if __word(e + 88) == 2 {
         __httpDiscard(e)
         __store(e + 40, 0)
-        __httpWait(fd, e, __word(__word(__POOL) + 16) + 20)
+        __httpWait(fd, e, __word(__word(__POOL) + 16) + __slowTicks())
     } else {
         __socketRefuse(fd)
         __httpLeave(fd, e)
@@ -363,15 +367,19 @@ fn __sockets(tag: Int) -> Int {
 }
 
 // WebSockets stay for long, so an eighth of the places is for other clients.
+fn __socketPlaces(places: Int) -> Int { return places - places / 8 }
+
 // The system always gives the lowest free number, so with a low one it cannot be
 // that many, and nobody has to count.
 fn __socketFits(fd: Int) -> Bool {
     let pool = __word(__POOL)
-    let places = __httpPlaces(pool)
-    let most = places - places / 8
+    let most = __socketPlaces(__httpPlaces(pool))
     if fd < most { return true }
     var open = 0
-    for i in 0..__word(pool + 32) + 1 { if __word(__httpEntry(i) + 24) == 6 { open += 1 } }
+    for i in 0..__word(pool + 32) + 1 {
+        let phase = __word(__httpEntry(i) + 24)
+        if phase == 6 { open += 1 } else if phase == 9 { open += 2 }
+    }
     return open < most
 }
 
@@ -485,11 +493,12 @@ fn __socketFrames(fd: Int, e: Int, data: Int, used: Int) -> Int {
             if left >= head - 4 && size > 125 {
                 let digits = head - 6
                 size = 0
-                for i in 2..digits + 2 { if size < 16777216 { size = 256 * size + __byte(p + i) } }
+                for i in 2..digits + 2 { if size < 1099511627776 { size = 256 * size + __byte(p + i) } }
                 // Every length must use its shortest form.
                 if size < 126 || digits == 8 && size < 65536 { error = 1002 }
             }
-            if error == 0 && left >= head - 4 && opcode < 8 && held + size > 1048576 { error = 1009 }
+            if error == 0 && left >= head - 4 && opcode < 8 && held + size > __messageMost() { error = 1009 }
+            if error == 1009 { __httpRefused(1224, "a WebSocket was closed with 1009, because a message of the client is larger than messageLimit(", __messageMost()) }
             if error != 0 { __socketEnd(fd, e, error) return -1 }
             if left < head { need = head } else if left < head + size { need = head + size } else {
                 let body = p + head
@@ -546,6 +555,22 @@ fn __socketFrames(fd: Int, e: Int, data: Int, used: Int) -> Int {
     return used - at
 }
 
+// Raw input stands behind the parts of a message, whatever their size is.
+fn __socketRaw() -> Int { return 1048576 + __messageMost() }
+
+// Room for the largest message, or for what came behind the first request, and what may come with it
+fn __socketRoom() -> Int { return (__max(__messageMost(), __headerMost()) + 143359) / 4096 * 4096 }
+
+fn __socketMemory() -> Int {
+    var data = __word(__SOCKET_BUFFER)
+    if data == 0 {
+        data = __sys(9, 0, __socketRoom(), 3, 34, -1, 0)
+        if data <= 0 { __fail("cannot allocate message buffer\n") }
+        __store(__SOCKET_BUFFER, data)
+    }
+    return data
+}
+
 fn __socketServe(fd: Int, e: Int, early: Int) {
     let box = __outboxAt(__word(__POOL), fd)
     __store(box + 40, 0)
@@ -560,16 +585,11 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
         } else { __pause(100000) }
         if state < 0 { __httpClose(fd, e) return }
         if __word(e + 88) == 2 {
-            if state == 1 { __httpLeave(fd, e) } else { __httpWait(fd, e, __word(__word(__POOL) + 16) + 20) }
+            if state == 1 { __httpLeave(fd, e) } else { __httpWait(fd, e, __word(__word(__POOL) + 16) + __slowTicks()) }
             return
         }
     }
-    var data = __word(__SOCKET_BUFFER)
-    if data == 0 {
-        data = __sys(9, 0, 1187840, 3, 34, -1, 0)
-        if data <= 0 { __fail("cannot allocate message buffer\n") }
-        __store(__SOCKET_BUFFER, data)
-    }
+    let data = __socketMemory()
     var missing = __word(e + 40)
     var used = missing
     if early > 0 {
@@ -583,7 +603,7 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
         if used > 0 && used >= __word(e + 64) && !__outboxFull(box) {
             if missing > 0 {
                 // Take the raw input back and free its place.
-                __httpLoad(e, data, missing, 2097152)
+                __httpLoad(e, data, missing, __socketRaw())
                 __sys(77, __word(e + 32) - 1, __word(e + 56), 0, 0, 0, 0)
                 __httpHold(e + 112, __word(e + 112) - missing)
                 __store(e + 40, 0)
@@ -595,18 +615,18 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
         }
         // One busy client must not keep a worker from the others.
         var n = -11
-        if total < 262144 && !__outboxFull(box) { n = __clientRead(fd, e, data + used, __min(131072, 1187800 - used)) }
+        if total < 262144 && !__outboxFull(box) { n = __clientRead(fd, e, data + used, __min(131072, __socketRoom() - 40 - used)) }
         if n > 0 {
             used += n
             __store(e + 72, 0)
         } else if n == -11 {
-            if used > missing && !(__httpKeepBytes(e, used - missing) && __httpSave(e, data + missing, used - missing, 2097152 + missing)) {
+            if used > missing && !(__httpKeepBytes(e, used - missing) && __httpSave(e, data + missing, used - missing, __socketRaw() + missing)) {
                 __httpCut(fd, e)
                 __socketEnd(fd, e, 1013)
                 return
             }
             __store(e + 40, used)
-            __httpWait(fd, e, __word(__word(__POOL) + 16) + 60)
+            __httpWait(fd, e, __word(__word(__POOL) + 16) + __pingTicks())
             return
         } else if n != -4 {
             if __tlsBroken(fd, n) {
@@ -619,9 +639,10 @@ fn __socketServe(fd: Int, e: Int, early: Int) {
 }
 
 // How many bytes the client has taken since it is connected. The kernel does not count
-// them for a local socket. There the number grows as what still waits gets less.
+// them for a local socket. There the number grows as what still waits gets less. What the
+// kernel tells has a place of its own, for the caller can have an answer in any buffer.
 fn __socketTaken(fd: Int) -> Int {
-    let place = __word(__OUTPUT_BUFFER)
+    let place = __TOLD
     __store(place + 120, 0)
     __store(__POLL, 128)
     if __sys(55, fd, 6, 11, place, __POLL, 0) != 0 { return 1099511627776 - __httpLeft(fd) }
@@ -629,16 +650,16 @@ fn __socketTaken(fd: Int) -> Int {
 }
 
 // Timer work for one connection that the supervisor has claimed. Ask a quiet
-// client for a sign of life after 30 seconds and drop it 10 seconds later. One
-// that takes nothing of what waits for it has the same time. The kernel can hold
+// client for a sign of life after the time of pingLimit and drop it when that of
+// slowLimit is over as well. One that takes nothing of what waits for it has the same time. The kernel can hold
 // megabytes in front of the ping. As long as a slow client takes at least 4 KiB of
-// them in 10 seconds, it cannot answer yet.
+// them in that time, it cannot answer yet.
 fn __socketSweep(fd: Int, e: Int, stopped: Int) {
     let tick = __word(__word(__POOL) + 16)
     let until = __word(e + 16)
     let soon = __httpLater(until, tick + 2)
     let box = __outboxAt(__word(__POOL), fd)
-    if !__cas(__socketTag(fd), 0, 17410) {
+    if !__cas(__socketTag(fd), 0, __SUPERVISOR) {
         __httpWait(fd, e, soon)
         return
     }
@@ -653,12 +674,12 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
         if ended { __atomicAdd(__word(__POOL) + 1040, 1) } else { __store(box + 24, tick) }
     }
     if !ended {
-        if last > 0 && waits { next = tick + 20 } else if last == 3 && __httpReady(fd, 4) || last < 2 && __httpReady(fd, 6) {
+        if last > 0 && waits { next = tick + __slowTicks() } else if last == 3 && __httpReady(fd, 4) || last < 2 && __httpReady(fd, 6) {
             next = soon
         } else if last == 3 { ended = until <= tick } else if last > 0 { over = until <= tick } else if stopped > 0 {
             __socketLast(fd, e, 1001)
             next = tick + 4
-        } else if waits { next = tick + 60 } else if until <= tick {
+        } else if waits { next = tick + __pingTicks() } else if until <= tick {
             let before = __word(e + 72)
             if before == 0 { __socketControl(fd, 9, 0) }
             let taken = __socketTaken(fd) + 1
@@ -666,7 +687,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
             ended = before != 0 && (before >= __word(e + 80) || taken < before + 4096)
             if ended { __atomicAdd(__word(__POOL) + 1072, 1) }
             __store(e + 72, taken)
-            next = tick + 20
+            next = tick + __slowTicks()
         }
     }
     if ended { __socketDrop(fd, e) return }
@@ -676,7 +697,7 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
         __outboxClear(box)
         __store(e + 24, 5)
     }
-    __cas(__socketTag(fd), 17410, 0)
+    __cas(__socketTag(fd), __SUPERVISOR, 0)
     if over { __httpLeave(fd, e) } else { __httpWait(fd, e, next) }
 }
 
@@ -685,5 +706,5 @@ fn __socketSweep(fd: Int, e: Int, stopped: Int) {
 fn __socketBury(fd: Int, e: Int) {
     __cas(e + 88, 0, 3)
     __store(e + 40, 0)
-    __httpWait(fd, e, __word(__word(__POOL) + 16) + 20)
+    __httpWait(fd, e, __word(__word(__POOL) + 16) + __slowTicks())
 }

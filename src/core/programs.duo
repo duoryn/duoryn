@@ -176,7 +176,8 @@ fn __forkWait() -> Int {
 // and 64 KiB for reading.
 fn __programEnds(slot: Int) -> Int {
     let pool = __word(__POOL)
-    return pool + 2232320 + 640 * __word(pool + 40) + (slot - pool - 4096) / 4
+    let first = __word(pool + 1184)
+    return first + 256 * __word(pool + 1192) + (slot - first) / 4
 }
 
 // This process can die at every step, and the supervisor then does the rest. So
@@ -323,6 +324,12 @@ fn __becomeProgram(room: Int, parent: Int, file: Int, envp: Int, folder: Int) {
         __sys(13, 13, room + 136, 0, 8, 0, 0)
         __sys(14, 2, room + 200, 0, 8, 0, 0)
         __sys(436, 3, 4294967295, 4, 0, 0, 0)
+        // Some programs cannot use descriptors above 1,023, so it gets the limit from before this
+        // one has raised it.
+        if __word(__FILE_LIMIT) > 0 && __sys(97, 7, __POLL, 0, 0, 0, 0) == 0 {
+            __store(__POLL, __word(__FILE_LIMIT))
+            __sys(160, 7, __POLL, 0, 0, 0, 0)
+        }
         code = 1000
         if __byte(folder) == 0 || __sys(80, folder, 0, 0, 0, 0, 0) == 0 { code = -__sys(59, file, room + 224, envp, 0, 0, 0) }
     }

@@ -123,10 +123,16 @@ the gateway without TLS.
 
 ## Tests under load
 
+- `python3 -B tests/waiting_stress.py ./duoryn 10000 60` lets 10,000 requests
+  wait at the same time, beside short ones, files, handlers that die, 1,000
+  streams of events and 64 calculations without an end. It prints how long
+  short requests take beside each of them.
 - `python3 -B tests/server_stress.py --seconds 60 --kill` mixes valid,
   malformed, slow and aborted requests, streams, uploads, WebSocket and
   store writes, kills workers at random and checks every answer. Use
   `--seconds 86400` for a full day, and `--tls` to send everything through TLS.
+- `python3 -B tests/server_pauses.py --seconds 60 --joined` does what the next line
+  says with the WebSockets of `joined_fuzz.py`.
 - `python3 -B tests/server_pauses.py --seconds 60` runs the same test on servers
   whose processes stop again and again between two steps of their choice, as on
   a machine that is much too busy. It finds steps in the wrong order that show
@@ -151,6 +157,13 @@ the gateway without TLS.
 - `python3 -B tests/proxy_fuzz.py --seconds 60` sends random headers through
   `passOn`, in both directions, whole, broken, in single bytes and as large as
   the limit, and compares what arrives with a model of the rules.
+- `python3 -B tests/pass_fuzz.py --seconds 60 --tls --kill` sends requests through
+  `passOn` to a server that answers while it still reads, refuses uploads without
+  reading them and closes when it likes, with visitors that read slowly or leave.
+  Every answer has the number of its request, so none may reach somebody else.
+- `python3 -B tests/joined_fuzz.py --seconds 40 --tls --kill` sends random
+  amounts in both directions through WebSockets behind `passOn`, with slow
+  readers, sudden ends and workers that die, and compares every byte.
 - `python3 -B tests/postgres_fuzz.py --seconds 60` answers the PostgreSQL client
   with random tables and damages many of these answers and logins. It compares
   each whole answer with a model, and no damage may stop the program or hold it

@@ -1,9 +1,10 @@
 // The global area of a program: words and buffers at fixed addresses from 268435456 on, for the
 // runtime alone. Each has its name here and nowhere a number. The compiler puts the number in the
 // place of the name, so a name costs nothing. Below the name of a file stands what only that file
-// uses.
+// uses. The word at 268500976 belongs to __moveCode in machine.s.
 
 // Several files
+const __HEADER_USED = 268502064 // 1 after a header that went beyond the first 16 KiB of the buffers
 const __STACK_START = 268435456 // the stack pointer at the start of the program
 const __SHARED_BYTES = 268435488 // bytes that parts use of other values
 const __IMAGE = 268435496 // where the program stands in memory
@@ -33,6 +34,10 @@ const __NEW_SIZE = 268438376 // the size of the block that __regrow returned
 const __POOL = 268438912 // the shared part of a server, or 0 outside of one
 const __WORKER = 268438920 // the record of this worker, or 0
 const __OWNER = 268438928 // 2 + 2 * its number, the mark of what belongs to it
+const __SUPERVISOR = 4194304 // the mark of the supervisor, above all processes
+const __OPEN_BEFORE = 2097151 // the owner of a file that was open before serveHttp
+const __WRITES = 2097152 // more than that when the owner writes the file
+const __USES = 8388608 // from here on the word of a file counts its changes
 const __INPUT_BUFFER = 268438936 // the request in work
 const __BODY_BUFFER = 268438944 // the head of a request whose body still comes
 const __OUTPUT_BUFFER = 268438952 // the answer: 32 KiB, or a head with all its headers
@@ -41,7 +46,6 @@ const __EVENT_DATA = 268438980 // the descriptor in EVENT
 const __KEEP_ALIVE = 268438992 // 1 when the connection stays open
 const __MODERN = 268439000 // 1 for HTTP/1.1
 const __REQUEST_SIZE = 268439008 // bytes of the request in INPUT_BUFFER
-const __INPUT_SIZE = 268439016 // bytes in INPUT_BUFFER, also of the next request
 const __ANSWER_MODE = 268439024 // how an answer in parts goes out, 0 for a whole one
 const __QUEUE = 268439032 // descriptor of the queue with the events
 const __TARGET_END = 268439056 // the end of the path
@@ -73,8 +77,8 @@ const __CERTIFICATES = 268500608 // what keepCertificates got
 const __TLS_REST_SIZE = 268500624 // how many
 const __TLS_USED = 268500632 // 1 when TLS may hold much memory
 const __DISKS_FAILED = 268500944 // a bit for each file that failed
-const __WAIT_LIMIT = 268500960 // the limit of waitLimit + 1
 const __ALLOCATIONS_SEEN = 268501976 // ALLOCATIONS when the worker last gave memory back
+const __FILE_LIMIT = 268502200 // how many files the program could have open before it asked for more, or 0
 
 // start.duo
 const __STACK_LIMIT = 268438224 // the lowest place that the stack may reach
@@ -152,21 +156,34 @@ const __HEADERS_START = 268438104 // the first header of the request
 const __HEADERS_END = 268438112 // the end of the last one
 const __OWN_DATE = 268439040 // 1 when the handler gave the date itself
 const __METHOD_END = 268439048 // the space behind the method
-const __BODY_LIMIT = 268499968 // the limit of bodyLimit
 
 // streams.duo
 const __CHUNK_DIGITS = 268439122 // its digits
 const __ANSWER_LEFT = 268502024 // bytes that an answer with a length still owes
 
 // clients.duo
+const __INPUT_SIZE = 268439016 // bytes in INPUT_BUFFER, also of the next request
 const __NO_NAME = 268439144 // stays 0, the empty name of a file in memory
-const __BUFFER_LIMIT = 268500496 // the limit of bufferLimit
+
+// limits.duo
+const __BODY_LIMIT = 268499968 // the limit of bodyLimit, 0 without it
+const __BUFFER_LIMIT = 268500496 // the limit of bufferLimit, 0 without it
+const __WAIT_LIMIT = 268500960 // the limit of waitLimit + 1
+const __IDLE_LIMIT = 268500528 // the seconds of idleLimit, 0 without it
+const __STOP_LIMIT = 268500536 // the seconds of stopLimit, 0 without it
+const __HEADER_LIMIT = 268500552 // the bytes of headerLimit, 0 without it
+const __MESSAGE_LIMIT = 268500968 // the bytes of messageLimit, 0 without it
+const __CONNECTION_LIMIT = 268500464 // the connections of connectionLimit, 0 without it
+const __SLOW_LIMIT = 268502032 // the seconds of slowLimit, 0 without it
+const __UPLOAD_LIMIT = 268502040 // the seconds of uploadLimit, 0 without it
+const __PING_LIMIT = 268502048 // the seconds of pingLimit, 0 without it
+const __KEEP_LIMIT = 268502056 // the seconds of keepLimit, 0 without it
 
 // server.duo
 const __PAUSE_NANOS = 268438040 // its second word
 const __SIGNAL_ACTION = 268438880 // what a worker does with a signal
 const __WORKER_EVENT = 268438960 // an event of the queue for the worker
-const __JOBS = 268499992 // three words each: the function, the pause and the name
+const __JOBS = 268499992 // where the jobs of runEvery stand, see __jobAt, or 0
 const __KEPT_ALARM = 268500440 // an earlier end that timeLimit keeps, -1 for none
 const __WAKE_SEEN = 268500456 // the number that it saw first, or -1
 
@@ -187,13 +204,13 @@ const __SPARE = 268439464 // the fewest that were too many in the last ticks, or
 const __SPARE_TICKS = 268439472 // how many ticks that are
 const __SEARCH_STEPS = 268439480 // what the search for lost connections still has to do
 const __GIVEN_LATE = 268439488 // 1 while a connection is still being given back
-const __JOB_PAUSES = 268500000 // the pauses in JOBS, one word behind each function
 
 // counters.duo
 const __COUNTERS = 268439152 // the table that all workers share
 const __COUNTER_FREE = 268499952 // the free cell that a search found
 
 // websocket.duo
+const __TOLD = 268502072 // 128 bytes that the kernel tells about a connection
 const __MASK = 268439176 // the mask of a client, twice
 const __SOCKET_SENT = 268500544 // bytes that this run of the function sent
 
@@ -249,3 +266,6 @@ const __TLS_TAKEN = 268500640 // bytes of the records that were read
 
 // curves.duo
 const __CURVE_TABLES = 268500648 // multiples of the base point
+
+// joined.duo
+const __JOINED = 4194306 // the owner of a connection to a server that a visitor is joined with, above all processes

@@ -419,7 +419,7 @@ record FormPart {
 }
 
 /// The parts of a request with the content type multipart/form-data, which
-/// browsers send for forms with files. See bodyLimit for large files.
+/// browsers send for forms with files. Their size and number are limited by bodyLimit alone.
 fn formParts(req: Request) -> Result<List<FormPart>> uses net {
     let kind = requestHeader("Content-Type")
     if !kind.asciiLower().startsWith("multipart/form-data") { return Err("expected the content type multipart/form-data, found " + quoted(kind)) }
@@ -435,7 +435,6 @@ fn formParts(req: Request) -> Result<List<FormPart>> uses net {
     while at + 2 <= data.len {
         if data[at] == 45 && data[at + 1] == 45 { return Ok(parts) }
         if data[at] != 13 || data[at + 1] != 10 { return Err("expected a line end behind the boundary at position " + intText(at)) }
-        if parts.len == 1000 { return Err("form has more than 1000 parts") }
         let head = data.indexOf(blank, at)
         if head == data.len { return Err("the form ends within the headers of part " + intText(parts.len + 1)) }
         let end = data.indexOf(next, head + 4)
@@ -574,25 +573,17 @@ private record WebFile {
     data: Bytes
 }
 
-// The size and the time belong to the open file. When somebody puts another one
-// in its place at this moment, it is opened again. One that changes at every look
-// goes out as it is, without a time.
 private fn webFile(path: Text) -> Option<WebFile> uses files {
-    var info = webInfo(path)
-    var looks = 0
-    while info.len > 0 {
-        match fileBytes(path) {
-            Ok(data) {
-                let again = webInfo(path)
-                if again == info && data.len == info[0] { return Some(WebFile { path: path, changed: info[1], data: data }) }
-                looks += 1
-                if looks == 8 { return Some(WebFile { path: path, changed: -1, data: data }) }
-                info = again
-            }
-            Err(_reason) { return None }
+    let info = webInfo(path)
+    if info.len == 0 { return None }
+    match fileBytes(path) {
+        Ok(data) {
+            // Somebody can have put another file there since, so ask the open one. An empty one is not open.
+            let opened = fileInfo(data).getOr(info)
+            return Some(WebFile { path: path, changed: if data.len == opened[0] { opened[1] } else { -1 }, data: data })
         }
+        Err(_reason) { return None }
     }
-    return None
 }
 
 private fn webInfo(path: Text) -> List<Int> uses files {

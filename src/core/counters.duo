@@ -89,21 +89,34 @@ fn __readCounters() -> Int {
 // Workers, workers with a request, open connections, workers that died, then
 // the pool's own answers with 400, 408, 413, 500, 503 and 504, and clients that
 // lost their connection because they were slow, because too much waited or
-// because they did not answer a ping.
+// because they did not answer a ping, handshakes, requests that wait, and answers with 431.
+// Then the most processes, places for connections and for those of WebSockets, WebSockets
+// and pairs that joinConnection made. The record ServerState has names for them.
 fn __poolState() -> Int {
-    let out = __packed(16)
+    let out = __packed(22)
     let pool = __word(__POOL)
     var workers = 0
     var busy = 0
     var open = 0
     var lost = 0
-    var waiting = 0
+    var most = 0
+    var places = 0
+    var sockets = 0
+    var joined = 0
     if pool != 0 {
         workers = __word(pool + 1136)
-        open = __httpOpen()
         lost = __word(pool + 88)
         for i in 0..__word(pool + 1168) { if __word(__httpSlot(i) + 8) != 0 { busy += 1 } }
-        waiting = __word(pool + 1128)
+        most = __word(pool + 1192)
+        places = __httpPlaces(pool)
+        for fd in 0..__word(pool + 32) + 1 {
+            let e = __recordAt(pool, fd)
+            if __word(e) != 0 {
+                open += 1
+                let phase = __word(e + 24)
+                if phase == 6 { sockets += 1 } else if phase == 9 { joined += 1 }
+            }
+        }
     }
     __add(out, workers)
     __add(out, busy)
@@ -120,8 +133,17 @@ fn __poolState() -> Int {
     __add(out, __poolCount(1072))
     __add(out, __poolCount(1088))
     __add(out, __poolCount(1096))
-    return __add(out, waiting)
+    __add(out, __waitingRequests())
+    __add(out, __poolCount(440))
+    __add(out, most)
+    __add(out, places)
+    __add(out, __socketPlaces(places))
+    __add(out, sockets)
+    return __add(out, joined)
 }
+
+// One word, so a handler can ask for it at every request.
+fn __waitingRequests() -> Int { return __poolCount(1128) }
 
 fn __poolCount(place: Int) -> Int {
     if __word(__POOL) == 0 { return 0 }

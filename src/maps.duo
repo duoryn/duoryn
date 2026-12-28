@@ -279,6 +279,10 @@ fn textCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__hasEdge")
         return 2
     }
+    if sig == 3 && named(id, "isAscii") {
+        runtime("__isAscii")
+        return 2
+    }
     if sig == 3 && named(id, "trim") {
         effect(64)
         runtime("__trim")

@@ -18,7 +18,7 @@
 // rest of the handshake and 2 is for data.
 fn __vault(fd: Int) -> Int {
     let table = __linkTable()
-    return table + 2232320 + 256 * (__word(table + 40) + fd)
+    return table + 4096 + 256 * (__word(table + 40) + fd)
 }
 
 fn __suiteBits(suite: Int) -> Int {

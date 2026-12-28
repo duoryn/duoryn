@@ -243,6 +243,19 @@ fn __fileInfo(path: Int) -> Int {
     let code = __sys(4, p, info, 0, 0, 0, 0)
     if code != 0 { return __pathError(path, code) }
     __drop(path)
+    return __infoValues(info)
+}
+
+// The same for the file that fileBytes has opened, whatever stands under its path by now.
+fn __openedInfo(v: Int) -> Int {
+    var code = -9
+    if __word(v + 16) == -6 { code = __sys(5, __word(v + 32) - 1, __FILE_INFO, 0, 0, 0, 0) }
+    __drop(v)
+    if code != 0 { return __error("these bytes do not stand in a file that fileBytes has opened") }
+    return __infoValues(__FILE_INFO)
+}
+
+fn __infoValues(info: Int) -> Int {
     let mode = __number32(info + 24) / 4096
     var kind = 2
     if mode == 8 { kind = 0 }
@@ -769,8 +782,8 @@ fn __copyFile(file: Int) -> Int {
 // The workers of a pool share one descriptor table, and nothing is closed when one of
 // them dies. So behind the pages of the shared region stands a word for each number. It
 // says to whom the file belongs: 0 for nobody or a connection, 1 + i for worker i and
-// 16383 for what was open before serveHttp. 16384 more says that the worker writes it or
-// locks it. From 65536 on it counts how often this has changed. The word at +1120 of the
+// __OPEN_BEFORE for what was open before serveHttp. __WRITES more says that the worker writes it or
+// locks it. From __USES on it counts how often this has changed. The word at +1120 of the
 // region has the highest number that a worker has had.
 //
 // Who opens, passes on or closes a file does it between two calls of __httpMark. The
@@ -783,7 +796,7 @@ fn __fileUse(fd: Int) -> Int {
 fn __fileBelongs(fd: Int, owner: Int) {
     if fd >= __word(__word(__POOL) + 40) { return }
     let use = __fileUse(fd)
-    __store(use, (__word(use) / 65536 + 1) * 65536 + owner)
+    __store(use, (__word(use) / __USES + 1) % 549755813888 * __USES + owner)
 }
 
 // The result of opening a file. From now on it belongs to this worker.
@@ -797,7 +810,7 @@ fn __ownFile(fd: Int, writes: Bool) -> Int {
     var top = __word(pool + 1120)
     while fd > top && !__cas(pool + 1120, top, fd) { top = __word(pool + 1120) }
     var owner = __word(__OWNER) / 2
-    if writes { owner += 16384 }
+    if writes { owner += __WRITES }
     __fileBelongs(fd, owner)
     return fd
 }
@@ -821,7 +834,7 @@ fn __filesBefore(capacity: Int) {
     let n = __min(1024, capacity)
     for fd in 0..n { __store(list + 8 * fd, fd) }
     __sys(7, list, n, 0, 0, 0, 0)
-    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), 16383) } }
+    for fd in 0..n { if __number32(list + 8 * fd + 4) / 2097152 % 2 == 0 { __store(__fileUse(fd), __OPEN_BEFORE) } }
 }
 
 fn __close(fd: Int) -> Int {

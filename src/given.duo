@@ -53,8 +53,9 @@ const HANDED_OVER = 975
 // cells of the next one around it, their number, and the name and the type of each.
 const VARIABLES_AROUND = 976
 
-// Where the variables come back, 8 bytes for each.
-const HANDED_WORDS = 268502016
+// Where the variables come back, 8 bytes for each. The words of the runtime end before, see
+// core/globals.duo.
+const HANDED_WORDS = 268504064
 
 fn takesFunctions(f: Int) -> Bool uses workspace { return workGet(f + 49) == TAKES_FUNCTIONS }
 

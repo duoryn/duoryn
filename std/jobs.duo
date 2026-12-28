@@ -19,6 +19,7 @@ record JobQueue {
     delay: Int = 10000
     maxDelay: Int = 3600000
     timeout: Int = 60000
+    maxBytes: Int = 1048576
 }
 
 /// The key and the text of a new job in the store, and its id.
@@ -31,7 +32,7 @@ record JobEntry {
 /// Keep a job until it is done. The result is its id, or the id of the job with
 /// the same key that waits or runs already.
 fn addJob(queue: JobQueue, job: Job) -> Result<Text> uses database, clock, random {
-    let ready = newJob(queue.name, job)?
+    let ready = newJob(queue.name, queue.maxBytes, job)?
     let place = waitingPlace(ready)
     if ready.key == "" {
         let _saved = dbPut(queue.store, place, toJson(ready))?
@@ -59,7 +60,7 @@ fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses database
     var texts = emptyList<Text>()
     var alone = emptyList<Int>()
     var made = emptyList<Job>()
-    for job in jobs { made.push(newJob(queue.name, job)?) }
+    for job in jobs { made.push(newJob(queue.name, queue.maxBytes, job)?) }
     // Behind the time an id is random, so those of one millisecond need sorting.
     var fresh = emptyList<Text>()
     for i in 0..jobs.len { if jobs[i].id == "" { fresh.push(made[i].id) } }
@@ -100,7 +101,7 @@ fn addJobs(queue: JobQueue, jobs: List<Job>) -> Result<List<Text>> uses database
 /// the same expression in one queue need different keys.
 fn scheduleJob(queue: JobQueue, cron: Text, zone: Text, job: Job) -> Result<Bool> uses database, files, clock, random {
     let now = unixMillis()
-    let next = slotJob(queue.name, cron, zone, job, now)?
+    let next = slotJob(queue.name, queue.maxBytes, cron, zone, job, now)?
     let place = jobList("slot", queue.name) + toJson([cron, zone, next.key])
     let text = jobText(queue.store, place)?
     let seen = parseInt(text.getOr("")).getOr(0)
@@ -130,7 +131,7 @@ fn scheduleJob(queue: JobQueue, cron: Text, zone: Text, job: Job) -> Result<Bool
 /// afterwards.
 fn jobEntry(queue: JobQueue, job: Job) -> Result<JobEntry> uses clock, random {
     if job.key != "" { return Err("a job with a key needs addJob") }
-    let ready = newJob(queue.name, job)?
+    let ready = newJob(queue.name, queue.maxBytes, job)?
     return Ok(JobEntry { key: waitingPlace(ready), text: toJson(ready), id: ready.id })
 }
 

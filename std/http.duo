@@ -26,3 +26,54 @@ record Message {
 fn jsonResponse(status: Int, body: Text) -> Response {
     return Response { status: status, contentType: "application/json", body: body }
 }
+
+/// What the server does at this moment, and what it has counted since its start.
+/// Its numbers belong to all workers together, and all are 0 without serveHttp.
+record ServerState {
+    /// Processes for requests, with those that stand in for waiting ones.
+    workers: Int
+    /// Processes with a request, also one that waits.
+    busy: Int
+    /// Requests that wait or compute for long, see waitLimit().
+    waiting: Int
+    /// The most processes, with those of runEvery().
+    mostProcesses: Int
+    /// Open connections, to clients and to other servers.
+    connections: Int
+    /// How many there can be, see connectionLimit().
+    connectionPlaces: Int
+    /// WebSockets that openSocket() has accepted.
+    webSockets: Int
+    /// Pairs that passOn() or joinConnection() has made. Each takes two connections.
+    joined: Int
+    /// The most connections of webSockets and joined. The rest stays for requests.
+    socketPlaces: Int
+    /// Workers that have died.
+    died: Int
+    /// What the server itself has answered: 400, 408, 413, 431, 500, 503 and 504.
+    answered: Map<Int, Int>
+    /// Clients that lost their connection because they took nothing in time.
+    cutSlow: Int
+    /// The same because too much waited for slow clients, see bufferLimit().
+    cutMemory: Int
+    /// The same because no answer to a ping came.
+    cutSilent: Int
+    /// TLS handshakes that were finished.
+    handshakes: Int
+    /// TLS handshakes that failed.
+    handshakesFailed: Int
+}
+
+/// The state of the server. It looks at every connection, so do not ask for each request.
+fn serverState() -> ServerState uses net {
+    let n = poolState()
+    var answered = emptyMap<Int, Int>()
+    let places = [4, 5, 6, 16, 7, 8, 9]
+    for i in 0..7 { answered[[400, 408, 413, 431, 500, 503, 504][i]] = n[places[i]] }
+    return ServerState {
+        workers: n[0], busy: n[1], waiting: n[15], mostProcesses: n[17],
+        connections: n[2], connectionPlaces: n[18], webSockets: n[20], joined: n[21], socketPlaces: n[19],
+        died: n[3], answered: answered, cutSlow: n[10], cutMemory: n[11], cutSilent: n[12],
+        handshakes: n[13], handshakesFailed: n[14],
+    }
+}

@@ -140,6 +140,11 @@ fn serverCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__joinConnection")
         return 2
     }
+    if named(id, "waitingRequests") && sig == 0 {
+        effect(128)
+        runtime("__waitingRequests")
+        return 1
+    }
     if named(id, "poolState") && sig == 0 {
         effect(128)
         runtime("__poolState")
@@ -170,6 +175,51 @@ fn serverCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "bufferLimit") && sig == 1 {
         effect(128)
         runtime("__bufferLimit")
+        return 0
+    }
+    if named(id, "idleLimit") && sig == 1 {
+        effect(128)
+        runtime("__idleLimit")
+        return 0
+    }
+    if named(id, "stopLimit") && sig == 1 {
+        effect(128)
+        runtime("__stopLimit")
+        return 0
+    }
+    if named(id, "headerLimit") && sig == 1 {
+        effect(128)
+        runtime("__headerLimit")
+        return 0
+    }
+    if named(id, "messageLimit") && sig == 1 {
+        effect(128)
+        runtime("__messageLimit")
+        return 0
+    }
+    if named(id, "slowLimit") && sig == 1 {
+        effect(128)
+        runtime("__slowLimit")
+        return 0
+    }
+    if named(id, "uploadLimit") && sig == 1 {
+        effect(128)
+        runtime("__uploadLimit")
+        return 0
+    }
+    if named(id, "pingLimit") && sig == 1 {
+        effect(128)
+        runtime("__pingLimit")
+        return 0
+    }
+    if named(id, "keepLimit") && sig == 1 {
+        effect(128)
+        runtime("__keepLimit")
+        return 0
+    }
+    if named(id, "connectionLimit") && sig == 1 {
+        effect(128)
+        runtime("__connectionLimit")
         return 0
     }
     return -1
@@ -220,6 +270,11 @@ fn connectionCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "receiveData") && sig == 111 {
         effect(4096)
         runtime("__receiveData")
+        return typeOf(2, 4)
+    }
+    if named(id, "askConnection") && sig == 1411 {
+        effect(4096)
+        runtime("__askConnection")
         return typeOf(2, 4)
     }
     if named(id, "openDatagrams") && sig == 31 {

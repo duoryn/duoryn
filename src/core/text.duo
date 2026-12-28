@@ -122,6 +122,19 @@ fn __hasEdge(whole: Int, sought: Int, side: Int) -> Bool {
     return fits
 }
 
+fn __isAscii(v: Int) -> Bool {
+    let n = __word(v)
+    var i = 0
+    while i < n {
+        let p = __addr(v, i)
+        let end = p + __chunk(v, i)
+        if __ascii(p, end) != end { break }
+        i += end - p
+    }
+    __drop(v)
+    return i >= n
+}
+
 fn __blankByte(b: Int) -> Bool { return b == 32 || b >= 9 && b <= 13 }
 
 fn __trim(whole: Int) -> Int {
