@@ -3444,10 +3444,10 @@ fn main() uses console, net, args {print(listen(parseInt(arg(0))?)?) serveHttp(h
 
     @staticmethod
     @contextlib.contextmanager
-    def listener(backlog):
+    def listener(backlog, host="127.0.0.1"):
         """A socket for connections. Its end wakes the thread that waits there, which could otherwise
         take a connection of a later test whose socket has the same number."""
-        with socket.create_server(("127.0.0.1", 0), backlog=backlog) as server:
+        with socket.create_server((host, 0), backlog=backlog) as server:
             try:
                 yield server
             finally:
@@ -4788,8 +4788,7 @@ fn main() uses console, args, connect, files, clock, random {
     print(toJson(problems))
 }'''
         app = self.build(code)
-        server = socket.create_server(("127.0.0.1", 0), backlog=1000)
-        self.addCleanup(server.close)
+        server = self.enterContext(self.listener(1000))
         reads = threading.Event()
         reads.set()
         def talk(client):
@@ -4853,8 +4852,7 @@ fn main() uses console, args, connect, files, clock, random {
         few = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
         for kind, at_once in ("many", 20), ("many", 200), ("name", 200), ("secure", 200):
             with self.subTest(kind=kind, at_once=at_once):
-                server = socket.create_server(("0.0.0.0", 0), backlog=1000)
-                self.addCleanup(server.close)
+                server = self.enterContext(self.listener(1000, "0.0.0.0"))
                 threading.Thread(target=accept, args=(server, kind == "secure"), daemon=True).start()
                 out = subprocess.run([app, str(server.getsockname()[1]), kind, str(at_once)], cwd=self.dir, preexec_fn=few, capture_output=True, text=True, timeout=60)
                 self.assertEqual((out.stdout, out.stderr), ("150 {}\n", ""))
