@@ -86,6 +86,14 @@ jobs:
         run: |
           python3 -B tests/editor_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/check_fuzz.py --seconds 40 --seed "$SEED"
+
+  random-traffic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check ciphers against published vectors and alter TLS handshakes and certificates
         run: |
           ./duoryn run tests/ciphers.duo
@@ -153,19 +161,20 @@ jobs:
       - name: Hold up the processes of servers between any two steps
         run: python3 -B tests/server_pauses.py --seconds 120 --servers 6 --seed "$SEED"
 
+  # Each repeats all tests with a compiler that was changed in one point, see the files.
   changed-compilers:
+    strategy:
+      fail-fast: false
+      matrix:
+        change: [junk_memory, checked_conclusions, few_registers]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Repeat the tests with new and released memory full of junk
-        run: python3 -B tests/junk_memory.py --seconds $((120 * TIMES)) --seed "$SEED"
-      - name: Repeat them with an optimizer that checks each of its conclusions
-        run: python3 -B tests/checked_conclusions.py --seconds $((120 * TIMES)) --seed "$SEED"
-      - name: Repeat them with hardly any registers
-        run: python3 -B tests/few_registers.py --seconds $((120 * TIMES)) --seed "$SEED"
+      - name: Repeat the tests with a changed compiler
+        run: python3 -B tests/${{ matrix.change }}.py --seconds $((120 * TIMES)) --seed "$SEED"
 
   portable-console:
     needs: linux-x86-64
