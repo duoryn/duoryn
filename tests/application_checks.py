@@ -1522,11 +1522,11 @@ fn main() uses clock, console {
         self.cli("fmt", path)
         self.assertEqual(Path(path).read_text(), "fn main() { print(mk(2)(3), l[0](1)) }\n")
         path = self.source("fn mk() -> fn(Int) -> Int { return x => x }\nfn main() { print(mk()(1) + nope(4)) }\n")
-        with subprocess.Popen([DUO, "check", path], stderr=subprocess.PIPE) as process:
-            self.assertIn(b"E205  unknown function: nope", process.stderr.read())
-            _, status, used = os.wait4(process.pid, 0)
-            process.returncode = os.waitstatus_to_exitcode(status)
-        self.assertLess(used.ru_maxrss, 200000)
+        # The system counts the memory of the process that starts a program as well, so a small one does it.
+        code = "import resource, subprocess, sys; subprocess.run(sys.argv[1:]); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
+        told = subprocess.run([sys.executable, "-c", code, str(DUO), "check", str(path)], capture_output=True)
+        self.assertIn(b"E205  unknown function: nope", told.stderr)
+        self.assertLess(int(told.stdout), 200000)
 
     def test_waiting_for_a_connection_is_no_disk_failure(self):
         """Handlers that wait for a connection are counted, and a file that cannot be saved is noted. Both once stood in one place."""
@@ -4330,6 +4330,13 @@ fn main() uses net, console, args, process {
             self.assertIsNone(settled(2))
             # The same for a message.
             clients = [self.join(port, "") for _ in range(2)]
+            # A compiler with few registers can compute slower in a message than in a request.
+            def computed(rounds):
+                began = time.monotonic()
+                clients[0][0].sendall(self.frame(1, str(rounds).encode()))
+                self.assertEqual(self.next_frame(clients[0][1])[0], 1)
+                return time.monotonic() - began
+            second = int(40000 / min(computed(40000) for _ in range(3)))
             for client, stream, _ in clients: client.sendall(self.frame(1, str(second * 6 // 5).encode()))
             time.sleep(.8)
             self.assertLess(ask("/")[1], .8)
