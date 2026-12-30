@@ -4,7 +4,8 @@
 // record is in phase 10 and has the owner __HELD, which no process has. It keeps at +16 the
 // tick at which nobody waits any longer, at +40 how the answer has to look (1 for HEAD, 2 for
 // HTTP/1.1), at +80 the seconds of answerLater, at +88 the upper half of its number and at
-// +96 whether the client keeps the connection.
+// +96 whether the client keeps the connection. What the client has sent behind the request
+// waits in the file at +64, and its box has the size at +32. That is so in phase 11 too.
 
 // The number under which somebody else can answer this request, or 0 outside of one.
 fn __requestNumber() -> Int {
@@ -27,14 +28,36 @@ fn __answerLater(seconds: Int) {
 }
 
 // The handler has ended. From the last step on somebody else can have the connection.
-fn __heldBegins(fd: Int, e: Int, keep: Bool) {
+fn __heldBegins(fd: Int, e: Int, keep: Bool, early: Int, size: Int) {
     __httpDue(fd, false)
     __store(e + 96, 0)
-    if keep { __store(e + 96, 1) }
+    __store(e + 64, 0)
+    __store(__tlsBox(fd) + 32, 0)
+    // Without room for it the connection ends behind the answer.
+    if keep && (size == 0 || __earlyKept(fd, e, early, size)) { __store(e + 96, 1) }
     __store(e + 40, __word(__HEAD_ONLY) + 2 * __word(__MODERN))
     __store(e + 16, __word(__word(__POOL) + 16) + 2 * __word(e + 80) + 1)
     __store(e + 24, 10)
     __store(e, __HELD)
+}
+
+fn __earlyKept(fd: Int, e: Int, early: Int, size: Int) -> Bool {
+    __httpHold(e + 112, __word(e + 112) + size)
+    if !__httpRoom(e, __word(e + 112), 1) || __memoryFile(e + 64) < 0 { return false }
+    __store(__tlsBox(fd) + 32, size)
+    return __saveAt(__word(e + 64) - 1, early, size, 0)
+}
+
+// Take what the client has sent early out of its file.
+fn __earlyTaken(fd: Int, e: Int) -> Int {
+    let size = __word(__tlsBox(fd) + 32)
+    let early = __bytes(size, 0)
+    if size == 0 { return early }
+    __readAll(__word(e + 64) - 1, __addr(early, 0), size, 0)
+    __httpHold(e + 112, __word(e + 112) - size)
+    __leaveFile(e + 64)
+    __store(__tlsBox(fd) + 32, 0)
+    return early
 }
 
 // The record of the request with this number while nobody has answered it, or 0. A handler
@@ -94,9 +117,11 @@ fn __answers(number: Int, status: Int, mime: Int, body: Int, lines: Int, length:
     __store(response + 48, body)
     let problem = __headerLines(lines)
     let keep = __word(e + 96) != 0 && __word(__word(__POOL)) == 0 && !__isLast()
+    // The file at +64 is for the body from now on, but an answer in parts has none.
+    let early = if length > -2 && problem == 0 { __bytes(0, 0) } else { __earlyTaken(fd, e) }
     let sent = if problem != 0 { __httpFailed(fd, problem) } else if length > -2 { __answerBegins(fd, e, status, mime, length, keep) } else { __httpReply(fd, e, response, keep) }
     __drop(response)
-    if sent < 2 { __answerEnds(fd, e, sent, keep) }
+    if sent < 2 { __answerEnds(fd, e, sent, keep, early) } else { __drop(early) }
     __store(__CLIENT, client)
     __store(__HEAD_ONLY, bare)
     __store(__MODERN, modern)
@@ -110,17 +135,32 @@ fn __answers(number: Int, status: Int, mime: Int, body: Int, lines: Int, length:
 }
 
 // The connection goes on after its answer: 1 when all is sent, 0 when the rest waits for
-// the client and -1 when it has to close.
-fn __answerEnds(fd: Int, e: Int, sent: Int, keep: Bool) {
-    if sent == 0 {
+// the client and -1 when it has to close. What the client has sent early waits behind the rest.
+fn __answerEnds(fd: Int, e: Int, sent: Int, keep: Bool, early: Int) {
+    let size = __word(early)
+    var goes = keep
+    if goes && size > 0 && sent >= 0 {
+        if sent == 1 { for at in [40, 56] { __store(e + at, 0) } }
+        __store(__tlsBox(fd) + 32, __word(e + 56))
+        goes = __httpKeepBytes(e, size) && __httpSave(e, __addr(early, 0), size, __word(e + 56))
+    }
+    __drop(early)
+    if sent == 1 && goes && size > 0 {
+        // The queue returns it at once, because it has room.
+        __store(e + 72, size)
+        __store(e + 96, 1)
+        __store(e + 24, 4)
+        __httpWait(fd, e, __word(__word(__POOL) + 16) + __slowTicks())
+    } else if sent == 0 {
+        if !goes { __store(e + 96, 0) }
         let name = __socketTag(fd)
         let what = "an answer that came later"
         __store(name + 8, __word(what))
         __copy(name + 16, __start(what), __word(what))
-        __store(e + 72, 0)
+        __store(e + 72, if goes { size } else { 0 })
         __httpGives(fd, e)
         __httpWait(fd, e, __word(__word(__POOL) + 16) + 2)
-    } else if sent < 0 || !keep { __httpFinish(fd, e) } else { __httpIdle(fd, e) }
+    } else if sent < 0 || !goes { __httpFinish(fd, e) } else { __httpIdle(fd, e) }
 }
 
 // An answer in parts for a request that waited. The connection belongs to the process that has
@@ -150,7 +190,7 @@ fn __answerBegins(fd: Int, e: Int, status: Int, mime: Int, length: Int, keep: Bo
     if keep && mode != 2 { __store(e + 96, 1) }
     __store(e + 72, length)
     __store(e + 80, mode)
-    for at in [40, 56, 64] { __store(e + at, 0) }
+    for at in [40, 56] { __store(e + at, 0) }
     __store(e + 24, 11)
     __store(__ANSWERS_OPEN, __word(__ANSWERS_OPEN) + 1)
     if __answerPut(fd, e, out, n, 64) { return 2 }
@@ -200,7 +240,8 @@ fn __answerFlush(fd: Int, e: Int) -> Bool {
     if state < 0 { return false }
     if state == 1 {
         // The system can still send from the old pages, so the next rest gets a new file.
-        __httpDiscard(e)
+        __leaveFile(e + 32)
+        __httpHold(e + 112, __word(__tlsBox(fd) + 32))
         __store(e + 40, 0)
         __store(e + 56, 0)
     } else if __word(e + 40) != from {
@@ -208,7 +249,7 @@ fn __answerFlush(fd: Int, e: Int) -> Bool {
         // answer that always has something waiting would grow until bufferLimit cuts it off.
         let gone = __word(e + 40) / 4096 * 4096
         if gone > 0 { __sys(285, __word(e + 32) - 1, 3, 0, gone, 0, 0) }
-        __httpHold(e + 112, __word(e + 56) - gone)
+        __httpHold(e + 112, __word(e + 56) - gone + __word(__tlsBox(fd) + 32))
         __answerMoves(e)
     } else if __word(e + 16) <= __word(__word(__POOL) + 16) {
         if !__httpTakes(fd, e + 48) {
@@ -284,10 +325,11 @@ fn __finishAnswer(number: Int, whole: Bool) -> Bool {
         __answerBreaks(fd, e)
         return !whole
     }
+    let early = __earlyTaken(fd, e)
     __answerOver(e)
     let keep = __word(e + 96) != 0 && __word(__word(__POOL)) == 0
     if __word(e + 56) == 0 { __httpFresh(e) }
-    __answerEnds(fd, e, if __word(e + 56) == 0 || __word(e + 24) == 0 { 1 } else { 0 }, keep)
+    __answerEnds(fd, e, if __word(e + 56) == 0 || __word(e + 24) == 0 { 1 } else { 0 }, keep, early)
     return true
 }
 

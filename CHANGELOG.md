@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.20.0
+
+Released on 31 December 2026. It is small, so that the repair of requests is out quickly.
+
+- **A request that a client sends together with the one before it is no longer lost when that one is answered later.** With `answerLater` or `startAnswer`, the first answer came and then the end of the connection, and the handler never saw the second request. Now it waits until the first answer is out, as it always did behind an answer that the handler gives itself. What waits counts for `bufferLimit`.
+- A loop `while true` that only `return` leaves can be the end of a function behind `=>`, and of a part of `if` or `match` that gives a value. In a function with a name this was always right, but here the compiler asked for a value behind the loop.
+
 ## 0.19.0
 
 Released on 30 December 2026. Two reviews went through the new parts before that, and what came out is repaired.
@@ -21,7 +28,7 @@ Released on 30 December 2026. Two reviews went through the new parts before that
 - `sorted()` and `sortedBy` take `Bytes`, compared byte by byte. So a program can build one key out of several values and sort by it.
 - **The strongest level against quantum computers.** The module `quantum` also has ML-KEM-1024 and ML-DSA-87: `mlkem1024Key`, `mlkem1024Wrap`, `mlkem1024Open`, `mldsa87Key`, `mldsa87Sign` and `mldsa87Signed`. The functions without a number keep ML-KEM-768 and ML-DSA-65.
 - **Parts of `Bytes` and `Text` between 2 and 256 KiB are taken many times faster.** They always shared the pages of their source, which left small pieces of memory that nobody could use again. Now a part of up to 32 KiB is copied, and when nobody else holds the source, the part takes over its memory. To take 16 KiB out of a buffer that is not needed any more took 41 microseconds and now takes 0.5.
-- **`assert` with `<`, `<=`, `>` or `>=` between two `Bytes` no longer damages the memory.** The comparison gave both values back although the program still used them, so it ended with a segmentation fault or went on with wrong values. The same comparisons outside of `assert`, and `assert` with `==` or with `Text`, were right. All versions up to 0.18.0 have this fault.
+- **`assert` with `<`, `<=`, `>` or `>=` between two `Bytes` no longer damages the memory.** The comparison gave both values back although the program still used them, so it ended with a segmentation fault or went on with wrong values. The same comparisons outside of `assert`, and `assert` with `==` or with `Text`, were right. Versions 0.8.0 to 0.18.0 have this fault.
 - A parameter that is a function can be named like an operation of lists, such as `find`, also when a module above has a function of this name. Before, the compiler stopped with a failed assertion when the function took variables with it.
 - `fromHex` of the module `crypto` reads what `hexText` writes.
 - The new module `unicode` has `plainLetters`, which takes the accents away: `Émile` becomes `Emile`. So a search finds words that somebody typed without them.
