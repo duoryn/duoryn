@@ -137,6 +137,9 @@ try {
 	}
 	fails(() => prices.total({ cents: [-1] }), "less than\n nothing", false);
 	fails(() => prices.total({ cents: 3 }), "order: expected a list at /cents, found another number", false);
+	// The values behind a wrong one do not count as the next call.
+	for (let i = 0; i < 3; i++) fails(() => prices.sum(1.5, i), "a: expected Int at the top level, found another number", false);
+	same(prices.sum(1, 2), 3, "a call after a wrong value");
 	fails(() => prices.at([1, 2], 5), "prices.duo:23: list index 5 outside range, the list has 2 items", true);
 	same(prices.at([7], 0), 7, "a call after a failure");
 	fails(() => prices.letter("/etc/passwd"), "Work with files needs Duoryn for Linux x86-64. A portable program can use the console, arguments, input, memory, the clock and random numbers.", true);

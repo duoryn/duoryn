@@ -137,6 +137,13 @@ fn typedOperation(id: Int) -> Int uses workspace, console {
         want(41)
         return newMap(t)
     }
+    if named(id, "exchange") && current() == 40 && called(id) == 0 && lookup(token(cursor() + 1)) == 0 && processVariable(token(cursor() + 1)) != 0 && token(cursor() + 2) == 44 {
+        let f = processVariable(token(cursor() + 1))
+        workSet(2, cursor() + 3)
+        let t = exchanged(f)
+        want(41)
+        return t
+    }
     if named(id, "fromJson") && current() == 60 && called(id) == 0 { return readJson() }
     if (named(id, "emptyList") || named(id, "Err") || named(id, "None")) && eat(60) {
         let element = parseType()
@@ -378,6 +385,16 @@ fn assignment(op: Int) -> Bool {
     return op == 61 || op == 43 * 256 + 61 || op == 45 * 256 + 61 || op == 42 * 256 + 61 || op == 47 * 256 + 61 || op == 37 * 256 + 61
 }
 
+// The variable of the process gets a new value and lets go of the old one.
+fn assignProcess(id: Int) -> Bool uses workspace, console {
+    let f = processVariable(id)
+    advance()
+    if current() != 61 { needsVar(id) }
+    advance()
+    if managed(exchanged(f)) { dropValue() }
+    return false
+}
+
 // variable = value and its relatives such as +=. The answer is whether the
 // variable has a whole new value.
 fn assign() -> Bool uses workspace, console {
@@ -386,6 +403,7 @@ fn assign() -> Bool uses workspace, console {
     let p = lookup(id)
     if p == 0 {
         workSet(2, lhs)
+        if processVariable(id) != 0 { return assignProcess(id) }
         if constantNamed(id) != 0 { needsVar(id) }
         stop("E205 unknown variable: " + spelling(id))
     }
@@ -729,8 +747,9 @@ fn newVariable(floor: Int) uses workspace, console {
 
 // return, which stands at a token, with the cursor behind it.
 fn returnValue(before: Int) uses workspace, console {
-    if workGet(BEHIND_ARROW) == 1 { stop("E206 return leaves the whole function and not only what stands behind =>, where the last line gives the value without return") }
-    let formal = workGet(active() + 4)
+    // Behind => the first return can settle the type.
+    let asked = resultAsked(active())
+    var formal = if isUnsettled(asked) { 0 } else { asked }
     var result = 0
     let around = startReturn()
     if current() != 125 && current() != 59 && line(cursor()) == line(before) {
@@ -738,15 +757,23 @@ fn returnValue(before: Int) uses workspace, console {
         result = expression(1)
     }
     blockLeaves(BY_RETURN, before)
+    if isUnsettled(asked) {
+        if result == 0 {
+            workSet(2, before)
+            stop("E206 this return needs a value behind it")
+        }
+        if isUnsettled(workGet(active() + 4)) { workSet(active() + 4, result) }
+        formal = workGet(active() + 4)
+        if opensTo(result, formal) { result = formal }
+    }
     if !suits(result, formal) {
         workSet(2, before)
         if result == 0 { stop("E206 this return needs " + oneOf(formal) + " behind it") }
         if formal == 0 { stop("E206 " + if named(workGet(active()), "main") { "main gives no result, exitProgram(code) ends the program with a number" } else { "a function without a type behind its parameters gives no result, write -> " + describeType(result) + " in front of its body" }) }
         checkType(result, formal)
     }
-    let previous = workGet(active() + 62)
     let bound = workGet(16)
-    if (result == 3 || result == 4 || kind(result) == 1 || kind(result) == 3) && (previous == -2 || bound == -1 || previous >= 0 && bound > previous) { workSet(active() + 62, bound) }
+    if result == 3 || result == 4 || kind(result) == 1 || kind(result) == 3 { noteBound(active(), bound) }
     let limit = workGet(active() + 9)
     if workGet(40) != 1 && limit >= 0 && (bound < 0 || bound > limit) { stop("E301 the result may keep more than " + intText(limit) + " bytes of a larger value, return a part with a known end such as data.take(" + intText(limit) + ")") }
     finishFunction(result)
@@ -880,7 +907,6 @@ fn compileFunction(f: Int) uses workspace, console {
     workSet(95, 0)
     openBlock(ARM_BLOCK, 0, false)
     workSet(f + 5, label())
-    workSet(BEHIND_ARROW, 0)
     workSet(605, 0)
     if !internal() {
         // Compare rsp against the soft stack limit with room to report.

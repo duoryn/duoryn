@@ -15,8 +15,8 @@
 //   1050000..1116542         first name for each hash, first type for each hash
 //   3700000..3780000         locals, releases and nested calls of one function
 
-// 1 while the code stands behind the => of a list.
-const BEHIND_ARROW = 950
+// The if or match that ends a block, whose parts may all leave.
+const MAY_LEAVE = 950
 
 // 1 while the last line of the block that is being compiled is a value.
 const IN_PART = 951

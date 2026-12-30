@@ -81,6 +81,37 @@ fn sharedCall(id: Int, sig: Int) -> Int uses workspace, console {
         inlineSharedWrite()
         return 0
     }
+    if named(id, "sharedAdd") && sig == 11 {
+        effect(16)
+        runtime("__sharedAdd")
+        return 1
+    }
+    if named(id, "sharedSwap") && sig == 111 {
+        effect(16)
+        runtime("__sharedSwap")
+        return 2
+    }
+    if named(id, "sharedWait") && sig == 111 {
+        effect(16)
+        runtime("__sharedWait")
+        return 2
+    }
+    if named(id, "sharedWake") && sig == 1 {
+        effect(16)
+        runtime("__sharedWake")
+        return 0
+    }
+    if named(id, "mapShared") && sig == 1111 {
+        effect(4)
+        effect(16)
+        runtime("__mapShared")
+        return typeOf(2, 2)
+    }
+    if named(id, "unmapShared") && sig == 11 {
+        effect(16)
+        runtime("__unmapShared")
+        return typeOf(2, 2)
+    }
     if named(id, "sharedNumber") && sig == 11 {
         effect(16)
         // A size that stands there as a number, in front of the closing parenthesis
@@ -131,6 +162,16 @@ fn rangeCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "compareShared") && sig == 114 {
         effect(16)
         runtime("__compareShared")
+        return 1
+    }
+    if named(id, "dot32Shared") && sig == 14 {
+        effect(16)
+        runtime("__dotShared")
+        return 5
+    }
+    if named(id, "dot8Shared") && sig == 14 {
+        effect(16)
+        runtime("__dotNarrowShared")
         return 1
     }
     if named(id, "sharedCrc32c") && sig == 11 {

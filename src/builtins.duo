@@ -131,6 +131,12 @@ fn listArguments(id: Int, args: Int, count: Int) -> Int uses workspace, console 
         runtime(if words > 0 { "__filledRows" } else { "__filledList" })
         return typeOf(1, item)
     }
+    if count == 1 && named(id, "bytes32") {
+        checkArguments(args, [typeOf(1, 5)])
+        effect(64)
+        runtime("__bytes32")
+        return 4
+    }
     if count == 2 && named(id, "packedDot") {
         checkArguments(args, [typeOf(1, 5), typeOf(1, 5)])
         runtime("__dotLists")
@@ -174,6 +180,18 @@ fn listArguments(id: Int, args: Int, count: Int) -> Int uses workspace, console 
         runtime("__responseHeaderLines")
         return typeOf(2, 2)
     }
+    if count == 5 && named(id, "beginAnswer") {
+        checkArguments(args, [1, 1, 3, typeOf(1, 4), 1])
+        effect(128)
+        runtime("__startAnswer")
+        return 2
+    }
+    if count == 5 && named(id, "answerNumber") {
+        checkArguments(args, [1, 1, 3, 4, typeOf(1, 4)])
+        effect(128)
+        runtime("__answerRequest")
+        return 2
+    }
     if count == 1 && named(id, "keepCertificates") {
         checkArguments(args, [typeOf(1, 4)])
         effect(128)
@@ -186,6 +204,50 @@ fn listArguments(id: Int, args: Int, count: Int) -> Int uses workspace, console 
         effect(64)
         runtime("__runProgram")
         return typeOf(2, typeOf(1, 4))
+    }
+    if count == 5 && named(id, "startProgram") {
+        checkArguments(args, [typeOf(1, 3), typeOf(1, 3), 3, 4, 2])
+        effect(8192)
+        effect(64)
+        runtime("__startProgram")
+        return typeOf(2, 1)
+    }
+    if count == 3 && named(id, "replaceProgram") {
+        checkArguments(args, [typeOf(1, 3), typeOf(1, 3), 3])
+        effect(8192)
+        effect(64)
+        runtime("__replaceProgram")
+        return typeOf(2, 1)
+    }
+    if count == 4 && named(id, "talkProgram") {
+        checkArguments(args, [typeOf(1, 3), typeOf(1, 3), 3, 2])
+        effect(8192)
+        effect(64)
+        effect(4096)
+        runtime("__talkProgram")
+        return typeOf(2, typeOf(1, 1))
+    }
+    if count == 0 && named(id, "endConfined") {
+        effect(8192)
+        runtime("__endConfined")
+        return typeOf(2, 2)
+    }
+    if count == 0 && named(id, "processors") {
+        effect(8192)
+        runtime("__allowedProcessors")
+        return typeOf(1, 1)
+    }
+    if count == 1 && named(id, "useProcessors") {
+        checkArguments(args, [typeOf(1, 1)])
+        effect(8192)
+        runtime("__useProcessors")
+        return typeOf(2, 2)
+    }
+    if count == 5 && named(id, "confineProgram") {
+        checkArguments(args, [typeOf(1, 3), typeOf(1, 1), typeOf(1, 1), 1, 1])
+        effect(8192)
+        runtime("__confineProgram")
+        return typeOf(2, 2)
     }
     return -1
 }

@@ -181,7 +181,7 @@ fn eachVariable(id: Int, item: Int) -> Int uses workspace, console {
 // function, or nothing for the sum of the items themselves.
 fn readRound(id: Int, what: Int, item: Int) -> Round uses workspace, console {
     let at = cursor()
-    if arrow(at + 1) { return behindArrow(id, what, item) }
+    if arrow(at + 1) { return if returnsBehind(at) { calledRound(id, what, item) } else { behindArrow(id, what, item) } }
     if what != SUM || current() != 41 { return byName(id, what, item) }
     advance()
     let element = eachVariable(0, item)
@@ -192,12 +192,71 @@ fn readRound(id: Int, what: Int, item: Int) -> Round uses workspace, console {
 // Whether the jump behind a question leaves when it holds, and not when it fails.
 fn leavesWhenTrue(what: Int) -> Bool { return what == ANY || what == FIND }
 
+// Whether the function that starts at a token has a return of its own.
+fn returnsBehind(start: Int) -> Bool uses workspace, console {
+    let end = behindFunction(start)
+    var at = start + 2
+    var returns = false
+    var fails = 0
+    while at < end {
+        if arrow(at) {
+            at = if token(at + 1) == 123 { closing(at + 1, 123, 125) } else { behindStatement(at + 1) }
+        } else {
+            if named(token(at), "return") && token(at - 1) != 46 { returns = true }
+            if token(at) == 63 { fails = at }
+            at += 1
+        }
+    }
+    if returns && fails != 0 {
+        workSet(2, fails)
+        stop("E209 ? leaves the function around this => and return only what stands behind it, so do not use both here: write a match in place of ?, or put the steps into a function with a name")
+    }
+    return returns
+}
+
+// With a return it is a function of its own, which the loop calls. It gets the item and the
+// variables that it reads, like one that a program gives to a function. It may use everything,
+// because the function around it has to name all that its loop uses.
+fn calledRound(id: Int, what: Int, item: Int) -> Round uses workspace, console {
+    let at = cursor()
+    let element = eachVariable(0, item)
+    load(element)
+    if managed(item) {
+        if rowWords(item) > 0 { effect(64) }
+        keepValue()
+    }
+    pushValue()
+    enter()
+    let names = namesHere()
+    let note = noteIR()
+    if workGet(40) == 1 {
+        let own = functionBehind(at, functionTypeOf([item], if asks(what) { 2 } else { typeOf(4, 0) }, EVERYTHING), names, cursor())
+        compileInside(own)
+        workSet(note, own)
+    }
+    let own = workGet(note)
+    workSet(2, workGet(own + 2))
+    let given = [0, own, ownVariables(own)]
+    let variables = variablesOf(given)
+    if workGet(40) == 1 {
+        let changed = variablesWith(given, true)
+        for i in 0..changed.len / 2 { if changed[2 * i + 1] != 0 { showChange(lookup(changed[2 * i])) } }
+    }
+    giveVariables(variables)
+    invoke(own)
+    takeVariablesBack(variables, true)
+    exitLevel()
+    if current() == 44 { stop("E205 " + spelling(id) + " takes one expression") }
+    want(41)
+    var sites = emptyList<Int>()
+    if asks(what) { sites = [branch(leavesWhenTrue(what))] }
+    return Round { at: at, element: element, got: workGet(own + 4), sites: sites }
+}
+
 fn behindArrow(id: Int, what: Int, item: Int) -> Round uses workspace, console {
     let at = cursor()
     let element = eachVariable(identifier(), item)
     advance()
-    let around = workGet(BEHIND_ARROW)
-    workSet(BEHIND_ARROW, 1)
     var got = 2
     var sites = emptyList<Int>()
     if current() == 123 {
@@ -215,7 +274,6 @@ fn behindArrow(id: Int, what: Int, item: Int) -> Round uses workspace, console {
         got = expression(1)
         if got == 0 { givesNothing() }
     }
-    workSet(BEHIND_ARROW, around)
     if current() == 44 { stop("E205 " + spelling(id) + " takes one expression") }
     want(41)
     return Round { at: at, element: element, got: got, sites: sites }
@@ -346,10 +404,11 @@ fn roundOfStored(what: Int, item: Int, stored: Int) -> Round uses workspace, con
 // The list in the order of the values that the rounds have written.
 fn sortByKeys(each: Each, round: Round) uses workspace, console {
     let got = round.got
-    let key = if got == 2 || enumOf(got) != 0 && !managed(got) { 1 } else { got }
+    // Bytes lie in memory like a Text, and both compare byte by byte.
+    let key = if got == 2 || enumOf(got) != 0 && !managed(got) { 1 } else if got == 4 { 3 } else { got }
     if key != 1 && key != 3 && key != 5 {
         workSet(2, round.at)
-        stop("E206 sortedBy needs Int, Float or Text values, got " + describeType(got))
+        stop("E206 sortedBy needs Int, Float, Text or Bytes values, got " + describeType(got))
     }
     load(each.list)
     pushValue()

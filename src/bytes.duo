@@ -91,6 +91,11 @@ fn bufferCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__crcOf")
         return 1
     }
+    if sig == 4 && named(id, "floats32") {
+        effect(64)
+        runtime("__floats32")
+        return typeOf(1, 5)
+    }
     if sig == 44 && named(id, "dot32") {
         effect(64)
         runtime("__dotBytes")
@@ -100,6 +105,16 @@ fn bufferCall(id: Int, sig: Int) -> Int uses workspace, console {
         effect(64)
         runtime("__dotAt")
         return 5
+    }
+    if sig == 44 && named(id, "dot8") {
+        effect(64)
+        runtime("__dotNarrowBytes")
+        return 1
+    }
+    if sig == 414 && named(id, "dot8At") {
+        effect(64)
+        runtime("__dotNarrowAt")
+        return 1
     }
     if sig == 44 && named(id, "dot32Rows") {
         effect(64)

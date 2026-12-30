@@ -580,9 +580,18 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
 // The handle of a kept connection with this name, 0 for a reserved place and
 // -1 if all are in use.
 fn __linkFind(table: Int, text: Int, n: Int, limit: Int) -> Int {
+    // Each process begins at the place of its last one. If all began at the first place, each
+    // would have to pass those that the others have taken.
+    let from = __httpLater(__word(__LAST_KEPT) - 1, 0)
     var count = 0
-    var fd = __nextLink(table, 0)
-    while fd >= 0 {
+    var part = 0
+    var fd = __nextLink(table, from)
+    while part == 0 || fd >= 0 && fd < from {
+        if fd < 0 {
+            part = 1
+            fd = __nextLink(table, 0)
+            continue
+        }
         let e = __recordAt(table, fd)
         if __word(e) != 0 && __linkNamed(table, fd, text, n) {
             let id = __linkClaim(table, fd, text, n)
@@ -765,14 +774,25 @@ fn __linkFirst(id: Int, e: Int, most: Int) -> Int {
 }
 
 // What is there now, 0 when nothing is.
-fn __linkTake(fd: Int, room: Int) -> Int {
-    let data = __bytes(room, 0)
-    let n = __sys(45, fd, __addr(data, 0), room, 64, 0, 0)
-    if n == room { return __success(data, 1) }
-    if n >= 0 { return __success(__take(data, n), 1) }
-    __drop(data)
+fn __linkTake(fd: Int, most: Int) -> Int {
+    // Most answers are small and are there as a whole. Only behind a full page is it worth
+    // asking how much more there is.
+    let first = __min(most, 4096)
+    let n = __sys(45, fd, __SCRATCH, first, 64, 0, 0)
     if n == -11 || n == -4 { return 0 }
-    return __error("connection lost")
+    if n < 0 { return __error("connection lost") }
+    var more = 0
+    if n == first && most > first {
+        __store(__POLL, 0)
+        __sys(16, fd, 21531, __POLL, 0, 0, 0)
+        more = __min(__word(__POLL), most - first)
+    }
+    let data = __bytes(n + more, 0)
+    __copy(__addr(data, 0), __SCRATCH, n)
+    if more == 0 { return __success(data, 1) }
+    // An end or a fault comes again with the next look.
+    let k = __httpLater(__sys(45, fd, __addr(data, 0) + n, more, 64, 0, 0), 0)
+    return __success(if k == more { data } else { __take(data, n + k) }, 1)
 }
 
 // What the connection takes without waiting, from a position on. The result is the next
@@ -820,7 +840,11 @@ fn __sendSome(id: Int, data: Int, from: Int) -> Int {
 // does not have to wait, because it is gone or has contents in memory.
 fn __linkWatch(id: Int, events: Int) -> Int {
     let e = __linkEntry(id)
-    if e == 0 { return -1 }
+    if e == 0 {
+        // An answer that waits for its client, unless that has had its time.
+        let answer = if events == 4 { __ownAnswer(id) } else { 0 }
+        return if answer == 0 || __word(answer + 56) > 0 && __word(answer + 16) <= __word(__word(__POOL) + 16) { -1 } else { events * 4294967296 + id % 4294967296 }
+    }
     let hold = __word(e + 48)
     if events == 1 && __word(e + 40) != 0 && (__word(e + 56) != 0 || hold != 0 && __word(hold) == 1) { return -1 }
     return events * 4294967296 + id % 4294967296
@@ -900,12 +924,9 @@ fn __receiveData(id: Int, most: Int, wait: Int) -> Int {
     let end = __nanos() + wait * 1000000
     let e = __linkEntry(id)
     if __word(e + 40) != 0 { return __secureReceive(fd, e, most, end) }
-    let place = __POLL
     while true {
         if wait > 0 && !__linkReady(fd, 1, end) { return __error("timed out") }
-        __store(place, 0)
-        __sys(16, fd, 21531, place, 0, 0, 0)
-        let result = __linkTake(fd, __min(__httpLater(__word(place), 1), most))
+        let result = __linkTake(fd, most)
         if result != 0 { return result }
         if wait == 0 { return __error("timed out") }
     }

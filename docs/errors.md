@@ -39,7 +39,7 @@ A new declaration starts, or the file ends, while the body of a function is stil
 
 ## E103 Something else stands outside of the functions
 
-Outside of functions a program has only `use`, `const`, `record`, `enum`, `fn` and `test`. A variable cannot stand there. Pass values as parameters, or write a constant with `const LIMIT = 5` or `const SIZES: List<Int> = [1, 2]`.
+Outside of functions a program has only `use`, `const`, `var`, `record`, `enum`, `fn` and `test`. A `let` cannot stand there. Pass values as parameters, or write a constant with `const LIMIT = 5` or `const SIZES: List<Int> = [1, 2]`.
 
 ## E104 A name or a value is missing
 
@@ -138,7 +138,7 @@ A `Decimal` has `+`, `-` and `*`, but no `/` and no `%`, because you have to say
 
 ## E208 This name cannot change
 
-Only a name that is declared with `var` can change. Parameters, the variable of a `for` loop, the names of a `match` arm and constants never change. Copy them into a `var` first.
+Only a name that is declared with `var` can change. Parameters, the variable of a `for` loop, the names of a `match` arm and constants never change. Copy them into a `var` first. A [variable of the process](language.md#variables-of-the-process) changes only as a whole: `var all = exchange(prices, emptyMap())`, then the change, then `prices = all`.
 
 ```duoryn
 fn countdown(from: Int) {
@@ -206,7 +206,7 @@ A function that takes a function gets a version for each argument. One that call
 
 ## E303 A permission is missing
 
-A function may do only what stands behind `uses` in its head, for itself and for everything it calls. The message names the permission and the line that needs it, and it ends with the list to write. Without `uses` a function may only print.
+A function may do only what stands behind `uses` in its head, for itself and for everything it calls. The message names the permission and the line that needs it, and it ends with the list to write. `duoryn check FILE --fix` writes all of them for you. Without `uses` a function may only print.
 
 ```duoryn
 fn load(path: Text) -> Result<Text> uses files {

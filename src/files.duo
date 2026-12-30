@@ -63,6 +63,11 @@ fn fileCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__fileInfo")
         return typeOf(2, typeOf(1, 1))
     }
+    if named(id, "diskSpace") && sig == 3 {
+        effect(4)
+        runtime("__diskSpace")
+        return typeOf(2, typeOf(1, 1))
+    }
     if named(id, "fileInfo") && sig == 4 {
         effect(4)
         runtime("__openedInfo")
@@ -77,6 +82,17 @@ fn folderCall(id: Int, sig: Int) -> Int uses workspace, console {
         effect(4)
         runtime("__listDir")
         return typeOf(2, typeOf(1, 3))
+    }
+    if named(id, "setFileMode") && sig == 31 {
+        effect(4)
+        runtime("__setFileMode")
+        return typeOf(2, 2)
+    }
+    if named(id, "writeOutputTo") && sig == 3 {
+        effect(4)
+        effect(1)
+        runtime("__writeOutputTo")
+        return typeOf(2, 2)
     }
     if named(id, "createDir") && sig == 3 {
         effect(4)

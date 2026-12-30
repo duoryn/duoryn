@@ -1,0 +1,104 @@
+// The readiness queues of a server.
+
+// Each connection belongs to one of several queues by its number, and each worker looks at one
+// of them. With a single one, all workers wait for its lock when many answers leave at once.
+// About four workers share a queue, so the next request mostly finds a free one there.
+//
+// All workers of a queue can be busy for long while others sleep. A worker that sees this when
+// it becomes busy calls the supervisor. As long as some queue has no free worker, that one
+// looks every millisecond, and rings when requests wait although workers are free elsewhere.
+// One worker of each queue hears the bell and takes requests until nothing is left anywhere.
+//
+// The words of the pool: the number of queues at +1240, 1 at +1248 while the supervisor looks
+// every millisecond, the queues from +1256 on and the bell at +1384.
+fn __queueAt(i: Int) -> Int { return __word(__word(__POOL) + 1256 + 8 * i) }
+fn __queueOf(fd: Int) -> Int { return __queueAt(fd % __word(__word(__POOL) + 1240)) }
+
+fn __serverQueues(workers: Int) {
+    let pool = __word(__POOL)
+    let count = __max(1, __min(16, workers / 4))
+    __store(pool + 1240, count)
+    let bell = __sys(290, 0, 526336, 0, 0, 0, 0)
+    if bell < 0 { __fail("cannot allocate server state\n") }
+    __store(pool + 1384, bell)
+    // Every ring is an event of its own.
+    __store(__EVENT, 2147483649)
+    __store(__EVENT_DATA, bell)
+    for i in 0..count {
+        let queue = __sys(291, 524288, 0, 0, 0, 0, 0)
+        if queue < 0 || __sys(233, queue, 1, bell, __EVENT, 0, 0) != 0 { __fail("cannot allocate server state\n") }
+        __store(pool + 1256 + 8 * i, queue)
+    }
+}
+
+fn __closeQueues() {
+    let pool = __word(__POOL)
+    for i in 0..__word(pool + 1240) { __sys(3, __queueAt(i), 0, 0, 0, 0, 0) }
+    __sys(3, __word(pool + 1384), 0, 0, 0, 0, 0)
+}
+
+// The number of a queue in which events wait, or -1. The search begins behind this one.
+fn __queueWaits(behind: Int) -> Int {
+    let count = __word(__word(__POOL) + 1240)
+    for i in 0..count { __store(__QUEUE_LOOKS + 8 * i, 4294967296 + __queueAt(i)) }
+    if __sys(7, __QUEUE_LOOKS, count, 0, 0, 0, 0) <= 0 { return -1 }
+    for i in 1..count + 1 {
+        let at = (behind + i) % count
+        if __word(__QUEUE_LOOKS + 8 * at) >= 281474976710656 { return at }
+    }
+    return -1
+}
+
+// Whether a worker of this queue has nothing to do.
+fn __queueHasFree(queue: Int) -> Bool {
+    let pool = __word(__POOL)
+    let workers = __word(pool + 80)
+    var i = queue
+    while i < __word(pool + 1168) {
+        let slot = __httpSlot(i)
+        if (i < workers || i >= workers + __word(__JOB_COUNT)) && __word(slot) > 0 && __word(slot + 8) == 0 { return true }
+        i += __word(pool + 1240)
+    }
+    return false
+}
+
+fn __queueIsFull() -> Bool {
+    for i in 0..__word(__word(__POOL) + 1240) { if !__queueHasFree(i) { return true } }
+    return false
+}
+
+// A worker begins with a request at this tick.
+fn __workerBegins(slot: Int, tick: Int) {
+    let pool = __word(__POOL)
+    __store(slot + 8, tick)
+    // Two that begin at the same moment see each other.
+    __cas(slot + 8, tick, tick)
+    if __word(pool + 1248) == 0 && __word(pool + 1240) > 1 && !__queueHasFree((__word(__OWNER) / 2 - 1) % __word(pool + 1240)) { __watchQueues() }
+}
+
+fn __watchQueues() {
+    let pool = __word(__POOL)
+    if __word(pool + 1240) > 1 && __cas(pool + 1248, 0, 1) { __httpCalls(pool) }
+}
+
+// What the supervisor does every millisecond while some queue has no free worker.
+fn __lookAtQueues() {
+    let pool = __word(__POOL)
+    if __word(pool + 1248) == 0 { return }
+    if !__queueIsFull() {
+        __store(__FULL_LOOKS, __word(__FULL_LOOKS) + 1)
+        if __word(__FULL_LOOKS) < 50 { return }
+        __cas(pool + 1248, 1, 0)
+        // Somebody may have become busy just before that.
+        if __queueIsFull() { __cas(pool + 1248, 0, 1) }
+    }
+    __store(__FULL_LOOKS, 0)
+    if __queueWaits(0) < 0 { return }
+    for i in 0..__word(pool + 1240) {
+        if __queueHasFree(i) {
+            __store(__EVENT, 1)
+            __sys(1, __word(pool + 1384), __EVENT, 8, 0, 0, 0)
+            return
+        }
+    }
+}

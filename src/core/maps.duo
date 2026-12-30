@@ -301,6 +301,8 @@ fn __mapItem(m: Int, name: Int, owned: Int) -> Int {
 
 fn __noKey(m: Int, name: Int) {
     var key = 0
+    // Bytes need not be a text.
+    if __textKeys(m) && !__valid(__solid(__dup(name))) { __fail("the map has no key with these bytes\n") }
     if __textKeys(m) { key = __quote(__excerpt(name, 0)) } else { key = __intText(name) }
     __fail(__join(__join("the map has no key ", key), "\n"))
 }

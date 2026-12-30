@@ -1,5 +1,5 @@
-"""ML-KEM-768 of FIPS 203 by its definitions, for tests only: slow, and without
-the fast transform that std/quantum.duo uses. tests/quantum_fuzz.py compares
+"""ML-KEM-768 (k = 3) and ML-KEM-1024 (k = 4) of FIPS 203 by their definitions,
+for tests only: slow, and without the fast transform that std/quantum.duo uses. tests/quantum_fuzz.py compares
 this model with OpenSSL where that is new enough."""
 import hashlib
 
@@ -47,19 +47,21 @@ def narrow(f, bits): return [((x << bits + 1) + Q) // (2 * Q) % (1 << bits) for 
 def wider(f, bits): return [(2 * Q * x + (1 << bits)) >> bits + 1 for x in f]
 
 
-def pair(secret):
+def pair(secret, k=3):
     """The public key, and the secret polynomials after the transform."""
-    both = hashlib.sha3_512(secret[:32] + b"\3").digest()
-    hidden = [forward(noise(both[32:], i)) for i in range(3)]
-    rows = [add(forward(noise(both[32:], 3 + i)), *(product(spread(both[:32] + bytes([j, i])), hidden[j]) for j in range(3))) for i in range(3)]
+    both = hashlib.sha3_512(secret[:32] + bytes([k])).digest()
+    hidden = [forward(noise(both[32:], i)) for i in range(k)]
+    rows = [add(forward(noise(both[32:], k + i)), *(product(spread(both[:32] + bytes([j, i])), hidden[j]) for j in range(k))) for i in range(k)]
     return b"".join(pack(r, 12) for r in rows) + both[:32], hidden
 
 
 def encrypt(key, text, seed):
-    once = [forward(noise(seed, i)) for i in range(3)]
-    parts = [add(inverse(add(*(product(spread(key[1152:] + bytes([i, j])), once[j]) for j in range(3)))), noise(seed, 3 + i)) for i in range(3)]
-    last = add(inverse(add(*(product(unpack(key[384 * i:384 * i + 384], 12), once[i]) for i in range(3)))), noise(seed, 6), wider(unpack(text, 1), 1))
-    return b"".join(pack(narrow(p, 10), 10) for p in parts) + pack(narrow(last, 4), 4)
+    k = len(key) // 384
+    once = [forward(noise(seed, i)) for i in range(k)]
+    parts = [add(inverse(add(*(product(spread(key[384 * k:] + bytes([i, j])), once[j]) for j in range(k)))), noise(seed, k + i)) for i in range(k)]
+    last = add(inverse(add(*(product(unpack(key[384 * i:384 * i + 384], 12), once[i]) for i in range(k)))), noise(seed, 2 * k), wider(unpack(text, 1), 1))
+    few, more = {3: (4, 10), 4: (5, 11)}[k]
+    return b"".join(pack(narrow(p, more), more) for p in parts) + pack(narrow(last, few), few)
 
 
 def wrap(key, text):
@@ -68,9 +70,11 @@ def wrap(key, text):
     return encrypt(key, text, both[32:]), both[:32]
 
 
-def unwrap(secret, sent):
-    key, hidden = pair(secret)
-    sums = add(*(product(hidden[i], forward(wider(unpack(sent[320 * i:320 * i + 320], 10), 10))) for i in range(3)))
-    text = pack(narrow([(a - b) % Q for a, b in zip(wider(unpack(sent[960:], 4), 4), inverse(sums))], 1), 1)
+def unwrap(secret, sent, k=3):
+    key, hidden = pair(secret, k)
+    few, more = {3: (4, 10), 4: (5, 11)}[k]
+    size = 32 * more
+    sums = add(*(product(hidden[i], forward(wider(unpack(sent[size * i:size * i + size], more), more))) for i in range(k)))
+    text = pack(narrow([(a - b) % Q for a, b in zip(wider(unpack(sent[size * k:], few), few), inverse(sums))], 1), 1)
     again, shared = wrap(key, text)
     return shared if again == sent else hashlib.shake_256(secret[32:] + sent).digest(32)

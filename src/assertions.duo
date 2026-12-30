@@ -75,7 +75,7 @@ fn assertion() uses workspace, console {
     }
     let left = kept(t)
     advance()
-    if precedence(op) == 4 && t != 3 && t != 5 && !isExact(t) { combine(op, t) }
+    if precedence(op) == 4 && t != 3 && t != 4 && t != 5 && !isExact(t) { combine(op, t) }
     expectRight(t)
     if precedence(op) == 3 {
         // Whether a Text equals Bytes can be asked in both orders.
@@ -166,7 +166,7 @@ fn kept(t: Int) -> Int uses workspace, console {
 // Compare two kept values, with the answer in RAX.
 fn compareKept(op: Int, t: Int, left: Int, right: Int) uses workspace, console {
     load(left)
-    if (t == 3 || isExact(t)) && precedence(op) == 4 {
+    if (t == 3 || t == 4 || isExact(t)) && precedence(op) == 4 {
         pushValue()
         runtime("__dup")
         pushValue()

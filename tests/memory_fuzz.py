@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Random programs with types of their own that stand in each other: records and enums that contain themselves in lists,
 Options, Results and maps, parts of texts, buffers and lists that share memory, places deep inside a value that change
-while others read it, loops that leave early, and work in other processes. Python runs the same program with values that
+while others read it, loops that leave early, functions behind => that return early and change what is around them,
+variables of the process, and work in other processes. Python runs the same program with values that
 never change. Some programs end with a failure. No memory may be left at the end.
 
     python3 tests/memory_fuzz.py --seed 1 --seconds 60
@@ -14,7 +15,13 @@ P = 1000003
 INTS = [0, 1, 2, 3, 5, 7, 8, 9, 100, 255, 256, -1, -2, 1000]
 FAR = [2 ** 63 - 1, -2 ** 63, 2 ** 62, -2 ** 62, 2 ** 61, 2 ** 32, 2 ** 31, 8 * 2 ** 58, 1 - 2 ** 63]
 TEXTS = ["", "a", "bc", "key", "x y", "sixteen bytes ok", "a text that needs memory of its own"]
-KEYS = {"Text": ["", "a", "key", "a key that needs memory of its own"], "Int": [0, 1, -7, 2 ** 40]}
+KEYS = {"Text": ["", "a", "key", "a key that needs memory of its own"], "Int": [0, 1, -7, 2 ** 40], "Bytes": [b"", b"a", b"\0\xff", b"\x07" * 40]}
+
+
+def key_text(q):
+    """A key as it stands in the program."""
+    if isinstance(q, bytes): return f"bytes({len(q)}, {q[0]})" if len(set(q)) == 1 else '""' if not q else "partOfBytes(bytes(1) + bytes(3, 255), 0, 2)"
+    return json.dumps(q) if isinstance(q, str) else str(q) if q >= 0 else f"(0 - {-q})"
 
 
 class Stop(Exception): """The program fails here."""
@@ -22,10 +29,18 @@ class Skip(Exception): """Too much work or too large values."""
 class Leave(Exception): """A result, a break or a continue."""
 
 
+class World(dict):
+    """The variables of the process. Each one is worked out at its first use."""
+    def __init__(self, first): self.first = first
+    def __missing__(self, n):
+        self[n] = self.first[n]({})
+        return self[n]
+
+
 class Program:
     def __init__(self, rng):
         self.r, self.n, self.out, self.steps, self.lines, self.functions, self.loops, self.result, self.pure = rng, 0, [], 0, [], [], 0, None, False
-        self.arrows, self.filed, self.favorite = 0, .1, None
+        self.arrows, self.filed, self.favorite, self.asks, self.world, self.inArrow = 0, .1, None, True, {}, 0
         self.simple = ["Int", "Int", "Bool", "Text", "Text", "Bytes"]
         self.records, self.enums = [None] * rng.randint(1, 3), [None] * rng.randint(1, 3)
         # A type stands in another one directly only when that one comes later, so every value ends.
@@ -45,7 +60,7 @@ class Program:
         if k < .6: return ("List", self.type(depth - 1))
         if k < .72: return ("Option", self.type(depth - 1))
         if k < .78: return ("Result", self.type(depth - 1))
-        if k < .85: return ("Map", r.choice(["Text", "Int"]), self.type(depth - 1))
+        if k < .85: return ("Map", r.choice(["Text", "Int", "Bytes"]), self.type(depth - 1))
         known = [("rec", i) for i in range(min(records, len(self.records)))] + [("enum", i) for i in range(min(enums, len(self.enums)))]
         return r.choice(known) if known else r.choice(self.simple)
 
@@ -143,6 +158,8 @@ class Program:
                 guards = (*guards, (code, run))
                 walk(*self.item(code, run), t[1], depth - 1, guards)
         for n, (t, _) in list(self.scope.items()): walk(n, lambda env, n=n: env[n], t, 3)
+        if not self.pure and self.r.random() < .3:
+            for n, t in self.globals: walk(n, lambda env, n=n: self.world[n], t, 3)
         return found
 
     def item(self, code, run):
@@ -227,7 +244,7 @@ class Program:
     def key(self, t):
         if self.r.random() < .2: return self.expression(t, 1)
         v = self.r.choice(KEYS[t])
-        return json.dumps(v) if t == "Text" else str(v) if v >= 0 else f"(0 - {-v})", lambda env: v
+        return key_text(v), lambda env: v
 
     def small(self, depth):
         """An Int from 0 to 9."""
@@ -268,7 +285,8 @@ class Program:
             self.step()
             v = e[1](env)
             names, b = runs[v[0]]
-            return b({**env, **dict(zip(names, v[1:]))})
+            env.update(zip(names, v[1:]))
+            return b(env)
         return f"(match {e[0]} {{ {' '.join(parts)} }})", run
 
     def arms(self, t):
@@ -279,11 +297,59 @@ class Program:
     def arrow(self, item, t, depth):
         n = self.fresh()
         self.scope[n] = (item, False)
+        if self.r.random() < .35 and self.inArrow < 2 and len(self.lines) < 400:
+            e = self.steps_behind(t)
+            del self.scope[n]
+            def leaves(env, x):
+                env[n] = x
+                return e[1](env)
+            return f"{n} => {{\n{e[0]}\n}}", leaves
         self.arrows += 1
         e = self.expression(t, depth)
         self.arrows -= 1
         del self.scope[n]
-        return f"{n} => {e[0]}", lambda env, x: e[1]({**env, n: x})
+        def run(env, x):
+            env[n] = x
+            return e[1](env)
+        return f"{n} => {e[0]}", run
+
+    def steps_behind(self, t):
+        """Several steps with a return among them, and a last line that gives the value or leaves on all its ways."""
+        r = self.r
+        kept = self.lines, self.loops, self.result, self.arrows, self.asks, self.indent, self.favorite, dict(self.scope)
+        self.lines, self.loops, self.result, self.arrows, self.asks, self.indent, self.favorite = [], 0, t, 0, False, 3, None
+        self.inArrow += 1
+        body = []
+        for _ in range(r.choice([0, 1, 1, 2])): body += self.statement()
+        body += self.leave()
+        last = self.ending(t)
+        self.inArrow -= 1
+        lines = self.lines
+        self.lines, self.loops, self.result, self.arrows, self.asks, self.indent, self.favorite, self.scope = kept
+        self.lines += [l for l in lines if l.startswith("fn h")]
+        def run(env):
+            try:
+                for s in body:
+                    self.step()
+                    s(env)
+                return last[1](env)
+            except Leave as e:
+                if e.args[0] != "return": raise
+                return e.args[1]
+        return "\n".join([l for l in lines if not l.startswith("fn h")] + [last[0]]), run
+
+    def ending(self, t):
+        """The last line of a function: a value, or a choice whose parts all leave."""
+        a = self.expression(t, self.r.choice([0, 1, 2]))
+        # A line that starts with [ goes on with the value in the line above.
+        if self.r.random() < .6: return a if a[0][0] != "[" else (f"return {a[0]}", a[1])
+        b = self.expression(t, 1)
+        if self.r.random() < .5:
+            c = self.expression("Bool", 1)
+            return f"if {c[0]} {{ return {a[0]} }} else {{ return {b[0]} }}", lambda env: a[1](env) if c[1](env) else b[1](env)
+        o = self.expression(("Option", "Int"), 1)
+        x = self.fresh()
+        return f"match {o[0]} {{ Some({x}) {{ if {x} > 1 {{ return {a[0]} }} else {{ return {b[0]} }} }} None {{ return {b[0]} }} }}", lambda env: (lambda v: a[1](env) if v[0] == "Some" and v[1] > 1 else b[1](env))(o[1](env))
 
     def whole(self, n):
         if not -2 ** 63 <= n < 2 ** 63: raise Stop
@@ -299,6 +365,14 @@ class Program:
             fits = [f for f in self.functions if f["result"] == t and (f["pure"] or not self.pure)]
             if fits: return self.call(r.choice(fits), depth)
         if k < .56: return self.branches(t, depth)
+        fits = [] if self.pure else [n for n, x in self.globals if x == t]
+        if fits and k < .7:
+            n, e = r.choice(fits), self.expression(t, depth - 1)
+            def swap(env):
+                v = e[1](env)
+                old, self.world[n] = self.world[n], v
+                return old
+            return f"exchange({n}, {e[0]})", swap
         if k < .62:
             word = r.choice(["Option", "Result"])
             a, b = self.expression((word, t), depth - 1), self.expression(t, depth - 1)
@@ -462,6 +536,7 @@ class Program:
         if k in (5, 6):
             x = self.type(1)
             e, a = self.expression(("List", x), d), self.arrow(x, t[1], d)
+            if not self.pure and r.random() < .3: return f"({e[0]}).mapped({a[0]})", lambda env: tuple(a[1](env, v) for v in e[1](env))
             return f"({e[0]}).map({a[0]})", lambda env: tuple(a[1](env, v) for v in e[1](env))
         if k == 7:
             n, v = self.small(d), self.expression(t[1], d)
@@ -577,7 +652,7 @@ class Program:
                 t = t[1]
             else:
                 q = r.choice(KEYS[t[1]])
-                code += f"[{json.dumps(q) if t[1] == 'Text' else q}]"
+                code += f"[{key_text(q)}]"
                 if q == -7: return self.print()
                 steps.append(lambda env, v, q=q: (q,))
                 t = t[2]
@@ -652,7 +727,7 @@ class Program:
             return run
         if t[0] == "Map" and k < .75:
             q, v = r.choice(KEYS[t[1]][:3]), self.expression(t[2], depth)
-            key = json.dumps(q) if t[1] == "Text" else f"(0 - {-q})" if q < 0 else str(q)
+            key = key_text(q)
             gone = r.random() < .3
             self.add(front + (f"{code}.remove({key})" if gone else f"{code}.put({key}, {v[0]})" if r.random() < .5 or q == -7 else f"{code}[{key}] = {v[0]}") + end)
             def run(env):
@@ -779,7 +854,7 @@ class Program:
 
     def question(self):
         """A failure of a call goes to the caller."""
-        if self.result is None or self.result[0] != "Result": return self.leave()
+        if self.result is None or self.result[0] != "Result" or not self.asks: return self.leave()
         t, n = self.type(1), self.fresh()
         e = self.expression(("Result", t), 2)
         self.add(f"let {n} = ({e[0]})?")
@@ -807,6 +882,18 @@ class Program:
             except Stop: self.out.append("failed")
         return [run]
 
+    def remember(self):
+        """A new value for a variable of the process."""
+        if self.pure or not self.globals: return self.change()
+        n, t = self.r.choice(self.globals)
+        e = self.expression(t, self.r.choice([0, 1, 2, 3]))
+        self.add(f"{n} = {e[0]}")
+        def run(env):
+            v = e[1](env)
+            self.world[n] # the old value is worked out first, and that can fail
+            self.world[n] = v
+        return [run]
+
     def statement(self):
         k = self.r.random()
         if self.indent > 4 or len(self.lines) > 260: return self.declare() if k < .3 else self.print() if k < .5 else self.change()
@@ -818,7 +905,8 @@ class Program:
         if k < .8: return self.choose()
         if k < .87: return self.leave()
         if k < .91: return self.question()
-        if k < .925: return self.parallel()
+        if k < .925 and not self.inArrow: return self.parallel()
+        if k < .96: return self.remember()
         return self.print()
 
     # Functions
@@ -843,7 +931,7 @@ class Program:
             f["result"] = r.choice(self.simple)
             if r.random() < .4: reads, f["result"], f["params"] = True, "Int", [(f["params"][0][0], r.choice(["Bytes", ("Option", "Bytes")]))]
         self.scope, self.loops, self.result, self.pure = {n: (t, False) for n, t in f["params"]}, 0, f["result"], pure
-        uses = "" if pure else " uses console, files"
+        uses = "" if pure else " uses console, files, workspace"
         self.lines.append(f"fn {f['name']}({', '.join(f'{n}: {self.name(t)}' for n, t in f['params'])})" + (f" -> {self.name(f['result'])}" if f["result"] else "") + uses + " {")
         # Lines that a helper adds in the middle stand in front of the function.
         start, body = len(self.lines) - 1, []
@@ -856,7 +944,8 @@ class Program:
                 (n, t), = f["params"]
                 g = self.show(t)
                 e = f"{g[0]}(1, {n})", lambda env: g[1](1, env[n])
-            self.add(f"return {e[0]}")
+            if not reads and r.random() < .3: e = self.ending(f["result"])
+            self.add(e[0] if e[0].startswith(("if ", "match ", "return ")) else f"return {e[0]}")
             def end(env): raise Leave("return", e[1](env))
             body.append(end)
         self.lines.append("}")
@@ -882,12 +971,26 @@ class Program:
             u, g = ("List<T>", "<T>") if t == "List" else (t, "")
             self.lines.append(f"fn partOf{t}{g}(v: {u}, i: Int, n: Int) -> {u} {{ return v.slice(min(i, v.len), min(i + n, v.len)) }}")
             self.lines.append(f"fn cut{t}{g}(v: {u}, i: Int, n: Int) -> {u} {{ return v.slice(i, i + n) }}")
+        self.lines.append("fn mapped<A, B>(items: List<A>, work: fn(A) -> B uses console, files, workspace) -> List<B> uses console, files, workspace {\nvar out = emptyList<B>()\nfor one in items { out.push(work(one)) }\nreturn out\n}")
+        self.globals, self.world, self.pure, self.asks, self.indent, self.loops, self.result = [], {}, True, True, 0, 0, None
+        for k in range(self.r.choice([0, 1, 2, 3])):
+            t = self.type(2)
+            if t[0] not in ("List", "Map", "Option"): t = self.r.choice([("Option", t), ("List", t)])
+            e = self.literal(t, 2)
+            self.lines.append(f"var w{k}: {self.name(t)} = {e[0]}")
+            self.world[f"w{k}"] = e[1]
+            self.globals.append((f"w{k}", t))
+        first = dict(self.world)
         for k in range(self.r.randint(2, 6)): self.function(k)
         work = self.function(0, True)
-        self.lines += ["fn main() uses console, files {", "    work()", "    print(memoryLive())", "}"]
+        # What the variables of the process still keep is given back before the count.
+        gone = [f"    {n} = " + {"List": "emptyList()", "Map": "emptyMap()", "Option": f"None<{self.name(t[1])}>()"}[t[0]] for n, t in self.globals]
+        self.lines += ["fn main() uses console, files, workspace {", "    work()", *gone, "    print(memoryLive())", "}"]
         self.out, self.steps, self.failed = [], 0, False
         try:
+            self.world = World(first)
             work["run"]({})
+            for n in first: self.world[n]
             self.out.append("0")
         except Stop: self.failed = True
         except Leave: pass

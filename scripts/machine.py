@@ -25,8 +25,8 @@ IMPLICIT = {"mul": "rax rdx", "cdqe": "rax", "cpuid": "rax rcx rdx", "xgetbv": "
 # The instructions that change nothing else. With one operand IMUL does, see changes.
 PLAIN = set("""adc add and bsf bsr bswap bts cmova cmovae cmove cmp dec imul inc lea mov movzx neg not or pop push ror sar seta setbe sete shl shld shr
     sub test tzcnt xchg xor ja jae jb jbe je jg jl jle jmp jne jnp jns jp js prefetcht0 vzeroupper
-    addpd addsd cvtps2pd cvtsi2sd cvtss2sd cvttsd2si movapd movaps movd movdqa movdqu movq movsd movupd mulpd mulsd paddb pand pcmpeqb pcmpgtb
-    pminub pmovmskb por pshufd punpcklbw punpcklqdq punpcklwd pxor subsd ucomisd unpckhpd unpcklpd vmovdqa vmovdqu""".split())
+    addpd addsd cvtps2pd cvtsi2sd cvtss2sd cvttsd2si movapd movaps movd movdqa movdqu movq movsd movupd mulpd mulsd paddb paddd pand pcmpeqb pcmpgtb
+    pmaddwd pminub pmovmskb por pshufd punpcklbw punpcklqdq punpcklwd pxor subsd ucomisd unpckhpd unpcklpd vmovdqa vmovdqu""".split())
 
 
 def leading(power, bits):

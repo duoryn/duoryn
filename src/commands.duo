@@ -9,6 +9,7 @@ fn describeType(t: Int) -> Text uses workspace {
     if kind(t) == 5 { return "Option<" + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 3 { return fullName(workGet(t + 1)) }
     if kind(t) == 6 { return "Map<Text, " + describeType(workGet(t + 1)) + ">" }
+    if kind(t) == 11 { return "Map<Bytes, " + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 7 { return "Map<Int, " + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 10 { return functionTypeText(t) }
     if kind(t) == 4 { return ownTypeParameter(workGet(t + 1)) }
@@ -66,7 +67,7 @@ fn signatureText(f: Int) -> Text uses workspace {
 }
 
 fn signatureOf(f: Int) -> Text uses workspace {
-    if workGet(f + 48) == 2 { return "const " + fullName(workGet(f)) + ": " + describeType(workGet(f + 4)) }
+    if workGet(f + 48) == 2 { return if workGet(f + 19) == 1 { "var " } else { "const " } + fullName(workGet(f)) + ": " + describeType(workGet(f + 4)) }
     workSet(NAMING, f)
     var text = "fn " + fullName(workGet(f))
     if generic(f) {

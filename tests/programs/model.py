@@ -209,19 +209,27 @@ def f32(l): return b"".join(struct.pack("<f", x) for x in l)
 def g32(b): return struct.unpack("<%df" % (len(b) // 4), b)
 
 
+def eight(a, b, L):
+    n = len(a) // 8 * 8
+    s = [dot(a[k:n:8], b[k:n:8], L) for k in range(8)]
+    r = s[0] + s[2] + (s[4] + s[6]) + (s[1] + s[3] + (s[5] + s[7]))
+    for x, y in zip(a[n:], b[n:]): r += x * y
+    return r
+
+
 def dot32(a, b, L):
     if len(a) != len(b) or len(a) % 4: raise Stop(L, "?")
-    return dot(g32(a), g32(b), L)
+    return eight(g32(a), g32(b), L)
 
 
 def dot32at(m, o, v, L):
     if len(v) % 4 or o < 0 or o + len(v) > len(m): raise Stop(L, "?")
-    return dot(g32(m[o:o + len(v)]), g32(v), L)
+    return eight(g32(m[o:o + len(v)]), g32(v), L)
 
 
 def rows(m, v, L):
     if len(v) == 0 or len(v) % 4 or len(m) % len(v): raise Stop(L, "?")
-    return tuple(dot(g32(m[i:i + len(v)]), g32(v), L) for i in range(0, len(m), len(v)))
+    return tuple(eight(g32(m[i:i + len(v)]), g32(v), L) for i in range(0, len(m), len(v)))
 
 
 def find(l, f):

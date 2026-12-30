@@ -153,11 +153,11 @@ fn main() { print([1, 2) }
 
 fn main() { }
 }
-=> 2:1 E103 expected fn, record, enum, const, test or use, found }
+=> 2:1 E103 expected fn, record, enum, const, var, test or use, found }
 
 let limit = 5
 fn main() { }
-=> 1:1 E103 expected fn, record, enum, const, test or use, found let, a constant is written const limit = 5 or const sizes: List<Int> = [1, 2]
+=> 1:1 E103 expected fn, record, enum, const, var, test or use, found let, a constant is written const limit = 5 or const sizes: List<Int> = [1, 2]
 
 record P { x: Int x: Int }
 fn main() { }
@@ -258,7 +258,7 @@ fn main() { }
 
 fn main() { print(1) } // ok
 # comment
-=> 2:1 E103 expected fn, record, enum, const, test or use, found #, a comment starts with //
+=> 2:1 E103 expected fn, record, enum, const, var, test or use, found #, a comment starts with //
 
 fn main() { let r = readText("a") print(r) }
 => 1:35 E206 print cannot show a Result<Text>, r in line 1 is a Result, write ? behind readText(...) there, or take it apart with match
@@ -270,14 +270,14 @@ fn main() uses files { print(readText("a")) }
 => 1:24 E206 print cannot show a Result<Text>, a ? behind the call passes its failure on, getOr(value) replaces it and match handles it
 
 async fn main() { }
-=> 1:1 E103 expected fn, record, enum, const, test or use, found async, functions take no modifiers
+=> 1:1 E103 expected fn, record, enum, const, var, test or use, found async, functions take no modifiers
 
 pub fn main() { }
-=> 1:1 E103 expected fn, record, enum, const, test or use, found pub, every declaration is open to other files, private in front of it keeps it to its own
+=> 1:1 E103 expected fn, record, enum, const, var, test or use, found pub, every declaration is open to other files, private in front of it keeps it to its own
 
 import http
 fn main() { }
-=> 1:1 E103 expected fn, record, enum, const, test or use, found import, a module is loaded with use name
+=> 1:1 E103 expected fn, record, enum, const, var, test or use, found import, a module is loaded with use name
 
 use nowhere
 fn main() { }
@@ -352,13 +352,13 @@ fn main() { print(part(bytes(5)).len) }
 
 fn load() -> Text { return readText("a").getOr("") }
 fn main() uses files { print(load()) }
-=> 1:4 E303 missing permission files in function load, readText in line 1 needs files. Write uses files
+=> 1:4 E303 missing permission files in function load, readText in line 1 needs files. Write uses files, or run duoryn check --fix
 
 fn main() {
     let time = monotonicNanos()
     print(time)
 }
-=> 1:4 E303 missing permission clock in function main, monotonicNanos in line 2 needs clock. Write uses console, clock
+=> 1:4 E303 missing permission clock in function main, monotonicNanos in line 2 needs clock. Write uses console, clock, or run duoryn check --fix
 
 fn main() peak 1KiB {
     let data = bytes(5000)
@@ -645,7 +645,7 @@ fn main() uses console { print(1) }
 record K { f: fn(Int) -> Int uses files }
 fn g(f: fn(Int) -> Int uses files) -> Int uses none { let k = K { f: f } return k.f(1) }
 fn main() uses console, files { print(g(x => x)) }
-=> 2:4 E303 missing permission files in function g. Write uses files
+=> 2:4 E303 missing permission files in function g. Write uses files, or run duoryn check --fix
 
 fn main() { let m: fn(Int, Int) -> Int = max print(m(1, 2)) }
 => 1:42 E206 fn(Int, Int) -> Int is needed here, write (a, b) => max(a, b)
@@ -676,8 +676,18 @@ fn main() { print(f(x => x)) }
 => 1:41 E206 wrong arguments to b: got (Text), it is a fn(Int) -> Int, parseInt(text) reads a number
 
 fn f(b: fn(Int) -> Int) -> Int { return b(1) }
-fn main() { print(f(x => { return x })) }
-=> 2:35 E206 return leaves the whole function and not only what stands behind =>, where the last line gives the value without return
+fn main() { print(f(x => { return "a" })) }
+=> 2:28 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+fn main() { print([1].map(x => { if x > 1 { return "a" } 2 }).len) }
+=> 1:32 E206 a Text is needed behind =>, got Int, intText(n) makes a Text
+
+fn main() { print([1].map(x => { if x > 1 { return } 2 }).len) }
+=> 1:45 E206 this return needs a value behind it
+
+fn f() -> Result<Int> { return Ok(["1"].map(x => { let n = parseInt(x)? return n }).len) }
+fn main() { print(f()?) }
+=> 1:71 E209 ? leaves the function around this => and return only what stands behind it, so do not use both here: write a match in place of ?, or put the steps into a function with a name
 
 fn f(b: fn(Int)) { b(1) }
 fn main() {
@@ -1017,11 +1027,11 @@ fn main() { let p: Decimal = 2 let n: Int = p print(n) }
 
 use decimal
 fn main() { let p: Decimal = 2 print([[p]].sorted().len) }
-=> 2:44 E206 sorted() needs a list of Int, Float or Text, write sortedBy(item => item) for the order of a list of List<Decimal>
+=> 2:44 E206 sorted() needs a list of Int, Float, Text or Bytes, write sortedBy(item => item) for the order of a list of List<Decimal>
 
 use decimal
 fn main() { let p: Decimal = 2 print([p, p].sortedBy(x => [x]).len) }
-=> 2:54 E206 sortedBy needs Int, Float or Text values, got List<Decimal>
+=> 2:54 E206 sortedBy needs Int, Float, Text or Bytes values, got List<Decimal>
 
 use decimal
 record Decimal { x: Int }

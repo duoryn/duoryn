@@ -111,21 +111,17 @@ fn machineCode(id: Int, signature: Int) -> Int uses workspace, console {
     // __dot32: a, b, count -> the same for numbers of 4 bytes
     if named(id, "__dot32") {
         checkType(signature, 111)
-        emit("5a 5f 5e 0f 1f 84 00 59 00 c4 80 0f 1f 84 00 c7 00 07 00 66 0f ef c0 31 c9 48 83 fa 02 72 29 48")
-        emit("83 ea 02 0f 5a 0c 8e 0f 5a 14 8f 66 0f 59 ca f2 0f 58 c1 66 0f 15 c9 f2 0f 58 c1 48 83 c1 02 48")
-        emit("39 d1 76 df 48 83 c2 02 48 39 d1 73 12 f3 0f 5a 0c 8e f3 0f 5a 14 8f f2 0f 59 ca f2 0f 58 c1 66")
-        emit("48 0f 7e c0")
+        emit("5a 5f 5e 0f 1f 84 00 16 01 c4 80 0f 1f 84 00 c7 00 0f 07 66 0f ef c0 66 0f ef c9 66 45 0f ef c0")
+        emit("66 45 0f ef c9 31 c9 48 85 d2 0f 88 a0 00 00 00 48 83 ea 08 72 59 0f 5a 14 8e 44 0f 5a 14 8f 66")
+        emit("41 0f 59 d2 66 0f 58 c2 0f 5a 54 8e 08 44 0f 5a 54 8f 08 66 41 0f 59 d2 66 0f 58 ca 0f 5a 54 8e")
+        emit("10 44 0f 5a 54 8f 10 66 41 0f 59 d2 66 44 0f 58 c2 0f 5a 54 8e 18 44 0f 5a 54 8f 18 66 41 0f 59")
+        emit("d2 66 44 0f 58 ca 48 83 c1 08 48 39 d1 76 a7 48 83 c2 08 66 0f 58 c1 66 45 0f 58 c1 66 41 0f 58")
+        emit("c0 66 0f 28 c8 66 0f 15 c9 f2 0f 58 c1 48 39 d1 73 17 f3 0f 5a 0c 8e f3 0f 5a 14 8f f2 0f 59 ca")
+        emit("f2 0f 58 c1 48 ff c1 eb e4 66 48 0f 7e c0 eb 51 48 f7 da f2 0f 10 14 0e f2 0f 10 1c 0f 66 0f ef")
+        emit("c9 66 45 0f ef c0 66 0f 64 ca 66 44 0f 64 c3 66 0f 60 d1 66 41 0f 60 d8 66 0f f5 d3 66 0f fe c2")
+        emit("48 83 c1 08 48 39 d1 72 ca 66 0f 70 c8 4e 66 0f fe c1 66 0f 70 c8 b1 66 0f fe c1 66 0f 7e c0 48")
+        emit("98")
         return 1
-    }
-    // __dotFour: rows, query, bytes in a row, out
-    if named(id, "__dotFour") {
-        checkType(signature, 1111)
-        emit("41 58 5a 5f 5e 0f 1f 84 00 90 00 c4 81 0f 1f 84 00 c6 0f 07 3f 4c 8d 0c 16 4d 8d 14 11 4d 8d 1c")
-        emit("12 31 c9 66 0f ef c0 66 0f ef c9 0f 5a 14 0f 44 0f 5a 0c 0e 45 0f 5a 14 09 45 0f 5a 1c 0a 45 0f")
-        emit("5a 24 0b 66 44 0f 59 ca 66 44 0f 59 d2 66 44 0f 59 da 66 44 0f 59 e2 66 45 0f 28 e9 66 45 0f 14")
-        emit("ca 66 45 0f 15 ea 66 45 0f 28 c3 66 45 0f 14 dc 66 45 0f 15 c4 66 41 0f 58 c1 66 41 0f 58 cb 66")
-        emit("41 0f 58 c5 66 41 0f 58 c8 48 83 c1 08 48 39 d1 72 99 66 41 0f 11 00 66 41 0f 11 48 10")
-        return 0
     }
     // __ascii: from, end -> address of the first byte above 127, or end
     if named(id, "__ascii") {
@@ -520,11 +516,16 @@ fn machineCode(id: Int, signature: Int) -> Int uses workspace, console {
     // __guardCode: cell -> the cell, which gets the address of a handler for the signal SIGBUS
     if named(id, "__guardCode") {
         checkType(signature, 1)
-        emit("59 0f 1f 84 00 97 00 02 80 0f 1f 84 00 c7 0f 00 00 e9 7d 00 00 00 48 8b 7e 10 48 81 e7 00 f0 ff")
+        emit("59 0f 1f 84 00 2c 01 02 80 0f 1f 84 00 c7 0f 00 00 e9 12 01 00 00 48 8b 7e 10 48 81 e7 00 f0 ff")
         emit("ff 48 89 f8 48 2b 04 25 e0 03 01 10 48 3b 04 25 e8 03 01 10 73 34 be 00 10 00 00 ba 01 00 00 00")
         emit("41 ba 32 00 00 00 49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05 48 39 f8 75 0e 48 c7 04 25")
-        emit("f0 03 01 10 01 00 00 00 eb 21 31 c0 50 50 50 50 bf 07 00 00 00 48 89 e6 31 d2 41 ba 08 00 00 00")
-        emit("b8 0d 00 00 00 0f 05 48 83 c4 20 58 b8 0f 00 00 00 0f 05 48 8d 05 7c ff ff ff 48 89 01 48 89 c8")
+        emit("f0 03 01 10 01 00 00 00 eb 39 b8 01 00 00 00 bf 02 00 00 00 48 8d 35 30 00 00 00 ba 7d 00 00 00")
+        emit("0f 05 31 c0 50 50 50 50 bf 07 00 00 00 48 89 e6 31 d2 41 ba 08 00 00 00 b8 0d 00 00 00 0f 05 48")
+        emit("83 c4 20 58 b8 0f 00 00 00 0f 05 64 75 6f 72 79 6e 3a 20 61 20 70 61 67 65 20 6f 66 20 73 68 61")
+        emit("72 65 64 20 6d 65 6d 6f 72 79 20 63 6f 75 6c 64 20 6e 6f 74 20 62 65 20 75 73 65 64 3a 20 74 68")
+        emit("65 20 6d 65 6d 6f 72 79 20 6f 72 20 74 68 65 20 64 69 73 6b 20 6f 66 20 74 68 65 20 6d 61 63 68")
+        emit("69 6e 65 20 69 73 20 66 75 6c 6c 2c 20 6f 72 20 74 68 65 20 66 69 6c 65 20 69 73 20 73 68 6f 72")
+        emit("74 65 72 20 6e 6f 77 0a 48 8d 05 e7 fe ff ff 48 89 01 48 89 c8")
         return 1
     }
     return -1

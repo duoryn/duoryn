@@ -27,6 +27,30 @@ fn jsonResponse(status: Int, body: Text) -> Response {
     return Response { status: status, contentType: "application/json", body: body }
 }
 
+/// For a handler that cannot answer yet: returns at once and leaves the request open without a
+/// process. Give requestNumber() to whoever has the answer before that, for example through shared
+/// memory. When nobody calls answerRequest() within these seconds, the client gets 504.
+fn answerLater(seconds: Int) -> Response uses net {
+    holdAnswer(seconds)
+    return Response { status: 202 }
+}
+
+/// Answers a request with this number, from another handler or from a function of runEvery().
+/// Headers stand in lines such as `Cache-Control: no-store`. False when the client has gone, or
+/// when the request has its answer already.
+fn answerRequest(number: Int, response: Response, headers: List<Text>) -> Bool uses net {
+    return answerNumber(number, response.status, response.contentType, response.body, headers.map(line => line.asBytes()))
+}
+
+/// The same for an answer in parts, whose end nobody knows yet. It belongs to the process that
+/// calls this, usually a function of runEvery(), and the seconds of answerLater() no longer count.
+/// Go on with sendAnswer() and finishAnswer(). When the function ends before that, the client
+/// sees that something is missing. With the length of all parts together it can also show how much is
+/// left, and None is right when nobody knows it.
+fn startAnswer(number: Int, status: Int, contentType: Text, headers: List<Text>, length: Option<Int>) -> Bool uses net {
+    return beginAnswer(number, status, contentType, headers.map(line => line.asBytes()), length.getOr(-1))
+}
+
 /// What the server does at this moment, and what it has counted since its start.
 /// Its numbers belong to all workers together, and all are 0 without serveHttp.
 record ServerState {

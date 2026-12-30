@@ -53,11 +53,15 @@ fn __outboxWaits(box: Int) -> Bool { return __word(box + 8) < __word(box + 16) }
 // Above 1 MiB, the messages of this client have to wait.
 fn __outboxFull(box: Int) -> Bool { return __word(box + 16) - __word(box + 8) > 1048576 }
 
-fn __socketBacklog(id: Int) -> Int {
+fn __socketIsOpen(id: Int) -> Bool {
     let pool = __word(__POOL)
     let fd = id % 4294967296
-    if pool == 0 || id <= 0 || fd >= __word(pool + 40) || !__socketOpen(__httpEntry(fd), id / 4294967296) { return 0 }
-    let box = __outboxAt(pool, fd)
+    return pool != 0 && id > 0 && fd < __word(pool + 40) && __socketOpen(__httpEntry(fd), id / 4294967296)
+}
+
+fn __socketBacklog(id: Int) -> Int {
+    if !__socketIsOpen(id) { return 0 }
+    let box = __outboxAt(__word(__POOL), id % 4294967296)
     return __httpLater(0, __word(box + 16) - __word(box + 8))
 }
 
@@ -449,7 +453,7 @@ fn __socketDeliver(fd: Int, e: Int, data: Int, text: Int) {
     let tick = __word(pool + 16)
     __store(slot + 24, fd + 1)
     __store(slot + 32, __word(slot + 32) + 1)
-    __store(slot + 8, tick)
+    __workerBegins(slot, tick)
     __store(__SOCKET_SENT, 0)
     __call(__word(__RECEIVE), message)
     while !__cas(slot + 8, tick, 0) { __pause(1000000000) }

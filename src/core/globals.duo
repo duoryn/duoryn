@@ -4,6 +4,9 @@
 // uses. The word at 268500976 belongs to __moveCode in machine.s.
 
 // Several files
+const __HELD = 4194308 // the owner of a request that is answered later, see later.duo
+const __NUMBER = 268502240 // the upper half of requestNumber, or 0 when nobody has asked for it
+const __OWN_HEADERS = 268439040 // 1 when the handler gave the date itself, and 2 more when its answer is the last one of the connection
 const __HEADER_USED = 268502064 // 1 after a header that went beyond the first 16 KiB of the buffers
 const __STACK_START = 268435456 // the stack pointer at the start of the program
 const __SHARED_BYTES = 268435488 // bytes that parts use of other values
@@ -47,10 +50,11 @@ const __KEEP_ALIVE = 268438992 // 1 when the connection stays open
 const __MODERN = 268439000 // 1 for HTTP/1.1
 const __REQUEST_SIZE = 268439008 // bytes of the request in INPUT_BUFFER
 const __ANSWER_MODE = 268439024 // how an answer in parts goes out, 0 for a whole one
-const __QUEUE = 268439032 // descriptor of the queue with the events
 const __TARGET_END = 268439056 // the end of the path
 const __CHUNKS_END = 268439064 // the first byte behind the chunks
 const __CHUNK_HEAD = 268439120 // the size of a part in base 16, between two line ends
+const __CHUNK_DIGITS = 268439122 // its digits
+const __ANSWERS_OPEN = 268502384 // answers in parts that this process has started, see later.duo
 const __RECEIVE = 268439160 // the function for messages, or 0
 const __SOCKET_BUFFER = 268439168 // the message in work
 const __LINKS_OPEN = 268439208 // how many this process has in use
@@ -116,10 +120,15 @@ const __SLICE_PLAN = 268438400 // which part of a value stays
 // files.duo
 const __NAME_INFO = 268448384 // the same for a descriptor and a name
 const __DISKS = 268500656 // descriptors + 1 of up to 32 open files
+const __OWN_DISK = 4294967296 // more for a file that this worker opened
+
+// programs.duo
+const __CONFINED = 268502224 // 1 when this process has confined itself
 
 // shared.duo
 const __CELL_COUNT = 268500400 // how many cells workGet and workSet have
 const __SHARED_SIZE = 268500912 // bytes of the shared part
+const __SHARED_GROWS = 268502216 // 1 when mapShared makes it larger
 const __SEALED_COUNT = 268500920 // how many parts this process can only read
 const __SEALED = 268500928 // their starts and ends
 const __WORK_WAITS = 268500952 // the page with the waiting processes
@@ -157,11 +166,10 @@ const __QUERY_START = 268438088 // the part behind the question mark
 const __QUERY_SIZE = 268438096 // its bytes
 const __HEADERS_START = 268438104 // the first header of the request
 const __HEADERS_END = 268438112 // the end of the last one
-const __OWN_DATE = 268439040 // 1 when the handler gave the date itself
 const __METHOD_END = 268439048 // the space behind the method
+const __REFUSALS = 268502232 // the list of messages of refusalBody, or 0
 
 // streams.duo
-const __CHUNK_DIGITS = 268439122 // its digits
 const __ANSWER_LEFT = 268502024 // bytes that an answer with a length still owes
 
 // clients.duo
@@ -189,6 +197,10 @@ const __WORKER_EVENT = 268438960 // an event of the queue for the worker
 const __JOBS = 268499992 // where the jobs of runEvery stand, see __jobAt, or 0
 const __KEPT_ALARM = 268500440 // an earlier end that timeLimit keeps, -1 for none
 const __WAKE_SEEN = 268500456 // the number that it saw first, or -1
+
+// queues.duo
+const __QUEUE_LOOKS = 268502248 // 16 queues to look at, for the system
+const __FULL_LOOKS = 268502376 // how often in a row no queue was full
 
 // supervisor.duo
 const __SIGNALS = 268439368 // a page for signals and what comes with them, see supervisor.duo

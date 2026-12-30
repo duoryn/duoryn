@@ -7,9 +7,15 @@
 // +48 is 2, or 3 for one without a name, +16 its cell, +17 a known Int value
 // plus 1 and +18 the next one without a name. The body is the expression.
 //
+// var NAME: Type = EXPRESSION at the top level is a variable of the process and has the same
+// entry with 1 in +19. Its cells stand behind those of all constants. Whoever reads it gets a
+// reference of its own, so exchange(NAME, value) can take the old value away at any time.
+//
 // The default value of a field in a record has such an entry as well, with 4
 // in word +48. It keeps nothing: each literal without the field works the
 // value out again.
+
+const VARIABLES = 73 // where the number of variables of the process stands
 
 // Make an entry for the declaration at the cursor.
 fn newEntry() -> Int uses workspace, console {
@@ -63,6 +69,8 @@ fn nameEntry(f: Int, name: Int) uses workspace, console {
 
 fn constantHeader() uses workspace, console {
     let f = newEntry()
+    let changes = named(current(), "var")
+    if changes { workSet(f + 19, 1) }
     advance()
     let name = identifier()
     workSet(f + 48, 2)
@@ -71,15 +79,16 @@ fn constantHeader() uses workspace, console {
     var t = 0
     if eat(58) { t = parseType() }
     if keyword("uses") { workSet(f + 6, permissions()) }
-    if current() != 61 { expected("E103 a constant is written const " + spelling(name) + ": Type = value") }
+    if current() != 61 { expected(if changes { "E103 a variable of the process is written var " } else { "E103 a constant is written const " } + spelling(name) + ": Type = value") }
     advance()
     if t == 0 { t = evidentType(name) }
     workSet(f + 4, t)
-    workSet(f + 16, workGet(25))
-    workSet(25, workGet(25) + 1)
+    let count = if changes { VARIABLES } else { 25 }
+    workSet(f + 16, workGet(count))
+    workSet(count, workGet(count) + 1)
     workSet(f + 1, cursor())
     var missing = false
-    for word in ["const", "fn", "record", "enum", "test", "use"] { if named(current(), word) { missing = true } }
+    for word in ["const", "var", "fn", "record", "enum", "test", "use"] { if named(current(), word) { missing = true } }
     if !missing { skipValue() }
     if cursor() == workGet(f + 1) { expected("E103 expected the value of the constant " + spelling(name)) }
     workSet(f + 2, cursor())
@@ -104,7 +113,8 @@ fn evidentType(name: Int) -> Int uses workspace, console {
             return t
         }
     }
-    stop("E206 this constant needs its type: const " + spelling(name) + ": Type = ...")
+    let word = if workGet(active() + 19) == 1 { "variable needs its type: var " } else { "constant needs its type: const " }
+    stop("E206 this " + word + spelling(name) + ": Type = ...")
     return 0
 }
 
@@ -138,7 +148,7 @@ fn defaultEnd(start: Int) -> Int uses workspace {
     while token(at) != 0 {
         let c = token(at)
         if depth == 0 && (c == 44 || c == 125 || c >= 1120000 && (token(at + 1) == 58 || token(at + 1) == 129 && named(c, "as"))) { return at }
-        if c == 60 && typesHere(at) { while token(at + 1) != 40 { at += 1 } }
+        if c == 60 && typesHere(at) { at = closing(at, 60, 62) - 1 }
         if c == 40 || c == 91 || c == 123 { depth += 1 }
         if c == 41 || c == 93 || c == 125 { depth -= 1 }
         at += 1
@@ -229,7 +239,55 @@ fn constantNamed(id: Int) -> Int uses workspace {
 // when the value is ready and 2 while the program works it out, and the value.
 fn placeCells() uses workspace { workSet(26, HANDED_WORDS + 128) }
 
-fn constantCell(f: Int) -> Int uses workspace { return workGet(26) + 16 * workGet(f + 16) }
+fn constantCell(f: Int) -> Int uses workspace { return if workGet(f + 19) == 1 { variableCells() } else { workGet(26) } + 16 * workGet(f + 16) }
+
+// Where the variables of the process begin, each with two cells like a constant
+fn variableCells() -> Int uses workspace { return workGet(26) + 16 * workGet(25) }
+
+fn processVariable(id: Int) -> Int uses workspace {
+    let f = constantNamed(id)
+    return if f != 0 && workGet(f + 19) == 1 { f } else { 0 }
+}
+
+// Works the first value out, unless it is there.
+fn ready(f: Int) uses workspace, console {
+    emit("48 83 3c 25")
+    bits(constantCell(f), 4)
+    emit("01 0f 84")
+    let there = reserve()
+    invoke(f)
+    bind(there)
+}
+
+fn loadCell(f: Int) uses workspace, console {
+    emit("48 8b 04 25")
+    bits(constantCell(f) + 8, 4)
+}
+
+// Reads a variable of the process. The value is one that belongs to nobody else.
+fn processValue(f: Int) -> Int uses workspace, console {
+    let t = workGet(f + 4)
+    effect(16)
+    ready(f)
+    loadCell(f)
+    workSet(16, -1)
+    if managed(t) { keepValue() }
+    return t
+}
+
+// The new value stands at the cursor. The old one comes into RAX.
+fn exchanged(f: Int) -> Int uses workspace, console {
+    let t = workGet(f + 4)
+    effect(16)
+    typedValue(t)
+    pushValue()
+    ready(f)
+    loadCell(f)
+    emit("59 48 89 0c 25")
+    bits(constantCell(f) + 8, 4)
+    workSet(16, -1)
+    return t
+}
 
 // The code that works a constant out, instead of the body of a function.
 fn constantBody(f: Int) uses workspace, console {
@@ -251,7 +309,7 @@ fn constantBody(f: Int) uses workspace, console {
     if workGet(f + 48) == 3 { checkType(primary(), t) } else { typedValue(t) }
     if cursor() != workGet(f + 2) { expected("E100 expected an operator or the next declaration behind the value of this constant") }
     let known = workGet(16)
-    if t == 1 && known >= 0 && known < 9223372036854775807 { workSet(f + 17, known + 1) }
+    if t == 1 && workGet(f + 19) == 0 && known >= 0 && known < 9223372036854775807 { workSet(f + 17, known + 1) }
     emit("48 89 04 25")
     bits(cell + 8, 4)
     emit("48 c7 04 25")
@@ -273,8 +331,9 @@ fn constantValue(f: Int) -> Int uses workspace, console {
     workSet(16, -1)
     if f == active() {
         workSet(2, at)
-        stop("E211 the constant " + spelling(workGet(f)) + " needs its own value")
+        stop("E211 the " + if workGet(f + 19) == 1 { "variable " } else { "constant " } + spelling(workGet(f)) + " needs its own value")
     }
+    if workGet(f + 19) == 1 { return processValue(f) }
     if isExact(t) && exactConstant(f) {
         workSet(2, workGet(f + 1))
         typedValue(t)
@@ -301,15 +360,8 @@ fn constantValue(f: Int) -> Int uses workspace, console {
         workSet(2, at + 1)
         return t
     }
-    let cell = constantCell(f)
-    emit("48 83 3c 25")
-    bits(cell, 4)
-    emit("01 0f 84")
-    let ready = reserve()
-    invoke(f)
-    bind(ready)
-    emit("48 8b 04 25")
-    bits(cell + 8, 4)
+    ready(f)
+    loadCell(f)
     if managed(t) { return directRead(0, t, 0) }
     return t
 }

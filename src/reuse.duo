@@ -168,6 +168,7 @@ fn findStarts() uses workspace {
 
 // The kind of memory behind an address, or -1 when nobody knows.
 fn kindAt(base: Int, index: Int, factor: Int, offset: Int) -> Int uses workspace {
+    if base == 0 && workGet(VARIABLES) > 0 && offset >= variableCells() && offset < 553648128 { return if offset % 16 == 8 { CELL_KIND } else { FIXED_KIND } }
     // An item far behind in a list has such an offset as well, but also the list as its base.
     if base == 0 && offset >= 553648128 { return CELL_KIND }
     if base == 0 && index == 0 && offset >= HANDED_WORDS && offset < HANDED_WORDS + 128 { return HANDED_KIND }

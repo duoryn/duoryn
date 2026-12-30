@@ -220,8 +220,8 @@ fn isHeld(value: Int, retain: Int, range: Range) -> Bool uses workspace, console
         ends = ends.filter(end => !isNeededBehind(object, end))
         if ends.len == 0 { return true }
         if workGet(object) != LOAD || isOfRuntime(workGet(SUBJECT)) { return false }
-        // A constant keeps its value until the program ends.
-        if workGet(object + 1) == 0 { return workGet(object + 2) == 0 && workGet(26) > 0 && workGet(object + 5) >= workGet(26) }
+        // A constant keeps its value until the program ends, a variable of the process does not.
+        if workGet(object + 1) == 0 { return workGet(object + 2) == 0 && workGet(26) > 0 && workGet(object + 5) >= workGet(26) && (workGet(VARIABLES) == 0 || workGet(object + 5) < variableCells()) }
         let holder = objectAt(workGet(object + 1))
         if givesPlace(holder) || workGet(holder + 19) == 2 || workGet(holder + 19) == 1 && !staysSame(holder, object, retain, range) { return false }
         object = holder

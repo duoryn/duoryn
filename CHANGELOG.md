@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.19.0
+
+Released on 30 December 2026. Two reviews went through the new parts before that, and what came out is repaired.
+
+- **Programs that were started separately can share memory.** `mapShared` puts a part of an open file into the shared memory, so every program that does the same has it in common. A file that is open for reading only gives a part that this process can only read, and the system enforces it. It needs no `shareMemory`. `unmapShared` takes the part back, so a program can look at many files one after the other. Shared memory can now have addresses for 64 TiB instead of 1 TiB.
+- `sharedAdd` and `sharedSwap` are steps on a number anywhere in the shared memory that no other process can divide. `sharedWait` sleeps until such a number changes, and `sharedWake` wakes the sleepers, also those in other programs. Until now only the cells of `workGet` had this.
+- **Servers with many workers are faster.** The connections of a server now belong to several queues instead of one, so its workers no longer wait for the same lock. A small answer over 64 connections: 380,000 instead of 360,000 a second with 16 workers, 374,000 instead of 325,000 with 64 and 331,000 instead of 202,000 with 128. A ledger that saves every change in a file gained 35%. When all workers of a queue compute for long, the others take its requests within about a millisecond.
+- **`dot32`, `dot32At` and `dot32Rows` take less than half the time.** They add eight sums side by side, so the last digit of a result can differ from that of 0.18.0. `dot32Shared` does the same for a row in shared memory, without a copy.
+- **`dot8`, `dot8At` and `dot8Shared`** add the products of numbers of 1 byte with a sign. A vector takes a quarter of the memory with them, and the sum is exact.
+- **A new client is no longer cut off without an answer when a server has no free places.** Two workers could choose the same old connection. When the first one had closed it, the system gave its number to a new client, and the second worker closed that one. In a test with one processor this met about 1 of 1,000 new connections. Connections that have had their answer now also make room before those that still wait for one.
+- Types of functions work in every generic call, such as `None<fn(Int) -> Text>()` at the end of a block or `return emptyList<T>()[0]` where `T` is a function. Both were refused before.
+- `responseHeader("connection", "close")` makes an answer the last one of its connection.
+- **`decompress` of the module `compress`** reads gzip, the deflate of HTTP and zlib, and the plain form in ZIP files. You say how many bytes the result may have, so a small message cannot fill the memory. Damaged, incomplete or longer data are an error.
+- **Asking other servers is faster.** `fetch` and `receiveData` need one system call less for a small answer, and a worker looks for an open connection where it had its last one. A server that only passes on an answer: 50,000 instead of 47,500 a second with 32 workers.
+- `bytes32` and `floats32` turn a list of numbers into Bytes with 32 bits for each number, and back.
+- **Workers can open files of their own.** `openFile` now also works in a handler and in a job of `runEvery`. Such a file belongs to its worker, which can close it, and it is closed when the worker ends. Before, only files from before `serveHttp` could be used.
+- **A process can remember something.** `var prices: Map<Text, Int> = emptyMap()` outside of functions is a variable of the process, so a worker keeps what it has worked out from one request to the next. `prices = new` and `exchange(prices, new)` change it as a whole, and reading it needs the permission `workspace`.
+- Maps can have `Bytes` as keys: `Map<Bytes, Int>`.
+- `sorted()` and `sortedBy` take `Bytes`, compared byte by byte. So a program can build one key out of several values and sort by it.
+- **The strongest level against quantum computers.** The module `quantum` also has ML-KEM-1024 and ML-DSA-87: `mlkem1024Key`, `mlkem1024Wrap`, `mlkem1024Open`, `mldsa87Key`, `mldsa87Sign` and `mldsa87Signed`. The functions without a number keep ML-KEM-768 and ML-DSA-65.
+- **Parts of `Bytes` and `Text` between 2 and 256 KiB are taken many times faster.** They always shared the pages of their source, which left small pieces of memory that nobody could use again. Now a part of up to 32 KiB is copied, and when nobody else holds the source, the part takes over its memory. To take 16 KiB out of a buffer that is not needed any more took 41 microseconds and now takes 0.5.
+- **`assert` with `<`, `<=`, `>` or `>=` between two `Bytes` no longer damages the memory.** The comparison gave both values back although the program still used them, so it ended with a segmentation fault or went on with wrong values. The same comparisons outside of `assert`, and `assert` with `==` or with `Text`, were right. All versions up to 0.18.0 have this fault.
+- A parameter that is a function can be named like an operation of lists, such as `find`, also when a module above has a function of this name. Before, the compiler stopped with a failed assertion when the function took variables with it.
+- `fromHex` of the module `crypto` reads what `hexText` writes.
+- The new module `unicode` has `plainLetters`, which takes the accents away: `Émile` becomes `Emile`. So a search finds words that somebody typed without them.
+- **A program can start others that go on beside it.** `startCommand` of the module `process` gives the number of the new program, `statusOf` tells whether it has ended, and `stopCommand` asks it to end and forces it after a time. It ends with the program that started it. So one program can start the parts of a server, watch them and start them again. With `outlives: true` in the `Command` it goes on when this program ends.
+- **A program can talk with another one while it runs.** `startTalk` of the module `process` starts it with a connection to its input and its output, so `sendData`, `receiveData` and `waitConnections` work with programs as with the network. With `outlives` it goes on when this program ends, sees that its input has ended, and can still clean up.
+- **Folders and files where nothing is kept on a disk** such as `/sys/fs/cgroup`: `createDir` and `openFile` no longer report that the disk has not confirmed them.
+- **A program can lock itself in.** After `confine` of the module `process`, it and all programs that it starts can use only the files, folders and TCP ports that it has named, and cannot see into, trace or signal programs outside. The Linux kernel keeps this, from version 6.12 on and without a special user. So one program can run another that it does not trust. UDP and sockets with a file name are not limited, and the description of `confine` in `std/process.duo` names what else stays possible.
+- With `onlyVariables: true` in a `Command` of the module `process`, a program gets the variables that you name and none of those of your own program.
+- `becomeProgram(command)` puts another program in the place of this one, with its input and output and inside its walls.
+- `writeOutputTo(path)` sends everything that a program and those that it starts write to a file, so a program without a terminal keeps its messages.
+- `endConfined()` ends everything that a confined program has started, also what has gone to the background, and nothing outside.
+- Libraries for JavaScript and the portable edition can encrypt: `encryptBytes`, `decryptBytes`, `sealBytes`, and the module `quantum` with ML-KEM and ML-DSA. Their code has no branch and no place in memory that depends on a secret.
+- `processors()` gives the numbers of the processors that a program may use, and `useProcessors(numbers)` limits it and all that it starts to some of them. So several servers share a machine without one of them taking it all.
+- `memoryUsed()` tells how much memory a program has from the system for all its values, also for lists, records and maps. So a server can end one request that needs too much instead of ending itself.
+- **A request can get its answer later, without a process that waits.** A handler returns `answerLater(seconds)` after it has given `requestNumber()` to somebody else, and any process of the server answers with `answerRequest(number, response, headers)`. So one function of `runEvery` can save the changes of many requests with one step of the disk and answer them all. In a small bank server this raised the saved changes from 42,000 to 49,000 a second, and `requestWaits(number)` tells whether the client is still there.
+- **Such an answer can also go out in parts.** `startAnswer(number, status, type, headers, length)` begins it, `sendAnswer(number, data)` sends a part and tells how many bytes the client has not taken yet, and `finishAnswer(number, true)` ends it. `waitConnections` tells when a client has room again. So one process can serve thousands of streams, such as events, without waiting for a slow one.
+- **`return` works behind `=>`.** It gives the value of the function that stands there, as in most languages: `items.map(item => { if item.isFree { return 0 } item.price })`. Before, it was an error, also in functions of your own that take a function.
+- A block that gives a value can end with an `if` or a `match` whose parts all leave with `return`.
+- `refusalBody(type, body)` gives the answers that a server sends by itself, such as 400 for a broken request or 503, the form of your own errors, for example JSON. They were always plain text.
+- When the machine has no memory or disk left for a page of shared memory, or somebody has made the file shorter, the program says so before it ends. It ended with nothing but the signal SIGBUS before.
+- `duoryn check FILE --fix` writes missing permissions into the headers of all functions that need them, also through many calls and files. A package keeps to what `duoryn.toml` allows it.
+- `diskSpace(path)` tells how large a disk is and how much of it is free, so a program can stop taking data before nothing fits any more.
+- `setFileMode(path, mode)` sets the rights of a file, so a program can store another one and start it.
+- `listenOn("inherit:3", 0)` takes an open socket from the program that started this one, such as systemd.
+- `socketOpen(id)` tells whether a WebSocket connection is still there. A program that keeps the numbers of its clients, such as the members of a room, no longer has to look through all of `sockets(tag)`.
+- A library of `build --library` reads all values of a call before it checks the first one. When a value in front of others was wrong, the ones behind it were taken for the name of the next function, so the caller got another reason than the right one.
+
 ## 0.18.0
 
 Released on 28 December 2026. Two reviews went through the new parts before that, and what came out is repaired.

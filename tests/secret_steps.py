@@ -16,6 +16,8 @@ import argparse, array, base64, bisect, ctypes, hashlib, hmac, json, os, random,
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import mlkem
+
 SOURCE = '''use crypto
 use https
 use quantum
@@ -48,6 +50,14 @@ fn answer(q: Question) -> Text uses files, clock, random, net {
         }
     }
     if q.op == "mldsa-sign" { return told(mldsaSign(a, b)) }
+    if q.op == "mlkem1024-open" { return told(mlkem1024Open(b, a)) }
+    if q.op == "mlkem1024-wrap" {
+        match mlkem1024Wrap(b, a) {
+            Ok(both) { return told(Ok(both.shared)) }
+            Err(reason) { return reason }
+        }
+    }
+    if q.op == "mldsa87-sign" { return told(mldsa87Sign(a, b)) }
     if q.op == "compare" { return toJson(sameSecret(a, b)) }
     if q.op == "login-code" { return toJson(loginCodeStep(a, "none", 1000000, 0)) }
     if q.op == "greeting" {
@@ -217,12 +227,17 @@ def questions(r, ask, files):
     seed = r.randbytes(64)
     # The public part of the key comes out of the same program.
     key, sent = ask("key", seed), ask("sent", seed)
-    yield "ML-KEM-768 wrap", "mlkemWrap", q("mlkem-wrap", bytes(32), key), q("mlkem-wrap", r.randbytes(32), key)
-    yield "ML-KEM-768 open", "mlkemOpen", q("mlkem-open", sent, seed), q("mlkem-open", r.randbytes(1088), seed)
+    yield "ML-KEM-768 wrap", "quantum.kemWrap", q("mlkem-wrap", bytes(32), key), q("mlkem-wrap", r.randbytes(32), key)
+    yield "ML-KEM-768 open", "quantum.kemOpen", q("mlkem-open", sent, seed), q("mlkem-open", r.randbytes(1088), seed)
     for name, group, suite, share in (("X25519", 29, 0x1301, b"\t" + bytes(31)), ("P-256", 23, 0x1302, point), ("ML-KEM-768 and X25519", 4588, 0x1303, key + b"\t" + bytes(31))):
         same = json.dumps({"op": "greeting", "a": b64(greeting(group, suite, share)), "b": "", "c": str(files / "server")})
         yield f"handshake of a server with {name}", "https.httpsTry", same, same
     for function in ("dsaMask", "dsaLargest", "dsaInverse", "dsaProduct"): yield f"ML-DSA-65 {function}", f"quantum.{function}", q("mldsa-sign", bytes(32), text), q("mldsa-sign", seed[:32], text)
+    strong_key = mlkem.pair(seed, 4)[0]
+    strong_sent = mlkem.wrap(strong_key, r.randbytes(32))[0]
+    yield "ML-KEM-1024 wrap", "quantum.kemWrap", q("mlkem1024-wrap", bytes(32), strong_key), q("mlkem1024-wrap", r.randbytes(32), strong_key)
+    yield "ML-KEM-1024 open", "quantum.kemOpen", q("mlkem1024-open", strong_sent, seed), q("mlkem1024-open", r.randbytes(1568), seed)
+    for function in ("dsaMask", "dsaLargest", "dsaInverse", "dsaProduct"): yield f"ML-DSA-87 {function}", f"quantum.{function}", q("mldsa87-sign", bytes(32), text), q("mldsa87-sign", seed[:32], text)
     yield "sameSecret", "sameSecret", q("compare", seed, seed), q("compare", seed, bytes(64))
     # The digits of a code come from a place in this digest that the digest names, as the standard wants it.
     yield "HMAC of a login code", "crypto.hmacSha1", q("login-code", seed[:20]), q("login-code", seed[20:40])

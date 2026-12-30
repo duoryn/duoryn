@@ -59,11 +59,11 @@ fn lastToken(file: Int) -> Int uses workspace {
     return workGet(3) - 1
 }
 
-// What a word at the top level declares: 1 a function, 2 a constant, 3 a
-// record, 4 an enum, 0 nothing.
+// What a word at the top level declares: 1 a function, 2 a constant or a
+// variable of the process, 3 a record, 4 an enum, 0 nothing.
 fn declares(id: Int) -> Int uses workspace {
     if named(id, "fn") { return 1 }
-    if named(id, "const") { return 2 }
+    if named(id, "const") || named(id, "var") { return 2 }
     if named(id, "record") { return 3 }
     if named(id, "enum") { return 4 }
     return 0
@@ -595,6 +595,8 @@ fn declarationHere(at: Int) -> Bool uses workspace {
     let first = p == 0 || source(p - 1) == 10
     if !first && (source(p - 2) != 101 || source(p - 1) != 32) { return false }
     let id = token(at)
+    // This one can also be a line of a function that is not indented.
+    if named(id, "var") { return false }
     if !(declares(id) > 0 && token(at + 1) >= 1120000 || named(id, "test") && token(at + 1) == 129) { return false }
     let word = "private ".asBytes()
     if first || p < word.len { return first }
@@ -689,11 +691,16 @@ fn qualified(file: Int, at: Int, first: Int, open: Bool) -> Int uses workspace, 
     return 0
 }
 
-// Whether < at a token opens the types of a call, as in readAll<User>(text).
+// Whether < at a token opens the types of a call, as in readAll<User>(text) or in
+// None<fn(Int) -> Text>().
 fn typesHere(at: Int) -> Bool uses workspace {
     var i = at + 1
     var depth = 1
-    while depth > 0 && (token(i) >= 1120000 || token(i) == 60 || token(i) == 62 || token(i) == 44 || token(i) == 46) {
+    // The open parentheses of the types of functions.
+    var inside = 0
+    while depth > 0 && (token(i) >= 1120000 || token(i) == 60 || token(i) == 62 || token(i) == 44 || token(i) == 46 || token(i) == 40 && named(token(i - 1), "fn") || token(i) == 41 && inside > 0 || token(i) == 45 * 256 + 62 && token(i - 1) == 41) {
+        if token(i) == 40 { inside += 1 }
+        if token(i) == 41 { inside -= 1 }
         if token(i) == 60 { depth += 1 }
         if token(i) == 62 { depth -= 1 }
         i += 1

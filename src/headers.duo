@@ -82,7 +82,7 @@ fn noTypesFor(name: Text) uses workspace, console {
 fn suits(got: Int, wanted: Int) -> Bool uses workspace {
     if got == wanted || got == 3 && wanted == 4 { return true }
     let k = kind(got)
-    return k == kind(wanted) && (k == 1 || k == 2 || k > 4 && k < 8) && suits(workGet(got + 1), workGet(wanted + 1))
+    return k == kind(wanted) && wraps(k) && suits(workGet(got + 1), workGet(wanted + 1))
 }
 
 fn checkType(got: Int, expected: Int) uses workspace, console {
@@ -221,7 +221,7 @@ fn headers() uses workspace, console {
         } else if keyword("enum") {
             workSet(7, 0)
             enumBody()
-        } else if named(current(), "const") {
+        } else if named(current(), "const") || named(current(), "var") {
             if begin(cursor()) < workGet(4) { runtimeName() } else { constantHeader() }
         } else {
             functionHeader()
@@ -360,7 +360,7 @@ fn functionHeader() uses workspace, console {
         workSet(18, workGet(18) + 1)
     } else {
         if !keyword("fn") {
-            stop("E103 expected fn, record, enum, const, test or use, found " + foundHere())
+            stop("E103 expected fn, record, enum, const, var, test or use, found " + foundHere())
         }
         let name = identifier()
         nameEntry(f, name)
