@@ -208,10 +208,14 @@ fn __httpSum(kind: Int) -> Int {
 
 // Unfinished input and output wait in an anonymous memory file. Any worker
 // can continue with it, and the total for the whole pool is limited.
+// Whether a second file can be noted at +64: the body of an answer, or what the client has sent
+// behind a request that is answered later.
+fn __hasSecond(e: Int) -> Bool { return __word(e + 24) == 4 || __word(e + 24) == 10 || __word(e + 24) == 11 }
+
 fn __httpDiscard(e: Int) {
     if __word(e + 112) != 0 { __httpHold(e + 112, 0) }
     __leaveFile(e + 32)
-    if __word(e + 24) == 4 { __leaveFile(e + 64) }
+    if __hasSecond(e) { __leaveFile(e + 64) }
 }
 
 // Forget everything about the last message before the next one starts.
@@ -243,11 +247,12 @@ fn __memoryFile(place: Int) -> Int {
         // The new one is not to blame.
         var used = -1
         for i in 0..__word(pool + 32) + 1 {
-            // The connection, its store, its outbox and its inbox.
+            // The connection, its store, its second file, its outbox and its inbox.
             let e = __httpEntry(i)
             let box = __outboxAt(pool, i)
             if __word(e) != 0 { used += 1 }
             if __word(e + 32) != 0 { used += 1 }
+            if __hasSecond(e) && __word(e + 64) != 0 { used += 1 }
             if __word(box) != 0 { used += 1 }
             if __word(box + 64) != 0 { used += 1 }
         }
@@ -298,10 +303,12 @@ fn __saveAt(file: Int, p: Int, n: Int, at: Int) -> Bool {
     return true
 }
 
-fn __httpLoad(e: Int, p: Int, n: Int, at: Int) {
+fn __httpLoad(e: Int, p: Int, n: Int, at: Int) { __readAll(__word(e + 32) - 1, p, n, at) }
+
+fn __readAll(file: Int, p: Int, n: Int, at: Int) {
     var done = 0
     while done < n {
-        let k = __sys(17, __word(e + 32) - 1, p + done, n - done, at + done, 0, 0)
+        let k = __sys(17, file, p + done, n - done, at + done, 0, 0)
         if k > 0 { done += k } else if k != -4 { __fail("cannot read stored request\n") }
     }
 }
@@ -1078,8 +1085,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int) {
             return
         }
         if stream == 7 {
-            // What has come behind the request goes, and the client sends it again after the end.
-            __heldBegins(fd, e, keep && ready == 0)
+            __heldBegins(fd, e, keep, input + from, ready)
             return
         }
         // Early input waits behind the rest of the answer.

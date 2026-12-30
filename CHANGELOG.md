@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.20.0
+
+Released on 31 December 2026. It is small, so that the repair of requests is out quickly.
+
+- **A request that a client sends together with the one before it is no longer lost when that one is answered later.** With `answerLater` or `startAnswer`, the first answer came and then the end of the connection, and the handler never saw the second request. Now it waits until the first answer is out, as it always did behind an answer that the handler gives itself. What waits counts for `bufferLimit`.
+- A loop `while true` that only `return` leaves can be the end of a function behind `=>`, and of a part of `if` or `match` that gives a value. In a function with a name this was always right, but here the compiler asked for a value behind the loop.
+
 ## 0.19.0
 
 Released on 30 December 2026. Two reviews went through the new parts before that, and what came out is repaired.

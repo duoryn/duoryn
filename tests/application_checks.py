@@ -5496,6 +5496,103 @@ fn main() uses net, clock, console {
                     self.assertLess(time.monotonic() - began, .3)
                 for line in lines[part:8:2]: line.getresponse().read()
 
+    def test_what_a_client_sends_behind_a_request_that_waits(self):
+        """Requests that a client sends together get their answers in their order, however the first ones are answered."""
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        code = '''use http
+use https
+const LINES = 4096
+fn answers() uses workspace, net {
+    for i in 0..64 {
+        let number = sharedSwapped(LINES + 8 * i)
+        if number == 0 { continue }
+        let size = sharedInt(LINES + 512 + 8 * i)
+        let body = filledList(size, "0123456789abcdef").join("")
+        if sharedInt(LINES + 1024 + 8 * i) == 0 {
+            let _ = answerRequest(number, Response { body: body }, [])
+        } else {
+            let _ = startAnswer(number, 200, "text/plain", [], None)
+            let _ = sendAnswer(number, body.asBytes())
+            let _ = finishAnswer(number, true)
+        }
+    }
+}
+fn sharedSwapped(at: Int) -> Int uses workspace {
+    let number = sharedInt(at)
+    if number != 0 { setSharedInt(at, 0) }
+    return number
+}
+fn handle(r: Request) -> Response uses workspace, net {
+    let parts = r.path.split("/")
+    if parts[1] == "now" { return Response { body: "now " + parts[2] + " " + intText(r.body.len) } }
+    let place = sharedAdd(0, 1) % 64
+    setSharedInt(LINES + 512 + 8 * place, parseInt(parts[2]).getOr(1))
+    setSharedInt(LINES + 1024 + 8 * place, if parts[1] == "parts" { 1 } else { 0 })
+    setSharedInt(LINES + 8 * place, requestNumber())
+    return answerLater(5)
+}
+fn main() uses workspace, net, clock, args, console, files, random, connect, process {
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    shareMemory(65536)?
+    print(listen(0)?)
+    runEvery(1, answers)
+    serveHttp(handle, 2)
+}
+'''
+        context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        def ask(kind, number, last=False, body=b""):
+            head = f"{'POST' if body else 'GET'} /{kind}/{number} HTTP/1.1\r\nHost: a\r\n" + (f"Content-Length: {len(body)}\r\n" if body else "") + ("Connection: close\r\n" if last else "")
+            return head.encode() + b"\r\n" + body
+        def wanted(kind, number, body=b""): return b"now %d %d" % (number, len(body)) if kind == "now" else b"0123456789abcdef" * number
+        def files(proc): return len(list(Path(f"/proc/{proc.pid}/fd").iterdir()))
+        for secure in (False, True):
+            with self.subTest(secure=secure), self.serving(code, *["tls"] * secure, errors=subprocess.PIPE) as (port, proc):
+                def together(asked, pause=0, cut=0):
+                    plain = socket.create_connection(("127.0.0.1", port), timeout=20)
+                    client = context.wrap_socket(plain, server_hostname="localhost") if secure else plain
+                    with client:
+                        data = b"".join(ask(*one, last=i == len(asked) - 1) if len(one) == 2 else ask(one[0], one[1], i == len(asked) - 1, one[2]) for i, one in enumerate(asked))
+                        client.sendall(data[:len(data) - cut])
+                        if pause: time.sleep(pause)
+                        if cut: client.sendall(data[len(data) - cut:])
+                        got = client.makefile("rb")
+                        for i, one in enumerate(asked):
+                            status, head, body = got.readline(), http.client.parse_headers(got), b""
+                            if head["content-length"]: body = got.read(int(head["content-length"]))
+                            else:
+                                while size := int(got.readline() or b"0", 16):
+                                    body += got.read(size)
+                                    got.readline()
+                                got.readline()
+                            self.assertEqual((status[:12], len(body), body == wanted(*one)), (b"HTTP/1.1 200", len(wanted(*one)), True), (i, [each[:2] for each in asked]))
+                            self.assertEqual(head["connection"], "close" if i == len(asked) - 1 else None)
+                        self.assertEqual(got.read(), b"")
+                together([("now", 1)])
+                before = files(proc)
+                for first in ("now", "later", "parts"):
+                    for second in ("now", "later", "parts"):
+                        together([(first, 1), (second, 2)])
+                        together([(first, 1), (second, 2)], pause=0.1, cut=5)
+                # Every kind of answer behind every other, and requests with a body.
+                kinds = ["later", "parts", "now", "parts", "later", "later", "now", "now", "parts", "parts"]
+                together([(kind, i + 1) for i, kind in enumerate(kinds * 10)])
+                together([("later", 1), ("now", 2, b"x" * 300), ("parts", 3), ("now", 4, b"y" * 200000), ("later", 5)])
+                # The rest of a large answer waits for the client, and the next request waits behind it.
+                for kind in ("later", "parts"):
+                    together([(kind, 600000), ("now", 2), (kind, 300000), (kind, 3)], pause=0.5)
+                # A client that goes leaves nothing behind.
+                for _ in range(30):
+                    client = socket.create_connection(("127.0.0.1", port), timeout=20)
+                    client.sendall(ask("later", 1) + ask("now", 2) if not secure else b"")
+                    client.close()
+                for _ in range(100):
+                    if files(proc) <= before: break
+                    time.sleep(0.05)
+                self.assertLessEqual(files(proc), before)
+
     def test_parts_that_come_later(self):
         """One process sends many answers in parts by their numbers, waits for no client and leaves no answer that looks whole."""
         self.certificate("root", section="authority")
@@ -5785,7 +5882,7 @@ fn main() uses workspace, net, clock, args, console, files, random {
                 self.assertEqual([other.ask(path)[1] for path in ("/self", "/normal", "/give", "/twice")], [b"no", b"normal", b"no", b"same"])
                 first = Client()
                 first.line.sendall(b"GET /job HTTP/1.1\r\nHost: a\r\n\r\nGET /now HTTP/1.1\r\nHost: a\r\n\r\n")
-                self.assertEqual((first.get()[2]["connection"], first.get()[0]), ("close", None))
+                self.assertEqual((first.get()[0], first.get()[1]), (200, b"now"))
                 first = Client()
                 self.assertEqual((first.ask("/job", "GET", b"", "1.0")[2]["connection"], first.get()[0]), ("close", None))
                 many = [Client() for _ in range(60)]
@@ -7191,6 +7288,55 @@ fn main() {
                               ("[1].map(x => { let y = x }).len", wants), ("[1].map(x => { return }).len", "this return needs a value behind it"),
                               ("[1].map(x => { if x > 0 { return x } let y = x }).len", wants), ("[1].filter(x => { x }).len", "filter needs a Bool behind =>, got Int")]:
             self.assertIn(message.encode(), self.cli("check", self.source("fn main() { var n = 2 n += 1 let a = " + code + " print(a + n) }"), status=1).stderr, code)
+
+    def test_endless_loop_as_the_end(self):
+        """while true that only return leaves needs no value behind it, behind => and in a part of a choice, and nothing stays in memory."""
+        app = self.build('''fn use<T>(n: Int, f: fn(Int) -> T) -> T { return f(n) }
+fn first(items: List<Int>, by: fn(List<Int>) -> Result<Int>) -> Result<Int> { return by(items) }
+fn part(k: Int, words: List<Text>) -> Text {
+    let name = if k == 1 { "one" } else {
+        var all = words.map(w => w + "!")
+        while true {
+            all.push("y")
+            if all.len > 4 { return all.join(",") }
+        }
+    }
+    return "v" + name + match k { 1 { while true { return name + words[0] } } else { "q" } }
+}
+fn main() uses console, workspace {
+    let words = ["a", "bb", "ccc"]
+    for limit in [2, 9] {
+        print(match first([1, 2, 3], items => {
+            var i = 0
+            while true {
+                if i >= items.len { return Err("none") }
+                if items[i] * items[i] > limit * 3 { return Ok(items[i] + words.len) }
+                i += 1
+            }
+        }) { Ok(n) { intText(n) } Err(reason) { reason } })
+    }
+    print(part(0, words) + " " + part(1, words))
+    var total = 0
+    for round in 0..100000 {
+        let text = "part " + intText(round)
+        total += use(3, n => {
+            let own = text + "x"
+            var all = emptyList<Text>()
+            while true {
+                all.push(own + intText(all.len))
+                if all.len == n { return all[n - 1].len }
+            }
+        }) + part(round % 2, words).len
+    }
+    print(total > 0, memoryUsed() < 2000000)
+}
+''')
+        self.assertEqual(self.run_app(app), ["6", "none", "a!,bb!,ccc!,y,y onea", "true true"])
+        for body in ["while true { if n > 3 { break } }", "while n > 0 { return 1 }", "for i in 0..n { return i }"]:
+            code = "fn use(n: Int, f: fn(Int) -> Int) -> Int { return f(n) }\nfn main() uses console { print(use(5, n => { " + body + " })) }"
+            self.assertIn(b"E206  this part needs a value", self.cli("check", self.source(code), status=1).stderr)
+        code = "fn use(n: Int, f: fn(Int) -> Int) -> Int { return f(n) }\nfn main() uses console { print(use(5, n => { while true { return n } n })) }"
+        self.assertIn(b"E204", self.cli("check", self.source(code), status=1).stderr)
 
     def test_return_behind_an_arrow(self):
         """return gives the value of the function behind =>, in list operations and in functions of the program, and nothing stays in memory."""

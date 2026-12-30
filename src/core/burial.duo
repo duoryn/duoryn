@@ -200,7 +200,7 @@ fn __httpMissing(seen: Int, processes: Int) {
         let e = __httpEntry(i)
         let box = __outboxAt(pool, i)
         __httpKnown(seen, __word(e + 32))
-        if __word(e + 24) == 4 { __httpKnown(seen, __word(e + 64)) }
+        if __hasSecond(e) { __httpKnown(seen, __word(e + 64)) }
         __httpKnown(seen, __word(box))
         __httpKnown(seen, __word(box + 64))
     }

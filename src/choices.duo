@@ -95,6 +95,26 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
         workSet(13, first)
         return 0
     }
+    if named(word, "while") && named(token(at + 1), "true") && token(at + 2) == 123 {
+        // Only return leaves this loop, so nothing goes on with a value here.
+        let held = workGet(53)
+        workSet(53, 0)
+        workSet(84, 0)
+        statement(own)
+        workSet(53, held)
+        workSet(STATEMENT, before)
+        if workGet(84) == 0 {
+            workSet(2, at)
+            stop(noValue())
+        }
+        eat(59)
+        if current() != 125 { neverRuns(at) }
+        workSet(84, 0)
+        advance()
+        blockLeaves(NOT_AT_ALL, 0)
+        workSet(13, first)
+        return 0
+    }
     if word == 125 || named(word, "let") || named(word, "var") || named(word, "for") || named(word, "while") || word >= 1120000 && assignment(token(pathEnd(at))) { stop(noValue()) }
     expect(wanted)
     // The parts of this choice can end with others.
