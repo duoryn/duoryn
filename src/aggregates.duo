@@ -11,6 +11,9 @@ fn kind(t: Int) -> Int uses workspace {
     return workGet(t)
 }
 
+// The kinds that name one other type: List, Result, Option and the maps.
+fn wraps(k: Int) -> Bool { return k == 1 || k == 2 || k > 4 && k < 8 || k == 11 }
+
 fn typeAt(i: Int) -> Int uses workspace {
     return workGet(1008) + 5 * i
 }
@@ -259,7 +262,7 @@ fn infer(formal: Int, actual: Int, bindings: Int) -> Bool uses workspace, consol
         workSet(slot, actual)
         return true
     }
-    if (k == 1 || k == 2 || k > 4 && k < 8) && kind(actual) == k { return infer(workGet(formal + 1), workGet(actual + 1), bindings) }
+    if wraps(k) && kind(actual) == k { return infer(workGet(formal + 1), workGet(actual + 1), bindings) }
     if k == 10 && kind(actual) == 10 {
         if partCount(formal) != partCount(actual) || (resultOf(formal) == 0) != (resultOf(actual) == 0) { return false }
         for i in 0..partCount(formal) { if !infer(partType(formal, i), partType(actual, i), bindings) { return false } }
@@ -273,7 +276,7 @@ fn substitute(t: Int, bindings: Int) -> Int uses workspace, console {
     if k == 4 {
         return workGet(bindings + workGet(t + 1))
     }
-    if k == 1 || k == 2 || k > 4 && k < 8 {
+    if wraps(k) {
         return typeOf(k, substitute(workGet(t + 1), bindings))
     }
     if k == 10 {
@@ -294,7 +297,7 @@ fn settledType(t: Int, bindings: Int, result: Int, wanted: Int) -> Int uses work
         if known != 0 || wanted == 0 { return known }
         return partOf(result, wanted, t)
     }
-    if k == 1 || k == 2 || k > 4 && k < 8 {
+    if wraps(k) {
         let inner = settledType(workGet(t + 1), bindings, result, wanted)
         if inner == 0 { return 0 }
         return typeOf(k, inner)
@@ -306,7 +309,7 @@ fn settledType(t: Int, bindings: Int, result: Int, wanted: Int) -> Int uses work
 fn partOf(formal: Int, actual: Int, parameter: Int) -> Int uses workspace {
     if formal == parameter { return actual }
     let k = kind(formal)
-    if k != kind(actual) || !(k == 1 || k == 2 || k > 4 && k < 8) { return 0 }
+    if k != kind(actual) || !wraps(k) { return 0 }
     return partOf(workGet(formal + 1), workGet(actual + 1), parameter)
 }
 
@@ -314,7 +317,7 @@ fn partOf(formal: Int, actual: Int, parameter: Int) -> Int uses workspace {
 fn typeDepth(t: Int) -> Int uses workspace {
     var inner = t
     var n = 0
-    while kind(inner) == 1 || kind(inner) == 2 || kind(inner) > 4 && kind(inner) < 8 {
+    while wraps(kind(inner)) {
         inner = workGet(inner + 1)
         n += 1
     }

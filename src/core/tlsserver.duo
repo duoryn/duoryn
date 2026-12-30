@@ -522,7 +522,7 @@ fn __tlsGreet(fd: Int, e: Int, input: Int, size: Int) -> Int {
     // It has the time limit of a request.
     let tick = __word(pool + 16)
     __store(slot + 64, __httpPut(slot + 72, "a TLS handshake") - slot - 72)
-    __store(slot + 8, tick)
+    __workerBegins(slot, tick)
     let answer = __call(__word(__TLS_ANSWER), both)
     while !__cas(slot + 8, tick, 0) { __pause(1000000000) }
     __turnOver()

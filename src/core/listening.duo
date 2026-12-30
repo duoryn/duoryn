@@ -214,7 +214,36 @@ fn __listenAt(host: Int, port: Int) -> Int {
 // place in use gets a second to become free, and a server can start again at once.
 fn __listenOn(host: Int, port: Int) -> Int {
     if __same(__take(__dup(host), 5), "unix:") { return __listenAt(host, port) }
+    if __same(__take(__dup(host), 8), "inherit:") { return __listenInherited(host) }
     return __bindOn(host, port, 1)
+}
+
+// A socket that waits for clients already, from the program that started this one, such as
+// systemd. Its number stands behind the word. The port is 0 for a local socket.
+fn __listenInherited(host: Int) -> Int {
+    let info = __SCRATCH
+    var fd = 0
+    for i in 8..__word(host) {
+        let digit = __byte(__addr(host, i)) - 48
+        if digit < 0 || digit > 9 || fd > 99999 { fd = -1 }
+        if fd >= 0 { fd = 10 * fd + digit }
+    }
+    var problem = 0
+    __store(info, 0)
+    __store(info + 8, 4)
+    if fd < 3 { problem = "expected inherit: and a number from 3, such as inherit:3" }
+    else if __word(__LISTENER) != 0 { problem = "this program listens already" }
+    else if __sys(55, fd, 1, 30, info, info + 8, 0) != 0 || __number32(info) != 1 { problem = "this program did not inherit a socket there that waits for connections" }
+    if problem != 0 { return __error(__join(__join(__join("cannot listen on ", __quote(__excerpt(host, 0))), ": "), problem)) }
+    __drop(host)
+    // Workers wait in the system, and programs that this one starts do not get the socket.
+    __sys(72, fd, 4, __and(__sys(72, fd, 3, 0, 0, 0, 0), -2049), 0, 0, 0)
+    __sys(72, fd, 2, 1, 0, 0, 0)
+    __store(info + 256, 128)
+    __sys(51, fd, info, info + 256, 0, 0, 0)
+    __store(__LISTENER, fd + 1)
+    if __byte(info) == 1 { return __success(0, 0) }
+    return __success(__byte(info + 2) * 256 + __byte(info + 3), 0)
 }
 
 // The kind is 1 for connections and 2 for packets.
@@ -225,7 +254,7 @@ fn __bindOn(host: Int, port: Int, kind: Int) -> Int {
     var problem = 0
     if size == 0 {
         problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, found "
-        if kind == 1 { problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, or unix:/path, found " }
+        if kind == 1 { problem = "expected an address such as 127.0.0.1, 0.0.0.0, ::1 or ::, unix:/path or inherit:3, found " }
         problem = __join(problem, __quote(__excerpt(__dup(host), 0)))
     }
     else if port < 0 || port > 65535 { problem = __found("expected a port from 0 to 65535", port) }

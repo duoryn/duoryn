@@ -349,6 +349,7 @@ fn storeAt(address: Int, value: Int) uses workspace, console {
 // Why a name cannot change, and what to write instead.
 fn needsVar(id: Int) uses workspace, console {
     let name = spelling(id)
+    if lookup(id) == 0 && processVariable(id) != 0 { stop("E208 " + name + " is a variable of the process and changes only as a whole. Take its value with var own = exchange(" + name + ", ...), change that, and put it back with " + name + " = own") }
     if lookup(id) == 0 { stop("E208 " + name + " is a constant and cannot change, copy it into a var first") }
     if keptAlong(id) { keepsNoChange(id) }
     let at = declaredAt(id)

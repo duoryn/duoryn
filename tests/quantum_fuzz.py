@@ -5,7 +5,8 @@ Keys from random secrets, wrapped secrets from random noise and what the owner
 of the key makes of them have to be the same bytes, also for wrapped secrets
 that were altered on the way. The answers come from the model in tests/mlkem.py,
 and OpenSSL checks the model where it has version 3.5 or later. That version
-also compares keys and signatures of ML-DSA-65, right ones and altered ones.
+also compares keys and signatures of ML-DSA-65 and ML-DSA-87, right ones and
+altered ones. Every second round takes the strongest level of both.
 Run: python3 tests/quantum_fuzz.py --seed 1 --seconds 30
 """
 import argparse, base64, collections, concurrent.futures, hashlib, json, os, random, subprocess, sys, tempfile, threading, time
@@ -27,14 +28,20 @@ fn told(r: Result<Bytes>) -> Text {
     }
 }
 
-fn wrapped(key: Bytes, noise: Bytes) -> Result<Bytes> {
-    let w = mlkemWrap(key, noise)?
+fn wrapped(key: Bytes, noise: Bytes, strong: Bool) -> Result<Bytes> {
+    let w = if strong { mlkem1024Wrap(key, noise)? } else { mlkemWrap(key, noise)? }
     return Ok(w.shared + w.sent)
 }
 
 fn answer(q: Question) -> Text {
     if q.op == "key" { return told(mlkemKey(raw(q.a))) }
-    if q.op == "wrap" { return told(wrapped(raw(q.a), raw(q.b))) }
+    if q.op == "wrap" { return told(wrapped(raw(q.a), raw(q.b), false)) }
+    if q.op == "key-1024" { return told(mlkem1024Key(raw(q.a))) }
+    if q.op == "wrap-1024" { return told(wrapped(raw(q.a), raw(q.b), true)) }
+    if q.op == "open-1024" { return told(mlkem1024Open(raw(q.a), raw(q.b))) }
+    if q.op == "sign-key-87" { return told(mldsa87Key(raw(q.a))) }
+    if q.op == "sign-87" { return told(mldsa87Sign(raw(q.a), raw(q.b))) }
+    if q.op == "signed-87" { return if mldsa87Signed(raw(q.a), raw(q.b), raw(q.c)) { "ok yes" } else { "no" } }
     if q.op == "open" { return told(mlkemOpen(raw(q.a), raw(q.b))) }
     if q.op == "sign-key" { return told(mldsaKey(raw(q.a))) }
     if q.op == "sign" { return told(mldsaSign(raw(q.a), raw(q.b))) }
@@ -90,13 +97,13 @@ def openssl(folder, *args):
 OPENSSL = b"ML-KEM-768" in subprocess.run(["openssl", "list", "-kem-algorithms"], capture_output=True).stdout
 
 
-def checked(folder, secret, noise, key, sent, others):
+def checked(folder, k, secret, noise, key, sent, others):
     """Whether OpenSSL gets the same key and the same shared bytes as the model."""
-    openssl(folder, "genpkey", "-algorithm", "ML-KEM-768", "-pkeyopt", "hexseed:" + secret.hex(), "-out", "key.pem")
+    openssl(folder, "genpkey", "-algorithm", f"ML-KEM-{256 * k}", "-pkeyopt", "hexseed:" + secret.hex(), "-out", "key.pem")
     public = openssl(folder, "pkey", "-in", "key.pem", "-pubout", "-outform", "DER")
     (folder / "pub.der").write_bytes(public)
     openssl(folder, "pkeyutl", "-encap", "-inkey", "pub.der", "-pubin", "-pkeyopt", "hexikme:" + noise.hex(), "-out", "sent", "-secret", "shared")
-    right = public[-1184:] == key and (folder / "sent").read_bytes() == sent
+    right = public[-len(key):] == key and (folder / "sent").read_bytes() == sent
     for data, shared in others:
         (folder / "other").write_bytes(data)
         openssl(folder, "pkeyutl", "-decap", "-inkey", "key.pem", "-in", "other", "-secret", "back")
@@ -104,33 +111,36 @@ def checked(folder, secret, noise, key, sent, others):
     return right
 
 
-def signatures(folder, rng, same):
+def signatures(folder, rng, same, strong):
+    name, end = ("ML-DSA-87", "-87") if strong else ("ML-DSA-65", "")
+    # Bytes of a key, of the part in front of the hints, and of all, then the most hints there can be.
+    keys, front, whole, most = (2592, 4544, 4627, 75) if strong else (1952, 3248, 3309, 55)
     secret, text = rng.randbytes(32), rng.randbytes(rng.choice([1, 2, 32, 136, 5000]))
-    openssl(folder, "genpkey", "-algorithm", "ML-DSA-65", "-pkeyopt", "hexseed:" + secret.hex(), "-out", "sign.pem")
+    openssl(folder, "genpkey", "-algorithm", name, "-pkeyopt", "hexseed:" + secret.hex(), "-out", "sign.pem")
     public = openssl(folder, "pkey", "-in", "sign.pem", "-pubout", "-outform", "DER")
     (folder / "text").write_bytes(text)
     openssl(folder, "pkeyutl", "-sign", "-rawin", "-inkey", "sign.pem", "-in", "text", "-pkeyopt", "deterministic:1", "-out", "seal")
-    seal, key = (folder / "seal").read_bytes(), public[-1952:]
-    same("sign-key", key, secret)
-    same("sign", seal, secret, text)
+    seal, key = (folder / "seal").read_bytes(), public[-keys:]
+    same("sign-key" + end, key, secret)
+    same("sign" + end, seal, secret, text)
     for n in range(7):
         k, m, s = bytearray(key), bytearray(text), bytearray(seal)
         # The hints at the end have more than one way to be wrong.
-        count = s[3308]
-        if n == 1: k[rng.randrange(1952)] ^= 1 << rng.randrange(8)
+        count, first = s[-1], s[front + most]
+        if n == 1: k[rng.randrange(keys)] ^= 1 << rng.randrange(8)
         elif n == 2: m[rng.randrange(len(m))] ^= 1 << rng.randrange(8)
-        elif n == 3: s[rng.randrange(3248)] ^= 1 << rng.randrange(8)
-        elif n == 4: s[rng.randrange(3248, 3309)] = rng.randrange(256)
-        elif n == 5 and count < 55: s[rng.randrange(3248 + count, 3303)] = rng.randrange(1, 256)
-        elif n == 6 and s[3303] > 1:
-            at = 3248 + rng.randrange(s[3303] - 1)
+        elif n == 3: s[rng.randrange(front)] ^= 1 << rng.randrange(8)
+        elif n == 4: s[rng.randrange(front, whole)] = rng.randrange(256)
+        elif n == 5 and count < most: s[rng.randrange(front + count, front + most)] = rng.randrange(1, 256)
+        elif n == 6 and first > 1:
+            at = front + rng.randrange(first - 1)
             s[at], s[at + 1] = (s[at + 1], s[at]) if rng.random() < .5 else (s[at], s[at])
-        (folder / "public.der").write_bytes(public[:-1952] + k)
+        (folder / "public.der").write_bytes(public[:-keys] + k)
         (folder / "text").write_bytes(m)
         (folder / "seal").write_bytes(s)
         done = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", "public.der", "-in", "text", "-sigfile", "seal"], cwd=folder, capture_output=True)
-        same("signed", "ok yes" if done.returncode == 0 else "no", bytes(k), bytes(m), bytes(s))
-    same("signed", "no", key, text, seal[:-1])
+        same("signed" + end, "ok yes" if done.returncode == 0 else "no", bytes(k), bytes(m), bytes(s))
+    same("signed" + end, "no", key, text, seal[:-1])
 
 
 def worker(number, top, end):
@@ -150,9 +160,9 @@ def worker(number, top, end):
 
     if number == 0:
         code = (root / "std/quantum.duo").read_text()
-        rule = "if dsaLargest(z) >= 524092 { fits = false }"
+        rule = "if dsaLargest(z) >= 524288 - reach { fits = false }"
         if code.count(rule) != 1: raise SystemExit("std/quantum.duo has another rule for the size of a signature now")
-        (folder / "careless.duo").write_text(code.replace(rule, rule.replace("524092", "524200")))
+        (folder / "careless.duo").write_text(code.replace(rule, rule.replace("- reach", "- 88")))
         (folder / "app.duo").write_text(CARELESS)
         done = subprocess.run([DUO, "run", folder / "app.duo"], capture_output=True, text=True)
         if done.returncode: raise SystemExit(done.stderr)
@@ -166,36 +176,39 @@ def worker(number, top, end):
             bad += wide
             same("signed", "no" if wide else "ok yes", key, str(i).encode(), seal)
         if not 5 < bad < 35: wrong.append(f"{bad} signatures of 40 break the rule for the size")
+    round = number
     while time.monotonic() < end and not wrong:
+        round += 1
+        k, level = (4, "-1024") if round % 2 else (3, "")
         secret, noise = rng.randbytes(64), rng.randbytes(32)
-        key = mlkem.pair(secret)[0]
+        key = mlkem.pair(secret, k)[0]
         sent, shared = mlkem.wrap(key, noise)
         others = [(sent, shared)]
-        same("key", key, secret)
-        same("wrap", shared + sent, key, noise)
-        same("open", shared, secret, sent)
+        same("key" + level, key, secret)
+        same("wrap" + level, shared + sent, key, noise)
+        same("open" + level, shared, secret, sent)
         for _ in range(3):
             other = bytearray(sent)
-            for _ in range(rng.choice([1, 1, 5])): other[rng.randrange(1088)] ^= 1 << rng.randrange(8)
-            if rng.random() < .1: other = rng.randbytes(1088)
-            back = mlkem.unwrap(secret, bytes(other))
+            for _ in range(rng.choice([1, 1, 5])): other[rng.randrange(len(sent))] ^= 1 << rng.randrange(8)
+            if rng.random() < .1: other = rng.randbytes(len(sent))
+            back = mlkem.unwrap(secret, bytes(other), k)
             others.append((bytes(other), back))
             with lock: count["altered"] += back != shared
-            same("open", back, secret, bytes(other))
+            same("open" + level, back, secret, bytes(other))
         if OPENSSL:
-            right = checked(folder, secret, noise, key, sent, others)
+            right = checked(folder, k, secret, noise, key, sent, others)
             with lock:
                 count["model checked with OpenSSL"] += 1
                 if not right: wrong.append(f"the model and OpenSSL differ for {secret.hex()} {noise.hex()}")
-            signatures(folder, rng, same)
+            signatures(folder, rng, same, k == 4)
         # A number of the key that is 3329 or more, at any of its places.
-        bad, place = bytearray(key), rng.randrange(768)
-        number, at = rng.randrange(3329, 4096), 3 * (place // 2)
-        if place % 2: bad[at + 1], bad[at + 2] = bad[at + 1] % 16 + number % 16 * 16, number // 16
-        else: bad[at], bad[at + 1] = number % 256, bad[at + 1] // 16 * 16 + number // 256
-        same("wrap", "no the public key of ML-KEM is damaged", bytes(bad), noise)
-        same("wrap", f"no a public key of ML-KEM-768 has 1184 bytes, found {len(key) - 1}", key[:-1], noise)
-        same("open", "no a wrapped secret of ML-KEM-768 has 1088 bytes, found 1089", secret, sent + b"\0")
+        bad, place = bytearray(key), rng.randrange(256 * k)
+        wide, at = rng.randrange(3329, 4096), 3 * (place // 2)
+        if place % 2: bad[at + 1], bad[at + 2] = bad[at + 1] % 16 + wide % 16 * 16, wide // 16
+        else: bad[at], bad[at + 1] = wide % 256, bad[at + 1] // 16 * 16 + wide // 256
+        same("wrap" + level, "no the public key of ML-KEM is damaged", bytes(bad), noise)
+        same("wrap" + level, f"no a public key of ML-KEM-{256 * k} has {len(key)} bytes, found {len(key) - 1}", key[:-1], noise)
+        same("open" + level, f"no a wrapped secret of ML-KEM-{256 * k} has {len(sent)} bytes, found {len(sent) + 1}", secret, sent + b"\0")
         for _ in range(20):
             data, size = rng.randbytes(rng.choice([0, 1, 7, 8, 71, 72, 135, 136, 137, 167, 168, 169, rng.randrange(3000)])), rng.choice([1, 32, 136, 168, 169, rng.randrange(1, 2000)])
             same("sha3-256", hashlib.sha3_256(data).digest(), data)

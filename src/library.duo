@@ -61,7 +61,7 @@ fn answeringSource() -> Text uses workspace, console {
             let own = spelling(workGet(f + 16 + 2 * i))
             let t = workGet(f + 17 + 2 * i)
             travels(f, t, "the parameter " + own + " of " + name)
-            given.push("givenFromOutside<" + describeType(t) + ">(\"" + own + "\")?")
+            given.push("givenFromOutside<" + describeType(t) + ">(lines[" + intText(i) + "], \"" + own + "\")?")
         }
         var call = name + "(" + given.join(", ") + ")"
         var result = workGet(f + 4)
@@ -73,14 +73,19 @@ fn answeringSource() -> Text uses workspace, console {
             travels(f, result, "the result of " + name)
             call = "return Ok(toJson(" + call + "))"
         }
-        calls += "if name == \"" + name + "\" { " + call + " }\n"
+        if given.len > 0 { call = "let lines = linesFromOutside(" + intText(given.len) + ")\n" + call }
+        calls += "if name == \"" + name + "\" {\n" + call + "\n}\n"
     }
     // Every program may print. The answers need input as well.
     var words = "console, input"
     let others = permissionNames(needed, 9)
     if others != "" { words += ", " + others }
-    return "\nprivate fn givenFromOutside<T>(name: Text) -> Result<T> uses input {\n"
-        + "match readLine()? {\nSome(line) { match fromJson<T>(line) { Ok(value) { return Ok(value) } Err(reason) { return Err(name + \": \" + reason) } } }\n"
+    // All lines of a call are read before the first one is checked, so that a wrong value never leaves the others behind, where
+    // they would count as the next call.
+    return "\nprivate fn linesFromOutside(count: Int) -> List<Result<Option<Text>>> uses input {\n"
+        + "var lines = emptyList<Result<Option<Text>>>()\nfor _ in 0..count { lines.push(readLine()) }\nreturn lines\n}\n"
+        + "private fn givenFromOutside<T>(given: Result<Option<Text>>, name: Text) -> Result<T> {\n"
+        + "match given? {\nSome(line) { match fromJson<T>(line) { Ok(value) { return Ok(value) } Err(reason) { return Err(name + \": \" + reason) } } }\n"
         + "None { return Err(\"the value of \" + name + \" is missing\") }\n}\n}\n"
         + "private fn calledFromOutside(name: Text) -> Result<Text> uses " + words + " {\n" + calls
         + "return Err(\"this library has no function \" + name)\n}\n"

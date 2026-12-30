@@ -233,6 +233,7 @@ fn __mayWait(size: Int) -> Bool {
 
 fn __live() -> Int { return __word(__LIVE_BYTES) }
 fn __peak() -> Int { return __word(__PEAK_BYTES) }
+fn __inUse() -> Int { return __word(__MAPPED_BYTES) - __word(__WAITING_BYTES) }
 fn __copied() -> Int { return __word(__COPIED_BYTES) }
 fn __shared() -> Int { return __word(__SHARED_BYTES) }
 

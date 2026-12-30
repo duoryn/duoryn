@@ -209,7 +209,7 @@ fn doubtful(at: Int) -> Bool uses workspace {
 
 fn isUnknown(t: Int) -> Bool uses workspace {
     var inner = t
-    while kind(inner) == 1 || kind(inner) == 2 || kind(inner) > 4 && kind(inner) < 8 { inner = workGet(inner + 1) }
+    while wraps(kind(inner)) { inner = workGet(inner + 1) }
     return kind(inner) == 3 && workGet(inner + 1) == nameless()
 }
 

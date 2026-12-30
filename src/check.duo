@@ -306,3 +306,70 @@ fn checkAll(path: Text, core: Bytes) uses workspace, files, console, executable,
     }
     if noted(ERRORS) + workGet(toldPlaces()) > 0 { exitProgram(1) }
 }
+
+// ---- check --fix ----
+
+const WRITES_USES = 86 // 1 while missing permissions are to be written
+
+record Fix { path: Text, at: Int, size: Int, text: Text, now: Text }
+
+// Writes the missing permissions into the headers of the functions, from the last one to the first, so that no place moves
+// before its turn. The answer is how many there were.
+fn writePermissions() -> Int uses workspace, files, console {
+    let limits = fileLimits()
+    // All versions of a function share its header. What a function given to it needs is not its own.
+    var masks = emptyMap<Int, Int>()
+    var functions = emptyMap<Int, Int>()
+    for i in 0..workGet(6) {
+        let f = func(i)
+        let head = workGet(f + 15)
+        if shownAs(f) != f || !lacks(f) || !canWrite(f, limits.getOr(fileAt(begin(head)), 0)) { continue }
+        masks[head] = merge(masks.getOr(head, 0), workGet(f + 7))
+        functions[head] = f
+    }
+    var fixes = emptyList<Fix>()
+    for head in masks.keys() {
+        let f = functions.getOr(head, 0)
+        let file = fileAt(begin(head))
+        let fix = headerFix(f, masks.getOr(head, 0), pathOf(file), workGet(file))
+        fixes.push(fix)
+        if workGet(21) == 0 { print(shown(fix.path) + ":" + intText(line(head)) + "  " + (if workGet(f + 48) == 1 { "a test" } else { fullName(workGet(f)) }) + " now uses " + fix.now) }
+    }
+    var paths = emptyList<Text>()
+    for one in fixes { if !paths.contains(one.path) { paths.push(one.path) } }
+    for path in paths {
+        var text = contentsOf(path)
+        for one in fixes.filter(one => one.path == path).sortedBy(one => -one.at) { text = text.slice(0, one.at) + one.text.asBytes() + text.slice(one.at + one.size, text.len) }
+        done(writeFile(path, text))
+    }
+    return fixes.len
+}
+
+// The words behind uses stay as they are, and what is missing follows them. A uses inside of brackets belongs to a type. Behind a
+// result that is a function the first one does too, and one more for each function that this one gives. When such a type has none,
+// it gets the one that it means, because it would take the new one for itself.
+private fn headerFix(f: Int, mask: Int, path: Text, start: Int) -> Fix uses workspace {
+    let body = workGet(f + 1)
+    var own = 0
+    var types = 0
+    var result = workGet(f + 4)
+    while result != 0 && kind(result) == 10 {
+        types += 1
+        result = resultOf(result)
+    }
+    var depth = 0
+    for i in workGet(f + 15)..body {
+        let c = token(i)
+        if c == 40 || c == 60 || c == 91 { depth += 1 }
+        if c == 41 || c == 62 || c == 93 { depth -= 1 }
+        if depth == 0 && named(c, "uses") { if types == 0 { own = i } else { types -= 1 } }
+        if depth == 0 && named(c, "peak") { types = 0 }
+    }
+    let needed = permissionNames(mask, 0)
+    let space = if source(begin(body) - 1) > 32 { " " } else { "" }
+    if own == 0 { return Fix { path: path, at: begin(body) - start, size: 0, text: space + "uses console ".repeat(types) + "uses " + needed + " ", now: needed } }
+    if named(token(own + 1), "none") { return Fix { path: path, at: begin(own + 1) - start, size: 4, text: needed, now: needed } }
+    var last = own + 1
+    while token(last + 1) == 44 { last += 2 }
+    return Fix { path: path, at: end(last) - start, size: 0, text: ", " + permissionNames(mask, workGet(f + 6)), now: permissionNames(merge(workGet(f + 6), mask), 0) }
+}

@@ -53,8 +53,9 @@ fn __streamYields(fd: Int) -> Bool {
     __store(box + 48, tick)
     let e = __httpEntry(fd)
     __httpGiven(fd, e)
-    __store(__POLL, 4294967296 + __word(__QUEUE))
-    if __sys(7, __POLL, 1, 0, 0, 0, 0) <= 0 {
+    // A bell that nobody of a busy queue has heard is no request. When some wait, it rings again.
+    __sys(0, __word(pool + 1384), __EVENT, 8, 0, 0, 0)
+    if __queueWaits(0) < 0 {
         __store(box + 40, 0)
         return false
     }
@@ -96,7 +97,7 @@ fn __streamBegins(status: Int, mime: Int, length: Int) -> Bool {
     if __word(__ANSWER_MODE) != 0 { __end("this answer has started already") }
     var ok = __word(__CLIENT) != 0
     if ok {
-        if __word(__word(__POOL)) != 0 { __store(__KEEP_ALIVE, 0) }
+        if __word(__word(__POOL)) != 0 || __isLast() { __store(__KEEP_ALIVE, 0) }
         __httpDue(__word(__CLIENT) - 1, false)
         var mode = 1
         if length >= 0 { mode = 5 } else if __word(__MODERN) == 0 { mode = 2 __store(__KEEP_ALIVE, 0) }
@@ -114,6 +115,20 @@ fn __streamBegins(status: Int, mime: Int, length: Int) -> Bool {
     return ok
 }
 
+// Write the frame in front of a part of n bytes, up to __CHUNK_DIGITS. The result is its start.
+fn __chunkFrame(n: Int) -> Int {
+    let hex = "0123456789abcdef"
+    var p = __CHUNK_HEAD
+    __store(p, 2573)
+    var left = n
+    while left > 0 {
+        p -= 1
+        __writeByte(p, __byte(hex + 24 + left % 16))
+        left /= 16
+    }
+    return p
+}
+
 fn __sendPart(part: Int) -> Bool {
     let mode = __word(__ANSWER_MODE)
     let n = __word(part)
@@ -126,16 +141,7 @@ fn __sendPart(part: Int) -> Bool {
     var ok = __word(__CLIENT) != 0 && mode != 3
     if ok && n > 0 && __word(__HEAD_ONLY) == 0 {
         var p = __CHUNK_HEAD
-        if mode == 1 {
-            let hex = "0123456789abcdef"
-            __store(p, 2573)
-            var left = n
-            while left > 0 {
-                p -= 1
-                __writeByte(p, __byte(hex + 24 + left % 16))
-                left /= 16
-            }
-        }
+        if mode == 1 { p = __chunkFrame(n) }
         if mode == 1 && n <= 32000 {
             // A small part goes out in one piece with its frame.
             let out = __word(__OUTPUT_BUFFER)
@@ -170,8 +176,9 @@ fn __sendPart(part: Int) -> Bool {
 }
 
 // Whether the client has closed its side. A long handler can stop early.
-fn __clientGone() -> Bool {
-    let fd = __word(__CLIENT) - 1
+fn __clientGone() -> Bool { return __visitorGone(__word(__CLIENT) - 1) }
+
+fn __visitorGone(fd: Int) -> Bool {
     if fd < 0 { return true }
     if __word(__TLS) != 0 {
         // Its goodbye stands in front of the end.

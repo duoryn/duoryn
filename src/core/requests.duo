@@ -6,13 +6,51 @@ fn __find(p: Int, end: Int, byte: Int) -> Int {
     return p + __scan(p, byte, end - p)
 }
 
-fn __httpBad() -> Int { return "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nBad Request" }
-fn __httpLate() -> Int { return "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nRequest Timeout" }
-fn __httpHeadLarge() -> Int { return "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 31\r\n\r\nRequest Header Fields Too Large" }
-fn __httpLarge() -> Int { return "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 17\r\n\r\nPayload Too Large" }
-fn __httpBroken() -> Int { return "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 21\r\n\r\nInternal Server Error" }
-fn __httpBusy() -> Int { return "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nService Unavailable" }
-fn __httpSlow() -> Int { return "HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nGateway Timeout" }
+fn __httpBad() -> Int { return __httpSaid(0, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nBad Request") }
+fn __httpLate() -> Int { return __httpSaid(1, "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nRequest Timeout") }
+fn __httpHeadLarge() -> Int { return __httpSaid(2, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 31\r\n\r\nRequest Header Fields Too Large") }
+fn __httpLarge() -> Int { return __httpSaid(3, "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 17\r\n\r\nPayload Too Large") }
+fn __httpBroken() -> Int { return __httpSaid(4, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 21\r\n\r\nInternal Server Error") }
+fn __httpBusy() -> Int { return __httpSaid(5, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nService Unavailable") }
+fn __httpSlow() -> Int { return __httpSaid(6, "HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nGateway Timeout") }
+// What the pool answers itself: the usual message, or the one with the body of refusalBody.
+fn __httpSaid(place: Int, usual: Int) -> Int { return if __word(__REFUSALS) == 0 { usual } else { __word(__word(__REFUSALS) + 32 + 8 * place) } }
+
+// The messages keep their head, and get another type and another body.
+fn __refusalBody(kind: Int, body: Int) {
+    __beforeServer("refusalBody")
+    let name = __solid(kind)
+    var i = 0
+    while i < __word(name) && __byte(__start(name) + i) > 31 && __byte(__start(name) + i) < 127 { i += 1 }
+    if i == 0 || i < __word(name) { __end(__join("refusalBody expects a type such as application/json, found ", __quote(__excerpt(name, 0)))) }
+    __store(__REFUSALS, 0)
+    let all = __packed(7)
+    __store(all, 7)
+    let usual = __packed(7)
+    __store(usual + 32, __httpBad())
+    __store(usual + 40, __httpLate())
+    __store(usual + 48, __httpHeadLarge())
+    __store(usual + 56, __httpLarge())
+    __store(usual + 64, __httpBroken())
+    __store(usual + 72, __httpBusy())
+    __store(usual + 80, __httpSlow())
+    for place in 0..7 {
+        let message = __word(usual + 32 + 8 * place)
+        let p = __start(message)
+        let size = __word(message)
+        let type = __seek(p, size, "text/plain" + 24, 10)
+        let reason = __httpHeaderEnd(p, size, 0)
+        var text = __replaceAll(__dup(body), "{status}", __slice(__dup(message), 9, 12))
+        text = __replaceAll(text, "{reason}", __slice(__dup(message), reason, size))
+        let head = __join(__join(__slice(__dup(message), 0, type), __dup(name)), "\r\nContent-Length: ")
+        let whole = __solid(__join(__join(__join(head, __intText(__word(text))), "\r\n\r\n"), text))
+        __store(all + 32 + 8 * place, whole)
+    }
+    __drop(usual)
+    __drop(name)
+    __drop(body)
+    __store(__REFUSALS, all)
+}
 fn __httpGoOn() -> Int { return "HTTP/1.1 100 Continue\r\n\r\n" }
 
 // Lower case for every ASCII token character. A space marks the others.
@@ -378,7 +416,8 @@ fn __badHeader(name: Int, n: Int, value: Int, m: Int, wide: Int) -> Int {
         }
     }
     if __headerEquals("content-type", name, n) { return "the content type is a field of the Response" }
-    if __headerEquals("connection", name, n) || __headerEquals("content-length", name, n) || __headerEquals("transfer-encoding", name, n) || __headerEquals("trailer", name, n) || __headerEquals("upgrade", name, n) || __headerEquals("keep-alive", name, n) {
+    if __headerEquals("connection", name, n) && !__headerEquals("close", value, m) { return "the server itself sends the header connection, and an answer can only give it the value close" }
+    if __headerEquals("content-length", name, n) || __headerEquals("transfer-encoding", name, n) || __headerEquals("trailer", name, n) || __headerEquals("upgrade", name, n) || __headerEquals("keep-alive", name, n) {
         return __join("the server itself sends the header ", __span(name, n))
     }
     if __word(__CLIENT) != 0 && __word(__ANSWER_MODE) != 0 { return __join("the answer has started already, so it is too late for the header ", __span(name, n)) }
@@ -391,7 +430,12 @@ fn __badHeader(name: Int, n: Int, value: Int, m: Int, wide: Int) -> Int {
 fn __addHeader(name: Int, n: Int, value: Int, m: Int, wide: Int) -> Int {
     let problem = __badHeader(name, n, value, m, wide)
     if problem != 0 || __word(__CLIENT) == 0 { return problem }
-    if __headerEquals("date", name, n) { __store(__OWN_DATE, 1) }
+    if __headerEquals("date", name, n) { __store(__OWN_HEADERS, __or(__word(__OWN_HEADERS), 1)) }
+    // It stands in the head already.
+    if __headerEquals("connection", name, n) {
+        __store(__OWN_HEADERS, __or(__word(__OWN_HEADERS), 2))
+        return 0
+    }
     let size = __word(__EXTRA_HEADERS)
     let p = __word(__HEADER_LINES) + size
     __copy(p, name, n)
@@ -424,8 +468,14 @@ fn __tryResponseHeader(name: Int, value: Int, wide: Int) -> Int {
 
 // Add all of these lines or none, each as `Name: value`.
 fn __responseHeaderLines(lines: Int) -> Int {
+    let problem = __headerLines(lines)
+    return if problem == 0 { __success(1, 0) } else { __error(problem) }
+}
+
+// What is wrong with one of these lines, and then none of them counts, or 0.
+fn __headerLines(lines: Int) -> Int {
     let size = __word(__EXTRA_HEADERS)
-    let date = __word(__OWN_DATE)
+    let date = __word(__OWN_HEADERS)
     var problem = 0
     var i = 0
     while i < __word(lines) && problem == 0 {
@@ -442,11 +492,15 @@ fn __responseHeaderLines(lines: Int) -> Int {
         i += 1
     }
     __drop(lines)
-    if problem == 0 { return __success(1, 0) }
-    __store(__EXTRA_HEADERS, size)
-    __store(__OWN_DATE, date)
-    return __error(problem)
+    if problem != 0 {
+        __store(__EXTRA_HEADERS, size)
+        __store(__OWN_HEADERS, date)
+    }
+    return problem
 }
+
+// Whether the handler wants the connection to end behind this answer
+fn __isLast() -> Bool { return __word(__OWN_HEADERS) > 1 }
 
 fn __requestSecure() -> Bool { return __word(__CLIENT) != 0 && __word(__TLS) != 0 }
 
@@ -518,7 +572,7 @@ fn __httpMime(mime: Int) -> Bool {
 // chunked framing, and -2 leaves the end of the body to the connection.
 fn __httpHead(out: Int, status: Int, mime: Int, bytes: Int, keep: Bool) -> Int {
     var p = __httpStatus(out, status)
-    if __word(__OWN_DATE) == 0 {
+    if __word(__OWN_HEADERS) % 2 == 0 {
         p = __httpPut(p, "\r\nDate: ")
         let pool = __word(__POOL)
         if pool != 0 && __word(pool + 48) != 0 {
@@ -559,12 +613,17 @@ fn __httpPush(fd: Int, p: Int, n: Int, flags: Int) -> Int {
 fn __httpForget() {
     __store(__EXTRA_HEADERS, 0)
     __store(__ANSWER_MODE, 0)
-    __store(__OWN_DATE, 0)
+    __store(__OWN_HEADERS, 0)
+    __store(__NUMBER, 0)
 }
 
 // Tell whoever looks after the server what it did on its own. The place is the
 // call of serveHttp, and the request follows.
-fn __httpNotice(problem: Int) { __printFailure(__join(problem, "\n"), false) }
+fn __httpNotice(problem: Int) {
+    let text = __join(problem, "\n")
+    __printFailure(text, false)
+    __drop(text)
+}
 
 // Tell which limit has refused somebody, at most every five seconds for each place in the pool.
 fn __httpRefused(place: Int, why: Int, limit: Int) {

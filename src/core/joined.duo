@@ -293,7 +293,7 @@ fn __joinedAsk(fd: Int, record: Int, events: Int) -> Bool {
         action = 1
         __store(record + 120, __word(record + 120) + 1)
     }
-    let queue = __word(__QUEUE)
+    let queue = __queueOf(fd)
     let result = __sys(233, queue, action, fd, __EVENT, 0, 0)
     // A process that died may have stopped just before or after this step.
     if result == -2 { return __sys(233, queue, 1, fd, __EVENT, 0, 0) == 0 }

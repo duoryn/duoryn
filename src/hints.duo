@@ -22,6 +22,7 @@ fn otherWord(name: Text) -> Text {
         "clientAddress peerAddress remoteAddress remoteAddr clientIp client_ip remote_addr: requestAddress",
         "listenAny listenAll bind: listenOn",
         "bufferedAmount socketWaits: socketBacklog",
+        "readyState isConnected socketAlive isSocketOpen: socketOpen",
         "httptest TestClient mockServer startServer supertest: testServer",
         "tempDir temp_dir tmpdir mkdtemp TempDir tempFolder testDir: testFolder",
         "mockClock fakeClock fakeTime freezeTime freeze_time mockTime useFakeTimers setSystemTime: testClock",
@@ -43,6 +44,9 @@ fn otherWord(name: Text) -> Text {
         "rmdir removeDir rmtree deleteFolder removeFolder: deleteDir",
         "readdir readDir listFiles list_dir scandir ReadDir: listDir",
         "exists fileExists file_exists isFile isDir stat: fileInfo",
+        "statfs statvfs freeSpace diskFree disk_usage df: diskSpace",
+        "cpuCount cpu_count cpus nproc cores availableParallelism: processors",
+        "setAffinity sched_setaffinity taskset cpuAffinity: useProcessors",
         "input raw_input readln getLine gets: readLine",
         "truncate trunc: toInt",
         "hex hexdigest toHex encodeHex to_hex: hexText",
@@ -268,7 +272,7 @@ fn adviceHere(message: Text) -> Text uses workspace {
         if c == 35 || c == 47 { return "a comment starts with //" }
         return adviceFor(name, [
             "let val final readonly: a constant is written const limit = 5 or const sizes: List<Int> = [1, 2]",
-            "var global: a program has no variables outside of functions, so pass values as parameters or keep them in a store",
+            "global: a var outside of functions belongs to the process, such as var hits: Int = 0",
             "import from include require using package mod: a module is loaded with use name",
             "func function def fun proc sub void int: a function starts with fn",
             "class struct interface object data: a data type is written record Name { field: Int }",
@@ -492,7 +496,7 @@ fn argumentAt(callee: Int, i: Int) -> Int uses workspace {
         left -= 1
     }
     var at = callee
-    while token(at) != 40 && token(at) != 0 { at += 1 }
+    while token(at) != 40 && token(at) != 0 { at = if token(at) == 60 { closing(at, 60, 62) } else { at + 1 } }
     at += 1
     var depth = 0
     while left > 0 && token(at) != 0 && depth >= 0 {

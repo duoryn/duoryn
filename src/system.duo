@@ -33,6 +33,16 @@ fn programCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__status")
         return 0
     }
+    if named(id, "programEnded") && sig == 1 {
+        effect(8192)
+        runtime("__programEnded")
+        return 1
+    }
+    if named(id, "endStarted") && sig == 12 {
+        effect(8192)
+        runtime("__endStarted")
+        return 1
+    }
     if named(id, "readLine") && sig == 0 {
         effect(8)
         runtime("__readLine")
@@ -69,6 +79,10 @@ fn programCall(id: Int, sig: Int) -> Int uses workspace, console {
     }
     if named(id, "memoryPeak") && sig == 0 {
         runtime("__peak")
+        return 1
+    }
+    if named(id, "memoryUsed") && sig == 0 {
+        runtime("__inUse")
         return 1
     }
     if named(id, "memoryCopied") && sig == 0 {

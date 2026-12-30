@@ -246,6 +246,28 @@ fn __fileInfo(path: Int) -> Int {
     return __infoValues(info)
 }
 
+// How much the disk under a path holds, and how much of it this program can still use.
+fn __diskSpace(path: Int) -> Int {
+    let p = __SCRATCH
+    var code = -22
+    if __pathAt(p, path) { code = __sys(137, p, __FILE_INFO, 0, 0, 0, 0) }
+    if code != 0 { return __pathError(path, code) }
+    __drop(path)
+    var size = __word(__FILE_INFO + 72)
+    if size < 1 { size = __word(__FILE_INFO + 8) }
+    let list = __packed(2)
+    __store(list, 2)
+    __store(list + 32, __blockBytes(__word(__FILE_INFO + 16), size))
+    __store(list + 40, __blockBytes(__word(__FILE_INFO + 32), size))
+    return __success(list, 1)
+}
+
+// Some systems of files say a number that is larger than any disk when they have no limit.
+fn __blockBytes(blocks: Int, size: Int) -> Int {
+    if size < 1 || blocks < 0 || blocks > 9223372036854775807 / size { return 9223372036854775807 }
+    return blocks * size
+}
+
 // The same for the file that fileBytes has opened, whatever stands under its path by now.
 fn __openedInfo(v: Int) -> Int {
     var code = -9
@@ -336,10 +358,9 @@ fn __unlockFile() {
 
 // Files that stay open. The program knows them by a number from 1. The words from
 // __DISKS hold their descriptors + 1, so no number reaches a descriptor of the
-// server or of anything else. The workers of a server share one table of
-// descriptors, so only what runs before serveHttp opens and closes files.
+// server or of anything else. All workers have the files that were open before
+// serveHttp. __OWN_DISK more says that this worker opened the file for itself.
 fn __openDisk(path: Int, write: Bool) -> Int {
-    if __word(__WORKER) != 0 { return __error(__join("open this file before serveHttp, then all workers can use it: ", path)) }
     var file = 0
     while file < 32 && __word(__DISKS + 8 * file) != 0 { file += 1 }
     if file == 32 { return __error(__join("32 files are open already, close one before ", path)) }
@@ -357,7 +378,7 @@ fn __openDisk(path: Int, write: Bool) -> Int {
         __close(fd)
         return __error(__join("expected a file with places that can be read, not a pipe or a folder: ", path))
     }
-    __store(__DISKS + 8 * file, fd + 1)
+    __store(__DISKS + 8 * file, if __word(__WORKER) != 0 { __OWN_DISK + fd + 1 } else { fd + 1 })
     __store(__DISKS_FAILED, __and(__word(__DISKS_FAILED), -1 - __shiftLeft(1, file)))
     if write { return __diskCreated(path, file) }
     __drop(path)
@@ -372,7 +393,7 @@ fn __diskCreated(path: Int, file: Int) -> Int {
 }
 
 fn __diskEnd(file: Int, reason: Int) -> Int {
-    __close(__word(__DISKS + 8 * file) - 1)
+    __close(__diskOf(file + 1))
     __store(__DISKS + 8 * file, 0)
     return __error(reason)
 }
@@ -380,8 +401,11 @@ fn __diskEnd(file: Int, reason: Int) -> Int {
 // The descriptor of an open file, or -1.
 fn __diskOf(file: Int) -> Int {
     if file < 1 || file > 32 { return -1 }
-    return __word(__DISKS - 8 + 8 * file) - 1
+    return __word(__DISKS - 8 + 8 * file) % __OWN_DISK - 1
 }
+
+// Whether other workers use this open file too.
+fn __isCommonDisk(file: Int) -> Bool { return __word(__POOL) != 0 && __word(__DISKS - 8 + 8 * file) < __OWN_DISK }
 
 fn __diskError(file: Int, code: Int) -> Int {
     if code == -9 && __diskOf(file) < 0 { return __error(__join("no file is open with the number ", __intText(file))) }
@@ -439,7 +463,7 @@ fn __diskSync(file: Int) -> Int {
     let bit = __shiftLeft(1, file - 1)
     if code != 0 {
         __store(__DISKS_FAILED, __or(__word(__DISKS_FAILED), bit))
-        if __word(__POOL) != 0 {
+        if __isCommonDisk(file) {
             let all = __word(__POOL) + 112
             var old = __word(all)
             while !__cas(all, old, __or(old, bit)) { old = __word(all) }
@@ -447,7 +471,7 @@ fn __diskSync(file: Int) -> Int {
         return __diskError(file, code)
     }
     var failed = __word(__DISKS_FAILED)
-    if __word(__POOL) != 0 { failed = __or(failed, __word(__word(__POOL) + 112)) }
+    if __isCommonDisk(file) { failed = __or(failed, __word(__word(__POOL) + 112)) }
     if __and(failed, bit) != 0 { return __error(__join("an earlier syncFile failed, so data can be missing on the disk: end the program and read the file again, open file ", __intText(file))) }
     return __success(1, 0)
 }
@@ -486,7 +510,7 @@ fn __diskReserve(file: Int, size: Int) -> Int {
 fn __diskClose(file: Int) -> Int {
     let fd = __diskOf(file)
     if fd < 0 { return __diskError(file, -9) }
-    if __word(__WORKER) != 0 { return __error("the other workers still use this file, so it stays open until the server ends") }
+    if __word(__WORKER) != 0 && __isCommonDisk(file) { return __error("the other workers still use this file, so it stays open until the server ends") }
     __store(__DISKS - 8 + 8 * file, 0)
     let code = __close(fd)
     if code != 0 { return __diskError(file, code) }
@@ -501,6 +525,29 @@ fn __pathAt(p: Int, path: Int) -> Bool {
     __flatten(p, path)
     __writeByte(p + n, 0)
     return __find(p, p + n, 0) == p + n
+}
+
+// The rights of a file, 493 for a program that everybody can run
+fn __setFileMode(path: Int, mode: Int) -> Int {
+    if mode < 0 || mode > 4095 {
+        __drop(path)
+        return __error("expected the rights of a file from 0 to 4095, such as 493 for a program that everybody can run")
+    }
+    let p = __SCRATCH
+    if !__pathAt(p, path) { return __pathError(path, -22) }
+    let code = __sys(90, p, mode, 0, 0, 0, 0)
+    return if code == 0 { __confirmed(path) } else { __pathError(path, code) }
+}
+
+// What this process writes to its output and as errors goes to the end of this file from now on, also that of the programs
+// that it starts.
+fn __writeOutputTo(path: Int) -> Int {
+    let fd = __open(__dup(path), 134209)
+    if fd < 0 { return __createError(path, fd) }
+    var code = __sys(33, fd, 1, 0, 0, 0, 0)
+    if code >= 0 { code = __sys(33, fd, 2, 0, 0, 0, 0) }
+    if fd > 2 { let _ = __close(fd) }
+    return if code >= 0 { __confirmed(path) } else { __pathError(path, code) }
 }
 
 // Create a folder, and the ones above it where they are missing. The answer is

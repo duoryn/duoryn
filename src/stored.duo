@@ -174,7 +174,7 @@ fn storedFunction() -> Int uses workspace, console {
         return makeStored(known, numberOf(known, f, true), takenAlong(f))
     }
     let id = current()
-    if id < 1120000 || reservedWord(id) || token(at + 1) == 40 || token(at + 1) == 46 || token(at + 1) == 91 || lookup(id) != 0 { return -1 }
+    if id < 1120000 || reservedWord(id) || token(at + 1) == 40 || token(at + 1) == 46 || token(at + 1) == 60 || token(at + 1) == 91 || lookup(id) != 0 { return -1 }
     let given = givenNamed(active(), id)
     let target = called(id)
     if given == 0 && target == 0 && !builtin(id) || target != 0 && given == 0 && workGet(target + 48) != 0 { return -1 }

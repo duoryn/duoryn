@@ -71,6 +71,315 @@ fn compress(encoding: Text, data: Bytes) -> Bytes {
     return start.data + part.data + compressEnd(part).data
 }
 
+/// The content of a compressed value: "gzip", "deflate" as HTTP and zlib write it, or "raw"
+/// for the same without a frame, as in a ZIP file. An empty name gives the value as it is.
+/// Little input can stand for very much, so more than `most` bytes are an Err. So is a value
+/// that is damaged, not complete or has something behind its end.
+fn decompress(encoding: Text, data: Bytes, most: Int) -> Result<Bytes> {
+    assert(most >= 0, "the most bytes of a result cannot be negative")
+    if encoding == "" { return if data.len > most { Err(zipTooLong(most)) } else { Ok(data) } }
+    if encoding == "raw" {
+        let done = zipInflate(data, 0, most, 4 * data.len)?
+        return if done.next == data.len { Ok(done.data) } else { Err("the compressed data goes on behind its end at byte " + intText(done.next)) }
+    }
+    if encoding == "deflate" {
+        if data.len < 2 || bitAnd(data[0], 15) != 8 || (data[0] * 256 + data[1]) % 31 != 0 { return Err("this is not deflate data with the frame of zlib") }
+        if bitAnd(data[1], 32) != 0 { return Err("the compressed data needs a dictionary") }
+        let done = zipInflate(data, 2, most, 4 * data.len)?
+        if done.next + 4 > data.len { return Err(zipShort()) }
+        if done.next + 4 < data.len { return Err("the compressed data goes on behind its end at byte " + intText(done.next + 4)) }
+        let sum = ((data[done.next] * 256 + data[done.next + 1]) * 256 + data[done.next + 2]) * 256 + data[done.next + 3]
+        return if sum == zipAdler32(done.data) { Ok(done.data) } else { Err("the checksum of the compressed data is wrong") }
+    }
+    if encoding != "gzip" { return Err("expected gzip, deflate, raw or an empty text, found " + encoding) }
+    // A gzip file can have several parts, and its content is all of them together.
+    var whole = bytes(0)
+    var at = 0
+    while at < data.len || at == 0 {
+        let from = zipBehindHead(data, at)?
+        // A part can have as few as 20 bytes, so only the first one gets room for all.
+        let done = zipInflate(data, from, most - whole.len, if at == 0 { 4 * data.len } else { 1024 })?
+        if done.next + 8 > data.len { return Err(zipShort()) }
+        if zipNumber(data, done.next) != crc32(done.data) || zipNumber(data, done.next + 4) != bitAnd(done.data.len, 4294967295) { return Err("the checksum of the compressed data is wrong") }
+        whole = if at == 0 { done.data } else { whole + done.data }
+        at = done.next + 8
+    }
+    return Ok(whole)
+}
+
+private fn zipShort() -> Text { return "the compressed data ends too early" }
+
+private fn zipTooLong(most: Int) -> Text { return "the content has more than " + intText(most) + " bytes" }
+
+private fn zipNumber(data: Bytes, at: Int) -> Int { return data[at] + 256 * data[at + 1] + 65536 * data[at + 2] + 16777216 * data[at + 3] }
+
+// Where the data of a gzip part starts.
+private fn zipBehindHead(data: Bytes, start: Int) -> Result<Int> {
+    if start + 10 > data.len { return Err(if start == 0 && (data.len < 2 || data[0] == 31 && data[1] == 139) { zipShort() } else if start == 0 { "this is not gzip data" } else { "the compressed data goes on behind its end at byte " + intText(start) }) }
+    if data[start] != 31 || data[start + 1] != 139 { return Err(if start == 0 { "this is not gzip data" } else { "the compressed data goes on behind its end at byte " + intText(start) }) }
+    let flags = data[start + 3]
+    if data[start + 2] != 8 || flags > 31 { return Err("this gzip data uses something that no version of gzip has") }
+    var at = start + 10
+    if bitAnd(flags, 4) != 0 {
+        if at + 2 > data.len { return Err(zipShort()) }
+        at += 2 + data[at] + 256 * data[at + 1]
+    }
+    // A name and a comment, each up to a zero.
+    for flag in [8, 16] {
+        if bitAnd(flags, flag) != 0 {
+            while at < data.len && data[at] != 0 { at += 1 }
+            at += 1
+        }
+    }
+    if bitAnd(flags, 2) != 0 {
+        // The head can have a checksum of its own.
+        if at + 2 > data.len { return Err(zipShort()) }
+        if data[at] + 256 * data[at + 1] != crc32(data.slice(start, at)) % 65536 { return Err("the checksum of the compressed data is wrong") }
+        at += 2
+    }
+    return if at > data.len { Err(zipShort()) } else { Ok(at) }
+}
+
+private fn zipAdler32(data: Bytes) -> Int {
+    var a = 1
+    var b = 0
+    var at = 0
+    while at < data.len {
+        var end = at + 4096
+        if end > data.len { end = data.len }
+        for i in at..end {
+            a += data[i]
+            b += a
+        }
+        a = a % 65521
+        b = b % 65521
+        at = end
+    }
+    return b * 65536 + a
+}
+
+private record Inflated { data: Bytes, next: Int }
+
+// What stands in deflate data from a byte on, and the byte behind its end. It begins with room for
+// so many bytes.
+private fn zipInflate(data: Bytes, start: Int, most: Int, room: Int) -> Result<Inflated> {
+    // How many bits more than the symbol says a length and a distance have, and where they begin.
+    let lengthBits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let lengthBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    var out = bytes(min(room, most))
+    var used = 0
+    var at = start
+    // The bits that are read and not used, the first one lowest, and how many.
+    var hold = 0
+    var count = 0
+    var isLast = false
+    while !isLast {
+        while count < 48 && at < data.len {
+            hold += shiftLeft(data[at], count)
+            count += 8
+            at += 1
+        }
+        if count < 3 { return Err(zipShort()) }
+        isLast = bitAnd(hold, 1) == 1
+        let kind = bitAnd(shiftRight(hold, 1), 3)
+        hold = shiftRight(hold, 3)
+        count -= 3
+        if kind == 3 { return Err(zipDamaged(at)) }
+        if kind == 0 {
+            // Bytes as they are. The whole bytes that were read too early go back.
+            at -= count / 8
+            hold = 0
+            count = 0
+            if at + 4 > data.len { return Err(zipShort()) }
+            let size = data[at] + 256 * data[at + 1]
+            if size + data[at + 2] + 256 * data[at + 3] != 65535 || bitAnd(size, data[at + 2] + 256 * data[at + 3]) != 0 { return Err(zipDamaged(at)) }
+            at += 4
+            if at + size > data.len { return Err(zipShort()) }
+            if used + size > most { return Err(zipTooLong(most)) }
+            if used + size > out.len { out = zipRoom(out, used + size, most) }
+            for i in 0..size { out[used + i] = data[at + i] }
+            used += size
+            at += size
+        } else {
+            var codes = ZIP_FIXED_LETTERS
+            var distances = ZIP_FIXED_DISTANCES
+            if kind == 2 {
+                let letterCount = 257 + bitAnd(hold, 31)
+                let distanceCount = 1 + bitAnd(shiftRight(hold, 5), 31)
+                let orderCount = 4 + bitAnd(shiftRight(hold, 10), 15)
+                hold = shiftRight(hold, 14)
+                count -= 14
+                if count < 0 { return Err(zipShort()) }
+                if letterCount > 286 || distanceCount > 30 { return Err(zipDamaged(at)) }
+                var sizes = filledList(19, 0)
+                let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+                for i in 0..orderCount {
+                    while count < 48 && at < data.len {
+                        hold += shiftLeft(data[at], count)
+                        count += 8
+                        at += 1
+                    }
+                    sizes[order[i]] = bitAnd(hold, 7)
+                    hold = shiftRight(hold, 3)
+                    count -= 3
+                    if count < 0 { return Err(zipShort()) }
+                }
+                codes = zipCodes(sizes, 0, 19)
+                if codes.len == 0 { return Err(zipDamaged(at)) }
+                var letters = emptyList<Int>()
+                while letters.len < letterCount + distanceCount {
+                    while count < 48 && at < data.len {
+                        hold += shiftLeft(data[at], count)
+                        count += 8
+                        at += 1
+                    }
+                    let entry = codes[bitAnd(hold, 1023)]
+                    if entry == 0 { return Err(if count < 7 { zipShort() } else { zipDamaged(at) }) }
+                    hold = shiftRight(hold, bitAnd(entry, 15))
+                    count -= bitAnd(entry, 15)
+                    let symbol = shiftRight(entry, 4)
+                    if symbol < 16 { letters.push(symbol) } else {
+                        let bits = if symbol == 16 { 2 } else if symbol == 17 { 3 } else { 7 }
+                        let times = bitAnd(hold, shiftLeft(1, bits) - 1) + if symbol == 18 { 11 } else { 3 }
+                        hold = shiftRight(hold, bits)
+                        count -= bits
+                        if count >= 0 && (symbol == 16 && letters.len == 0 || letters.len + times > letterCount + distanceCount) { return Err(zipDamaged(at)) }
+                        let size = if symbol == 16 && letters.len > 0 { letters[letters.len - 1] } else { 0 }
+                        for _i in 0..times { letters.push(size) }
+                    }
+                    if count < 0 { return Err(zipShort()) }
+                }
+                // Without a code for the end this part could not end.
+                if letters[256] == 0 { return Err(zipDamaged(at)) }
+                codes = zipCodes(letters, 0, letterCount)
+                distances = zipCodes(letters, letterCount, letters.len)
+                if codes.len == 0 || distances.len == 0 { return Err(zipDamaged(at)) }
+            }
+            var isOpen = true
+            while isOpen {
+                // A length with its distance has at most 48 bits.
+                while count < 48 && at < data.len {
+                    hold += shiftLeft(data[at], count)
+                    count += 8
+                    at += 1
+                }
+                var entry = codes[bitAnd(hold, 1023)]
+                if entry == 0 { entry = zipLongCode(codes, hold) }
+                if entry == 0 { return Err(if count < 15 { zipShort() } else { zipDamaged(at) }) }
+                hold = shiftRight(hold, bitAnd(entry, 15))
+                count -= bitAnd(entry, 15)
+                if count < 0 { return Err(zipShort()) }
+                let symbol = shiftRight(entry, 4)
+                if symbol < 256 {
+                    if used == out.len {
+                        if used == most { return Err(zipTooLong(most)) }
+                        out = zipRoom(out, used + 1, most)
+                    }
+                    out[used] = symbol
+                    used += 1
+                } else if symbol == 256 { isOpen = false } else {
+                    if symbol > 285 { return Err(zipDamaged(at)) }
+                    let more = lengthBits[symbol - 257]
+                    let length = lengthBase[symbol - 257] + bitAnd(hold, shiftLeft(1, more) - 1)
+                    hold = shiftRight(hold, more)
+                    count -= more
+                    var far = distances[bitAnd(hold, 1023)]
+                    if far == 0 { far = zipLongCode(distances, hold) }
+                    if far == 0 { return Err(if count < 15 { zipShort() } else { zipDamaged(at) }) }
+                    hold = shiftRight(hold, bitAnd(far, 15))
+                    count -= bitAnd(far, 15)
+                    let code = shiftRight(far, 4)
+                    if code > 29 { return Err(if count < 0 { zipShort() } else { zipDamaged(at) }) }
+                    var distance = code + 1
+                    if code > 3 {
+                        let bits = code / 2 - 1
+                        distance = shiftLeft(2 + code % 2, bits) + 1 + bitAnd(hold, shiftLeft(1, bits) - 1)
+                        hold = shiftRight(hold, bits)
+                        count -= bits
+                    }
+                    if count < 0 { return Err(zipShort()) }
+                    if distance > used { return Err(zipDamaged(at)) }
+                    if used + length > most { return Err(zipTooLong(most)) }
+                    if used + length > out.len { out = zipRoom(out, used + length, most) }
+                    for i in used..used + length { out[i] = out[i - distance] }
+                    used += length
+                }
+            }
+        }
+    }
+    return Ok(Inflated { data: out.take(used), next: at - count / 8 })
+}
+
+private fn zipDamaged(at: Int) -> Text { return "the compressed data is damaged in front of byte " + intText(at) }
+
+private fn zipRoom(out: Bytes, needed: Int, most: Int) -> Bytes {
+    var size = 2 * needed + 1024
+    if size > most { size = most }
+    return out + bytes(size - out.len)
+}
+
+// The codes that every program knows. They are made once, because a part that uses them can have as few as ten bits.
+private const ZIP_FIXED_LETTERS: List<Int> = zipCodes(filledList(144, 8) + filledList(112, 9) + filledList(24, 7) + filledList(8, 8), 0, 288)
+private const ZIP_FIXED_DISTANCES: List<Int> = zipCodes(filledList(32, 5), 0, 32)
+
+// What reads the codes with these lengths, or an empty list when no such codes can exist.
+// The first 1024 numbers have for the next ten bits 16 times the symbol and the length of
+// its code, or 0. Behind them stands how many codes of each length there are, then the
+// symbols in the order of their codes.
+private fn zipCodes(lengths: List<Int>, first: Int, end: Int) -> List<Int> {
+    var counts = filledList(16, 0)
+    for i in first..end { counts[lengths[i]] += 1 }
+    let all = end - first - counts[0]
+    counts[0] = 0
+    var free = 1
+    var starts = filledList(16, 0)
+    var codes = filledList(16, 0)
+    for n in 1..16 {
+        free = 2 * free - counts[n]
+        if free < 0 { return [] }
+        starts[n] = starts[n - 1] + counts[n - 1]
+        codes[n] = 2 * (codes[n - 1] + counts[n - 1])
+    }
+    // Only one code or none at all may leave something free.
+    if free > 0 && (all > 1 || all == 1 && counts[1] == 0) { return [] }
+    var table = filledList(1040 + all, 0)
+    for n in 1..16 { table[1024 + n] = counts[n] }
+    for i in first..end {
+        let n = lengths[i]
+        if n > 0 {
+            table[1040 + starts[n]] = i - first
+            starts[n] += 1
+            if n <= 10 {
+                // The first bit of a code comes first, so its bits stand the other way round.
+                var turned = 0
+                for bit in 0..n { if bitAnd(codes[n], shiftLeft(1, bit)) != 0 { turned += shiftLeft(1, n - 1 - bit) } }
+                while turned < 1024 {
+                    table[turned] = 16 * (i - first) + n
+                    turned += shiftLeft(1, n)
+                }
+            }
+            codes[n] += 1
+        }
+    }
+    return table
+}
+
+// The same for a code with more than ten bits, bit by bit.
+private fn zipLongCode(table: List<Int>, hold: Int) -> Int {
+    var code = 0
+    var first = 0
+    var index = 1040
+    for n in 1..16 {
+        code += bitAnd(shiftRight(hold, n - 1), 1)
+        let here = table[1024 + n]
+        if code - first < here { return 16 * table[index + code - first] + n }
+        index += here
+        first = 2 * (first + here)
+        code = 2 * code
+    }
+    return 0
+}
+
 /// CRC-32 as used by gzip and PNG.
 fn crc32(data: Bytes) -> Int {
     return bitXor(zipCrc32Step(4294967295, data), 4294967295)

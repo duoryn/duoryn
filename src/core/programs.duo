@@ -215,7 +215,7 @@ fn __plainLength(text: Int, mark: Int) -> Int {
     for i in 0..__word(text) {
         let c = __byte(__addr(text, i))
         if c == 0 { return -1 }
-        if c == mark && i > 0 { seen = true }
+        if c == mark && (i > 0 || __word(text) == 1) { seen = true }
     }
     if !seen { return -1 }
     return __word(text) + 1
@@ -308,10 +308,17 @@ fn __newEnds(ends: Int, from: Int, to: Int) {
 // The child. It runs in the memory and on the stack of its parent, which
 // waits meanwhile. So it makes system calls only and never returns.
 fn __becomeProgram(room: Int, parent: Int, file: Int, envp: Int, folder: Int) {
-    // The program ends with the process that started it.
-    if __sys(157, 1, 9, 0, 0, 0, 0) != 0 || __sys(110, 0, 0, 0, 0, 0, 0) != parent { __quit(1) }
-    // A group of its own, so that a time limit reaches its children too.
-    __sys(109, 0, 0, 0, 0, 0, 0)
+    if parent == -1 {
+        // In the place of this program, with its group and its end
+    } else if parent == 0 {
+        // One that outlives this process gets a session of its own, so no terminal ends it either.
+        __sys(112, 0, 0, 0, 0, 0, 0)
+    } else {
+        // The program ends with the process that started it.
+        if __sys(157, 1, 9, 0, 0, 0, 0) != 0 || __sys(110, 0, 0, 0, 0, 0, 0) != parent { __quit(1) }
+        // A group of its own, so that a time limit reaches its children too.
+        __sys(109, 0, 0, 0, 0, 0, 0)
+    }
     // Move the ends away from 0, 1 and 2 first.
     let input = __sys(72, __number32(room), 1030, 10, 0, 0, 0)
     let output = __sys(72, __number32(room + 12), 1030, 10, 0, 0, 0)
@@ -334,7 +341,16 @@ fn __becomeProgram(room: Int, parent: Int, file: Int, envp: Int, folder: Int) {
         if __byte(folder) == 0 || __sys(80, folder, 0, 0, 0, 0, 0) == 0 { code = -__sys(59, file, room + 224, envp, 0, 0, 0) }
     }
     __store(room + 128, code)
-    __quit(127)
+    if parent != -1 { __quit(127) }
+}
+
+// The same without a new process. It comes back only when the program does not start.
+fn __letReplace(room: Int, file: Int, envp: Int, folder: Int) -> Int {
+    __store(room, 0)
+    __store(room + 8, 4294967296)
+    __store(room + 16, 8589934592)
+    __becomeProgram(room, -1, file, envp, folder)
+    return __startFailure(__word(room + 128))
 }
 
 fn __startFailure(code: Int) -> Int {
@@ -497,19 +513,136 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
     return problem
 }
 
+// Start a program that goes on beside this one and writes to the same output. Its input is in the
+// pipe before it starts, so this process never waits for it. The pid stands in the room then.
+// One that outlives this process writes to nothing, because whoever reads this output would wait for it.
+fn __letGo(room: Int, file: Int, envp: Int, folder: Int, input: Int, outlives: Bool) -> Int {
+    __needSignal(17)
+    if __sys(293, room, 524288, 0, 0, 0, 0) != 0 { return __startFailure(24) }
+    let source = __solid(__dup(input))
+    let given = __word(source) == 0 || __sys(1, __number32(room + 4), __addr(source, 0), __word(source), 0, 0, 0) == __word(source)
+    __drop(source)
+    __sys(3, __number32(room + 4), 0, 0, 0, 0, 0)
+    // The numbers of its output and its errors: 1 at +12 and 2 at +20.
+    __store(room + 8, 4294967296)
+    __store(room + 16, 8589934592)
+    __store(room + 128, 0)
+    var pid = -1
+    var nothing = -1
+    if outlives {
+        nothing = __sys(2, "/dev/null\u0000" + 24, 524289, 0, 0, 0, 0)
+        __store(room + 8, 4294967296 * nothing)
+        __store(room + 16, 4294967296 * nothing)
+    }
+    if given && (nothing >= 0 || !outlives) {
+        let parent = if outlives { 0 } else { __sys(39, 0, 0, 0, 0, 0, 0) }
+        pid = __sys(56, 16657, 0, 0, 0, 0, 0)
+        if pid == 0 { __becomeProgram(room, parent, file, envp, folder) }
+    }
+    __sys(3, __number32(room), 0, 0, 0, 0, 0)
+    if nothing >= 0 { __sys(3, nothing, 0, 0, 0, 0, 0) }
+    if pid < 0 { return __startFailure(0) }
+    let code = __word(room + 128)
+    __store(room + 128, pid)
+    if code == 0 { return 0 }
+    while __sys(61, pid, 0, 0, 0, 0, 0) == -4 {}
+    return __startFailure(code)
+}
+
+// The same with both ends of a line. Ours becomes a connection, whose number stands at +104.
+fn __letTalk(room: Int, file: Int, envp: Int, folder: Int, outlives: Bool) -> Int {
+    __needSignal(17)
+    let table = __linkTable()
+    __httpMark()
+    var connection = 0
+    if __sys(53, 1, 524289, 0, room, 0, 0) == 0 {
+        let own = __number32(room + 4)
+        if own < __word(table + 40) { connection = __linkEnter(table, own, __SCRATCH, 0) } else {
+            __sys(3, own, 0, 0, 0, 0, 0)
+            __sys(3, __number32(room), 0, 0, 0, 0, 0)
+        }
+    }
+    __httpMark()
+    if connection == 0 { return __startFailure(24) }
+    __sys(72, connection % 4294967296, 4, 2050, 0, 0, 0)
+    let other = __number32(room)
+    __store(room + 8, 4294967296 * other)
+    __store(room + 16, 4294967296 * other)
+    __store(room + 104, connection)
+    __store(room + 128, 0)
+    let parent = if outlives { 0 } else { __sys(39, 0, 0, 0, 0, 0, 0) }
+    let pid = __sys(56, 16657, 0, 0, 0, 0, 0)
+    if pid == 0 { __becomeProgram(room, parent, file, envp, folder) }
+    __sys(3, other, 0, 0, 0, 0, 0)
+    let code = __word(room + 128)
+    if pid > 0 && code == 0 {
+        __store(room + 128, pid)
+        return 0
+    }
+    __closeConnection(connection)
+    if pid < 0 { return __startFailure(0) }
+    while __sys(61, pid, 0, 0, 0, 0, 0) == -4 {}
+    return __startFailure(code)
+}
+
+// What a program that stays has come to: -1 while it runs, its status, or -2 when this process has
+// no such program. The kernel keeps the number of an ended one until this was asked.
+fn __programEnded(pid: Int) -> Int {
+    if pid < 1 { return -2 }
+    let status = __FILE_INFO
+    __store(status, 0)
+    var done = __sys(61, pid, status, 1, 0, 0, 0)
+    while done == -4 { done = __sys(61, pid, status, 1, 0, 0, 0) }
+    if done == 0 { return -1 }
+    if done != pid { return -2 }
+    let code = __number32(status)
+    if code % 128 != 0 { return 128 + code % 128 }
+    return code / 256 % 256
+}
+
+// Ask a program that stays and everything it has started to end, or end them at once.
+fn __endStarted(pid: Int, atOnce: Bool) -> Int {
+    let code = __programEnded(pid)
+    if code == -1 { __sys(62, -pid, if atOnce { 9 } else { 15 }, 0, 0, 0, 0) }
+    return code
+}
+
+// The number of the program and that of a connection, whose other end is its input, its output and its errors.
+fn __talkProgram(words: Int, variables: Int, folder: Int, outlives: Int) -> Int { return __launchProgram(words, variables, folder, "", 0, 2 + 2 * outlives) }
+
+fn __replaceProgram(words: Int, variables: Int, folder: Int) -> Int { return __launchProgram(words, variables, folder, "", 0, 3) }
+
+fn __startProgram(words: Int, variables: Int, folder: Int, input: Int, outlives: Int) -> Int { return __launchProgram(words, variables, folder, input, 0, outlives) }
+
+// Only the functions above start a program without a time limit.
+fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: Int, limit: Int) -> Int {
+    if timeoutMs != 0 { return __launchProgram(words, variables, folder, input, timeoutMs, limit) }
+    __drop(words)
+    __drop(variables)
+    __drop(folder)
+    __drop(input)
+    return __error(__found("expected a time limit of 1 to 86400000 ms", 0))
+}
+
 // words are the program and its arguments, variables NAME=value entries on
 // top of the environment. The list holds the status, the output, the errors.
-fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: Int, limit: Int) -> Int {
+// Without a time limit the program stays, and the result is its number. A limit of 1 lets it outlive this process then,
+// with 2 this process talks with it, and with 3 it takes the place of this process.
+fn __launchProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: Int, limit: Int) -> Int {
     let given = __given() + 24 + 8 * __argc()
     var own = 0
-    while __word(given + 8 * own) != 0 { own += 1 }
     let count = __word(words)
     let extra = __word(variables)
+    // A "=" alone in front of the variables means that there are no others.
+    var skipped = 0
+    if extra > 0 { if __word(__word(variables + 32)) == 1 { if __byte(__start(__word(variables + 32))) == 61 { skipped = 8 } } }
+    while skipped == 0 && __word(given + 8 * own) != 0 { own += 1 }
     let a = __plainSize(words, 0)
     let b = __plainSize(variables, 61)
     let c = __plainLength(folder, 0)
     var result = 0
-    if timeoutMs < 1 || timeoutMs > 86400000 { result = __error(__found("expected a time limit of 1 to 86400000 ms", timeoutMs)) } else if limit < 0 || limit > 1073741824 { result = __error(__found("expected an output limit of 0 to 1073741824 bytes", limit)) } else if b < 0 { result = __error("expected NAME=value for every variable of a program") } else if a < 0 || c < 0 { result = __error("zero byte in an argument or folder of a program") } else if count == 0 || __word(__word(words + 32)) == 0 { result = __error("expected the name of a program") } else {
+    let stays = timeoutMs == 0
+    if stays && limit != 1 && __word(__WORKER) != 0 { result = __error("a program that stays cannot start in a worker, only outside of the server") } else if stays && __word(input) > 4096 { result = __error(__found("expected an input of up to 4096 bytes for a program that stays", __word(input))) } else if !stays && (timeoutMs < 1 || timeoutMs > 86400000) { result = __error(__found("expected a time limit of 1 to 86400000 ms", timeoutMs)) } else if limit < 0 || limit > 1073741824 { result = __error(__found("expected an output limit of 0 to 1073741824 bytes", limit)) } else if b < 0 { result = __error("expected NAME=value for every variable of a program") } else if a < 0 || c < 0 { result = __error("zero byte in an argument or folder of a program") } else if count == 0 || __word(__word(words + 32)) == 0 { result = __error("expected the name of a program") } else {
         let size = 224 + 8 * (count + extra + own + 2) + a + b + c + 4160 + 65536
         let room = __map(size)
         let envp = room + 232 + 8 * count
@@ -526,21 +659,27 @@ fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: 
         __flatten(at, folder)
         __store(room + 208, "")
         __store(room + 216, "")
-        let file = __programFile(envp, __word(room + 224), at + c)
+        let begin = envp + skipped
+        let file = __programFile(begin, __word(room + 224), at + c)
         var problem = __startFailure(2)
-        if file != 0 {
+        if file != 0 && stays { problem = if limit == 3 { __letReplace(room, file, begin, at) } else if limit == 2 || limit == 4 { __letTalk(room, file, begin, at, limit == 4) } else { __letGo(room, file, begin, at, input, limit == 1) } } else if file != 0 {
             let signals = __holdSignals(room)
             problem = __startFailure(24)
             if signals >= 0 {
-                problem = __followProgram(room, file, envp, at, input, timeoutMs, limit, at + c + 4160, signals)
+                problem = __followProgram(room, file, begin, at, input, timeoutMs, limit, at + c + 4160, signals)
                 __releaseSignals(room, signals)
             }
         }
         let output = __word(room + 208)
         let errors = __word(room + 216)
         let status = __word(room + 128) % 4294967296
+        let talk = __word(room + 104)
         __free(room, size)
-        if problem == 0 {
+        if problem == 0 && stays {
+            __drop(output)
+            __drop(errors)
+            result = if limit == 2 || limit == 4 { __success(__listPush(__listPush(__packed(2), status), talk), 1) } else { __success(status, 0) }
+        } else if problem == 0 {
             // A signal that ended the program counts as 128 and its number.
             var code = status / 256 % 256
             if status % 128 != 0 { code = 128 + status % 128 }
@@ -559,4 +698,171 @@ fn __runProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutMs: 
     __drop(folder)
     __drop(input)
     return result
+}
+
+// Ends all others inside. No answer tells whether there was one, and none can start another one after the signal.
+fn __endConfined() -> Int {
+    // Without the walls around it this signal would reach everything that the user runs.
+    if __word(__CONFINED) == 0 { return __error("only a program that has confined itself can end all that runs inside") }
+    __sys(62, -1, 9, 0, 0, 0, 0)
+    return __success(1, 0)
+}
+
+// The numbers of the processors that this process may run on
+fn __allowedProcessors() -> Int {
+    let mask = __SCRATCH
+    let size = __sys(204, 0, 4096, mask, 0, 0, 0)
+    var found = __packed(0)
+    for i in 0..__max(0, size) {
+        var bits = __byte(mask + i)
+        for bit in 0..8 {
+            if bits % 2 == 1 { found = __listPush(found, 8 * i + bit) }
+            bits /= 2
+        }
+    }
+    return found
+}
+
+// Only these from now on, also for all that it starts afterwards
+fn __useProcessors(list: Int) -> Int {
+    let mask = __SCRATCH
+    __fillBlock(mask, 0, 4096)
+    for i in 0..__word(list) {
+        let number = __word(list + 32 + 8 * i)
+        if number < 0 || number > 32767 {
+            __drop(list)
+            return __error("expected the number of a processor from 0 to 32767")
+        }
+        var bit = 1
+        for _step in 0..number % 8 { bit *= 2 }
+        let place = mask + number / 8
+        if __byte(place) / bit % 2 == 0 { __writeByte(place, __byte(place) + bit) }
+    }
+    __drop(list)
+    let code = __sys(203, 0, 4096, mask, 0, 0, 0)
+    if code == -22 { return __error("this program can use none of these processors") }
+    if code != 0 { return __error(__join("cannot choose the processors of this program: ", __reason(code))) }
+    return __success(1, 0)
+}
+
+// One step of the filter below: where it goes on when the comparison holds and when not, both as numbers of steps.
+fn __callStep(filter: Int, i: Int, code: Int, yes: Int, no: Int, value: Int) {
+    __putEnd(filter, 2 * i, code + 65536 * (yes - i - 1) + 16777216 * (no - i - 1))
+    __putEnd(filter, 2 * i + 1, value)
+}
+
+// What leads around the walls of Landlock is refused before the kernel does it: Multipath TCP and SMC, which use TCP ports
+// that Landlock does not look at, limits for other processes, which can end them, shared memory, semaphores, messages and
+// keys that belong to the user and to no file, io_uring, which makes sockets without a call, and the calls of programs with
+// 32 bits, which have other numbers. The result is that of the kernel.
+fn __refuseCalls(place: Int) -> Int {
+    let filter = place + 16
+    // The last four steps are the ends: not permitted, let through, no such call, and no such protocol.
+    __callStep(filter, 0, 32, 1, 1, 4)
+    __callStep(filter, 1, 21, 2, 32, 3221225534)
+    __callStep(filter, 2, 32, 3, 3, 0)
+    __callStep(filter, 3, 53, 32, 4, 1073741824)
+    __callStep(filter, 4, 21, 20, 5, 41)
+    __callStep(filter, 5, 21, 24, 6, 302)
+    __callStep(filter, 6, 21, 32, 7, 425)
+    // The first and the last number of calls that stand together
+    let ranges = __listPush(__listPush(__listPush(__listPush(__listPush(__listPush(__packed(6), 29031), 64066), 68071), 220220), 240241), 248250)
+    for k in 0..6 {
+        let range = __word(ranges + 32 + 8 * k)
+        __callStep(filter, 7 + 2 * k, 53, 8 + 2 * k, 9 + 2 * k, range / 1000)
+        __callStep(filter, 8 + 2 * k, 37, 9 + 2 * k, 32, range % 1000)
+    }
+    __drop(ranges)
+    __callStep(filter, 19, 6, 20, 20, 2147418112)
+    // A socket: its protocol, then its family
+    __callStep(filter, 20, 32, 21, 21, 32)
+    __callStep(filter, 21, 53, 33, 22, 256)
+    __callStep(filter, 22, 32, 23, 23, 16)
+    __callStep(filter, 23, 21, 33, 31, 43)
+    // A limit: the process, 0 for its own, then the address of the new limit
+    __callStep(filter, 24, 32, 25, 25, 16)
+    __callStep(filter, 25, 21, 31, 26, 0)
+    __callStep(filter, 26, 32, 27, 27, 32)
+    __callStep(filter, 27, 21, 28, 30, 0)
+    __callStep(filter, 28, 32, 29, 29, 36)
+    __callStep(filter, 29, 21, 31, 30, 0)
+    __callStep(filter, 30, 6, 31, 31, 327681)
+    __callStep(filter, 31, 6, 32, 32, 2147418112)
+    __callStep(filter, 32, 6, 33, 33, 327718)
+    __callStep(filter, 33, 6, 34, 34, 327773)
+    __store(place, 34)
+    __store(place + 8, filter)
+    return __sys(157, 22, 2, place, 0, 0, 0)
+}
+
+// This program and all that it starts can use only these files and ports from now on, for ever. The kernel
+// keeps it (Landlock), without a special user. Each path has a number: 1 to read, 2 to read and start
+// programs, 3 to read and change. Each port has 1 to listen at, 2 to connect to and 3 for both, times 65,536.
+// `network` says which of the two are limited at all, `data` the most memory for each process, 0 for no limit.
+fn __confineProgram(paths: Int, uses: Int, ports: Int, network: Int, data: Int) -> Int {
+    let place = __SCRATCH
+    let path = place + 64
+    var problem = 0
+    if __word(paths) != __word(uses) { __tooSmallOrLarge("expected one number for each path", __word(uses)) }
+    // Version 6 also keeps signals and sockets without a file inside.
+    if __sys(444, 0, 0, 1, 0, 0, 0) < 6 { problem = __error("this system cannot confine a program, it takes Linux 6.12 with Landlock") }
+    // Files with all 16 rights, the network, and what else reaches other programs
+    __store(place, 65535)
+    __store(place + 8, network)
+    __store(place + 16, 3)
+    var rules = -1
+    if problem == 0 {
+        rules = __sys(444, place, 24, 0, 0, 0, 0)
+        if rules < 0 { problem = __error(__join("cannot confine this program: ", __reason(rules))) }
+    }
+    var i = 0
+    while problem == 0 && i < __word(paths) {
+        let name = __word(paths + 32 + 8 * i)
+        let use = __word(uses + 32 + 8 * i)
+        var fd = -22
+        if __pathAt(path, name) { fd = __sys(2, path, 2621440, 0, 0, 0, 0) }
+        var code = fd
+        if fd >= 0 {
+            __store(place, if use == 3 { 63422 } else if use == 2 { 13 } else { 12 })
+            __store(place + 8, fd)
+            code = __sys(445, rules, 1, place, 0, 0, 0)
+            if code == -22 {
+                // A file has only the rights that are not about a folder.
+                __store(place, if use == 3 { 49158 } else if use == 2 { 5 } else { 4 })
+                code = __sys(445, rules, 1, place, 0, 0, 0)
+            }
+            __sys(3, fd, 0, 0, 0, 0, 0)
+        }
+        if code < 0 { problem = __pathError(__dup(name), code) }
+        i += 1
+    }
+    i = 0
+    while problem == 0 && i < __word(ports) {
+        let port = __word(ports + 32 + 8 * i)
+        __store(place, port / 65536)
+        __store(place + 8, port % 65536)
+        let code = __sys(445, rules, 2, place, 0, 0, 0)
+        if code < 0 { problem = __error(__join(__join("cannot allow the port ", __intText(port % 65536)), __join(": ", __reason(code)))) }
+        i += 1
+    }
+    if problem == 0 && data > 0 {
+        __store(place, data)
+        __store(place + 8, data)
+        if __sys(160, 2, place, 0, 0, 0, 0) != 0 { problem = __error("cannot limit the memory of this program") }
+    }
+    if problem == 0 {
+        // No program that it starts gets more rights than it has, and none leaves its memory on the disk when it ends badly.
+        __sys(157, 38, 1, 0, 0, 0, 0)
+        __store(place, 0)
+        __store(place + 8, 0)
+        __sys(160, 4, place, 0, 0, 0, 0)
+        var code = __refuseCalls(place)
+        if code == 0 { code = __sys(446, rules, 0, 0, 0, 0, 0) }
+        if code != 0 { problem = __error(__join("cannot confine this program: ", __reason(code))) } else { __store(__CONFINED, 1) }
+    }
+    if rules >= 0 { __sys(3, rules, 0, 0, 0, 0, 0) }
+    __drop(paths)
+    __drop(uses)
+    __drop(ports)
+    return if problem == 0 { __success(1, 0) } else { problem }
 }

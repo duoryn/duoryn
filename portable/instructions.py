@@ -283,9 +283,9 @@ class Test:
 
     def vector(self, r, w, n):
         a, b = r.randint(0, 3), r.randint(0, 3)
-        name = r.choice("""pcmpeqb pcmpgtb paddb pminub pand por pxor punpcklbw punpcklwd punpcklqdq unpcklpd unpckhpd movdqa movapd movaps
+        name = r.choice("""pcmpeqb pcmpgtb paddb paddd pmaddwd pminub pand por pxor punpcklbw punpcklwd punpcklqdq unpcklpd unpckhpd movdqa movapd movaps
             pshufd pmovmskb addpd mulpd movq movd""".split())
-        if name in ("pcmpeqb", "pcmpgtb", "pminub", "paddb"):
+        if name in ("pcmpeqb", "pcmpgtb", "pminub", "paddb", "paddd", "pmaddwd"):
             for v in self.vec:
                 v[0] = int.from_bytes(bytes(r.choice([0, 34, 92, 31, 127, 128, 255]) for _ in range(8)), "little")
         if name in ("addpd", "mulpd"):

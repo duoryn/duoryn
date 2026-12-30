@@ -532,69 +532,78 @@
 3:      movq    rax, xmm0
 
 # __dot32: a, b, count -> the same for numbers of 4 bytes
+# Eight sums side by side, each of every eighth product, which are added at the end:
+# the processor does not have to wait for one addition before it begins the next.
+# With a count below zero they are -count numbers of 1 byte with a sign, a multiple of 8 and at most
+# 65536 of them, and the result is a whole number.
         pop     rdx
         pop     rdi
         pop     rsi
         pxor    xmm0, xmm0
+        pxor    xmm1, xmm1
+        pxor    xmm8, xmm8
+        pxor    xmm9, xmm9
         xor     ecx, ecx
-        cmp     rdx, 2
+        test    rdx, rdx
+        js      5f
+        sub     rdx, 8
         jb      2f
-        sub     rdx, 2
-1:      cvtps2pd xmm1, [rsi+rcx*4]
-        cvtps2pd xmm2, [rdi+rcx*4]
-        mulpd   xmm1, xmm2
-        addsd   xmm0, xmm1
-        unpckhpd xmm1, xmm1
-        addsd   xmm0, xmm1
-        add     rcx, 2
+1:      cvtps2pd xmm2, [rsi+rcx*4]
+        cvtps2pd xmm10, [rdi+rcx*4]
+        mulpd   xmm2, xmm10
+        addpd   xmm0, xmm2
+        cvtps2pd xmm2, [rsi+rcx*4+8]
+        cvtps2pd xmm10, [rdi+rcx*4+8]
+        mulpd   xmm2, xmm10
+        addpd   xmm1, xmm2
+        cvtps2pd xmm2, [rsi+rcx*4+16]
+        cvtps2pd xmm10, [rdi+rcx*4+16]
+        mulpd   xmm2, xmm10
+        addpd   xmm8, xmm2
+        cvtps2pd xmm2, [rsi+rcx*4+24]
+        cvtps2pd xmm10, [rdi+rcx*4+24]
+        mulpd   xmm2, xmm10
+        addpd   xmm9, xmm2
+        add     rcx, 8
         cmp     rcx, rdx
         jbe     1b
-        add     rdx, 2
-2:      cmp     rcx, rdx
-        jae     3f
+2:      add     rdx, 8
+        addpd   xmm0, xmm1
+        addpd   xmm8, xmm9
+        addpd   xmm0, xmm8
+        movapd  xmm1, xmm0
+        unpckhpd xmm1, xmm1
+        addsd   xmm0, xmm1
+3:      cmp     rcx, rdx
+        jae     4f
         cvtss2sd xmm1, [rsi+rcx*4]
         cvtss2sd xmm2, [rdi+rcx*4]
         mulsd   xmm1, xmm2
         addsd   xmm0, xmm1
-3:      movq    rax, xmm0
-
-# __dotFour: rows, query, bytes in a row, out
-# Four rows with an even, positive width. Reuse two query elements per step,
-# then interleave products so each lane sums a distinct row.
-        pop     r8
-        pop     rdx
-        pop     rdi
-        pop     rsi
-        lea     r9, [rsi+rdx]
-        lea     r10, [r9+rdx]
-        lea     r11, [r10+rdx]
-        xor     ecx, ecx
-        pxor    xmm0, xmm0
+        inc     rcx
+        jmp     3b
+4:      movq    rax, xmm0
+        jmp     9f
+5:      neg     rdx
+6:      movsd   xmm2, qword ptr [rsi+rcx]
+        movsd   xmm3, qword ptr [rdi+rcx]
         pxor    xmm1, xmm1
-1:      cvtps2pd xmm2, [rdi+rcx]
-        cvtps2pd xmm9, [rsi+rcx]
-        cvtps2pd xmm10, [r9+rcx]
-        cvtps2pd xmm11, [r10+rcx]
-        cvtps2pd xmm12, [r11+rcx]
-        mulpd   xmm9, xmm2
-        mulpd   xmm10, xmm2
-        mulpd   xmm11, xmm2
-        mulpd   xmm12, xmm2
-        movapd  xmm13, xmm9
-        unpcklpd xmm9, xmm10
-        unpckhpd xmm13, xmm10
-        movapd  xmm8, xmm11
-        unpcklpd xmm11, xmm12
-        unpckhpd xmm8, xmm12
-        addpd   xmm0, xmm9
-        addpd   xmm1, xmm11
-        addpd   xmm0, xmm13
-        addpd   xmm1, xmm8
+        pxor    xmm8, xmm8
+        pcmpgtb xmm1, xmm2
+        pcmpgtb xmm8, xmm3
+        punpcklbw xmm2, xmm1
+        punpcklbw xmm3, xmm8
+        pmaddwd xmm2, xmm3
+        paddd   xmm0, xmm2
         add     rcx, 8
         cmp     rcx, rdx
-        jb      1b
-        movupd  [r8], xmm0
-        movupd  [r8+16], xmm1
+        jb      6b
+        pshufd  xmm1, xmm0, 0x4e
+        paddd   xmm0, xmm1
+        pshufd  xmm1, xmm0, 0xb1
+        paddd   xmm0, xmm1
+        movd    eax, xmm0
+        cdqe
 9:
 
 # __ascii: from, end -> address of the first byte above 127, or end
@@ -2358,8 +2367,9 @@
 # __guardCode: cell -> the cell, which gets the address of a handler for the signal SIGBUS
 # The system sends it when a page of a mapped file cannot be read. When the page lies in the
 # guarded part, from the address at 268501984 on with the length at 268501992, the handler
-# puts zeros in its place, writes 1 to 268502000 and goes on. Otherwise the signal gets its
-# usual meaning and comes again. The handler stands in the code like a text.
+# puts zeros in its place, writes 1 to 268502000 and goes on. Otherwise it says what has
+# happened, the signal gets its usual meaning and comes again. The handler stands in the
+# code like a text.
         pop     rcx
         .byte   0xe9
         .long   2f - 1f
@@ -2380,7 +2390,12 @@
         jne     3f
         mov     qword ptr [268502000], 1
         jmp     4f
-3:      xor     eax, eax
+3:      mov     eax, 1
+        mov     edi, 2
+        lea     rsi, [rip+5f]
+        mov     edx, 6f - 5f
+        syscall
+        xor     eax, eax
         push    rax
         push    rax
         push    rax
@@ -2395,6 +2410,8 @@
 4:      pop     rax
         mov     eax, 15
         syscall
+5:      .ascii  "duoryn: a page of shared memory could not be used: the memory or the disk of the machine is full, or the file is shorter now\n"
+6:
 2:      lea     rax, [rip+1b]
         mov     [rcx], rax
         mov     rax, rcx

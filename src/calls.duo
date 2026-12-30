@@ -72,7 +72,7 @@ fn typeArguments(f: Int, bindings: Int) uses workspace, console {
 // token, so that the type of the whole expression says nothing about what is in front.
 fn partFollows(at: Int) -> Bool uses workspace {
     var i = at
-    while token(i) != 40 { i += 1 }
+    while token(i) != 40 { i = if token(i) == 60 { closing(i, 60, 62) } else { i + 1 } }
     var depth = 1
     while depth > 0 && token(i) != 0 {
         i += 1

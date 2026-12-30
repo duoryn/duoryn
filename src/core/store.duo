@@ -858,18 +858,23 @@ fn __dbSize(fd: Int) -> Int {
 // When a disk fails, and when somebody cuts the file, the system sends a signal to who reads
 // the mapped pages. From here on they are zeros instead, and the word at __WATCH_FAILED is 1.
 fn __dbWatch(data: Int, n: Int) {
-    if __word(__WATCHES) == 0 {
-        __store(__WATCHES, 1)
-        __needSignal(7)
-        let action = __guardCode(__POLL)
-        __store(action + 8, 67108868)
-        __store(action + 16, __word(action))
-        __store(action + 24, 0)
-        __sys(13, 7, action, 0, 8, 0, 0)
-    }
+    __explainBusError()
     __store(__WATCH_START, data)
     __store(__WATCH_SIZE, n)
     __store(__WATCH_FAILED, 0)
+}
+
+// Without this, a program would end with nothing but a signal. Whoever shares memory needs it too: a page of a file in
+// memory is taken only when somebody writes to it, and then the machine can be full.
+fn __explainBusError() {
+    if __word(__WATCHES) != 0 { return }
+    __store(__WATCHES, 1)
+    __needSignal(7)
+    let action = __guardCode(__POLL)
+    __store(action + 8, 67108868)
+    __store(action + 16, __word(action))
+    __store(action + 24, 0)
+    __sys(13, 7, action, 0, 8, 0, 0)
 }
 
 // The end of this, and whether everything could be read. Otherwise the index is worth nothing.
@@ -926,8 +931,9 @@ fn __syncParent(path: Int) -> Bool {
     }
     let fd = __open(parent, 65536)
     if fd < 0 { return false }
-    let ok = __sys(74, fd, 0, 0, 0, 0, 0) == 0
-    return __close(fd) == 0 && ok
+    // 22: this file system keeps nothing on a disk, such as that of the process groups.
+    let synced = __sys(74, fd, 0, 0, 0, 0, 0)
+    return __close(fd) == 0 && (synced == 0 || synced == 0 - 22)
 }
 
 // Pack all changes before taking the lock. The commit page publishes the

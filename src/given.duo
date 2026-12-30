@@ -70,8 +70,11 @@ fn unnamed(f: Int) -> Bool uses workspace { return workGet(f + 48) == 5 }
 // The function that a function can call by the name of its own parameter, or 0.
 fn givenNamed(f: Int, id: Int) -> Int uses workspace {
     let given = givenOf(f)
-    if given == 0 { return 0 }
-    for i in 0..workGet(given + 2) { if workGet(workGet(given + 3) + 4 * i) == id { return workGet(given + 3) + 4 * i } }
+    if given == 0 || workGet(given + 2) == 0 { return 0 }
+    // Another module can have a function of the same name. Then a call has the plain name and the parameter
+    // the one of that function.
+    let name = plainName(id)
+    for i in 0..workGet(given + 2) { if plainName(workGet(workGet(given + 3) + 4 * i)) == name { return workGet(given + 3) + 4 * i } }
     return 0
 }
 
@@ -223,6 +226,10 @@ fn allowsMore(f: Int) -> Int uses workspace {
 fn needsAsMuch(f: Int, i: Int) uses workspace, console {
     let name = workGet(f + 16 + 2 * i)
     let allowed = allowedBy(workGet(f + 17 + 2 * i))
+    if workGet(WRITES_USES) == 1 {
+        workSet(f + 7, merge(workGet(f + 7), allowed))
+        return
+    }
     workSet(2, fieldToken(name, workGet(f + 15)))
     problem("E303 " + spelling(name) + " can use " + permissionNames(allowed, 0) + ", so " + spelling(workGet(f)) + ", which calls it, needs uses " + permissionNames(merge(workGet(f + 6), allowed), 0) + " as well, or write less behind the type, such as uses none")
 }
@@ -514,9 +521,12 @@ fn noteAround() uses workspace, console {
 // Whether a type has a type parameter in it that nothing has settled yet.
 fn isUnsettled(t: Int) -> Bool uses workspace {
     var inner = t
-    while kind(inner) == 1 || kind(inner) == 2 || kind(inner) > 4 && kind(inner) < 8 { inner = workGet(inner + 1) }
+    while wraps(kind(inner)) { inner = workGet(inner + 1) }
     return kind(inner) == 4
 }
+
+// Whether a type leaves open only what this one tells, as that of Err(reason) does.
+fn opensTo(t: Int, known: Int) -> Bool uses workspace { return kind(t) == 4 || wraps(kind(t)) && kind(t) == kind(known) && opensTo(workGet(t + 1), workGet(known + 1)) }
 
 // The body of a function without a name, with the cursor at its start.
 fn unnamedBody(f: Int) uses workspace, console {
@@ -525,7 +535,6 @@ fn unnamedBody(f: Int) uses workspace, console {
         return
     }
     unpackBlock(f)
-    workSet(BEHIND_ARROW, 1)
     let wanted = workGet(f + 4)
     let at = cursor()
     if wanted == 0 {
@@ -539,11 +548,13 @@ fn unnamedBody(f: Int) uses workspace, console {
             t = expression(1)
             if t == 0 { givesNothing() }
         }
-        if !open && !suits(t, wanted) {
+        // A return in front of the last line may have settled the type.
+        let known = workGet(f + 4)
+        if t != 0 && !isUnsettled(known) && !suits(t, known) && !opensTo(t, known) {
             workSet(2, at)
-            stop("E206 " + oneOf(wanted) + " is needed behind =>, got " + describeType(t) + conversion(wanted, t))
+            stop("E206 " + oneOf(known) + " is needed behind =>, got " + describeType(t) + conversion(known, t))
         }
-        settleResult(f, t)
+        if t != 0 { settleResult(f, t) }
     }
     if workGet(40) == 1 { workSet(f + 2, cursor()) }
 }
@@ -557,10 +568,16 @@ fn resultAsked(f: Int) -> Int uses workspace {
     return resultOf(workGet(givenOf(f) + 5))
 }
 
+// How much of a larger value a result can keep: the most of all ends of the function, or -1 without a limit.
+fn noteBound(f: Int, bound: Int) uses workspace {
+    let previous = workGet(f + 62)
+    if previous == -2 || bound == -1 || previous >= 0 && bound > previous { workSet(f + 62, bound) }
+}
+
 // The value in RAX is the result. It settles the type of the function when that is open.
 fn settleResult(f: Int, t: Int) uses workspace, console {
     if isUnsettled(workGet(f + 4)) { workSet(f + 4, t) }
-    workSet(f + 62, max(workGet(16), -1))
+    noteBound(f, max(workGet(16), -1))
     finishFunction(workGet(f + 4))
 }
 

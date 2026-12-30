@@ -23,4 +23,15 @@ fn main() {
     let odd = dot32Rows(matrix.take(36), q)
     assert(odd.len == 3 && odd[2] == 14.0)
     assert(dot32Rows(bytes(0), q).len == 0)
+    // The nearest number of 32 bits, half to even, also where digits or the whole number are lost
+    let numbers = [0.0, -0.0, 1.5, 0.1, 16777217.0, 16777219.0, 3.4028234663852886e38, 3.5e38, -1e300, 1e-40, 1e-50]
+    let small = bytes32(numbers)
+    assert(small.len == 44 && bytes32(floats32(small)) == small && bytes32(emptyList<Float>()).len == 0 && floats32(bytes(0)).len == 0)
+    let same = floats32(small)
+    assert(same[2] == 1.5 && same[3] == 0.10000000149011612 && same[4] == 16777216.0 && same[5] == 16777220.0 && same[6] == numbers[6])
+    assert(floatBits(same[1]) == floatBits(-0.0) && same[7] > 1e308 && same[8] < -1e308 && same[9] > 0.0 && same[9] < 2e-40 && same[10] == 0.0)
+    var parts = bytes(0)
+    for i in 0..3000 { parts += small.slice(0, 40) }
+    let many = floats32(parts)
+    assert(many.len == 30000 && many[29999] == same[9] && bytes32(many) == parts)
 }

@@ -14,6 +14,7 @@ fn chosenValue() -> Int uses workspace, console {
     }
     let word = spelling(token(at))
     if t == 0 {
+        if workGet(MAY_LEAVE) == at { return 0 }
         workSet(2, at)
         stop("E206 every part of this " + word + " leaves, so it gives no value")
     }
@@ -96,8 +97,18 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
     }
     if word == 125 || named(word, "let") || named(word, "var") || named(word, "for") || named(word, "while") || word >= 1120000 && assignment(token(pathEnd(at))) { stop(noValue()) }
     expect(wanted)
+    // The parts of this choice can end with others.
+    let outer = workGet(MAY_LEAVE)
+    let mayLeave = endsWithChoice(at)
     var t = expression(1)
+    workSet(MAY_LEAVE, outer)
     eat(59)
+    if t == 0 && mayLeave {
+        advance()
+        blockLeaves(NOT_AT_ALL, 0)
+        workSet(13, first)
+        return 0
+    }
     if t == 0 || current() != 125 { stop(noValue()) }
     if suits(t, wanted) { t = wanted }
     if settled && t != wanted {
@@ -121,6 +132,16 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
 }
 
 fn noValue() -> Text { return "E206 this part needs a value, so its last line has to be an expression, or return, break or continue" }
+
+// Whether an if or a match at this token is the whole end of a block. Then all its parts may leave.
+fn endsWithChoice(at: Int) -> Bool uses workspace {
+    if !named(token(at), "if") && !named(token(at), "match") { return false }
+    var next = behindChoice(at)
+    while token(next) == 59 { next += 1 }
+    if token(next) != 125 { return false }
+    workSet(MAY_LEAVE, at)
+    return true
+}
 
 // Where the last statement of a part in braces starts, whose first one starts
 // at this token.
@@ -152,8 +173,7 @@ fn behindStatement(start: Int) -> Int uses workspace {
         let before = token(at - 1)
         if whole {
             if c == 60 && typesHere(at) {
-                while token(at) != 40 { at += 1 }
-                at = closing(at, 40, 41)
+                at = closing(closing(at, 60, 62), 40, 41)
             } else if c == 40 && (before >= 1120000 || (before == 41 || before == 93) && line(at) == line(at - 1)) { at = closing(at, 40, 41) } else if c == 91 && (before >= 1120000 || before == 41 || before == 93 || before == 63) { at = closing(at, 91, 93) } else if c == 123 && opensRecordHere(at - 1) { at = closing(at, 123, 125) } else if c == 46 { at += 2 } else if c == 63 { at += 1 } else if precedence(c) > 0 || assignment(c) {
                 whole = false
                 at += 1

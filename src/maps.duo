@@ -1,12 +1,12 @@
-// Map<Text, V> has kind 6 and Map<Int, V> has kind 7. Like a list, a map
-// type names only the type of its values.
-fn isMap(t: Int) -> Bool uses workspace { return kind(t) == 6 || kind(t) == 7 }
+// Map<Text, V> has kind 6, Map<Int, V> kind 7 and Map<Bytes, V> kind 11. Like a
+// list, a map type names only the type of its values.
+fn isMap(t: Int) -> Bool uses workspace { return kind(t) == 6 || kind(t) == 7 || kind(t) == 11 }
 
 fn compound(t: Int) -> Bool uses workspace { return kind(t) == 1 || kind(t) == 3 || kind(t) == 8 || isMap(t) }
 
 fn keyType(t: Int) -> Int uses workspace {
     if kind(t) == 6 { return 3 }
-    return 1
+    return if kind(t) == 11 { 4 } else { 1 }
 }
 
 // The part of a type after the word Map.
@@ -15,21 +15,20 @@ fn mapType() -> Int uses workspace, console {
     want(60)
     enter()
     let key = parseType()
-    if key != 1 && key != 3 {
+    if key != 1 && key != 3 && key != 4 {
         workSet(2, at + 1)
-        stop("E206 the keys of a Map are Text or Int, got " + describeType(key))
+        stop("E206 the keys of a Map are Text, Int or Bytes, got " + describeType(key))
     }
     want(44)
     let value = parseType()
     exitLevel()
     want(62)
-    if key == 3 { return typeOf(6, value) }
-    return typeOf(7, value)
+    return typeOf(if key == 3 { 6 } else if key == 4 { 11 } else { 7 }, value)
 }
 
 fn newMap(t: Int) -> Int uses workspace, console {
     var flags = 0
-    if keyType(t) == 3 { flags = 1 }
+    if keyType(t) != 1 { flags = 1 }
     if managed(workGet(t + 1)) { flags += 2 }
     effect(64)
     emit("6a")
@@ -369,13 +368,13 @@ fn listCall(id: Int, args: Int, count: Int) -> Int uses workspace, console {
         return t
     }
     if count == 1 && named(id, "sorted") {
-        if item != 1 && item != 3 && item != 5 {
+        if item != 1 && item != 3 && item != 4 && item != 5 {
             workSet(2, workGet(81))
-            stop("E206 sorted() needs a list of Int, Float or Text, write sortedBy(" + eachExample(SORTED_BY, item) + ") for the order of a list of " + describeType(item))
+            stop("E206 sorted() needs a list of Int, Float, Text or Bytes, write sortedBy(" + eachExample(SORTED_BY, item) + ") for the order of a list of " + describeType(item))
         }
         effect(64)
         emit("6a")
-        out(item)
+        out(if item == 4 { 3 } else { item })
         runtime("__sorted")
         return t
     }

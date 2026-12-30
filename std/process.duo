@@ -1,7 +1,8 @@
 /// A program and its arguments. No shell takes part: every argument arrives as
 /// it is, whatever characters it has. `folder` is where the program runs, ""
 /// for the current one. `variables` are NAME=value entries on top of the
-/// environment of this process. Without other limits the program may run for
+/// environment of this process, and with `onlyVariables` the program gets no others, so
+/// it learns nothing that this one was given. Without other limits the program may run for
 /// 30 seconds and write 16 MiB.
 record Command {
     program: Text
@@ -9,9 +10,13 @@ record Command {
     input: Bytes = ""
     folder: Text = ""
     variables: List<Text> = []
+    onlyVariables: Bool = false
     timeoutMillis: Int = 30000
     maxBytes: Int = 16777216
+    outlives: Bool = false // for startCommand and startTalk: it goes on when this program ends
 }
+
+private fn variablesOf(c: Command) -> List<Text> { return if c.onlyVariables { ["="] + c.variables } else { c.variables } }
 
 /// The exit status, or 128 plus the number of the signal that ended the
 /// program, and everything it wrote.
@@ -30,7 +35,7 @@ fn command(program: Text, arguments: List<Text>) -> Command { return Command { p
 /// `maxBytes` to its output or its errors. It is then ended together with the
 /// programs that it has started.
 fn runCommand(c: Command) -> Result<CommandResult> uses process {
-    let found = runProgram([c.program] + c.arguments, c.variables, c.folder, c.input, c.timeoutMillis, c.maxBytes)?
+    let found = runProgram([c.program] + c.arguments, variablesOf(c), c.folder, c.input, c.timeoutMillis, c.maxBytes)?
     return Ok(CommandResult { status: parseInt(found[0].asText())?, output: found[1], errors: found[2] })
 }
 
@@ -44,4 +49,88 @@ fn outputOf(program: Text, arguments: List<Text>) -> Result<Text> uses process {
     }
     let text = tryText(done.output)?
     return Ok(if text.endsWith("\n") { text.slice(0, text.len - 1) } else { text })
+}
+
+/// Start a program that goes on beside this one, and get its number. It writes where
+/// this program writes, may read up to 4,096 bytes of `input`, and ends when this
+/// program ends. `timeoutMillis` and `maxBytes` do not count here. Workers of
+/// serveHttp cannot start one, because it would have to end with them.
+/// With `outlives` it goes on when this program ends, and also when somebody closes the
+/// terminal. What it writes goes nowhere then, and workers can start it too.
+fn startCommand(c: Command) -> Result<Int> uses process { return startProgram([c.program] + c.arguments, variablesOf(c), c.folder, c.input, c.outlives) }
+
+/// None while a program of startCommand() runs, then once its exit status, or 128 plus
+/// the number of the signal that ended it. Afterwards, and for the number of any
+/// other program, an error.
+fn statusOf(id: Int) -> Result<Option<Int>> uses process {
+    let code = programEnded(id)
+    if code == -2 { return Err("program " + intText(id) + " does not belong to this process or has told its status already") }
+    return Ok(if code == -1 { None } else { Some(code) })
+}
+
+/// Ask a program of startCommand() to end, together with those that it has started,
+/// and end it by force after so many milliseconds. The result is its exit status.
+fn stopCommand(id: Int, millis: Int) -> Result<Int> uses process, clock {
+    let end = monotonicNanos() + millis * 1000000
+    var code = endStarted(id, millis < 1)
+    while code == -1 {
+        sleepMillis(2)
+        code = if monotonicNanos() < end { programEnded(id) } else { endStarted(id, true) }
+    }
+    if code == -2 { return Err("program " + intText(id) + " does not belong to this process or has told its status already") }
+    return Ok(code)
+}
+
+/// A program that runs beside this one, and the connection to it.
+record Talk { program: Int, connection: Int }
+
+/// Start a program and talk with it while it runs. What it reads as its input comes
+/// from `sendData(talk.connection, …)`, and `receiveData` gives what it writes, its errors
+/// among it. `waitConnections` can wait for many programs and connections at once.
+/// An empty answer means that it has closed its output, `statusOf(talk.program)`
+/// tells how it ended. The program ends with this one, and `input` and the limits of the command do
+/// not count here. With `outlives` it goes on when this program ends, so it can still clean up: its
+/// input has ended then, and what it writes reaches nobody.
+fn startTalk(c: Command) -> Result<Talk> uses process, connect {
+    let both = talkProgram([c.program] + c.arguments, variablesOf(c), c.folder, c.outlives)?
+    return Ok(Talk { program: both[0], connection: both[1] })
+}
+
+/// This program ends here, and another one goes on in its place: with the same number, input and
+/// output, and inside the same walls when it has confined itself. So a small program can lock itself in and
+/// then become the one that it does not trust. Files and connections that are open here are closed. It
+/// only comes back with an error, when the program cannot start, and then it should end.
+fn becomeProgram(c: Command) -> Result<Int> uses process { return replaceProgram([c.program] + c.arguments, variablesOf(c), c.folder) }
+
+/// What a program may still use after `confine`. Files and folders with all that is in
+/// them: `reads` to read, `programs` to read and to start programs from, `writes` to read and
+/// to change. `listens` and `connects` are TCP ports. With `anyConnection` it can connect to
+/// every port. `memory` is the most that each process can have for its data, in bytes, or 0.
+record Room {
+    reads: List<Text> = []
+    programs: List<Text> = []
+    writes: List<Text> = []
+    listens: List<Int> = []
+    connects: List<Int> = []
+    anyConnection: Bool = false
+    memory: Int = 0
+}
+
+/// From now on this program and all programs that it starts can use only what the room has,
+/// and nobody can take that back. They also cannot see into, trace or signal programs outside.
+/// So a program that starts one from somebody else confines itself first. Files, connections and
+/// shared memory that are open already stay open. The shared memory, messages and keys that belong to a
+/// user and to no file, Multipath TCP and programs with 32 bits do not work inside.
+/// Not limited are UDP, sockets with a file name, and listening at a port that the system chooses. Of
+/// files outside a program can still learn whether they exist, their size and times, and it can change
+/// the rights and times of those that belong to its user. It can also give other programs of this user a
+/// lower priority. Against these, start the program as a user of its own.
+/// The kernel keeps all this, without a special user. An error on Linux before 6.12.
+/// `endConfined()` ends all that still runs inside, also what has gone to the background.
+fn confine(room: Room) -> Result<Bool> uses process {
+    for port in room.listens + room.connects { if port < 0 || port > 65535 { return Err("expected a port from 0 to 65535, found " + intText(port)) } }
+    let paths = room.reads + room.programs + room.writes
+    let uses = filledList(room.reads.len, 1) + filledList(room.programs.len, 2) + filledList(room.writes.len, 3)
+    let ports = room.listens.map(port => port + 65536) + (if room.anyConnection { emptyList<Int>() } else { room.connects.map(port => port + 131072) })
+    return confineProgram(paths, uses, ports, if room.anyConnection { 1 } else { 3 }, max(0, room.memory))
 }

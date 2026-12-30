@@ -100,6 +100,32 @@ Numbers, texts, Bool values and whole numbers calculated from them stand directl
 
 An expression that reads a file, the environment or a clock needs that permission in the declaration, for example `const PORT: Int uses env = port()`. The functions that use the constant need it too.
 
+### Variables of the process
+
+A `var` outside of functions keeps its value as long as the process runs. A worker of a server remembers with it what it has worked out in an earlier request:
+
+```duoryn
+var prices: Map<Text, Int> = emptyMap()
+
+fn price(name: Text) -> Int uses workspace {
+    match prices.get(name) { Some(known) { return known } None { } }
+    let found = 3 * name.len
+    var all = exchange(prices, emptyMap())
+    all[name] = found
+    prices = all
+    return found
+}
+
+fn main() uses workspace, console {
+    print(price("tea"), price("tea"), prices.len)
+}
+```
+
+- `prices = all` gives it a new value, and `exchange(prices, new)` also gives the old one back. It changes only as a whole. The example takes the map out first, so that the program has it alone and changes it without a copy.
+- Reading and changing need the permission `workspace`, so the head of a function tells that its result can depend on more than its parameters.
+- Each process has its own value. The workers of a server and the jobs of `runEvery` begin with what `main` has left in it, and none sees the changes of another. What all of them have to know belongs into `workGet`, the shared memory or a store.
+- It never empties itself. When its contents can grow with the visitors, the program has to throw something away.
+
 ### Control flow
 
 ```duoryn
@@ -339,7 +365,7 @@ This prints cake, 11, 3 and then `a 3`, `b 2` and `c 1`.
 
 The name in front of `=>` stands for one item, and the expression behind it can use every variable of the function. The compiler puts the expression into a loop at this place, so it costs no call. `find`, `any` and `all` stop as soon as the answer is known. The name of a function with one parameter can stand there instead, as in `orders.map(total)` or `numbers.map(intText)`. Functions of your own take such expressions too, see [functions as arguments](#functions-as-arguments).
 
-Several steps behind `=>` stand in braces, and the last line gives the value: `items.map(item => { let net = item.price * 80 net / 100 })`. No `return` stands there, because it would leave the whole function. `?` does so on purpose: `texts.map(text => parseInt(text)?)` ends the function with the first failure.
+Several steps behind `=>` stand in braces, and the last line gives the value: `items.map(item => { let net = item.price * 80 net / 100 })`. A `return` gives the value for this item earlier: `items.map(item => { if item.isFree { return 0 } item.price * 80 / 100 })`. Such steps are a function of their own that the loop calls. `?` is different and leaves the function around the operation: `texts.map(text => parseInt(text)?)` ends it with the first failure. So `return` and `?` do not stand behind the same `=>` of a list operation.
 
 Texts have operations such as `split`, `lines`, `trim`, `contains`, `replace` and `padStart`. Positions and lengths of a text count bytes. The reference lists all operations on [lists](reference.md#lists), [text](reference.md#text) and [maps](reference.md#maps) with their types.
 
@@ -407,7 +433,7 @@ fn main() {
 
 This prints `84 after 3 attempts`. The rules:
 
-- `?` behind `=>` ends only the function that stands there, so its type needs a `Result` or an `Option`. In `items.map(...)` and the other operations of a list `?` ends the function around them. `return` stands in neither, and `break` cannot leave a loop around the `=>`.
+- `?` behind `=>` ends only the function that stands there, so its type needs a `Result` or an `Option`. In `items.map(...)` and the other operations of a list `?` ends the function around them. `return` always leaves only the function behind `=>`, and `break` cannot leave a loop around the `=>`.
 - What the body has changed stays changed, also when it fails. A function that is kept is different, see [functions as values](#functions-as-values).
 - A function that calls its parameter declares the permissions that the type allows. Without `uses` the type allows `console`, and `uses none` nothing. An argument that needs more does not compile, so nobody can hand a permission in without a word about it.
 - A `noalloc` function may take a function. The promise then holds for each call with its argument.
@@ -711,6 +737,7 @@ The compiler carries these modules. Load one with `use NAME`.
 | `web` | `staticFile(root, request)` with validators, byte ranges and compression, `compressed(response)`, `negotiated(type)`, `queryValue(name)`, `formFields(text)`, `formValues(text, name)`, `formParts(request)` for a `List<FormPart>`, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for texts in a page, `lossyText(bytes)`, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(cookie)`, `headerList(name)`, `headerHas(name, word)`, `sameOrigin()`, `openSocket(request, tag)`, `httpDate(seconds)`, `mimeType(name)`, `publicPath(path)` |
 | `https` | `useCertificate(chain, key)` before `serveHttp` lets a server answer `https` and `wss` requests itself, see [a server with https](#a-server-with-https) |
 | `csv` | `csvRows(text, separator)`, `csvMaps(text, separator)`, `csvText(rows, separator)`, `csvLine(fields, separator)`. See [CSV files](#csv-files). |
+| `unicode` | `plainLetters(text)` for a text without accents. Two words that differ only in capitals and accents have the same `plainLetters(text.lower())`, which is what a search needs. |
 | `utf16` | Positions, lengths and order of texts as JavaScript, Java and editors count them: `utf16Length(text)`, `utf16Slice(text, from, to)`, `tryUtf16Slice(text, from, to)`, `utf16At(text, at)`, `utf16Position(text, place)`, `utf16Units(text)`, `utf16Text(units)` and `utf16Compare(a, b)`. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript. |
 | `json` | The type `Json` for [JSON](#json) whose form nobody knows before, `jsonAt(value, place)`, `jsonText`, `jsonInt`, `jsonFloat` and `jsonBool`. `toJson` and `fromJson` need no module. |
 | `cron` | `parseCron(text)` and `nextRun(cron, zone, after)` tell when a cron expression comes up next. For work at such times see [schedules](#schedules). |
@@ -726,11 +753,11 @@ The compiler carries these modules. Load one with `use NAME`.
 | `websocket` | A client: `connectSocket(SocketRequest { url: url })`, `nextMessage(socket, millis)`, `sendMessage(socket, text)`, see [WebSocket connections to others](#websocket-connections-to-others) |
 | `mail` | `mailServer(url)` and `sendMail(server, message)`, see [sending mail](#sending-mail) |
 | `s3` | `s3Put`, `s3Get`, `s3PutFile`, `s3GetFile`, `s3List`, `s3Link` and more for stores that speak the S3 protocol, see [files in an object store](#files-in-an-object-store) |
-| `quantum` | [Keys and signatures](#keys-and-signatures) that withstand quantum computers too: `mlkemKey`, `mlkemWrap`, `mlkemOpen`, `mldsaKey`, `mldsaSign` and `mldsaSigned` |
-| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256`, `hmacSha256`, `blake2b`, `argon2id`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` exists for old protocols only. |
-| `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
+| `quantum` | [Keys and signatures](#keys-and-signatures) that withstand quantum computers too: `mlkemKey`, `mlkemWrap`, `mlkemOpen`, `mldsaKey`, `mldsaSign` and `mldsaSigned`, and the strongest level with `mlkem1024Key`, `mlkem1024Wrap`, `mlkem1024Open`, `mldsa87Key`, `mldsa87Sign` and `mldsa87Signed` |
+| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256`, `hmacSha256`, `blake2b`, `argon2id`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `fromHex`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` exists for old protocols only. |
+| `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `decompress(encoding, bytes, most)` for `"gzip"`, `"deflate"` and `"raw"`, where more than `most` bytes are an error, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
-| `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text |
+| `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text. `startCommand(command)` lets a program run beside this one, `statusOf(id)` and `stopCommand(id, millis)` look after it |
 | `decimal` | Exact decimal numbers of any size, such as `let price: Decimal = 0.1`, with `+`, `-`, `*` and comparisons, `decimal(value)`, `dividedBy`, `rounded`, `decimalFixed`, `shares` and more. See [money and other exact numbers](#money-and-other-exact-numbers). |
 | `math` | `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` and `pi`, `clamp`, `mean`, `argmax`, `dot`, `relu`, `randomInt(low, high)`. The results are within one unit of the last digit of the exact value, those of `tan`, `asin`, `acos` and `atan2` within three. |
 
@@ -768,7 +795,88 @@ fn main() uses net, connect, files, clock, random {
 
 Up to 1,024 requests wait at the same time beside the workers, and later ones wait for their turn. `waitLimit(requests)` before `serveHttp` sets another number, up to a million, or 0 to have only the workers. A waiting request takes about 135 KiB of memory, and what its handler holds comes on top. It counts as waiting in `fetch` and `fetchAll`, in the modules for databases and other servers, while it waits for a lock, for `sleepMillis` and in `sendPart` for a slow reader. When no process is free any more and more than half of them wait for slow readers, the server cuts off the slowest one that has taken less than 64 KiB in two seconds. An answer whose length `startStream` has announced may take longer than the time limit of `serveHttp`, since that starts anew with each part, but then its reader has to make room as well. All requests together still open at most `db.connections` connections to a database. `serverState().waiting` and `metricsText()` tell how many wait.
 
+A request that waits for something that another process of the same program does needs no process at all, see [answers that come later](#answers-that-come-later).
+
 A request that computes for long gives up its place in the same way, so short ones still get through. The server notices it after about half a second at most, or after 50 milliseconds when others compute already. That also holds for `parallelMap` and for programs that `runProgram` starts. The processors do not get more by that: long calculations share them, and each one takes longer. So when more than eight of them compute for each processor, the next ones are given more time before another process stands in for them. On four processors the first 32 give up their place soon, the next four after 200 milliseconds, then after 0.8 and 3.2 seconds, and so on up to half of the time limit of `serveHttp`. Until then a short request can have to wait. These requests count towards `waitLimit` and appear in `serverState()` as waiting. At the limit they keep their worker, and with `waitLimit(0)` they always do. While a request computes, the time limit of `serveHttp` leaves out the time in which it had to wait for a processor, except with `waitLimit(0)`. So it does not fail because others compute too, but it can take longer than the limit, up to twenty times as long when the processors are very busy. All other waiting counts, also for a disk, for `parallelMap` or for a program. For calculations of many seconds, a job with `runEvery` is the better place.
+
+### Answers that come later
+
+A handler can leave its request open and end. Somebody else answers it by its number, for example one process that saves many changes with a single step of the disk:
+
+```duoryn
+use http
+
+// The numbers of the requests that wait, one place for each.
+const PLACES = 1000
+
+fn handle(req: Request) -> Response uses net, workspace {
+    for i in 0..PLACES {
+        if sharedSwap(8 * i, 0, requestNumber()) { return answerLater(10) }
+    }
+    return Response { status: 503, body: "too many requests wait" }
+}
+
+fn answerAll() uses net, workspace {
+    for i in 0..PLACES {
+        let number = sharedInt(8 * i)
+        if number != 0 {
+            setSharedInt(8 * i, 0)
+            let _ = answerRequest(number, Response { body: "done" }, [])
+        }
+    }
+}
+
+fn main() uses net, workspace {
+    listen(8080)?
+    shareMemory(8 * PLACES)?
+    runEvery(10, answerAll)
+    serveHttp(handle, 8)
+}
+```
+
+`requestNumber()` names the request, `answerLater(seconds)` is what the handler returns, and `answerRequest(number, response, headers)` answers from any handler or function of `runEvery`. Until then the request holds no process and does not count towards `waitLimit`. When nobody answers within the seconds, the client gets 504, and a number that has its answer gives `false`. Headers of the handler do not count, so `answerRequest` takes all of them. `requestWaits(number)` tells whether the client is still there, so nobody works for one that has gone.
+
+While the server stops, a function of `runEvery` ends its run and does not begin another. A request that is still open then can get its answer from this run or from another handler. When neither is left, the client gets 503 at once.
+
+An answer whose end nobody knows yet goes out in parts. A function of `runEvery` starts it with `startAnswer(number, status, type, headers, length)`, where `None` stands for a length that nobody knows yet, sends with `sendAnswer(number, data)` and ends with `finishAnswer(number, true)`. One process can have thousands of them open, because `sendAnswer` never waits. It tells how many bytes the client has not taken yet, and `waitConnections` tells when there is room again:
+
+```duoryn
+use http
+
+const NEXT = 0
+
+fn handle(req: Request) -> Response uses net, workspace {
+    if !sharedSwap(NEXT, 0, requestNumber()) { return Response { status: 503 } }
+    return answerLater(10)
+}
+
+fn count() uses net, workspace, connect {
+    let number = sharedInt(NEXT)
+    if number == 0 { return }
+    setSharedInt(NEXT, 0)
+    if !startAnswer(number, 200, "text/plain", [], None) { return }
+    for i in 0..100000 {
+        var left = sendAnswer(number, (intText(i) + "\n").asBytes()).getOr(-1)
+        while left > 0 {
+            let _ = waitConnections([], [number], 1000)
+            left = sendAnswer(number, bytes(0)).getOr(-1)
+        }
+        if left < 0 { return }
+    }
+    let _ = finishAnswer(number, true)
+}
+
+fn main() uses net, workspace, connect {
+    listen(8080)?
+    shareMemory(8)?
+    runEvery(10, count)
+    serveHttp(handle, 8)
+}
+```
+
+Such an answer belongs to the process that has started it. When its function or its process ends before `finishAnswer`, the client sees that something is missing. Only an old client with HTTP/1.0 cannot tell, unless you have announced the length.
+
+Give the number away as the last step before `answerLater`, for an answer waits until the handler has ended. Sending takes some microseconds for each answer, so when many are ready at once let several functions of `runEvery` share them.
 
 ### Limits of a server
 
@@ -1033,7 +1141,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.18.0.vsix
+code --install-extension duoryn-0.19.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1062,6 +1170,8 @@ language-servers = ["duoryn"]
 
 `duoryn check program.duo --all` prints every error of a program at once, with `--json` one line for each. A statement with an error hides no error elsewhere, neither in the rest of its function nor in its own blocks. What only follows from an error stays silent, such as every use of a variable whose value is wrong. While a module is missing, unknown names stay silent, because they may come from there. Without `--all`, `check` stops at the first error and prints a single answer.
 
+`duoryn check program.duo --fix` writes the missing permissions into the headers of all functions that need them, through every call and in every file of the program, and says which ones. It does so when the program has no other error. So write the code first and let the compiler complete `uses`. The files of a package stay as they are, and what a package may use is still your decision in `duoryn.toml`.
+
 `duoryn --help` lists all commands, and `duoryn check --help` explains the words of one of them.
 
 `lint FILE [--json]` finds the same errors as `check`, and also private functions that nothing calls and unused variables in generic functions that no code uses yet. `doc FILE --json` lists the public functions of a file with their parameters, results, permissions and every record and enum in them, as other programs need them. Use `build FILE --symbols` to add function names for `perf` and `gdb`. Use `profile FILE --json` to execute a program and record `elapsed_ns` and memory counters on standard error. Elapsed time includes application I/O and excludes compilation.
@@ -1084,8 +1194,13 @@ unaligned. The query length must be divisible by four and the complete row
 must lie in the matrix. Validate untrusted shapes before calling these
 operations. Invalid ranges or unequal lengths trap.
 
-Each input is widened to binary64 before multiplication. Products accumulate
-from left to right, starting at positive zero. Empty vectors return zero.
+Each input is widened to binary64 before multiplication. `dot` and
+`packedDot` add the products from left to right, starting at positive zero.
+The `dot32` operations keep eight sums side by side, each of every eighth
+product, because a processor can add those at the same time. At the end the
+sums 0, 2, 4 and 6 are added, then 1, 3, 5 and 7, then both, and then the
+products behind the last whole eight from left to right. The result is the
+same on every machine. Empty vectors return zero.
 Contiguous rows require no scratch buffer. A fragmented byte range can
 require temporary storage proportional to the row length. These operations
 perform arithmetic only. They do not normalize vectors or reject nonfinite
@@ -1097,6 +1212,14 @@ the row width. Partial rows, incomplete floats and more than 16,777,216
 rows trap. Empty matrices produce empty lists. Allow eight bytes per result
 plus metadata. Fragmented input may require a contiguous copy. Use
 `dot32At` to bound scratch space when working with individual rows.
+`dot32Shared(at, query)` does the same for a row in shared memory, where it
+stands.
+
+`dot8(left, right)`, `dot8At(matrix, byteOffset, query)` and
+`dot8Shared(at, query)` take each byte as a whole number from -128 to 127, so
+255 stands for -1. The sum is an exact `Int`. To keep a vector of floats this
+way, divide its numbers by a scale of its own, such as the greatest of them
+divided by 127, and multiply the sum with both scales.
 
 ## Money and other exact numbers
 
@@ -1333,6 +1456,7 @@ prices.total({ cents: [1250, 399] }); // { net: 1649, tax: 313 }
 - **Large numbers.** A number of JavaScript holds an Int exactly up to 2^53 and a `Decimal` with up to 15 digits. A result that it would round is a `RangeError` instead. Let such values travel as Text. A parameter of the type `Decimal` also takes a string such as `"19.99"`.
 - **Errors.** An `Err` becomes a `DuorynError` with the reason as its message. When a function stops because of a mistake, such as an index outside of a list, the error has the file and the line, and its field `failed` is true. The next call works as usual.
 - **Time and memory.** A call blocks until its result is there. A small one takes about 10 microseconds. The memory stays with the library for the next call, about 13 MB for each `load`, unless a call needed more than 64 MB.
+- **Cryptography.** Digests, `encryptBytes`, `decryptBytes` and the module `quantum` work in a browser too, so a page can agree on a key with your server that also withstands quantum computers. An `mlkem1024Wrap` or an `mldsa87Sign` takes about 10 to 20 milliseconds there, and 64 KiB about 15. Signatures with elliptic curves and RSA need Linux.
 - **Permissions.** The console, the clock and random numbers work, and `print` writes to `console.log`. Files, the network and other programs need Linux, and a function that uses them fails when somebody calls it.
 
 `duoryn doc FILE --json` describes the same functions and all types in them for other tools.
@@ -1354,7 +1478,7 @@ fn main() uses process, console { print("Linux", outputOf("uname", ["-r"])?) }
 
 No shell takes part. Every argument arrives as it is, so quotes, `$`, `;` and `*` have no meaning and a value cannot become a second command. A value from outside can still look like an option of the program. Put `"--"` in front of it when the program knows that sign.
 
-A program gets 30 seconds and 16 MiB for each of its two outputs. A `Command` can set `input`, `folder`, `variables`, `timeoutMillis` and `maxBytes`, and only its `program` is needed. `command(program, arguments)` is the short form. At a limit the program ends together with the programs that it has started, and the result is an error. It also ends when the Duoryn process ends. In a server a handler that waits for a program occupies its worker, and the deadline of the handler applies. Longer work belongs into a job of `runEvery`.
+A program gets 30 seconds and 16 MiB for each of its two outputs. A `Command` can set `input`, `folder`, `variables`, `timeoutMillis` and `maxBytes`, and only its `program` is needed. The variables come on top of those of your program. With `onlyVariables: true` there are no others, so a program that you do not trust learns nothing from them. `command(program, arguments)` is the short form. At a limit the program ends together with the programs that it has started, and the result is an error. It also ends when the Duoryn process ends. In a server a handler that waits for a program occupies its worker, and the deadline of the handler applies. Longer work belongs into a job of `runEvery`.
 
 ## Requests to other services
 
@@ -2005,7 +2129,9 @@ fn main() uses workspace, net, clock {
 - A page is written first, and its number becomes visible after that. A reader never sees half of a page, as long as the writer does not come back to it too early.
 - `sealMemory` takes the right to write from the worker for good. A fault in a handler can then end this worker, but it cannot damage the pages.
 - `largePages(0, size)` makes reads at random places of a large part faster, once it is filled. In a test with 1 GiB, a read took 270 nanoseconds in place of 490.
-- `workAdd` and `workSwap` are for numbers that several processes change. `workWait` sleeps until a number changes, and `workWake` wakes the sleepers.
+- `workAdd` and `workSwap` are for numbers that several processes change. `workWait` sleeps until a number changes, and `workWake` wakes the sleepers. `sharedAdd`, `sharedSwap`, `sharedWait` and `sharedWake` do the same at a place of the shared memory.
+- Others see your writes in their order, but the processor can carry out a read before a write that stands in front of it. This matters when two processes each write something and then look at what the other one has written, for example "I read here" and "this is no longer used". With `workSet` or `setSharedInt` both can miss each other, about once in a thousand times when they do it at the same moment. When both write with `workAdd`, `workSwap`, `sharedAdd` or `sharedSwap`, at least one of them always sees the other.
+- Programs that were started separately share memory through a file, best one in `/dev/shm`, which is never written to a disk. Each opens it and calls `mapShared(file, 0, 0, size)?`. They need no `shareMemory` for that, and a worker of a server can do it for itself. Whoever opened it for reading only can never change it, so the rights of the file decide who writes. What another program can write is input like any other: check a number from there before you use it as a place or a length.
 - A process can end at any moment, also between two steps that belong together. Do not build a lock out of these operations when a process may die while it has it. `lockFile` ends with its process.
 
 ## Files in an object store
@@ -2432,8 +2558,8 @@ fn main() uses files, clock, console { print(cloudToken(unixMillis() / 1000)?) }
 | Sign tokens that others check | `signTokenWith(payload, key, kid)`. `publicJson(key, kid)` is the public half for your own list `{"keys":[...]}`, which others load. |
 | Sign files, messages or webhooks | `signWith(key, bytes)`, or without a file `ed25519Sign(secret, bytes)` with 32 random bytes as the secret. Others get `ed25519Key(secret)` and ask `ed25519Signed(key, bytes, seal)`. The names with `p256` do the same for that curve. |
 | Agree on a key with somebody else | Both sides send `exchangeKey(secret)` and get the same bytes from `sharedSecret(secret, theirs)`. Pass these through `hkdfSha256(shared, salt, "what it is for", 32)`, and use the result for `encryptBytes`. |
-| The same, also safe from quantum computers | The module `quantum` has ML-KEM-768 of the standard FIPS 203. The owner of 64 random bytes publishes `mlkemKey(secret)`. Somebody else calls `mlkemWrap(key, noise)` with 32 new random bytes, keeps `shared` and sends `sent`. The owner gets the same bytes from `mlkemOpen(secret, sent)`. Join them with those of `sharedSecret` and give both to `hkdfSha256`: then an attacker has to break both. |
-| Signatures that are also safe from quantum computers | `mldsaSign(secret, bytes)` of the module `quantum` with 32 random bytes as the secret. Others get `mldsaKey(secret)` and ask `mldsaSigned(key, bytes, seal)`. This is ML-DSA-65 of the standard FIPS 204. A key has 1,952 bytes and a signature 3,309, and signing takes about 2 ms. |
+| The same, also safe from quantum computers | The module `quantum` has ML-KEM-768 of the standard FIPS 203. The owner of 64 random bytes publishes `mlkemKey(secret)`. Somebody else calls `mlkemWrap(key, noise)` with 32 new random bytes, keeps `shared` and sends `sent`. The owner gets the same bytes from `mlkemOpen(secret, sent)`. Join them with those of `sharedSecret` and give both to `hkdfSha256`: then an attacker has to break both. The same functions with `mlkem1024` in the name are ML-KEM-1024, the strongest level: a key and what is sent have 1,568 bytes each. |
+| Signatures that are also safe from quantum computers | `mldsaSign(secret, bytes)` of the module `quantum` with 32 random bytes as the secret. Others get `mldsaKey(secret)` and ask `mldsaSigned(key, bytes, seal)`. This is ML-DSA-65 of the standard FIPS 204. A key has 1,952 bytes and a signature 3,309, and signing takes about 2 ms. `mldsa87Sign`, `mldsa87Key` and `mldsa87Signed` are ML-DSA-87, the strongest level, with 2,592 and 4,627 bytes. A key of one level is of no use for the other. |
 | Several keys from one secret | `hkdfSha256` with another purpose for each |
 | A second step at the login | `loginCodeStep(secret, code, seconds, last)` accepts the six digits of an authenticator app and gives the number of their half minute, or `None`. Store this number for the person, pass it as `last` at the next login, and 0 at the first one. Then no code counts twice. The app gets `base32(secret)`. |
 

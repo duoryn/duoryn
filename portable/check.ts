@@ -58,6 +58,41 @@ if (digests.stdout !== `${all.toString("hex")}\n${stretched.toString("hex")}\n`)
 	throw Error("wrong digests: " + digests.stdout + digests.stderr);
 console.log("digests of 260 lengths passed");
 
+// Sealed messages of all lengths around the borders of a block, and the module quantum.
+const sealing = execute(compiler, {}, {
+	source: `use crypto
+	use quantum
+	fn main() {
+		var all = bytes(0)
+		var data = bytes(0)
+		for i in 0..150 {
+			for suite in 1..4 {
+				let key = sha256(intText(i + suite).asBytes()).take(if suite == 1 { 16 } else { 32 })
+				let nonce = sha256(key).take(12)
+				let closed = sealBytes(suite, key, nonce, data.take(i / 3), data)
+				assert(openBytes(suite, key, nonce, data.take(i / 3), closed) == Ok(data))
+				assert(openBytes(suite, key, nonce, data.take(i / 3) + bytes(1), closed).isErr())
+				all = sha256(all + closed)
+			}
+			data = data + bytes(1, i * 7 % 256) + bytes(1, i)
+		}
+		print(hexText(all))
+		let secret = bytes(64, 5)
+		let wrapped = mlkem1024Wrap(mlkem1024Key(secret)?, bytes(32, 9))?
+		assert(mlkem1024Open(secret, wrapped.sent)? == wrapped.shared)
+		let key = mldsa87Key(bytes(32, 3))?
+		let seal = mldsa87Sign(bytes(32, 3), data)?
+		assert(mldsa87Signed(key, data, seal) && !mldsa87Signed(key, data + bytes(1), seal))
+		print(hexText(sha256(wrapped.sent + wrapped.shared + key + seal)))
+	}`,
+	input: "",
+	mode: "run",
+});
+// What Duoryn on Linux gives for the same program, whose ciphers the tests compare with other libraries.
+if (sealing.stdout !== "fc5844c9e09722a683c655244124a4820829029b06d67cfff16ec4427be97b8c\n292adbb7b81958d6dee2ba3cfcd260854c57dc925b475e3841bccd412b50f1e5\n")
+	throw Error("wrong ciphers: " + sealing.stdout + sealing.stderr);
+console.log("450 sealed messages, ML-KEM and ML-DSA passed");
+
 const library = execute(compiler, {}, {
 	source: readFileSync("tests/library.duo", "utf-8"),
 	input: "",

@@ -41,6 +41,45 @@ fn __dotAt(matrix: Int, offset: Int, query: Int) -> Int {
     return result
 }
 
+// Numbers of 1 byte with a sign, from -128 to 127. The sum is exact.
+fn __dotNarrow(a: Int, b: Int, n: Int) -> Int {
+    var sum = 0
+    var at = 0
+    while at < __and(n, -8) {
+        let size = __min(65536, __and(n - at, -8))
+        sum += __dot32(a + at, b + at, 0 - size)
+        at += size
+    }
+    while at < n {
+        sum += __signed(__byte(a + at)) * __signed(__byte(b + at))
+        at += 1
+    }
+    return sum
+}
+
+fn __signed(byte: Int) -> Int { return if byte > 127 { byte - 256 } else { byte } }
+
+fn __dotNarrowAt(matrix: Int, offset: Int, query: Int) -> Int {
+    let n = __word(query)
+    if offset < 0 || offset > __word(matrix) - n { __fail("invalid range of a vector with numbers of 1 byte\n") }
+    var sum = 0
+    if n != 0 {
+        let a = __contiguous(matrix, offset, n)
+        let b = __contiguous(query, 0, n)
+        sum = __dotNarrow(a, b, n)
+        if __chunk(matrix, offset) < n { __release(a, n) }
+        if __chunk(query, 0) < n { __release(b, n) }
+    }
+    __drop(matrix)
+    __drop(query)
+    return sum
+}
+
+fn __dotNarrowBytes(a: Int, b: Int) -> Int {
+    if __word(a) != __word(b) { __fail("dot8 requires vectors with the same length\n") }
+    return __dotNarrowAt(a, 0, b)
+}
+
 fn __dotRows(matrix: Int, query: Int) -> Int {
     let n = __word(query)
     let size = __word(matrix)
@@ -53,23 +92,87 @@ fn __dotRows(matrix: Int, query: Int) -> Int {
     if rows != 0 {
         let a = __contiguous(matrix, 0, size)
         let b = __contiguous(query, 0, n)
-        var i = 0
-        if n % 8 == 0 {
-            while i <= rows - 4 {
-                __dotFour(a + i * n, b, n, out + 32 + 8 * i)
-                i += 4
-            }
-        }
-        while i < rows {
-            __store(out + 32 + 8 * i, __dot32(a + i * n, b, n / 4))
-            i += 1
-        }
+        for i in 0..rows { __store(out + 32 + 8 * i, __dot32(a + i * n, b, n / 4)) }
         if __chunk(matrix, 0) < size { __release(a, size) }
         if __chunk(query, 0) < n { __release(b, n) }
     }
     __drop(matrix)
     __drop(query)
     return out
+}
+
+// The bits of the same number with 64 bits
+fn __wide(bits: Int) -> Int {
+    let power = __and(__shiftRight(bits, 23), 255)
+    let sign = __shiftLeft(__shiftRight(bits, 31), 63)
+    if power != 0 && power != 255 { return sign + (power + 896) * 4503599627370496 + __and(bits, 8388607) * 536870912 }
+    let digits = __and(bits, 8388607)
+    if power == 255 { return sign + 9218868437227405312 + digits * 536870912 }
+    if digits == 0 { return sign }
+    // A number near zero: its first digit becomes the power.
+    var left = digits
+    var steps = 897
+    while left < 8388608 {
+        left = left * 2
+        steps -= 1
+    }
+    return sign + steps * 4503599627370496 + __and(left, 8388607) * 536870912
+}
+
+// The bits of the nearest number with 32 bits, half to even
+fn __narrow(bits: Int) -> Int {
+    let sign = __shiftLeft(__shiftRight(bits, 63), 31)
+    let power = __and(__shiftRight(bits, 52), 2047) - 896
+    let digits = __and(bits, 4503599627370495)
+    if power == 1151 && digits != 0 { return sign + 2143289344 }
+    if power >= 255 { return sign + 2139095040 }
+    if power < -23 { return sign }
+    var from = digits
+    var base = power * 8388608
+    var half = 268435456
+    // A number near zero loses digits in place of the power.
+    if power <= 0 {
+        from = digits + 4503599627370496
+        base = 0
+        half = __shiftLeft(half, 1 - power)
+    }
+    let kept = from / (2 * half)
+    let rest = from - kept * 2 * half
+    if rest > half || rest == half && kept % 2 == 1 { return sign + base + kept + 1 }
+    return sign + base + kept
+}
+
+fn __floats32(data: Int) -> Int {
+    let n = __word(data)
+    if n % 4 != 0 { __fail("floats32 requires numbers of 4 bytes\n") }
+    let out = __packed(n / 4)
+    if n != 0 {
+        let p = __contiguous(data, 0, n)
+        __store(out, n / 4)
+        // Two at a time
+        for i in 0..n / 8 {
+            let two = __word(p + 8 * i)
+            __store(out + 32 + 16 * i, __wide(__and(two, 4294967295)))
+            __store(out + 40 + 16 * i, __wide(__shiftRight(two, 32)))
+        }
+        if n % 8 != 0 { __store(out + 24 + 2 * n, __wide(__byte(p + n - 4) + __byte(p + n - 3) * 256 + __byte(p + n - 2) * 65536 + __byte(p + n - 1) * 16777216)) }
+        if __chunk(data, 0) < n { __release(p, n) }
+    }
+    __drop(data)
+    return out
+}
+
+fn __bytes32(numbers: Int) -> Int {
+    let n = __word(numbers)
+    let whole = __bytes(4 * n, 0)
+    let to = __addr(whole, 0)
+    for i in 0..n / 2 { __store(to + 8 * i, __or(__narrow(__word(numbers + 32 + 16 * i)), __shiftLeft(__narrow(__word(numbers + 40 + 16 * i)), 32))) }
+    if n % 2 != 0 {
+        let last = __narrow(__word(numbers + 24 + 8 * n))
+        for i in 0..4 { __writeByte(to + 4 * n - 4 + i, __and(__shiftRight(last, 8 * i), 255)) }
+    }
+    __drop(numbers)
+    return whole
 }
 
 fn __dotBytes(a: Int, b: Int) -> Int {

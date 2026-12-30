@@ -201,9 +201,9 @@ the gateway without TLS.
 - `python3 -B tests/sign_fuzz.py --seconds 60` makes and checks signatures of
   every kind, reads key files, also damaged ones, and compares the bytes with
   OpenSSL.
-- `python3 -B tests/quantum_fuzz.py --seconds 60` compares ML-KEM-768 and SHA-3
-  with a model in Python. With OpenSSL from version 3.5 on, it also checks the
-  model and compares ML-DSA-65.
+- `python3 -B tests/quantum_fuzz.py --seconds 60` compares ML-KEM-768, ML-KEM-1024
+  and SHA-3 with a model in Python. With OpenSSL from version 3.5 on, it also checks the
+  model and compares ML-DSA-65 and ML-DSA-87.
 - `python3 -B tests/secret_steps.py` runs signatures, key agreements and
   comparisons with two different secrets, one machine instruction at a time.
   Both have to take the same way through the program and use the same

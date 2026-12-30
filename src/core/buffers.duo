@@ -225,26 +225,44 @@ fn __edge(src: Int, n: Int) -> Int {
 
 fn __slice(v: Int, lo: Int, hi: Int) -> Int {
     if lo < 0 || hi < lo || hi > __word(v) { __noSlice(lo, hi, "the buffer has ", __word(v), " byte") }
-    if hi - lo == __word(v) { return v }
-    return __partOf(v, lo, hi - lo)
+    let n = hi - lo
+    if n == __word(v) { return v }
+    if n > 2016 && (n <= 262144 || lo == 0) {
+        // Nobody else has this block, so it goes on as its own part.
+        if __word(v + 8) == 1 && __word(v + 16) > 0 && __word(v + 24) == 0 && __word(v + 32) <= 2 * n {
+            let data = __word(v + 16)
+            if lo > 0 {
+                __move(data, data + lo, n)
+                __copiedMore(n)
+            }
+            __account(n - __word(v))
+            __store(v, n)
+            return v
+        }
+        // To share pages takes longer than to copy so few.
+        if n <= 32768 && __word(v + 16) != -6 { return __copyPart(v, lo, n) }
+    }
+    return __partOf(v, lo, n)
 }
 
-// A new object with n bytes of a buffer. A large one shares the pages with
+fn __copyPart(v: Int, lo: Int, n: Int) -> Int {
+    let copy = __blank(n, n)
+    var done = 0
+    while done < n {
+        let size = __min(n - done, __chunk(v, lo + done))
+        __copy(__addr(copy, done), __addr(v, lo + done), size)
+        done += size
+    }
+    __copiedMore(n)
+    __drop(v)
+    return copy
+}
+
+// n bytes of a buffer. A part of more than 32 KiB shares the pages with
 // the buffer until one of the two changes.
 fn __partOf(v: Int, lo: Int, n: Int) -> Int {
     if __word(v + 16) == -6 { return __filePart(v, lo, n) }
-    if n <= 2016 || __word(v + 8) == 0 || __word(v + 16) == -3 {
-        let copy = __blank(n, n)
-        var done = 0
-        while done < n {
-            let size = __min(n - done, __chunk(v, lo + done))
-            __copy(__addr(copy, done), __addr(v, lo + done), size)
-            done += size
-        }
-        __copiedMore(n)
-        __drop(v)
-        return copy
-    }
+    if n <= 2016 || __word(v + 8) == 0 || __word(v + 16) == -3 { return __copyPart(v, lo, n) }
     __promote(v)
     let result = __view(n, 0)
     var link = result + 24

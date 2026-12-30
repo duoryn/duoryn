@@ -18,8 +18,8 @@ fn __httpAccept(callback: Int) {
             if __word(__TLS) != 0 && __tlsWaiting() > __word(pool + 40) / 4 { __httpEvictOne(true) }
             if held != 0 { __httpWait(held - 1, __httpEntry(held - 1), __word(pool + 16) + __slowTicks()) }
             held = 0
-            // The system always gives the lowest free number.
-            if fd > __httpPlaces(pool) && !__httpMakeRoom(__max(1, __httpOpen() - __httpPlaces(pool))) {
+            // The system always gives the lowest free number, and the queues have some of the low ones.
+            if fd > __httpPlaces(pool) + __word(pool + 1240) && !__httpMakeRoom(__max(1, __httpOpen() - __httpPlaces(pool))) {
                 if __httpSeldom(pool + 1064) { __eprint(__join(__join("a client was refused with 503, because the server has ", __intText(__httpOpen())), " connections and none of them is idle")) }
                 __httpReject(fd, e, __httpBusy())
             } else { held = fd + 1 }
@@ -30,7 +30,7 @@ fn __httpAccept(callback: Int) {
                 __pause(1000000)
                 __store(__EVENT, 2147483649)
                 __store(__EVENT_DATA, listener)
-                __sys(233, __word(__QUEUE), 3, listener, __EVENT, 0, 0)
+                __sys(233, __queueAt(0), 3, listener, __EVENT, 0, 0)
                 return
             }
         } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 || fd == -95 {
@@ -60,6 +60,7 @@ fn __httpJoin(parent: Int, index: Int) {
 // A lock and a time limit belong to one request, one message or one run. What a
 // function left behind when it ended early must not reach the next one.
 fn __turnOver() {
+    if __word(__ANSWERS_OPEN) != 0 { __answersLeft() }
     if __word(__LINKS_OPEN) != 0 { __linkEnd() }
     if __word(__FILE_LOCK) != 0 { __unlockFile() }
     __store(__word(__WORKER) + 48, 0)
@@ -252,17 +253,32 @@ fn __httpJob(number: Int, parent: Int, index: Int) {
 fn __httpWorker(callback: Int, parent: Int, index: Int) {
     __httpJoin(parent, index)
     let listener = __word(__LISTENER) - 1
-    let queue = __word(__QUEUE)
+    let own = index % __word(__word(__POOL) + 1240)
+    // Another queue after the bell, until nothing waits in any of them.
+    var at = own
+    var isCalled = false
     let event = __WORKER_EVENT
     let extra = index >= __word(__word(__POOL) + 80) + __word(__JOB_COUNT)
     // A predecessor may have died between two clients.
     __httpAccept(callback)
     while true {
+        if isCalled {
+            at = __queueWaits(at)
+            if at < 0 {
+                at = own
+                isCalled = false
+            }
+        }
         var wait = -1
         if extra { wait = 500 }
-        if __canTrim() || __word(__SOCKET_BUFFER_USED) != 0 || __word(__TLS_USED) != 0 || __word(__HEADER_USED) != 0 { wait = 100 }
-        let n = __sys(232, queue, event, 1, wait, 0, 0)
+        // Little memory may stay for a second. Otherwise a worker with a request now and then
+        // would give it back and fetch it again for each of them.
+        if __canTrim() { wait = if extra || __word(__MAPPED_BYTES) > 1048576 { 100 } else { 1000 } }
+        if __word(__SOCKET_BUFFER_USED) != 0 || __word(__TLS_USED) != 0 || __word(__HEADER_USED) != 0 { wait = 100 }
+        if isCalled { wait = 0 }
+        let n = __sys(232, __queueAt(at), event, 1, wait, 0, 0)
         if n == 0 {
+            if isCalled { continue }
             if extra && __httpLeaves() {
                 __store(__httpSlot(index) + 40, -1)
                 __quit(0)
@@ -278,9 +294,7 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
         } else if n == 1 {
             let data = __word(event + 4)
             let fd = data % 4294967296
-            if data == listener {
-                __httpAccept(callback)
-            } else {
+            if data == listener { __httpAccept(callback) } else if data == __word(__word(__POOL) + 1384) { isCalled = true } else {
                 let e = __httpEntry(fd)
                 if !__joinedNews(e, data / 4294967296) && __httpClaim(e) {
                     // A late event can name an earlier client of this descriptor.

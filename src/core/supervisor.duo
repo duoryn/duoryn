@@ -24,6 +24,7 @@ fn __serve(callback: Int, workers: Int, seconds: Int, receive: Int) {
     let pool = __word(__POOL)
     __store(pool + 56, parent)
     __store(pool + 80, workers)
+    __serverQueues(workers)
     __store(pool + 1168, all)
     __store(pool + 1176, 2 * seconds)
     __store(pool + 1152, __mostProcesses(workers))
@@ -40,6 +41,7 @@ fn __serve(callback: Int, workers: Int, seconds: Int, receive: Int) {
         let signal = __supervisorWaits(lacks)
         if __word(__STOPPED) == 0 && (signal == 15 || signal == 2) { __serverStops(listener, workers, all) }
         __buryDead(workers, all)
+        __lookAtQueues()
         __searchLost()
         __supervisorTick(workers, all)
         if __word(__STOPPED) > 0 && (__word(__SEARCH_STEPS) == 0 && __httpAlone(__word(pool + 1168)) || __nanos() >= __word(__STOP_END)) { __endProcesses(workers, all) }
@@ -50,7 +52,7 @@ fn __serve(callback: Int, workers: Int, seconds: Int, receive: Int) {
 fn __headerRoom() -> Int { return (__max(__headerMost(), 16384) + 4095) / 4096 * 4096 }
 fn __buffersSize() -> Int { return 94208 + 2 * __headerRoom() }
 
-// Get the queue and the memory of a server: the table that all processes share, and the
+// Get the memory of a server: the table that all processes share, and the
 // buffers that each of them has for itself, with a page for the signals behind them. The
 // system gives memory for the records of processes only when there are so many.
 fn __serverMemory(processes: Int) {
@@ -66,11 +68,9 @@ fn __serverMemory(processes: Int) {
     __store(__SIGNALS, rest + 73728)
     let capacity = __mostDescriptors(buffers)
     let pool = __sys(9, 0, __poolSize(capacity, processes), 3, 33, -1, 0)
-    let queue = __sys(291, 524288, 0, 0, 0, 0, 0)
-    if pool <= 0 || queue < 0 { __fail("cannot allocate server state\n") }
+    if pool <= 0 { __fail("cannot allocate server state\n") }
     __store(__POOL, pool)
     __store(__OWNER, __SUPERVISOR)
-    __store(__QUEUE, queue)
     __store(pool + 16, 1)
     __store(pool + 40, capacity)
     __store(pool + 1184, pool + __processesFrom(capacity))
@@ -87,7 +87,7 @@ fn __serverListens(listener: Int) {
     // Accepted sockets inherit the no-delay option from the listener.
     __store(__EVENT, 2147483649)
     __store(__EVENT_DATA, listener)
-    if !__httpLocal(listener) && __sys(54, listener, 6, 1, on, 4, 0) != 0 || __sys(72, listener, 4, 2050, 0, 0, 0) != 0 || __sys(72, listener, 2, 1, 0, 0, 0) != 0 || __sys(233, __word(__QUEUE), 1, listener, __EVENT, 0, 0) != 0 || __sys(14, 0, signals, signals + 128, 8, 0, 0) != 0 {
+    if !__httpLocal(listener) && __sys(54, listener, 6, 1, on, 4, 0) != 0 || __sys(72, listener, 4, 2050, 0, 0, 0) != 0 || __sys(72, listener, 2, 1, 0, 0, 0) != 0 || __sys(233, __queueAt(0), 1, listener, __EVENT, 0, 0) != 0 || __sys(14, 0, signals, signals + 128, 8, 0, 0) != 0 {
         __fail("cannot supervise server\n")
     }
     if __counterTable() == 0 { __fail("cannot allocate server state\n") }
@@ -187,6 +187,7 @@ fn __supervisorWaits(lacks: Bool) -> Int {
     var pause = -1
     if __word(__word(__POOL) + 48) != 0 { pause = __httpLater(__min(__word(__NEXT_TICK), __word(__NEXT_LOOK)) - __nanos(), 0) }
     if (__word(__STOPPED) > 0 || lacks || __word(__SEARCH_STEPS) > 0 || __word(__GIVEN_LATE) != 0) && (pause < 0 || pause > 20000000) { pause = 20000000 }
+    if __word(__word(__POOL) + 1248) != 0 && (pause < 0 || pause > 1000000) { pause = 1000000 }
     let signals = __word(__SIGNALS)
     if pause < 0 { return __sys(128, signals, 0, 0, 8, 0, 0) }
     let time = signals + 256
@@ -207,7 +208,7 @@ fn __serverStops(listener: Int, workers: Int, all: Int) {
     for i in workers..all {
         if __cas(__jobWords(i - workers) + 8, 0, 2) && __word(__httpSlot(i)) > 0 { __sys(62, __word(__httpSlot(i)), 9, 0, 0, 0, 0) }
     }
-    __sys(233, __word(__QUEUE), 2, listener, __EVENT, 0, 0)
+    __sys(233, __queueAt(0), 2, listener, __EVENT, 0, 0)
     var fd = __sys(288, listener, 0, 0, 526336, 0, 0)
     while fd >= 0 || fd == -4 || fd == -103 {
         if fd >= __word(pool + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 {
@@ -250,6 +251,8 @@ fn __processEnded(index: Int, status: Int, workers: Int, all: Int) {
     if __word(slot + 184) % 2 == 1 { __store(__SEARCH_STEPS, 3) }
     if __httpBury(index, __lateMarks()) { __store(__GIVEN_LATE, 1) }
     if index >= all { __httpFreeSlot(index, all) }
+    // Its queue can be without a worker until the next one is there.
+    __watchQueues()
 }
 
 // Look for connections that belong to nobody since a process died, one step in each turn.
@@ -324,7 +327,7 @@ fn __serverEnds() {
     for fd in 0..__word(pool + 32) + 1 {
         if __word(__httpEntry(fd)) != 0 { __httpClose(fd, __httpEntry(fd)) }
     }
-    __sys(3, __word(__QUEUE), 0, 0, 0, 0, 0)
+    __closeQueues()
     __store(__LISTENER, 0)
     __sys(14, 2, __word(__SIGNALS) + 128, 0, 8, 0, 0)
     // The program goes on without the pool and still knows which files have failed.
@@ -351,8 +354,13 @@ fn __httpClock() {
 fn __httpSweep(stopped: Int) {
     let pool = __word(__POOL)
     let tick = __word(pool + 16)
+    let nobodyAnswers = stopped > 0 && __onlyHeld()
     for fd in 0..__word(pool + 32) + 1 {
         let e = __httpEntry(fd)
+        if __word(e) == __HELD && (__word(e + 16) <= tick || nobodyAnswers) && __cas(e, __HELD, __word(__OWNER)) {
+            // Since the look, it can have got its answer, and a new request waits there.
+            if __word(e + 16) <= tick || nobodyAnswers { __heldEnds(fd, e) } else { __store(e, __HELD) }
+        }
         if __word(e) == 1 && (if __word(e + 24) == 9 { __joinedDue(e, stopped) } else { __word(e + 16) <= tick || stopped > 0 && __word(e + 24) != 4 }) && __cas(e, 1, __word(__OWNER)) {
             let phase = __word(e + 24)
             let until = __word(e + 16)

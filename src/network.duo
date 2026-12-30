@@ -18,6 +18,31 @@ fn requestCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__requestAddress")
         return 3
     }
+    if named(id, "requestNumber") && sig == 0 {
+        effect(128)
+        runtime("__requestNumber")
+        return 1
+    }
+    if named(id, "sendAnswer") && sig == 14 {
+        effect(128)
+        runtime("__sendAnswer")
+        return typeOf(2, 1)
+    }
+    if named(id, "finishAnswer") && sig == 12 {
+        effect(128)
+        runtime("__finishAnswer")
+        return 2
+    }
+    if named(id, "requestWaits") && sig == 1 {
+        effect(128)
+        runtime("__requestWaits")
+        return 2
+    }
+    if named(id, "holdAnswer") && sig == 1 {
+        effect(128)
+        runtime("__answerLater")
+        return 0
+    }
     if named(id, "requestSecure") && sig == 0 {
         effect(128)
         runtime("__requestSecure")
@@ -93,6 +118,11 @@ fn answerCall(id: Int, sig: Int) -> Int uses workspace, console {
         effect(128)
         runtime("__socketBacklog")
         return 1
+    }
+    if named(id, "socketOpen") && sig == 1 {
+        effect(128)
+        runtime("__socketIsOpen")
+        return 2
     }
     if named(id, "closeSocket") && sig == 11 {
         effect(128)
@@ -190,6 +220,11 @@ fn serverCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "headerLimit") && sig == 1 {
         effect(128)
         runtime("__headerLimit")
+        return 0
+    }
+    if named(id, "refusalBody") && sig == 33 {
+        effect(128)
+        runtime("__refusalBody")
         return 0
     }
     if named(id, "messageLimit") && sig == 1 {
