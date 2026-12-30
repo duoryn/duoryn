@@ -4659,6 +4659,7 @@ fn main() uses net, console { print(listen(0)?) serveHttp(handle, 3, 30, message
         self.certificate("root", section="authority")
         self.certificate("good", "root")
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         app = self.build('''use http
 use https
@@ -4720,6 +4721,7 @@ fn main() uses net, args, files, console, clock, random {
         self.certificate("root", section="authority")
         self.certificate("good", "root")
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         app = self.build('''use http
 use https
@@ -5600,6 +5602,7 @@ fn main() uses workspace, net, clock, args, console, files, random, connect, pro
         numbers = b"".join(b"%d\n" % i for i in range(200))
         large = b"".join(bytes([i]) * 100000 for i in range(100))
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         for secure in (False, True):
             with self.subTest(secure=secure), self.serving(code, *["tls"] * secure, errors=subprocess.PIPE) as (port, proc):
@@ -5720,6 +5723,7 @@ fn main() uses workspace, net, clock, args, console, files, random {
 }
 '''
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         for secure in (False, True):
             with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, proc):
@@ -5866,6 +5870,7 @@ fn main() uses workspace, net, clock, console, files, random {
 }
 '''
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         with self.serving(code) as (port, _):
             # The counters of all processes lie behind the memory for TLS.
@@ -6275,6 +6280,7 @@ fn main() uses net, console, args, files, random, clock {
         self.certificate("good", "root")
         want = b"".join(bytes([i % 251 + 1]) * 16000 for i in range(300))
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         for secure in False, True:
             with self.subTest(secure=secure), self.serving(code, *["tls"] * secure) as (port, _), concurrent.futures.ThreadPoolExecutor(12) as many:
@@ -8577,6 +8583,7 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
         self.certificate("root", section="authority")
         self.certificate("good", "root")
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         code = '''use http
 use https
@@ -10304,6 +10311,7 @@ fn main() uses net, args, files, console, clock, random {
         data = random.Random(4).randbytes(9000000)
         (self.dir / "large").write_bytes(data)
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         client = self.build('''use client
 use crypto
@@ -10351,6 +10359,7 @@ fn main() uses args, console, connect, files, clock, random {
         self.certificate("root", section="authority")
         self.certificate("good", "root")
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         code = '''use http
 use https
@@ -10380,6 +10389,7 @@ fn main() uses net, args, files, console, clock, random {
         self.certificate("root", section="authority")
         self.certificate("good", "root")
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         code = '''use http
 use https
@@ -10429,6 +10439,7 @@ fn main() uses net, args, files, console, clock, random {
         self.certificate("root", section="authority")
         self.certificate("good", "root")
         context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         app = self.build(self.HTTPS)
         proc = subprocess.Popen([app, "0", "good.pem", "good.key"], cwd=self.dir, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256)))
@@ -10491,6 +10502,7 @@ fn main() uses net, args, files, console, clock, random {
             os.utime(self.dir / f"used.{end}", (1000000000, 1000000000))
         def shown(port):
             context = ssl.create_default_context(cafile=self.dir / "root.pem")
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
             context.verify_flags &= ~ssl.VERIFY_X509_STRICT
             with context.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5), server_hostname="localhost") as one:
                 pem = ssl.DER_cert_to_PEM_cert(one.getpeercert(True)).split("-----END")[0]
