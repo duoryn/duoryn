@@ -955,7 +955,10 @@ private fn certTime(d: Bytes, part: AsnPart) -> Int {
         y -= 1
         m += 12
     }
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 719469
+    let before = (153 * m + 2) / 5
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if day > (if m < 11 { (153 * m + 155) / 5 - before } else if leap { 29 } else { 28 }) { return -1 }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + before + day - 719469
     return 86400 * days + 3600 * hour + 60 * minute + second
 }
 

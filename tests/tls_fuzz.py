@@ -8,6 +8,7 @@ signature, the Finished message or the keys protect. Needs the Python package
     python3 -B tests/tls_fuzz.py --seconds 60 --seed 1
 """
 import argparse
+import calendar
 import collections
 import concurrent.futures
 import datetime
@@ -825,9 +826,14 @@ def resigned(der, key, rng):
                 out += wrapped(body[at], build(at + head, stop)) if at < place < stop else body[at:stop]
             at = stop
         return out
-    body = build(0, len(body))
+    return signed_again(der, build(0, len(body)), key)
+
+
+def signed_again(der, body, key):
+    """The certificate with other contents and a signature that belongs to them."""
     # The method stands outside once more.
-    outer = [p for p in elements(der) if p[0] == start + parts[1][1] + parts[1][2]][0]
+    start, head, size = list(elements(der))[1]
+    outer = [p for p in elements(der) if p[0] == start + head + size][0]
     return wrapped(48, body + der[outer[0]:outer[0] + outer[1] + outer[2]] + wrapped(3, b"\0" + signed(key, body)))
 
 
@@ -878,6 +884,15 @@ def check_chains(app, folder, seconds, rng):
             planned.append((True, True, hosts[0], path, Issued("www", middle, "rsa" if kind == "p256" else "p256", hosts[:1]).der, middle.der))
     path, root, middle, leaf = sets[0]
     planned += [(True, False, hosts[0], path, one, middle.der) for one in odd_extensions(leaf, middle)]
+    # Every day of the calendar and none beside it
+    start, head, size = list(elements(leaf.der))[1]
+    body, first = leaf.der[start:start + head + size], leaf.first.strftime("%y%m%d%H%M%SZ").encode()
+    for year in (0, 24, 25):
+        for month in range(14):
+            for day in (0, 1, 28, 29, 30, 31, 32):
+                real = 1 <= month <= 12 and 1 <= day <= calendar.monthrange(2000 + year, month)[1]
+                one = signed_again(leaf.der, body.replace(first, b"%02d%02d%02d120000Z" % (year, month, day), 1), middle.key)
+                planned.append((real, real, hosts[0], path, one, middle.der))
     while planned or time.time() < end:
         cases, planned = planned[:2000], planned[2000:]
         while len(cases) < 2000:

@@ -17,6 +17,8 @@ Not released yet.
 - **Loops over the words, lines or characters of a text are quicker**: `for word in text.split(" ")` takes the parts one after the other and makes no list, so it needs hardly any memory. Counting words takes 30 percent less time, and `split` into a list 20 percent less where the texts are short.
 - `compress` makes gzip and Brotli smaller and gzip quicker: 900 KB of JSON take 12 instead of 19 ms and give 5 percent fewer bytes. The result is always the same for the same input, but not the same as with 0.20.0.
 - `data.intAt(at)` reads eight bytes without a call, also in a loop.
+- `base64`, `fromBase64`, `hexText` and `fromHex` work on eight letters at once. For 3 MB `base64` takes 6 instead of 13 ms, `fromBase64` 7 instead of 34 ms and `fromHex` 9 instead of 71 ms.
+- A certificate with a day that its month does not have, such as 30 February, is a malformed certificate. Until now it counted as a day of the next month.
 - **Signatures, key agreement and TLS work on older processors again.** From 0.16.0 to 0.20.0 a program ended there with an illegal instruction as soon as it used X25519, Ed25519, P-256, P-384 or RSA. This concerned processors that know CRC-32C but not ADCX and ADOX: those of Intel before Broadwell, and those of AMD before Zen.
 - `requestAddress()` no longer asks the system at each request. The server keeps the address from the moment when the client connects.
 - The TLS client accepts certificates with Ed25519, ML-DSA-65 and ML-DSA-87.

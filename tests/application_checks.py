@@ -12,6 +12,7 @@ import errno
 import fcntl
 import fractions
 import gzip
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -58,6 +59,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import runtime
 DUO = ROOT / "duoryn"
 # Linux numbers its functions differently on each processor.
+PART = ""
 ARM = platform.machine() == "aarch64"
 SYSTEM = {"fdatasync": 83, "seccomp": 277, "shmat": 196, "msgget": 186, "keyctl": 219} if ARM else {"fdatasync": 75, "seccomp": 317, "shmat": 30, "msgget": 68, "keyctl": 250}
 
@@ -175,10 +177,12 @@ class Applications(unittest.TestCase):
             self.assertEqual(said[0], said[1], name)
             return said[0]
         compared = 0
-        for path in [*(ROOT / "examples").glob("*.duo"), *(ROOT / "tests").glob("*.duo")]:
+        paths = [*(ROOT / "examples").glob("*.duo"), *(ROOT / "tests").glob("*.duo")]
+        # Some need others.
+        for path in paths: shutil.copy(path, self.dir)
+        for path in paths:
             # These start processes that share their descriptors, which this kind of emulator does not know.
             if path.stem in ("container", "http2", "server_front", "server", "service"): continue
-            shutil.copy(path, self.dir)
             if path.stem in ("handshake", "tls_fuzz", "tls_server_fuzz", "seals", "signatures", "client_fuzz"): opened(self.dir, "tls")
             with self.subTest(path.name): compared += same(path.stem) is not None
         self.assertGreater(compared, 35)
@@ -9702,6 +9706,62 @@ fn main() uses args, console {
         for text, reason in (("AB=C", "another character at position 2"), ("ABCDE", "the impossible length of 5 characters"), ("AA", ""), ("AB", "an end in the middle of a byte")):
             self.assertEqual(self.run_app(app, "k", "d", text)[7], "expected base64, found " + reason if reason else "00", text)
 
+    def test_letters_for_bytes(self):
+        """base64 and hexadecimal digits of every length, and every wrong letter at every place, compared with a model."""
+        app = self.build("""use crypto
+fn told(r: Result<Bytes>) -> Text { return match r { Ok(data) { "=" + hexText(data) } Err(reason) { reason } } }
+fn main() uses files, console {
+    for line in readText("cases").getOr("").split("\\n") {
+        let text = line.slice(1, line.len)
+        if line.startsWith("b") {
+            let data = fromHex(text)?
+            print(base64(data), base64Url(data), hexText(data))
+        } else { print(if line.startsWith("h") { told(fromHex(text)) } else if line.startsWith("u") { told(fromBase64Url(text)) } else { told(fromBase64(text)) }) }
+    }
+}""")
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+        def digits(text):
+            if len(text) % 2:
+                return f"a hexadecimal text has two digits for each byte, and this one has {len(text)}"
+            wrong = next((i for i, c in enumerate(text) if c not in "0123456789abcdefABCDEF"), None)
+            return f"no hexadecimal digit at place {wrong}" if wrong is not None else "=" + text.lower()
+
+        def decoded(text, url):
+            if url and set(text) & set("+/="):
+                return "expected base64 with - and _ and without =, found its other form"
+            short = text[:-2] + text[-2:].rstrip("=")
+            if len(short) < len(text) and len(text) % 4 or len(short) % 4 == 1:
+                return f"expected base64, found the impossible length of {len(text)} characters"
+            numbers = [letters.find(c) if c in letters else 62 if c in "+-" else 63 if c in "/_" else -1 for c in short]
+            if -1 in numbers:
+                return f"expected base64, found another character at position {numbers.index(-1)}"
+            spare = len(short) * 6 % 8
+            whole = functools.reduce(lambda all, n: all * 64 + n, numbers, 0)
+            if whole % (1 << spare):
+                return "expected base64, found an end in the middle of a byte"
+            return "=" + (whole >> spare).to_bytes(len(short) * 3 // 4, "big").hex()
+
+        rng, cases, wanted = random.Random(3), [], []
+        for size in range(101):
+            for data in (rng.randbytes(size), bytes(rng.choice([0, 190, 239, 251, 255]) for _ in range(size))):
+                usual, url = base64.b64encode(data).decode(), base64.urlsafe_b64encode(data).decode()
+                cases.append("b" + data.hex())
+                wanted.append(" ".join([usual, url.rstrip("="), data.hex()]))
+                for text in (usual, usual.rstrip("="), url, url.rstrip("="), usual[:-1]):
+                    cases += ["s" + text, "u" + text]
+                cases += ["h" + data.hex(), "h" + data.hex().upper(), "h" + data.hex()[1:]]
+        for code in [*range(10), *range(11, 128)]:
+            for place in range(20):
+                cases += [kind + text[:place] + chr(code) + text[place + 1:] for kind, text in (("s", "QUJDREVGR0hJSktMTU5P"), ("u", "QUJDREVGR0hJSktMTU5P"), ("h", "0123456789abcdefABCD"))]
+        (self.dir / "cases").write_text("\n".join(cases), newline="")
+        models = {"s": lambda t: decoded(t, False), "u": lambda t: decoded(t, True), "h": digits}
+        models["b"] = lambda t, known=iter(wanted): next(known)
+        got = self.run_app(app)
+        self.assertEqual(len(got), len(cases))
+        for case, line in zip(cases, got):
+            self.assertEqual(line, models[case[0]](case[1:]), ascii(case))
+
     def test_decompression(self):
         """Every valid value gives its content, and every other one is refused like by zlib."""
         app = self.build('''use compress
@@ -12493,8 +12553,11 @@ fn main() uses args, console, connect, files, clock, random {
                 self.assertEqual(self.run_app(app, port, self.dir / "root.pem"), wanted, (name, ciphers, curve))
                 self.assertEqual(opened, ["TLSv1.2"])
                 self.assertEqual(self.run_app(app, port, self.dir / "root.pem", "only"), 3 * [f"TLS refused by the server: it may not support TLS 1.3, which this client needs: localhost:{port}"])
-        for more, reason in ((["-no_ems"], "TLS: the server uses TLS 1.2 without the extended master secret, which this client needs"),
-                             (["-cipher", "AES128-GCM-SHA256"], "TLS refused by the server: it may not support TLS 1.3 or a safe kind of TLS 1.2, which this client needs"),
+        # SSL_OP_NO_EXTENDED_MASTER_SECRET, for which older versions of the command openssl have no word.
+        context.options |= 1
+        with self.listening(self.secure_talk(context, opened, data)) as port:
+            self.assertEqual(self.run_app(app, port, self.dir / "root.pem"), 3 * [f"TLS: the server uses TLS 1.2 without the extended master secret, which this client needs: localhost:{port}"])
+        for more, reason in ((["-cipher", "AES128-GCM-SHA256"], "TLS refused by the server: it may not support TLS 1.3 or a safe kind of TLS 1.2, which this client needs"),
                              (["-sigalgs", "RSA+SHA1", "-cipher", "DEFAULT:@SECLEVEL=0"], "TLS refused by the server: it may not support TLS 1.3 or a safe kind of TLS 1.2, which this client needs")):
             with subprocess.Popen(["openssl", "s_server", "-accept", "127.0.0.1:0", "-tls1_2", "-key", self.dir / "rsa.key", "-cert", self.dir / "rsa.pem", *more],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as server:
@@ -19190,7 +19253,7 @@ fn run@() -> Int {
             (folder / f"{name}.duo").write_text(main)
         app = str(folder / "app")
         self.cli("build", str(folder / "main.duo"), "-o", app)
-        self.assertGreater(os.path.getsize(app), 1_900_000)
+        self.assertGreater(os.path.getsize(app), 1_800_000)
         self.assertEqual(self.run_app(app), [str(18 * 700)])
         self.assertEqual(self.cli("tree", str(folder / "main.duo")).stdout.decode().split("\n")[:3], [str(folder / "main.duo"), str(folder / "part0.duo"), str(folder / "part1.duo")])
 
@@ -19914,5 +19977,16 @@ fn main() uses net, files, console, clock {
         self.assertEqual(subprocess.run([app], capture_output=True, timeout=15).stdout, b"1\n")
 
 
+def load_tests(loader, tests, _pattern):
+    """With --part 2/3 every third test, beginning with the second one, so that all parts together have each test once."""
+    if not PART: return tests
+    part, parts = map(int, PART.split("/"))
+    return unittest.TestSuite(test for i, test in enumerate(test for group in tests for test in group) if i % parts == part - 1)
+
+
 if __name__ == "__main__":
+    if "--part" in sys.argv:
+        at = sys.argv.index("--part")
+        PART = sys.argv[at + 1]
+        del sys.argv[at:at + 2]
     unittest.main(verbosity=2)

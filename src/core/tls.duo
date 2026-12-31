@@ -15,8 +15,9 @@
 // to skip of a later message at +40, its header with the count at +48, the
 // secrets at +64 and +112, starting values at +160 and +176 and keys at +192
 // and +224. Sending comes first in each pair. Stage 0 has no keys yet, 1 is the
-// rest of the handshake and 2 is for data. For TLS 1.2 +56 is not 0: 1 until the server
-// changes to its keys, and then 2. There are no secrets then, only the keys.
+// rest of the handshake and 2 is for data. For TLS 1.2 +56 is -1 until the server
+// changes to its keys, and then -2. There are no secrets then, only the keys. In a server
+// +56 is 0 or more, see tlsserver.duo.
 fn __vault(fd: Int) -> Int {
     let table = __linkTable()
     return table + 4096 + 256 * (__word(table + 40) + fd)
@@ -61,7 +62,7 @@ fn __secureConnection(id: Int, suite: Int, stage: Int, sending: Int, receiving: 
         __drop(sending)
         __drop(receiving)
         let v = __vault(id % 4294967296)
-        if e == 0 || __word(e + 40) == 0 || __word(e + 56) != 0 || __word(e + 64) != 0 || __word(v + 24) != 1 || __word(v + 56) != 2 { return false }
+        if e == 0 || __word(e + 40) == 0 || __word(e + 56) != 0 || __word(e + 64) != 0 || __word(v + 24) != 1 || __word(v + 56) != -2 { return false }
         __store(v + 24, 2)
         return true
     }
@@ -76,7 +77,7 @@ fn __secureConnection(id: Int, suite: Int, stage: Int, sending: Int, receiving: 
         __store(v, suite)
         __store(v + 24, if stage == 3 { 1 } else { stage })
         if stage == 3 {
-            __store(v + 56, 1)
+            __store(v + 56, -1)
             for side in 0..2 {
                 let keys = if side == 0 { sending } else { receiving }
                 __viewCopy(v + 192 + 32 * side, keys, 0, key)
@@ -103,7 +104,7 @@ fn __vaultNonce(out: Int, start: Int, number: Int) {
 
 // How many bytes stand between the header of a record and its contents: with AES in TLS 1.2 the
 // changing part of the nonce, and nothing otherwise.
-fn __vaultFront(v: Int) -> Int { return if __word(v + 24) == 0 || __word(v + 56) == 0 || __word(v) == 3 { 0 } else { 8 } }
+fn __vaultFront(v: Int) -> Int { return if __word(v + 24) == 0 || __word(v + 56) >= 0 || __word(v) == 3 { 0 } else { 8 } }
 
 // The nonce at k + 704 and the header at k + 752 for a record of TLS 1.2 with n bytes, whose
 // contents stand behind p + 5 and the part in front.
@@ -130,7 +131,7 @@ fn __vaultSeal(v: Int, k: Int, kind: Int, n: Int, p: Int) -> Int {
         __bigEndian(p + 3, n, 2)
         return n + 5
     }
-    if __word(v + 56) != 0 {
+    if __word(v + 56) < 0 {
         let front = __vaultFront(v)
         let at = p + 5 + front
         __writeByte(p, kind)
@@ -213,7 +214,7 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
     if stage < 2 { kind = 22 }
     if stage > 0 { __sealKey(k, __word(v), v + 192) }
     if stage == 1 && __word(v + 8) == 0 {
-        if __word(v + 56) != 0 && n - at > 16 {
+        if __word(v + 56) < 0 && n - at > 16 {
             // In TLS 1.2 only the last message is encrypted, and it has 16 bytes.
             let plain = n - at - 16
             __bigEndian(p, 1442563, 3)
@@ -228,13 +229,13 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
         fill += 6
     }
     // TLS 1.2 has no way to change the keys, and AES should not go beyond this many records.
-    if __word(v + 56) != 0 && __word(v + 8) >= 16777216 {
+    if __word(v + 56) < 0 && __word(v + 8) >= 16777216 {
         __fill(k, 0, 1024)
         __free(k, room)
         __store(e + 56, 2)
         return -104
     }
-    if stage == 2 && __word(v + 56) == 0 && (__word(v + 32) != 0 || __word(v + 8) >= 4194304) {
+    if stage == 2 && __word(v + 56) >= 0 && (__word(v + 32) != 0 || __word(v + 8) >= 4194304) {
         __bigEndian(p + 5, 103079215360, 5)
         __writeByte(p + 5, 24)
         fill = __vaultSeal(v, k, 22, 5, p)
@@ -380,15 +381,15 @@ fn __secureOpen(v: Int, k: Int, p: Int, n: Int, to: Int, server: Bool) -> Int {
     var from = p + 5
     if __byte(p + 1) != 3 { return -71 }
     let old = __word(v + 56)
-    if old != 0 && __byte(p + 2) != 3 { return -71 }
-    if old == 1 {
+    if old < 0 && __byte(p + 2) != 3 { return -71 }
+    if old == -1 {
         // The server has not changed to its keys yet. This record of one byte does it, once.
         if kind == 20 && n == 1 && __byte(from) == 1 {
-            __store(v + 56, 2)
+            __store(v + 56, -2)
             return 0
         }
         if kind != 21 { return -11 }
-    } else if old == 2 {
+    } else if old == -2 {
         let front = __vaultFront(v)
         if n < front + 16 { return -21 }
         size = n - front - 16
@@ -432,7 +433,7 @@ fn __secureOpen(v: Int, k: Int, p: Int, n: Int, to: Int, server: Bool) -> Int {
     if stage == 2 && kind == 23 { return size }
     if kind != 22 || size == 0 { return -11 }
     // A server that wants to begin again with TLS 1.2 finds nobody for it.
-    if stage == 2 && old != 0 { return -11 }
+    if stage == 2 && old < 0 { return -11 }
     if stage == 2 { return __secureLater(v, k, to, size, server) }
     if from != to { __copy(to, from, size) }
     return size

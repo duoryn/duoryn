@@ -330,58 +330,107 @@ fn sameSecret(a: Bytes, b: Bytes) -> Bool {
 
 /// Lower-case hexadecimal text.
 fn hexText(data: Bytes) -> Text {
-    let digits = "0123456789abcdef".asBytes()
     var out = bytes(2 * data.len)
-    for i in 0..data.len {
-        out[2 * i] = digits[data[i] / 16]
-        out[2 * i + 1] = digits[data[i] % 16]
+    var i = 0
+    while i + 4 <= data.len {
+        // Four bytes become eight numbers below 16, the first one on top.
+        let two = shiftRight(swapBytes(data.numberAt(i, 4)), 32)
+        let four = bitAnd(two, 65535) + shiftLeft(shiftRight(two, 16), 32)
+        let eight = bitAnd(four, 1095216660735) + shiftLeft(bitAnd(four, 280375465148160), 8)
+        out.putInt(2 * i, swapBytes(hexDigits(bitAnd(eight, 4222189076152335) + shiftLeft(bitAnd(eight, 67555025218437360), 4))))
+        i += 4
+    }
+    while i < data.len {
+        out[2 * i] = hexDigits(data[i] / 16) % 256
+        out[2 * i + 1] = hexDigits(data[i] % 16) % 256
+        i += 1
     }
     return out.asText()
 }
 
+// The digits of eight numbers below 16, one in each byte
+private fn hexDigits(eight: Int) -> Int { return eight + 3472328296227680304 + 39 * bitAnd(shiftRight(eight + 434041037028460038, 4), EACH) }
+
 /// The bytes of a hexadecimal text, in lower or upper case.
 fn fromHex(text: Text) -> Result<Bytes> {
     if text.len % 2 != 0 { return Err("a hexadecimal text has two digits for each byte, and this one has " + intText(text.len)) }
-    var out = bytes(text.len / 2)
-    for i in 0..text.len {
-        let c = text.asBytes()[i]
+    let data = text.asBytes()
+    var out = bytes(data.len / 2)
+    var i = 0
+    while i < data.len {
+        if i + 8 <= data.len {
+            let word = data.intAt(i)
+            let eight = bitAnd(word, 1085102592571150095) + 9 * bitAnd(shiftRight(word, 6), EACH)
+            // The eight are right when they give the same digits again. A large letter differs from a small one in one bit.
+            let small = bitAnd(bitOr(word, shiftRight(word, 1)), 2314885530818453536) == 2314885530818453536
+            if small && hexDigits(bitAnd(eight, 1085102592571150095)) == bitOr(word, 2314885530818453536) {
+                let high = swapBytes(eight)
+                let four = bitAnd(high, 4222189076152335) + shiftRight(bitAnd(high, 1080880403494997760), 4)
+                let two = bitAnd(four, 1095216660735) + shiftRight(bitAnd(four, 71776119077928960), 8)
+                out.putNumber(i / 2, 4, shiftRight(swapBytes(bitAnd(two, 65535) + shiftRight(two, 16)), 32))
+                i += 8
+                continue
+            }
+        }
+        let c = data[i]
         let digit = if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else if c >= 65 && c < 71 { c - 55 } else { 16 }
         if digit == 16 { return Err("no hexadecimal digit at place " + intText(i)) }
         out[i / 2] = 16 * out[i / 2] + digit
+        i += 1
     }
     return Ok(out)
 }
 
+// A 1 in each of the eight bytes of a number
+private const EACH = 72340172838076673
+
 /// Standard base64 with padding.
 fn base64(data: Bytes) -> Text {
-    return base64With(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", (data.len + 2) / 3 * 4)
+    return base64With(data, false, (data.len + 2) / 3 * 4)
 }
 
 private fn base64Bare(data: Bytes) -> Text { return base64(data).replace("=", "") }
 
 /// URL-safe base64 without padding.
 fn base64Url(data: Bytes) -> Text {
-    return base64With(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", (data.len * 4 + 2) / 3)
+    return base64With(data, true, (data.len * 4 + 2) / 3)
 }
 
-private fn base64With(data: Bytes, letters: Text, size: Int) -> Text {
-    let alphabet = letters.asBytes()
+private fn base64With(data: Bytes, url: Bool, size: Int) -> Text {
     var out = bytes(size, 61)
-    var held = 0
-    var bits = 0
+    var i = 0
     var at = 0
-    for i in 0..data.len {
-        held = held * 256 + data[i]
-        bits += 8
-        while bits >= 6 {
-            bits -= 6
-            out[at] = alphabet[shiftRight(held, bits)]
-            held = bitAnd(held, shiftLeft(1, bits) - 1)
-            at += 1
-        }
+    while i + 8 <= data.len {
+        out.putInt(at, base64Eight(data.intAt(i), url))
+        i += 6
+        at += 8
     }
-    if bits > 0 { out[at] = alphabet[shiftLeft(held, 6 - bits)] }
+    let rest = data.slice(i) + bytes(8)
+    let end = (data.len * 4 + 2) / 3
+    while at < end {
+        let eight = base64Eight(rest.intAt(at / 8 * 6 - i), url)
+        for k in 0..min(8, end - at) { out[at + k] = shiftRight(eight, 8 * k) % 256 }
+        at += 8
+    }
     return out.asText()
+}
+
+// The letters for the first six of eight bytes
+private fn base64Eight(word: Int, url: Bool) -> Int {
+    let six = shiftRight(swapBytes(word), 16)
+    let two = bitAnd(six, 16777215) + shiftLeft(shiftRight(six, 24), 32)
+    let four = bitAnd(two, 17587891081215) + shiftLeft(bitAnd(two, 72040001868656640), 4)
+    return swapBytes(base64Letters(bitAnd(four, 17733194119839807) + shiftLeft(bitAnd(four, 1134924423669747648), 2), url))
+}
+
+// The letters of eight numbers below 64, one in each byte. It takes the same steps for all of them, so the time says
+// nothing about a secret.
+private fn base64Letters(eight: Int, url: Bool) -> Int {
+    let small = 6 * bitAnd(shiftRight(eight + 2748926567846913574, 6), EACH)
+    let digit = 75 * bitAnd(shiftRight(eight + 868082074056920076, 6), EACH)
+    let plus = bitAnd(shiftRight(eight + 144680345676153346, 6), EACH)
+    let slash = bitAnd(shiftRight(eight + EACH, 6), EACH)
+    return eight + small - digit - (if url { 13 } else { 15 }) * plus + (if url { 49 } else { 3 }) * slash + 4702111234474983745
 }
 
 /// Decode either base64 alphabet, with or without padding. Other characters,
@@ -392,29 +441,49 @@ fn fromBase64(value: Text) -> Result<Bytes> {
     while end > 0 && data.len - end < 2 && data[end - 1] == 61 { end -= 1 }
     if end < data.len && data.len % 4 != 0 || end % 4 == 1 { return Err("expected base64, found the impossible length of " + intText(data.len) + " characters") }
     var out = bytes(end * 3 / 4)
-    var held = 0
-    var bits = 0
-    var at = 0
-    for i in 0..end {
-        let c = data[i]
-        var v = -1
-        if c >= 65 && c <= 90 { v = c - 65 }
-        if c >= 97 && c <= 122 { v = c - 71 }
-        if c >= 48 && c <= 57 { v = c + 4 }
-        if c == 43 || c == 45 { v = 62 }
-        if c == 47 || c == 95 { v = 63 }
-        if v < 0 { return Err("expected base64, found another character at position " + intText(i)) }
-        held = held * 64 + v
-        bits += 6
-        if bits >= 8 {
-            bits -= 8
-            out[at] = shiftRight(held, bits)
-            held = bitAnd(held, shiftLeft(1, bits) - 1)
-            at += 1
+    var i = 0
+    while i < end {
+        let at = i / 8 * 6
+        if at + 8 <= out.len {
+            // The numbers of eight letters are right when they give the same letters again.
+            let word = data.intAt(i)
+            let eight = base64Numbers(word)
+            if base64Letters(eight, false) == word {
+                let high = swapBytes(eight)
+                let four = bitAnd(high, 17733194119839807) + shiftRight(bitAnd(high, 4539697694678990592), 2)
+                let two = bitAnd(four, 17587891081215) + shiftRight(bitAnd(four, 1152640029898506240), 4)
+                out.putInt(at, swapBytes(shiftLeft(bitAnd(two, 16777215) + shiftLeft(shiftRight(two, 32), 24), 16)))
+                i += 8
+                continue
+            }
         }
+        // The end, the other alphabet or a wrong letter
+        var held = 0
+        let stop = min(i + 8, end)
+        for k in i..stop {
+            let c = data[k]
+            let v = if c >= 65 && c <= 90 { c - 65 } else if c >= 97 && c <= 122 { c - 71 } else if c >= 48 && c <= 57 { c + 4 } else if c == 43 || c == 45 { 62 } else if c == 47 || c == 95 { 63 } else { -1 }
+            if v < 0 { return Err("expected base64, found another character at position " + intText(k)) }
+            held = held * 64 + v
+        }
+        let spare = (stop - i) * 6 % 8
+        if held % shiftLeft(1, spare) != 0 { return Err("expected base64, found an end in the middle of a byte") }
+        held = shiftRight(held, spare)
+        let count = (stop - i) * 3 / 4
+        for k in 0..count { out[at + k] = shiftRight(held, 8 * (count - 1 - k)) % 256 }
+        i = stop
     }
-    if held != 0 { return Err("expected base64, found an end in the middle of a byte") }
     return Ok(out)
+}
+
+// The numbers of eight letters of the standard alphabet. Something else gives any numbers.
+private fn base64Numbers(word: Int) -> Int {
+    let low = bitAnd(word, 4557430888798830399)
+    let letter = bitAnd(shiftRight(word, 6), EACH)
+    let small = bitAnd(letter, shiftRight(word, 5))
+    let sign = bitAnd(EACH - letter, bitXor(shiftRight(low + 1157442765409226768, 6), -1))
+    let slash = bitAnd(sign, shiftRight(word, 2))
+    return bitAnd(low + 289360691352306692 - 5 * letter - 6 * small + 15 * sign - 3 * slash, 4557430888798830399)
 }
 
 /// Decode the URL-safe form without padding.
@@ -833,7 +902,7 @@ fn signWith(key: PrivateKey, message: Bytes) -> Result<Bytes> {
     match rsaSecretPower(key.modulus, key.secret, rsaBlock(max(key.modulus.len, 62), hash)) {
         // A fault of the processor in this step could give the key away.
         Ok(seal) { if rsaSigned(key.modulus, key.exponent, hash, seal) { return Ok(seal) } }
-        Err(_) { }
+        Err(_) {}
     }
     return Err("the numbers of this RSA key do not belong together")
 }
