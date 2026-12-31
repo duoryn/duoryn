@@ -66,7 +66,7 @@ function main([cmd, file, ...rest]: string[]) {
 	const compiler = new WebAssembly.Module(Buffer.from(COMPILER, "base64"));
 	const mode = library ? "library" : cmd === "check" || cmd === "explain" || cmd === "doc" ? cmd : "run";
 	const path = unixPath(file);
-	const result = compile(compiler, project, source, mode, path, build ? target : rest);
+	const result = compile(compiler, project, source, mode, path, cmd === "check" ? rest : target);
 	if (result.exitCode || !(library || mode === "run")) return report(result);
 	if (build && !library && !output!.endsWith(".mjs")) return writeProgram(output!, result.image);
 	const wasm = translate(result.image, memory);

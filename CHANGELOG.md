@@ -2,7 +2,7 @@
 
 ## 0.21.0
 
-Not released yet.
+Released on 31 December 2026.
 
 Programs for 0.20.0 build as they are, with two exceptions that the compiler names:
 
