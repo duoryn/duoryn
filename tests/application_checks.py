@@ -64,6 +64,11 @@ ARM = platform.machine() == "aarch64"
 SYSTEM = {"fdatasync": 83, "seccomp": 277, "shmat": 196, "msgget": 186, "keyctl": 219} if ARM else {"fdatasync": 75, "seccomp": 317, "shmat": 30, "msgget": 68, "keyctl": 250}
 
 
+def folders_of_programs(code):
+    """Ubuntu on ARM64 has no /lib64, and a room names only what is there."""
+    return code if os.path.exists("/lib64") else code.replace(', "/lib64"', "")
+
+
 class Applications(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -3442,7 +3447,7 @@ fn main() uses process, console, args, files, connect, net, clock {
     print(size > 0 && readFile(base + "/write/more")?.len == size)
     print(confine(Room { reads: [base] })?, readText(base + "/secret").isErr(), confine(Room { reads: [base + "/read"], memory: 300000000 })?, readText(base + "/write/b").isErr())
 }'''
-        self.cli("build", self.source(code, "room.duo"), "-o", "room")
+        self.cli("build", self.source(folders_of_programs(code), "room.duo"), "-o", "room")
         base = Path(self.dir) / "place"
         for name in ("read", "write"): (base / name).mkdir(parents=True)
         (base / "read/a").write_text("a")
@@ -3462,7 +3467,7 @@ fn main() uses process, args {
     confine(Room { reads: [arg(0)], programs: ["/usr", "/bin", "/lib", "/lib64", arg(1)], connects: [1] })?
     let _ = becomeProgram(Command { program: arg(2), arguments: ["-I", "-B", arg(0) + "/tries.py", arg(3), arg(4), arg(5)] })?
 }'''
-        self.cli("build", self.source(code, "walls.duo"), "-o", "walls")
+        self.cli("build", self.source(folders_of_programs(code), "walls.duo"), "-o", "walls")
         base = Path(self.dir) / "tries"
         base.mkdir()
         (base / "tries.py").write_text("".join(f"{name} = {number}\n" for name, number in SYSTEM.items()) + '''import ctypes, os, resource, socket, sys

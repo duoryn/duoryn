@@ -119,12 +119,17 @@ jobs:
       - name: Exercise isolated applications and independent numeric oracles
         if: matrix.part != 'traffic'
         run: python3 -B tests/application_checks.py --part ${{ matrix.part }}
+      - name: Start thousands of programs that each fetch something small
+        if: matrix.part == 'traffic'
+        run: python3 -B tests/short_runs.py --seconds 120 --seed "$SEED"
       - name: Compare random programs, JSON and stores with models in Python
         if: matrix.part == 'traffic'
         run: python3 -B tests/fuzz.py --seconds $((120 * TIMES)) --seed "$SEED"
       - name: Share memory and work between processes
         if: matrix.part == 'traffic'
         run: |
+          python3 -m pip install --quiet --require-hashes --only-binary :all: --target "$RUNNER_TEMP/python" -r tests/requirements.txt
+          export PYTHONPATH="$RUNNER_TEMP/python"
           python3 -B tests/parallel_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/jobs_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/jobs_kill.py --seconds 40 --seed "$SEED"
@@ -170,6 +175,7 @@ jobs:
         run: |
           ./duoryn run tests/ciphers.duo
           python3 -c "import cryptography" || sudo apt-get install --yes python3-cryptography
+          python3 -B tests/short_runs.py --seconds 30 --seed "$SEED"
           python3 -B tests/tls_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/tls_server_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/token_fuzz.py --seconds 40 --seed "$SEED"
