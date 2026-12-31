@@ -58,6 +58,46 @@ def interactive(command, root, runtime=None):
     require(data == b"\xff" * 100000, "Binary output was truncated or decoded")
 
 
+def runner(folder):
+    def run(*args, data="", ok=True):
+        proc = subprocess.run([str(arg) for arg in args], input=data.encode(), cwd=folder, capture_output=True, timeout=60)
+        require((proc.returncode == 0) == ok, f"{args} returned {proc.returncode}: {proc.stderr[-1000:]!r}")
+        return proc.stdout.decode().replace("\r\n", "\n")
+    return run
+
+
+def commands(cli, runtime, examples, root):
+    """What the portable edition does with a program, its arguments and its input, on every system."""
+    from release import EXAMPLES
+    run = runner(root)
+    program, hello = root / "program with spaces.duo", examples / "hello.duo"
+    program.write_text('fn main() uses args,input,console { print(arg(0)) print(readLine()?.getOr("")) }')
+    require(run(*cli, "run", program, "--", "hello world", data="Ada\n").strip() == "hello world\nAda", "Argument or stdin mismatch")
+    # Options of the compiler are arguments like all others behind --.
+    words = ["--target", "arm64", "--json", "-o", "x", "--max-memory", "--", "--help"]
+    program.write_text('fn main() uses args,console { for i in 0..argCount() { print(arg(i)) } }')
+    require(run(*cli, "run", program, "--", *words).split("\n") == [*words, ""], "Arguments of the program were changed")
+    require(run(*cli, "run", program, "--") == "", "No argument is one too many")
+    program.write_text('fn main() uses args,input,console { print(arg(0)) print(readLine()?.getOr("")) }')
+    app = root / "result.mjs"
+    run(*cli, "build", program, "-o", app)
+    require(run(runtime, app, "compiled", data="Ada\n") == "compiled\nAda\n", "Build failed")
+    run(*cli, "check", program, "--json")
+    # A new build replaces an earlier one, and never a file of somebody else.
+    run(*cli, "build", hello, "-o", app)
+    require(run(runtime, app) == "Hello, humanity!\n", "An earlier build was not replaced")
+    app.write_text("console.log(1)\n")
+    run(*cli, "build", hello, "-o", app, ok=False)
+    require(app.read_text() == "console.log(1)\n", "A file of somebody else was replaced")
+    program.write_text("fn main() { print(noSuchValue) }")
+    run(*cli, "check", program, ok=False)
+    program.write_text('fn main() uses files,console {print(readFile("missing").asText())}')
+    run(*cli, "run", program, ok=False)
+    for example in EXAMPLES:
+        run(*cli, "run", examples / (example + ".duo"))
+    require(run(*cli, "run", examples / "math.duo") == "6765\n", "Recursion failed")
+
+
 def packing():
     """The bytes of a package depend on its files and not on who builds it."""
     sys.dont_write_bytecode = True
@@ -95,11 +135,7 @@ def test(tag, target, output):
         cli = folder / ("duoryn.cmd" if windows else "duoryn")
         hello = folder / "examples/hello.duo"
 
-        def run(*args, data="", ok=True):
-            proc = subprocess.run([str(arg) for arg in args], input=data.encode(), cwd=folder,
-                                  capture_output=True, timeout=60)
-            require((proc.returncode == 0) == ok, f"{args} returned {proc.returncode}: {proc.stderr[-1000:]!r}")
-            return proc.stdout.decode().replace("\r\n", "\n")
+        run = runner(folder)
 
         require("MIT License" in (folder / "LICENSE").read_text(encoding="utf-8"), "Duoryn license is missing")
         runtime = folder / "runtime" / ("node.exe" if windows else "node")
@@ -118,7 +154,7 @@ def test(tag, target, output):
             module = output / f"duoryn-{version}-portable.mjs"
             verify(module)
             interactive(["node", str(module)], root, "node")
-            require(run("node", module, "run", hello) == expected, "Portable Node module failed")
+            commands(["node", module], "node", folder / "examples", root)
             run(cli, "build", hello, "-o", root / "hello")
             require(run(root / "hello") == expected, "Native program failed")
         else:
@@ -126,29 +162,18 @@ def test(tag, target, output):
             expected_host = target.replace("macos", "darwin").replace("windows", "win32").replace("x86_64", "x64")
             require(host == expected_host, f"Got {host}, expected {expected_host}")
             require((folder / "runtime/LICENSE").stat().st_size > 1000, "Missing runtime notices")
-            program = root / "program with spaces.duo"
-            program.write_text('fn main() uses args,input,console { print(arg(0)) print(readLine()?.getOr("")) }')
-            require(run(cli, "run", program, "--", "hello world", data="Ada\n").strip() ==
-                    "hello world\nAda", "Argument or stdin mismatch")
-            app = root / "result.mjs"
-            run(cli, "build", program, "-o", app)
-            require(run(runtime, app, "compiled", data="Ada\n") == "compiled\nAda\n", "Build failed")
-            run(cli, "build", hello, "-o", app, ok=False)
-            program.write_text("fn main() { print(noSuchValue) }")
-            run(cli, "check", program, ok=False)
-            program.write_text('fn main() uses files,console {print(readFile("missing").asText())}')
-            run(cli, "run", program, ok=False)
-            for example in sorted((folder / "examples").glob("*.duo")):
-                run(cli, "run", example)
-            require(run(cli, "run", folder / "examples/math.duo") == "6765\n", "Recursion failed")
+            commands([cli], runtime, folder / "examples", root)
         print(f"Verified {archive.name} on {platform.system()} {platform.machine()}")
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     if sys.argv[1] == "--packing":
         packing()
     elif sys.argv[1] == "--console":
         with tempfile.TemporaryDirectory() as tmp:
-            interactive(["node", str(Path(sys.argv[2]).resolve())], Path(tmp), "node")
+            module = Path(sys.argv[2]).resolve()
+            interactive(["node", str(module)], Path(tmp), "node")
+            commands(["node", module], "node", Path(__file__).resolve().parents[1] / "examples", Path(tmp))
     else:
         test(sys.argv[1], sys.argv[2], Path(sys.argv[3]).resolve())

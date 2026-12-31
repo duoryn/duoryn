@@ -1,7 +1,7 @@
 name: Build GitHub release
 on:
   push:
-    branches: [main]
+    branches: [main, next]
     paths:
       - duoryn
       - portable/**
