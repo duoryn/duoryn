@@ -57,6 +57,19 @@ from opened import opened
 import postgres_server
 
 ROOT = Path(__file__).resolve().parents[1]
+CLOSE = socket.socket.close
+
+
+def close(self):
+    """A thread that waits in accept goes on listening after close. When a program ends while another one is being
+    started, Linux lets that thread wait anew at the same number, which may belong to the server of a later test by then,
+    and it takes its clients. So a server stops listening before it is closed."""
+    with contextlib.suppress(OSError):
+        if self.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN): self.shutdown(socket.SHUT_RDWR)
+    CLOSE(self)
+
+
+socket.socket.close = close
 sys.path.insert(0, str(ROOT / "scripts"))
 import runtime
 DUO = ROOT / "duoryn"
