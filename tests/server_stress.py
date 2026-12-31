@@ -779,8 +779,11 @@ class Run:
                 memory.seek(place)
                 return struct.unpack(f"<{n}q", memory.read(8 * n))
             table = words(268438912, 1)[0]
-            head = words(table, 150)
-            stored = head[3] + sum(words(head[148], 32 * head[146])[27::32])
+            # When a process leaves, its part moves to the total. Read again if that happened in between.
+            head = stored = None
+            while head is None or words(table, 150)[3] != head[3]:
+                head = words(table, 150)
+                stored = head[3] + sum(words(head[148], 32 * head[146])[27::32])
             return sum(owner != 0 for owner in words(table + 4096, 16 * (head[4] + 1))[::16]), stored
 
     def system(self):

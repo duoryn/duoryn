@@ -985,7 +985,7 @@ fn __httpFlush(fd: Int, e: Int) -> Int {
         return -1
     }
     if state < 0 { __httpClose(fd, e) return -1 }
-    if __word(e + 96) == 0 || __word(__word(__POOL)) != 0 {
+    if __word(e + 96) == 0 {
         // Unread input could turn a plain close into a reset.
         __httpLeave(fd, e)
         return -1

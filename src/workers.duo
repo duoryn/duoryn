@@ -21,6 +21,7 @@ fn workerAt(id: Int, from: List<Int>, to: Int) -> Int uses workspace, console {
     let alone = word >= 1120000 && lookup(word) == 0 && (token(at + 1) == 44 || token(at + 1) == 41)
     let given = givenNamed(active(), word)
     if !alone || given != 0 && workGet(given + 2) != 0 || holdsFunction(word) { return storedWorker(id, from, to) }
+    if workGet(54) != 0 { probed(2, 0, word) }
     advance()
     let f = called(word)
     if f == 0 && builtin(word) || f != 0 && template(f) {

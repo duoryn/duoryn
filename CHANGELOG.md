@@ -59,6 +59,8 @@ Not released yet.
 - The module `crypto` has `md5`, for old formats and protocols only. It is not secure, and neither is `sha1`.
 - The portable edition no longer refuses a program in which a function for `parallelMap` works with `dot32` or `dot8`, also far below it.
 - Without other processes, as in the portable edition, `parallelMap` now gives an error for results of every kind. With texts, lists or records as results it ended the program.
+- Repaired: the editor did not count `items.parallelMap(work)`, `runEvery(1000, work)` and `serveHttp(work, 4)` as uses of `work`. Renaming the function left them as they were, and the program no longer compiled.
+- Repaired: a server that was asked to stop while a slow client was still taking an answer dropped the next request that this client had sent already. It answers it now, as it does with all others that came before the signal.
 - Repaired: a program with a variable outside of functions and 3.7 MB of source or more, modules included, got `core.duo` as the name of every file in its errors, and `check --all` could stop in the middle or report errors that are none. Its code was right. 0.19.0 and 0.20.0 have this fault.
 
 ## 0.20.0

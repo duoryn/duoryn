@@ -49,7 +49,7 @@ import urllib.request
 import uuid
 import zlib
 
-from editor_client import Editor, changed
+from editor_client import Editor, changed, spot
 import http2_client
 import short_runs
 import kafka_fuzz
@@ -2951,6 +2951,31 @@ fn hexOf(data: Bytes) -> Text { var out = "" for b in data { out += intText(b) +
             if text: self.assertEqual((app / "duoryn.toml").read_text(), text)
 
     # Functions as arguments
+
+    def test_uses_of_functions_for_other_processes(self):
+        """The name of a function that another process calls is a use of it, so the editor renames it as well."""
+        code = '''use http
+fn handle(_r: Request) -> Response { return Response { body: "ok" } }
+fn tick() {}
+fn twice(n: Int) -> Int { return 2 * n }
+fn main() uses net, console, workspace {
+    runEvery(1000, tick)
+    print([1, 2].parallelMap(twice).isOk())
+    print([1, 2].parallelMap(twice, 2).isOk())
+    print([1, 2].togetherMap(twice).len)
+    print(together([() => twice(1)]).len)
+    let _ = testServer(handle)
+    serveHttp(handle, 2)
+}
+'''
+        with Editor(DUO, self.dir) as e:
+            e.open("main.duo", code)
+            self.assertEqual(e.findings("main.duo"), [])
+            for name in "handle", "tick", "twice":
+                places = [spot(code, found.start()) for found in re.finditer(rf"\b{name}\b", code)]
+                for place in places:
+                    here = {"textDocument": {"uri": e.uri("main.duo")}, "position": place}
+                    self.assertEqual([use["range"]["start"] for use in e.ask("textDocument/references", {**here, "context": {"includeDeclaration": True}})], places, name)
 
     def test_published_packages(self):
         """Pack a package, add it with all that it needs, and notice every changed byte."""
@@ -8474,6 +8499,20 @@ fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2) }'''
             proc.terminate()
             self.assertEqual({client.recv(100)[9:12] for client in clients}, {b"200"})
             self.assertEqual(proc.wait(timeout=10), 0)
+
+    def test_a_stop_answers_early_requests(self):
+        """A request that came early waits behind an answer in parts. It gets its answer although the server stops in between."""
+        with self.serving('''use http
+fn handle(req: Request) -> Response { return Response { body: req.path + "x".repeat(20000000) } }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 2) }''') as (port, proc), socket.create_connection(("127.0.0.1", port), timeout=15) as client:
+            client.sendall(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n")
+            stream = client.makefile("rb")
+            for path in b"/a", b"/b":
+                self.assertTrue(stream.readline().startswith(b"HTTP/1.1 200 "), path)
+                while stream.readline() != b"\r\n": pass
+                if path == b"/a": proc.terminate()
+                self.assertEqual(stream.read(20000002), path + 20000000 * b"x")
+            self.assertEqual(stream.read(), b"")
 
     def test_time_limit_of_a_request(self):
         """A handler with a time limit of its own is answered with 504, like one past that of the server."""
