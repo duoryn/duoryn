@@ -6,12 +6,33 @@ fn elementRead(t: Int, proven: Bool) uses workspace, console {
         if t == 4 { failsAt("__byteIndexFailure") } else { failsAt("__indexFailure") }
     }
     if t == 4 {
-        // The bytes of a small value stand behind its descriptor.
-        emit("48 8b 51 10 48 8d 71 18 48 85 d2 48 0f 44 d6 0f 88")
-        let slow = reserve()
+        let slow = placeOfBytes()
         emit("48 0f b6 04 02")
         later([slow], 0, READS)
     } else { emit("48 8b 44 c1 20") }
+}
+
+// The address of the first byte of the buffer in RCX goes to RDX. A small value has its bytes
+// behind its descriptor. Gives the jump for one that consists of several parts.
+fn placeOfBytes() -> Int uses workspace, console {
+    emit("48 8b 51 10 48 8d 71 18 48 85 d2 48 0f 44 d6 0f 88")
+    return reserve()
+}
+
+// The number of eight bytes from the index in RAX on of the buffer in RCX.
+fn eightRead() uses workspace, console {
+    emit("48 85 c0 0f 88")
+    failsAt("__eightFailure")
+    emit("48 8b 31 48 83 ee 08 48 39 f0 0f 8f")
+    failsAt("__eightFailure")
+    let slow = placeOfBytes()
+    emit("3e 48 8b 04 02")
+    later([slow], 0, READS_EIGHT)
+}
+
+// Whether data.intAt(...) stands here, and no function of the program with this name.
+fn readsEight(t: Int) -> Bool uses workspace {
+    return t == 4 && current() == 46 && named(token(cursor() + 1), "intAt") && token(cursor() + 2) == 40 && called(token(cursor() + 1)) == 0
 }
 
 // The induction variable is nonnegative and strictly below the length
@@ -73,6 +94,18 @@ fn directRead(p: Int, whole: Int, use: Int) -> Int uses workspace, console {
             if !managed(t) { return t }
             plain = false
             more = true
+        } else if keeps && readsEight(t) {
+            for _ in 0..3 { advance() }
+            waits(false)
+            workSet(53, workGet(53) + 1)
+            typed(1, 1)
+            workSet(53, workGet(53) - 1)
+            arrived(1)
+            want(41)
+            out(89)
+            workSet(16, -1)
+            eightRead()
+            return 1
         } else if keeps && isMap(t) && eat(91) {
             t = mapItem(t, 0)
             if !managed(t) { return t }
@@ -185,6 +218,7 @@ fn sameText(op: Int, t: Int) uses workspace, console {
 // Whether the path goes on behind a value of this type without a call.
 fn readsOn(t: Int) -> Bool uses workspace {
     if current() == 91 { return t == 4 || kind(t) == 1 || isMap(t) }
+    if readsEight(t) { return true }
     if current() != 46 || token(cursor() + 2) == 40 { return false }
     return kind(t) == 3 || (t == 3 || t == 4 || kind(t) == 1) && named(token(cursor() + 1), "len")
 }

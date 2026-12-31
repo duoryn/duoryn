@@ -19,8 +19,10 @@ private record PatternTable { width: Int, moves: List<Int>, acts: List<Int>, row
 
 /// A place where a pattern matched, as positions of bytes. groups[0] is the
 /// matched text, groups[1] that of the first pair of parentheses. A group that
-/// took no part is an empty text.
-record PatternMatch { start: Int, end: Int, groups: List<Text> }
+/// took no part is an empty text. places has the start and the end of each group
+/// one after the other, those of group i at 2 * i and 2 * i + 1, and both are -1
+/// when it took no part.
+record PatternMatch { start: Int, end: Int, groups: List<Text>, places: List<Int> }
 
 // Every step has three numbers: a kind and two arguments. Jumps are relative.
 //   0 match          1 character a      2 any but a line break   3 any
@@ -1301,11 +1303,17 @@ fn matchFrom(p: Pattern, text: Text, start: Int) -> Option<PatternMatch> uses no
 
 private fn patternResult(text: Text, places: List<Int>, from: Int, slots: Int) -> PatternMatch uses none {
     var groups: List<Text> = []
+    var own = filledList(slots, -1)
     for i in 0..slots / 2 {
         let start = places[from + 2 * i]
-        if places[from + 2 * i + 1] < 0 { groups.push("") } else { groups.push(text.slice(start, places[from + 2 * i + 1])) }
+        let end = places[from + 2 * i + 1]
+        if end < 0 { groups.push("") } else {
+            groups.push(text.slice(start, end))
+            own[2 * i] = start
+            own[2 * i + 1] = end
+        }
     }
-    return PatternMatch { start: places[from], end: places[from + 1], groups: groups }
+    return PatternMatch { start: own[0], end: own[1], groups: groups, places: own }
 }
 
 /// The first match in the text.

@@ -4,6 +4,10 @@
 // uses. The word at 268500976 belongs to __moveCode in machine.s.
 
 // Several files
+const __CALLED_BLOCK = 268502208 // what the stored function has taken along that __call calls next
+const __STACK_LIMIT = 268438224 // the lowest place that the stack may reach
+const __RESERVED = 268439352 // the entry for the connection that opens now
+const __FIBER = 268502424 // the function of together that runs, see together.duo, or 0
 const __HELD = 4194308 // the owner of a request that is answered later, see later.duo
 const __NUMBER = 268502240 // the upper half of requestNumber, or 0 when nobody has asked for it
 const __OWN_HEADERS = 268439040 // 1 when the handler gave the date itself, and 2 more when its answer is the last one of the connection
@@ -42,6 +46,10 @@ const __OPEN_BEFORE = 2097151 // the owner of a file that was open before serveH
 const __WRITES = 2097152 // more than that when the owner writes the file
 const __USES = 8388608 // from here on the word of a file counts its changes
 const __INPUT_BUFFER = 268438936 // the request in work
+const __BODY_SIZE = 268502456 // what the head says about the length of its body
+const __INPUT_SIZE = 268439016 // bytes in INPUT_BUFFER, also of the next request
+const __VISITORS_PASS = 268502464 // 1 when the module http2 takes over visitors
+const __TRAILERS = 268502400 // 1 when HEADER_LINES has headers for the end of an answer
 const __BODY_BUFFER = 268438944 // the head of a request whose body still comes
 const __OUTPUT_BUFFER = 268438952 // the answer: 32 KiB, or a head with all its headers
 const __EVENT = 268438976 // an event for the queue
@@ -84,11 +92,7 @@ const __DISKS_FAILED = 268500944 // a bit for each file that failed
 const __ALLOCATIONS_SEEN = 268501976 // ALLOCATIONS when the worker last gave memory back
 const __FILE_LIMIT = 268502200 // how many files the program could have open before it asked for more, or 0
 
-// objects.duo
-const __CALLED_BLOCK = 268502208 // what the stored function has taken along that __call calls next
-
 // start.duo
-const __STACK_LIMIT = 268438224 // the lowest place that the stack may reach
 const __NO_ITEMS_KIND = 268438336 // its word for the kind
 const __SCRATCH_END = 268443648 // the byte behind them, where a second path begins
 const __NONE = 268499088 // the None of an Option in an Option, see moves.duo
@@ -120,6 +124,7 @@ const __SLICE_PLAN = 268438400 // which part of a value stays
 // files.duo
 const __NAME_INFO = 268448384 // the same for a descriptor and a name
 const __DISKS = 268500656 // descriptors + 1 of up to 32 open files
+const __DISKS_ABOVE = 268502440 // in parallelMap a bit for each file that the caller had opened
 const __OWN_DISK = 4294967296 // more for a file that this worker opened
 
 // programs.duo
@@ -169,11 +174,13 @@ const __HEADERS_END = 268438112 // the end of the last one
 const __METHOD_END = 268439048 // the space behind the method
 const __REFUSALS = 268502232 // the list of messages of refusalBody, or 0
 
+// bodies.duo
+const __PARTS = 268502392 // the block of bodyInParts, or 0
+
 // streams.duo
 const __ANSWER_LEFT = 268502024 // bytes that an answer with a length still owes
 
 // clients.duo
-const __INPUT_SIZE = 268439016 // bytes in INPUT_BUFFER, also of the next request
 const __NO_NAME = 268439144 // stays 0, the empty name of a file in memory
 
 // limits.duo
@@ -201,6 +208,10 @@ const __WAKE_SEEN = 268500456 // the number that it saw first, or -1
 // queues.duo
 const __QUEUE_LOOKS = 268502248 // 16 queues to look at, for the system
 const __FULL_LOOKS = 268502376 // how often in a row no queue was full
+const __LINE_TIME = 268502408 // two words, how long to sleep until then
+
+// together.duo
+const __STACKS = 268502432 // 2 when a function can have a stack of its own, 1 when it cannot, 0 before the first look
 
 // supervisor.duo
 const __SIGNALS = 268439368 // a page for signals and what comes with them, see supervisor.duo
@@ -234,7 +245,6 @@ const __PORT_ADDRESS = 268435968 // an address, for its port
 const __LINKS = 268439200 // the connections of a program without a server
 const __CONNECT_ADDRESS = 268439216 // the address to connect to
 const __LAST_KEPT = 268439344 // the descriptor that this process kept last + 1
-const __RESERVED = 268439352 // the entry for the connection that opens now
 
 // system.duo
 const __INT_TEXT = 268436992 // digits of an Int
@@ -282,5 +292,11 @@ const __TLS_TAKEN = 268500640 // bytes of the records that were read
 // curves.duo
 const __CURVE_TABLES = 268500648 // multiples of the base point
 
+// inside.duo
+const __WATCH = 268502472 // the queue of this process for watchConnection
+
 // joined.duo
 const __JOINED = 4194306 // the owner of a connection to a server that a visitor is joined with, above all processes
+
+// arm64.duo
+const __SYSTEM_EVENT = 268502480 // 64 bytes for what the system wants in another form

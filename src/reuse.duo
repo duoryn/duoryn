@@ -1199,7 +1199,7 @@ fn lookAtAll() uses workspace, console {
         for i in 0..count {
             var n = workGet(orderedBlock(i) + 2)
             while n != 0 {
-                if workGet(n) >= LOAD && workGet(n) <= STORE_BYTE { foldAddress(n) }
+                if workGet(n) >= LOAD_EIGHT && workGet(n) <= STORE_BYTE { foldAddress(n) }
                 n = workGet(n + 7)
             }
         }

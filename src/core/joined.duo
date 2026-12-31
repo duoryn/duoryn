@@ -165,7 +165,7 @@ fn __joinedKnown(fd: Int, e: Int, server: Bool) -> Bool {
     let pool = __word(__POOL)
     if __word(e + 48) != 0 { return false }
     if server { return __word(e + 40) != 0 && !__outboxWaits(__outboxAt(pool, fd)) }
-    return __word(__TLS) != 0 && __word(__tlsBox(fd) + 40) < 0 && __word(e + 40) == 0 && !__outboxWaits(__outboxAt(pool, __word(e + 72) % 4294967296))
+    return __tlsOf(fd) != 0 && __word(__tlsBox(fd) + 40) < 0 && __word(e + 40) == 0 && !__outboxWaits(__outboxAt(pool, __word(e + 72) % 4294967296))
 }
 
 // Send to one side what waits for it, and then read from it once.

@@ -26,8 +26,11 @@ fn __tablePages(capacity: Int) -> Int { return __min(1024, capacity / 4) }
 //
 // After the word for each open file comes a bit for each descriptor, 32 in a word. It is set
 // while a connection to another server has this descriptor, so who looks for one does not
-// have to go through the records of all visitors.
-fn __tableSize(capacity: Int) -> Int { return __linkBits(capacity) + capacity / 32 * 8 + 8 }
+// have to go through the records of all visitors. The last are the addresses of the visitors
+// with 32 bytes each, as the system gave them.
+fn __tableSize(capacity: Int) -> Int { return __visitorAddress(0, capacity) + 32 * capacity }
+
+fn __visitorAddress(fd: Int, capacity: Int) -> Int { return __linkBits(capacity) + capacity / 32 * 8 + 8 + 32 * fd }
 
 fn __linkBits(capacity: Int) -> Int { return __fileUses(capacity) + 8 * capacity }
 
@@ -61,9 +64,10 @@ fn __nextLink(table: Int, from: Int) -> Int {
 }
 
 // Behind that a pool has the records of its processes, 256 bytes for each, then 64 bytes
-// for the ends of a program that the process has started, and 80 for each job, see __jobWords.
+// for the ends of a program that the process has started, 80 for each job, see __jobWords, and the
+// line of the requests that wait, see __holdRequests.
 fn __processesFrom(capacity: Int) -> Int { return (__tableSize(capacity) + 4095) / 4096 * 4096 }
-fn __poolSize(capacity: Int, processes: Int) -> Int { return __processesFrom(capacity) + 320 * processes + 80 * __word(__JOB_COUNT) }
+fn __poolSize(capacity: Int, processes: Int) -> Int { return __processesFrom(capacity) + 328 * processes + 80 * __word(__JOB_COUNT) + 8 * capacity }
 
 fn __fileUses(capacity: Int) -> Int { return 4096 + 640 * capacity + 2056 * __tablePages(capacity) }
 
@@ -116,16 +120,16 @@ fn __linkReady(fd: Int, events: Int, end: Int) -> Bool {
         let left = end - __nanos()
         if left <= 0 { return false }
         __store(__POLL, events * 4294967296 + fd)
-        __handlerWaits()
-        let n = __sys(7, __POLL, 1, left / 1000000 + 1, 0, 0, 0)
-        __handlerGoesOn()
+        let n = __awaits(__POLL, 1, left / 1000000 + 1)
         if n > 0 { return true }
         if n < 0 && n != -4 { return false }
     }
 }
 
-fn __linkQuiet(fd: Int) -> Bool {
-    return __sys(45, fd, __CHUNK_HEAD, 1, 66, 0, 0) == -11
+// Whether the other side has neither gone nor said anything. With some protocols it may say something at any time.
+fn __linkQuiet(fd: Int, e: Int) -> Bool {
+    let n = __sys(45, fd, __CHUNK_HEAD, 1, 66, 0, 0)
+    return n == -11 || n > 0 && __word(e + 88) == -1
 }
 
 fn __linkDrop(table: Int, fd: Int, e: Int) {
@@ -251,7 +255,8 @@ fn __linkClaim(table: Int, fd: Int, text: Int, n: Int) -> Int {
     let e = __recordAt(table, fd)
     if __word(e) != 1 || !__linkNamed(table, fd, text, n) || !__cas(e, 1, __linkOwner()) { return 0 }
     if __linkNamed(table, fd, text, n) {
-        if __linkQuiet(fd) {
+        if __linkQuiet(fd, e) {
+            __store(e + 88, 0)
             let generation = __nextGeneration(table)
             __store(e + 8, generation)
             __store(__LINKS_OPEN, __word(__LINKS_OPEN) + 1)
@@ -494,14 +499,15 @@ fn __sendDatagram(id: Int, address: Int, data: Int) -> Int {
     if problem == 0 {
         let fd = id % 4294967296
         let end = __nanos() + 1000000000
-        let room = __room(n + 1)
-        __flatten(room, data)
+        let room = __room(n + 33)
+        __copy(room, addr, 32)
+        __flatten(room + 32, data)
         // While the queue of the system is full, it waits for up to a second.
         while code == -4 || code == -11 {
-            code = __sys(44, fd, room, n, 16448, addr, size)
+            code = __sys(44, fd, room + 32, n, 16448, room, size)
             if code == -11 && !__linkReady(fd, 4, end) { break }
         }
-        __free(room, n + 1)
+        __free(room, n + 33)
     }
     __drop(data)
     if problem != 0 { return __error(problem) }
@@ -549,15 +555,24 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
         __drop(name)
         return __error(problem)
     }
-    let text = __SCRATCH
+    let shares = __word(__FIBER) != 0
+    // Another function can use the scratch area while this one waits.
+    let text = if shares { __room(112) } else { __SCRATCH }
     __flatten(text, name)
     __drop(name)
     if __word(__RESERVED) != 0 { __linkYield(table) }
+    let id = __keptOrPlace(table, text, n, limit, wait, shares)
+    if shares { __free(text, 112) }
+    if id < 0 { return __error("no free connection") }
+    return __success(id, 0)
+}
+
+fn __keptOrPlace(table: Int, text: Int, n: Int, limit: Int, wait: Int, shares: Bool) -> Int {
     // The last connection of this process is most likely free.
     let last = __word(__LAST_KEPT) - 1
     if last >= 0 {
         let id = __linkClaim(table, last, text, n)
-        if id != 0 { return __success(id, 0) }
+        if id != 0 { return id }
     }
     let began = __nanos()
     let end = began + wait * 1000000
@@ -571,9 +586,10 @@ fn __keptConnection(name: Int, limit: Int, wait: Int) -> Int {
             if id < 0 { __linkSleep(table, seen, group, end, began) }
             __linkWaits(table, -1)
         }
-        if id >= 0 { return __success(id, 0) }
-        if __nanos() >= end { return __error("no free connection") }
-        waits = true
+        if id >= 0 || __nanos() >= end { return id }
+        // The one that has the connection can be a function of this process, see runTogether. It gets its turn
+        // only when nobody sleeps here.
+        if shares { __awaits(0, 0, 1) } else { waits = true }
     }
 }
 
@@ -607,12 +623,16 @@ fn __linkFind(table: Int, text: Int, n: Int, limit: Int) -> Int {
 
 // Leave a connection open under its name for a later handler. If there is
 // unread input at that time, both sides disagree about where they are, and
-// the next borrower closes it instead.
-fn __keepConnection(id: Int) -> Bool {
+// the next borrower closes it instead, unless the other side `speaks` at any time.
+fn __keepConnection(id: Int) -> Bool { return __keepSpeaking(id, false) }
+
+fn __keepSpeaking(id: Int, speaks: Bool) -> Bool {
     let e = __linkEntry(id)
     if e == 0 { return false }
     let table = __linkTable()
     let fd = id % 4294967296
+    if __word(e + 88) != 0 { __watchConnection(id, false, false) }
+    if speaks { __store(e + 88, -1) }
     __store(__LINKS_OPEN, __word(__LINKS_OPEN) - 1)
     if __word(table) != 0 || __word(__nameAt(table, fd) + 8) == 0 || __word(e + 40) != 0 && !__secureIdle(fd, e) {
         __linkDrop(table, fd, e)
@@ -737,9 +757,7 @@ fn __askConnection(id: Int, data: Int, most: Int, wait: Int) -> Int {
             if left <= 0 { result = __error("timed out") } else {
                 __store(__POLL, (if at < n { 5 } else { 1 }) * 4294967296 + id % 4294967296)
                 __store(__POLL_MORE, client)
-                __handlerWaits()
-                left = __sys(7, __POLL, 2, left / 1000000 + 1, 0, 0, 0)
-                __handlerGoesOn()
+                left = __awaits(__POLL, 2, left / 1000000 + 1)
                 ready = if left > 0 { __word(__POLL) / 281474976710656 } else { 0 }
                 if left > 0 && __word(__POLL_MORE) >= 281474976710656 && ready % 4 == 0 {
                     // It may also have ended only its side, after a request that nobody has read yet.
@@ -767,7 +785,7 @@ fn __linkFirst(id: Int, e: Int, most: Int) -> Int {
     let fd = id % 4294967296
     if __word(e + 40) == 0 { return __linkTake(fd, __min(most, 16384)) }
     let result = __secureReceive(fd, e, most, 0)
-    if __word(result + 32) != 0 || __word(e + 56) != 0 { return result }
+    if __word(result + 32) != 0 || __secureOver(e) { return result }
     // Only a part of a record is there, or one without data.
     __drop(result)
     return 0
@@ -846,7 +864,7 @@ fn __linkWatch(id: Int, events: Int) -> Int {
         return if answer == 0 || __word(answer + 56) > 0 && __word(answer + 16) <= __word(__word(__POOL) + 16) { -1 } else { events * 4294967296 + id % 4294967296 }
     }
     let hold = __word(e + 48)
-    if events == 1 && __word(e + 40) != 0 && (__word(e + 56) != 0 || hold != 0 && __word(hold) == 1) { return -1 }
+    if events == 1 && __word(e + 40) != 0 && (__secureOver(e) || hold != 0 && __word(hold) == 1) { return -1 }
     return events * 4294967296 + id % 4294967296
 }
 
@@ -891,9 +909,7 @@ fn __waitConnections(receiving: Int, sending: Int, wait: Int) -> Int {
                 __store(places + 8 * i, at)
             }
         }
-        if left > 0 { __handlerWaits() }
-        count = __sys(7, set, entries, left, 0, 0, 0)
-        __handlerGoesOn()
+        count = __awaits(set, entries, left)
     }
     for i in 0..n {
         let at = __word(places + 8 * i)

@@ -155,17 +155,20 @@ fn __split(whole: Int, sought: Int) -> Int {
     let part = __solid(sought)
     let size = __word(part)
     if size == 0 { __fail("split needs a separator\n") }
-    let p = __start(v)
-    let n = __word(v)
-    var list = __references(0)
-    var from = 0
-    var at = __seek(p, n, __start(part), size)
-    while at >= 0 {
-        list = __listPush(list, __span(p + from, at))
-        from += at + size
-        at = __seek(p + from, n - from, __start(part), size)
+    var p = __start(v)
+    var left = __word(v)
+    // Room for the first ones at once, since most texts here are short lines.
+    var list = __references(4)
+    while left >= 0 {
+        var at = 0
+        if size == 1 { at = __scan(p, __byte(__start(part)), left) } else {
+            at = __seek(p, left, __start(part), size)
+            if at < 0 { at = left }
+        }
+        list = __listPush(list, __piece(p, at, left))
+        p += at + size
+        left -= at + size
     }
-    list = __listPush(list, __span(p + from, n - from))
     __drop(v)
     __drop(part)
     return list
@@ -204,6 +207,114 @@ fn __lines(whole: Int) -> Int {
     }
     __drop(v)
     return list
+}
+
+// A for loop over text.split(s), text.lines() or text.chars() makes no list. It keeps the
+// text, the separator, the place of the next part, the present part, and how long a part this
+// one has room for. When the loop has not kept the part, the next one takes its place.
+fn __parts(whole: Int, sought: Int) -> Int {
+    let part = __solid(sought)
+    if __word(part) == 0 { __fail("split needs a separator\n") }
+    return __walk(whole, part)
+}
+
+fn __walk(whole: Int, part: Int) -> Int {
+    let v = __solid(whole)
+    let p = __record(5)
+    __store(p + 24, if part == 0 { 9 } else { 11 })
+    __store(p + 32, v)
+    __store(p + 40, part)
+    __store(p + 48, 0)
+    __store(p + 56, "")
+    __store(p + 64, -1)
+    return p
+}
+
+fn __nextPart(w: Int) -> Int {
+    let v = __word(w + 32)
+    let part = __word(w + 40)
+    let from = __word(w + 48)
+    let left = __word(v) - from
+    if left < 0 { return 0 }
+    let p = __start(v) + from
+    let size = __word(part)
+    var at = 0
+    if size == 1 { at = __scan(p, __byte(__start(part)), left) } else {
+        at = __seek(p, left, __start(part), size)
+        if at < 0 { at = left }
+    }
+    // Behind the last part it stands behind the end.
+    __store(w + 48, from + at + size)
+    return __present(w, p, at, left)
+}
+
+fn __nextLine(w: Int) -> Int {
+    let v = __word(w + 32)
+    let from = __word(w + 48)
+    let left = __word(v) - from
+    if left <= 0 { return 0 }
+    let p = __start(v) + from
+    let at = __scan(p, 10, left)
+    __store(w + 48, from + at + 1)
+    if at < left && at > 0 && __byte(p + at - 1) == 13 { return __present(w, p, at - 1, left) }
+    return __present(w, p, at, left)
+}
+
+fn __nextChar(w: Int) -> Int {
+    let v = __word(w + 32)
+    let from = __word(w + 48)
+    if from >= __word(v) { return 0 }
+    let p = __start(v) + from
+    let first = __byte(p)
+    var n = 1
+    if first >= 240 { n = 4 } else if first >= 224 { n = 3 } else if first >= 192 { n = 2 }
+    __store(w + 48, from + n)
+    return __present(w, p, n, __word(v) - from)
+}
+
+// Copy a part of a text to a new block, which has room for whole words. The processor can
+// read a word at once only when it has been written at once. So many bytes are left in the text.
+fn __copyShort(to: Int, p: Int, n: Int, left: Int) {
+    // The block of an empty part ends here.
+    if n == 0 { return }
+    if n <= 8 && left >= 8 { __store(to, __word(p)) } else if n <= 16 && left >= 16 {
+        __store(to, __word(p))
+        __store(to + 8, __word(p + 8))
+    } else { __copy(to, p, n) }
+}
+
+fn __piece(p: Int, n: Int, left: Int) -> Int {
+    if n > 16 { return __span(p, n) }
+    let v = __blank(n, n)
+    __copyShort(v + 32, p, n, left)
+    return v
+}
+
+// These bytes as the present part, with left bytes from its start to the end of the text. A
+// part that the loop keeps never takes more than twice the room that it needs, and a few
+// words.
+fn __present(w: Int, p: Int, n: Int, left: Int) -> Int {
+    let old = __word(w + 56)
+    let room = __word(w + 64)
+    if n <= room && room <= 2 * n + 32 && __word(old + 8) == 1 && __word(old + 16) == old + 32 {
+        __account(n - __word(old))
+        __store(old, n)
+        __copyShort(old + 32, p, n, left)
+        return old
+    }
+    __drop(old)
+    let more = (n + 7) / 8 * 8
+    if more > 2016 {
+        let large = __span(p, n)
+        __store(w + 56, large)
+        __store(w + 64, -1)
+        return large
+    }
+    let v = __blank(n, more)
+    __copyShort(v + 32, p, n, left)
+    __store(w + 56, v)
+    __store(w + 64, more)
+    return v
 }
 
 fn __joinList(list: Int, between: Int) -> Int {

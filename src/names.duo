@@ -321,6 +321,10 @@ fn dependencyFile(id: Int, here: Text, path: Text) -> Int uses workspace, files,
                 for item in known.items {
                     if item.name == path {
                         workSet(EDGE_USES, item.uses)
+                        if item.sum != "" {
+                            let fault = changedPackage(plainPath(base + item.path), item)
+                            if fault != "" { problem("E115 " + fault) return -1 }
+                        }
                         let file = tryModule(id, plainPath(base + item.path))
                         if file != 0 { return file }
                         let entry = tryModule(id, plainPath(base + item.path + "/src/lib.duo"))

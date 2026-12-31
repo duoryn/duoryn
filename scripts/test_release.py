@@ -103,15 +103,16 @@ def test(tag, target, output):
 
         require("MIT License" in (folder / "LICENSE").read_text(encoding="utf-8"), "Duoryn license is missing")
         runtime = folder / "runtime" / ("node.exe" if windows else "node")
-        interactive([str(cli)], root, None if target == "linux-x86_64" else runtime)
+        native = target.startswith("linux")
+        interactive([str(cli)], root, None if native else runtime)
         expected = "Hello, humanity!\n"
         require(version in run(cli, "--version"), "Wrong version")
         require(run(cli, "run", hello) == expected, "Hello output mismatch")
         run(cli, "check", hello)
         require("checksum" in run(cli, "explain", folder / "examples/future.duo", "--memory"),
                 "Missing memory explanation")
-        if target == "linux-x86_64":
-            require(platform.machine() == "x86_64" and sys.platform == "linux", "Wrong native host")
+        if native:
+            require(platform.machine() == {"linux-x86_64": "x86_64", "linux-arm64": "aarch64"}[target] and sys.platform == "linux", "Wrong native host")
             require("Extended local verification passed" in run(cli, "verify", "--production"),
                     "Native verification failed")
             module = output / f"duoryn-{version}-portable.mjs"

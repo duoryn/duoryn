@@ -39,6 +39,20 @@ fn bodyCell(f: Int) -> Int uses workspace { return irTable(f) + 5 }
 // How many calls the simple code has of a function
 fn callCount(f: Int) -> Int uses workspace { return irTable(f) + 9 }
 
+// Whether a function of the runtime works on memory that several processes have, itself or in a body that it has
+// taken in. On x86-64 that makes no difference, see putAccess in arm64.duo.
+fn sharesMemory(f: Int) -> Int uses workspace { return irTable(f) + 19 }
+
+// The files of the runtime that only know the memory of their own process
+const OWN_MEMORY: List<Text> = ["numbers", "jsontext", "lists", "text", "json", "maps", "sorting", "objects", "checks", "curves", "digests", "memory", "buffers"]
+
+fn noteSharing(f: Int) uses workspace, console {
+    let start = runtimeFile(begin(workGet(f + 1)))
+    let path = if start < 0 { "" } else { runtimePath(start) }
+    for name in OWN_MEMORY { if path.endsWith("/" + name + ".duo") { return } }
+    workSet(sharesMemory(f), 1)
+}
+
 // How much code a body takes, without what falls away when the objects among its
 // arguments and its result open in the caller. The function at work has no code yet.
 fn bodySize(f: Int) -> Int uses workspace {
@@ -72,7 +86,7 @@ fn canMove(f: Int) -> Bool uses workspace {
         var n = workGet(workGet(workGet(ORDER) + i) + 2)
         while n != 0 {
             let op = workGet(n)
-            if op == EXPOSE || op == SYSTEM || op == CIPHER { return false }
+            if op == EXPOSE || op == SYSTEM || op == CIPHER || op == NOTE { return false }
             for j in 0..operandsOf(n) { if workGet(operandCell(n, j)) == workGet(FRAME_NODE) { return false } }
             n = workGet(n + 7)
         }
@@ -121,6 +135,7 @@ fn takesIn(call: Int, b: Int, room: Int) -> Int uses workspace {
 // bodies that they bring.
 fn takeCalls() uses workspace, console {
     let f = workGet(SUBJECT)
+    if isOfRuntime(f) { noteSharing(f) }
     if !canMove(f) { workSet(bodyCell(f), 0) }
     let first = workGet(BLOCKS)
     if quickEnd(first) != 0 { workSet(irTable(f) + 4, workGet(irTable(f) + 4) + QUICK_START) }
@@ -150,6 +165,7 @@ fn takeCalls() uses workspace, console {
 // Put the body of the called function, or its quick start, in the place of a call.
 fn takeCall(call: Int, b: Int, quick: Bool) uses workspace, console {
     let f = calledBy(call)
+    if workGet(sharesMemory(f)) == 1 { workSet(sharesMemory(workGet(SUBJECT)), 1) }
     let around = workGet(b + 19)
     let inside = irSpace(6)
     workSet(inside, workGet(call + 6))

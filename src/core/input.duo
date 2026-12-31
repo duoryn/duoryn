@@ -48,7 +48,10 @@ fn __refill() -> Int {
     return got
 }
 
-fn __readLine() -> Int {
+fn __readLine() -> Int { return __readLineOf(16777216) }
+
+fn __readLineOf(most: Int) -> Int {
+    if most < 0 || most > 1073741824 { return __error(__found("expected a limit of 0 to 1 GiB", most)) }
     var line = ""
     var more = true
     var overflow = false
@@ -69,7 +72,7 @@ fn __readLine() -> Int {
             let start = __INPUT + pos
             let last = __find(start, __INPUT + end, 10)
             let size = last - start
-            if __word(line) + size > 16777216 { overflow = true }
+            if __word(line) + size > most { overflow = true }
             if !overflow && size > 0 { line = __join(line, __span(start, size)) }
             pos += size
             if pos < end { more = false pos += 1 }
@@ -78,7 +81,7 @@ fn __readLine() -> Int {
     }
     if overflow {
         __drop(line)
-        return __error("a line of the input is longer than 16 MiB")
+        return __error(if most == 16777216 { "a line of the input is longer than 16 MiB" } else { __join(__join("a line of the input is longer than ", __intText(most)), " bytes") })
     }
     let n = __word(line)
     if n > 0 && __byte(__addr(line, n - 1)) == 13 { line = __take(line, n - 1) }
@@ -127,10 +130,16 @@ fn __placeFailure(v: Int, at: Int, count: Int) {
 
 fn __numberSize(size: Int) { __tooSmallOrLarge("expected 1 to 7 bytes for a number, intAt and putInt take 8", size) }
 
-fn __intAt(v: Int, at: Int) -> Int {
+fn __eightFailure(at: Int, v: Int) { __placeFailure(v, at, 8) }
+
+fn __peekEight(v: Int, at: Int) -> Int {
     if at < 0 || at > __word(v) - 8 { __placeFailure(v, at, 8) }
-    var value = 0
-    if __chunk(v, at) >= 8 { value = __word(__addr(v, at)) } else { value = __slowNumber(v, at, 8) }
+    if __chunk(v, at) >= 8 { return __word(__addr(v, at)) }
+    return __slowNumber(v, at, 8)
+}
+
+fn __intAt(v: Int, at: Int) -> Int {
+    let value = __peekEight(v, at)
     __drop(v)
     return value
 }

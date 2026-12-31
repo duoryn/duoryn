@@ -9,7 +9,7 @@ fn pbkdf2Sha256(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
 
 /// A text to store instead of a password. It holds a random salt and the result of
 /// Argon2id with 19 MiB and two rounds. So an attacker who steals it needs this memory
-/// and about 80 milliseconds for each guess.
+/// and about 25 milliseconds for each guess.
 fn passwordHash(password: Text) -> Result<Text> uses random {
     let salt = randomBytes(16)?
     return Ok(ARGON_USUAL + base64Bare(salt) + "$" + base64Bare(argon2id(password, salt, 19456, 2, 1, 32)))
@@ -143,129 +143,6 @@ private fn argonLong(data: Bytes, size: Int) -> Bytes {
     return out + blake2b(part, size - out.len)
 }
 
-private fn argonMix(a: Int, b: Int) -> Int {
-    return wrapAdd(wrapAdd(a, b), shiftLeft(wrapMul(bitAnd(a, 4294967295), bitAnd(b, 4294967295)), 1))
-}
-
-// Mixes the 128 numbers of a block, first its rows and then its columns.
-private fn argonBlock(given: List<Int>) -> List<Int> {
-    var z = given
-    for half in 0..2 {
-        let step = if half == 0 { 2 } else { 16 }
-        for i in 0..8 {
-            let at = if half == 0 { 16 * i } else { 2 * i }
-            var v0 = z[at + 0 * step]
-            var v1 = z[at + 0 * step + 1]
-            var v2 = z[at + 1 * step]
-            var v3 = z[at + 1 * step + 1]
-            var v4 = z[at + 2 * step]
-            var v5 = z[at + 2 * step + 1]
-            var v6 = z[at + 3 * step]
-            var v7 = z[at + 3 * step + 1]
-            var v8 = z[at + 4 * step]
-            var v9 = z[at + 4 * step + 1]
-            var v10 = z[at + 5 * step]
-            var v11 = z[at + 5 * step + 1]
-            var v12 = z[at + 6 * step]
-            var v13 = z[at + 6 * step + 1]
-            var v14 = z[at + 7 * step]
-            var v15 = z[at + 7 * step + 1]
-            v0 = argonMix(v0, v4)
-            v12 = argonTurn(bitXor(v12, v0), 32)
-            v8 = argonMix(v8, v12)
-            v4 = argonTurn(bitXor(v4, v8), 24)
-            v0 = argonMix(v0, v4)
-            v12 = argonTurn(bitXor(v12, v0), 16)
-            v8 = argonMix(v8, v12)
-            v4 = argonTurn(bitXor(v4, v8), 63)
-            v1 = argonMix(v1, v5)
-            v13 = argonTurn(bitXor(v13, v1), 32)
-            v9 = argonMix(v9, v13)
-            v5 = argonTurn(bitXor(v5, v9), 24)
-            v1 = argonMix(v1, v5)
-            v13 = argonTurn(bitXor(v13, v1), 16)
-            v9 = argonMix(v9, v13)
-            v5 = argonTurn(bitXor(v5, v9), 63)
-            v2 = argonMix(v2, v6)
-            v14 = argonTurn(bitXor(v14, v2), 32)
-            v10 = argonMix(v10, v14)
-            v6 = argonTurn(bitXor(v6, v10), 24)
-            v2 = argonMix(v2, v6)
-            v14 = argonTurn(bitXor(v14, v2), 16)
-            v10 = argonMix(v10, v14)
-            v6 = argonTurn(bitXor(v6, v10), 63)
-            v3 = argonMix(v3, v7)
-            v15 = argonTurn(bitXor(v15, v3), 32)
-            v11 = argonMix(v11, v15)
-            v7 = argonTurn(bitXor(v7, v11), 24)
-            v3 = argonMix(v3, v7)
-            v15 = argonTurn(bitXor(v15, v3), 16)
-            v11 = argonMix(v11, v15)
-            v7 = argonTurn(bitXor(v7, v11), 63)
-            v0 = argonMix(v0, v5)
-            v15 = argonTurn(bitXor(v15, v0), 32)
-            v10 = argonMix(v10, v15)
-            v5 = argonTurn(bitXor(v5, v10), 24)
-            v0 = argonMix(v0, v5)
-            v15 = argonTurn(bitXor(v15, v0), 16)
-            v10 = argonMix(v10, v15)
-            v5 = argonTurn(bitXor(v5, v10), 63)
-            v1 = argonMix(v1, v6)
-            v12 = argonTurn(bitXor(v12, v1), 32)
-            v11 = argonMix(v11, v12)
-            v6 = argonTurn(bitXor(v6, v11), 24)
-            v1 = argonMix(v1, v6)
-            v12 = argonTurn(bitXor(v12, v1), 16)
-            v11 = argonMix(v11, v12)
-            v6 = argonTurn(bitXor(v6, v11), 63)
-            v2 = argonMix(v2, v7)
-            v13 = argonTurn(bitXor(v13, v2), 32)
-            v8 = argonMix(v8, v13)
-            v7 = argonTurn(bitXor(v7, v8), 24)
-            v2 = argonMix(v2, v7)
-            v13 = argonTurn(bitXor(v13, v2), 16)
-            v8 = argonMix(v8, v13)
-            v7 = argonTurn(bitXor(v7, v8), 63)
-            v3 = argonMix(v3, v4)
-            v14 = argonTurn(bitXor(v14, v3), 32)
-            v9 = argonMix(v9, v14)
-            v4 = argonTurn(bitXor(v4, v9), 24)
-            v3 = argonMix(v3, v4)
-            v14 = argonTurn(bitXor(v14, v3), 16)
-            v9 = argonMix(v9, v14)
-            v4 = argonTurn(bitXor(v4, v9), 63)
-            z[at + 0 * step] = v0
-            z[at + 0 * step + 1] = v1
-            z[at + 1 * step] = v2
-            z[at + 1 * step + 1] = v3
-            z[at + 2 * step] = v4
-            z[at + 2 * step + 1] = v5
-            z[at + 3 * step] = v6
-            z[at + 3 * step + 1] = v7
-            z[at + 4 * step] = v8
-            z[at + 4 * step + 1] = v9
-            z[at + 5 * step] = v10
-            z[at + 5 * step + 1] = v11
-            z[at + 6 * step] = v12
-            z[at + 6 * step + 1] = v13
-            z[at + 7 * step] = v14
-            z[at + 7 * step + 1] = v15
-        }
-    }
-    return z
-}
-
-// The places that do not depend on the password: the counter and what the block is for,
-// mixed twice.
-private fn argonPlaces(input: List<Int>) -> List<Int> {
-    var out = input
-    for _twice in 0..2 {
-        let mixed = argonBlock(out)
-        for i in 0..128 { out[i] = bitXor(out[i], mixed[i]) }
-    }
-    return out
-}
-
 /// Derive `size` bytes from a password with Argon2id, RFC 9106. Each guess costs an attacker
 /// `memory` KiB, which are filled `rounds` times. The `lanes` are worked out one after the other
 /// here. For passwords use passwordHash, which chooses good values and stores them.
@@ -276,63 +153,11 @@ fn argon2id(password: Bytes, salt: Bytes, memory: Int, rounds: Int, lanes: Int, 
     assert(size >= 4 && size <= 1048576, "expected a result of 4 to 1048576 bytes")
     let start = blake2b(argonNumber(lanes) + argonNumber(size) + argonNumber(memory) + argonNumber(rounds) + argonNumber(19) + argonNumber(2) + argonSized(password) + argonSized(salt) + bytes(8), 64)
     let part = memory / (4 * lanes)
-    let width = 4 * part
-    var m = filledList(128 * lanes * width, 0)
+    var first = bytes(0)
     for lane in 0..lanes {
-        for i in 0..2 {
-            let first = argonLong(start + argonNumber(i) + argonNumber(lane), 1024)
-            for k in 0..128 { m[128 * (lane * width + i) + k] = first.intAt(8 * k) }
-        }
+        for i in 0..2 { first += argonLong(start + argonNumber(i) + argonNumber(lane), 1024) }
     }
-    var z = filledList(128, 0)
-    for round in 0..rounds {
-        for slice in 0..4 {
-            let fixed = round == 0 && slice < 2
-            for lane in 0..lanes {
-                var input = filledList(128, 0)
-                input[0] = round
-                input[1] = lane
-                input[2] = slice
-                input[3] = lanes * width
-                input[4] = rounds
-                input[5] = 2
-                var places = emptyList<Int>()
-                for i in (if round == 0 && slice == 0 { 2 } else { 0 })..part {
-                    let column = slice * part + i
-                    let before = 128 * (lane * width + (column + width - 1) % width)
-                    if fixed && (i % 128 == 0 || places.len == 0) {
-                        input[6] += 1
-                        places = argonPlaces(input)
-                    }
-                    let chance = if fixed { places[i % 128] } else { m[before] }
-                    var from = shiftRight(chance, 32) % lanes
-                    if round == 0 && slice == 0 { from = lane }
-                    // How many blocks are ready, without the one in front of this.
-                    var ready = if round == 0 { slice * part } else { width - part }
-                    if from == lane { ready += i - 1 } else if i == 0 { ready -= 1 }
-                    let low = bitAnd(chance, 4294967295)
-                    let far = ready - 1 - shiftRight(wrapMul(ready, shiftRight(wrapMul(low, low), 32)), 32)
-                    let begin = if round == 0 { 0 } else { (slice + 1) % 4 * part }
-                    let other = 128 * (from * width + (begin + far) % width)
-                    let here = 128 * (lane * width + column)
-                    for k in 0..128 {
-                        let x = bitXor(m[before + k], m[other + k])
-                        z[k] = x
-                        m[here + k] = bitXor(m[here + k], x)
-                    }
-                    z = argonBlock(z)
-                    for k in 0..128 { m[here + k] = bitXor(m[here + k], z[k]) }
-                }
-            }
-        }
-    }
-    var last = bytes(1024)
-    for k in 0..128 {
-        var sum = 0
-        for lane in 0..lanes { sum = bitXor(sum, m[128 * (lane * width + width - 1) + k]) }
-        last.putInt(8 * k, sum)
-    }
-    return argonLong(last, size)
+    return argonLong(argonFill(first, part, rounds, lanes), size)
 }
 
 private fn shaTurn(x: Int, n: Int) -> Int {
@@ -390,8 +215,73 @@ fn sha1(data: Bytes) -> Bytes {
     return out
 }
 
+/// MD5 digest, 16 bytes. It is not secure: anybody can make two contents with the
+/// same digest. Use it only where an old format or protocol demands it.
+fn md5(data: Bytes) -> Bytes {
+    let full = (data.len + 72) / 64 * 64
+    var input = bytes(full)
+    for i in 0..data.len { input[i] = data[i] }
+    input[data.len] = 128
+    var bits = data.len * 8
+    for i in 0..8 {
+        input[full - 8 + i] = bits % 256
+        bits /= 256
+    }
+    var h = [1732584193, 4023233417, 2562383102, 271733878]
+    var at = 0
+    while at < full {
+        var a = h[0]
+        var b = h[1]
+        var c = h[2]
+        var d = h[3]
+        for i in 0..64 {
+            var mixed = bitXor(d, bitAnd(b, bitXor(c, d)))
+            var word = i
+            if i >= 48 {
+                mixed = bitXor(c, bitOr(b, bitXor(d, 4294967295)))
+                word = 7 * i % 16
+            } else if i >= 32 {
+                mixed = bitXor(bitXor(b, c), d)
+                word = (3 * i + 5) % 16
+            } else if i >= 16 {
+                mixed = bitXor(c, bitAnd(d, bitXor(b, c)))
+                word = (5 * i + 1) % 16
+            }
+            let p = at + 4 * word
+            let sum = bitAnd(a + mixed + MD5_ADDS[i] + input[p] + 256 * input[p + 1] + 65536 * input[p + 2] + 16777216 * input[p + 3], 4294967295)
+            a = d
+            d = c
+            c = b
+            b = bitAnd(b + shaTurn(sum, 32 - MD5_TURNS[i / 16 * 4 + i % 4]), 4294967295)
+        }
+        h = [bitAnd(h[0] + a, 4294967295), bitAnd(h[1] + b, 4294967295), bitAnd(h[2] + c, 4294967295), bitAnd(h[3] + d, 4294967295)]
+        at += 64
+    }
+    var out = bytes(16)
+    for i in 0..16 { out[i] = bitAnd(shiftRight(h[i / 4], i % 4 * 8), 255) }
+    return out
+}
+
+private const MD5_TURNS: List<Int> = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+private const MD5_ADDS: List<Int> = [
+    3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313,
+    1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329,
+    4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448,
+    568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562,
+    4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656,
+    681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645,
+    4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497,
+    1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745
+]
+
 /// Keyed digest for signed cookies, tokens and webhook signatures.
 fn hmacSha256(key: Bytes, message: Bytes) -> Bytes { return keyedDigest(256, key, message) }
+
+/// The digest SHA-384 with 48 bytes.
+fn sha384(data: Bytes) -> Bytes { return digest(384, data) }
+
+/// Like hmacSha256, with 48 bytes.
+fn hmacSha384(key: Bytes, message: Bytes) -> Bytes { return keyedDigest(384, key, message) }
 
 /// The digest SHA-512 with 64 bytes.
 fn sha512(data: Bytes) -> Bytes { return digest(512, data) }

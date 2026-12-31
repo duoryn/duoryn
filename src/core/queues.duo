@@ -96,9 +96,112 @@ fn __lookAtQueues() {
     if __queueWaits(0) < 0 { return }
     for i in 0..__word(pool + 1240) {
         if __queueHasFree(i) {
-            __store(__EVENT, 1)
-            __sys(1, __word(pool + 1384), __EVENT, 8, 0, 0, 0)
+            __ring()
             return
         }
     }
+}
+
+// The time at +1392 of the pool is the one up to which nobody begins with a request, or 0. A worker
+// that hears of one until then puts the event at the end of a line that all of them share, and the
+// connection stays as it is: it belongs to nobody and the queue says no more about it. Afterwards
+// each free worker takes the first one of the line. As long as somebody stands there, every other
+// request goes to the end, so none overtakes another.
+//
+// The words of the pool: +1408 counts those that have left the line and +1416 those that have come.
+// Behind the words of the jobs stands one for each process, 1 while it is free and looks at the
+// line, and then a place for each connection. An event there has the number of its round in bits 24
+// to 31, so whoever reads it knows that it is no older one. Whoever begins with something else makes
+// sure that somebody still looks. When a worker dies, __httpBury asks for all connections again that
+// wait. So an event can come twice, which does no harm.
+fn __holdRequests(until: Int) { if __word(__POOL) != 0 { __store(__word(__POOL) + 1392, __httpLater(until, 0)) } }
+
+fn __requestsHeld() -> Bool {
+    let pool = __word(__POOL)
+    let until = __word(pool + 1392)
+    if until == 0 { return false }
+    if __nanos() < until && __word(pool) == 0 { return true }
+    __cas(pool + 1392, until, 0)
+    return false
+}
+
+fn __lineLook(index: Int) -> Int { return __jobWords(__word(__JOB_COUNT)) + 8 * index }
+fn __linePlace(i: Int) -> Int {
+    let pool = __word(__POOL)
+    return __lineLook(__word(pool + 1192) + i % __word(pool + 40))
+}
+
+fn __lineStands() -> Bool {
+    let pool = __word(__POOL)
+    return __word(pool + 1408) != __word(pool + 1416)
+}
+
+fn __lineRound(i: Int) -> Int { return (i / __word(__word(__POOL) + 40) % 255 + 1) * 16777216 }
+
+// Whether this event was one of a request and stands in the line now. An answer that is still on its
+// way to the client goes on, and what is behind it comes to the line after that.
+fn __lineTakes(data: Int) -> Bool {
+    if !__lineStands() && !__requestsHeld() { return false }
+    let e = __httpEntry(data % 4294967296)
+    let phase = __word(e + 24)
+    if phase > 4 || phase == 4 && (__word(e + 40) != __word(e + 56) || __word(e + 64) != 0) { return false }
+    let pool = __word(__POOL)
+    while true {
+        let end = __word(pool + 1416)
+        if end - __word(pool + 1408) >= __word(pool + 40) { return false }
+        let place = __linePlace(end)
+        let old = __word(place)
+        // One that was away between these steps for long can have been passed over, see __lineNext.
+        if __cas(pool + 1416, end, end + 1) && __cas(place, old, data + __lineRound(end)) && __word(pool + 1408) <= end { return true }
+    }
+}
+
+// The first event of the line, or 0 when nobody may begin or nobody stands there. The place of
+// somebody who died before writing there is passed over after a while.
+fn __lineNext() -> Int {
+    let pool = __word(__POOL)
+    var looks = 0
+    while __lineStands() && !__requestsHeld() {
+        let at = __word(pool + 1408)
+        let data = __word(__linePlace(at)) - __lineRound(at)
+        let written = data > 0 && data % 4294967296 < 16777216
+        if written || looks == 50 {
+            looks = 0
+            if __cas(pool + 1408, at, at + 1) && written { return data }
+        } else {
+            looks += 1
+            __pause(20000)
+        }
+    }
+    return 0
+}
+
+// This worker begins with something. If nobody else looks at the line and somebody sleeps, the
+// bell wakes that one. Of two that begin at the same moment, one sees the other.
+fn __lineLeft() {
+    if !__lineStands() { return }
+    let pool = __word(__POOL)
+    let own = __word(__OWNER) / 2 - 1
+    let workers = __word(pool + 80)
+    __cas(__lineLook(own), 1, 0)
+    var sleeps = false
+    for i in 0..__word(pool + 1168) {
+        if __word(__lineLook(i)) != 0 { return }
+        if i != own && (i < workers || i >= workers + __word(__JOB_COUNT)) && __word(__httpSlot(i)) > 0 && __word(__httpSlot(i) + 8) == 0 { sleeps = true }
+    }
+    if sleeps { __ring() }
+}
+
+fn __ring() {
+    __store(__EVENT, 1)
+    __sys(1, __word(__word(__POOL) + 1384), __EVENT, 8, 0, 0, 0)
+}
+
+// Sleep until something happens in this queue or the pause ends, for a millisecond at most, because
+// somebody can end it earlier.
+fn __lineWaits(queue: Int) {
+    __store(__LINE_TIME, 0)
+    __store(__LINE_TIME + 8, __max(1, __min(1000000, __word(__word(__POOL) + 1392) - __nanos())))
+    __store(__QUEUE_LOOKS, 4294967296 + queue)
+    __sys(271, __QUEUE_LOOKS, 1, __LINE_TIME, 0, 8, 0)
 }

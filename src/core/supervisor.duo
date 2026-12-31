@@ -90,6 +90,7 @@ fn __serverListens(listener: Int) {
     if !__httpLocal(listener) && __sys(54, listener, 6, 1, on, 4, 0) != 0 || __sys(72, listener, 4, 2050, 0, 0, 0) != 0 || __sys(72, listener, 2, 1, 0, 0, 0) != 0 || __sys(233, __queueAt(0), 1, listener, __EVENT, 0, 0) != 0 || __sys(14, 0, signals, signals + 128, 8, 0, 0) != 0 {
         __fail("cannot supervise server\n")
     }
+    if __word(__VISITORS_PASS) != 0 { __doorOpens() }
     if __counterTable() == 0 { __fail("cannot allocate server state\n") }
     if __word(__TLS_ANSWER) != 0 {
         let secure = __sys(9, 0, 143360, 3, 34, -1, 0)
@@ -209,12 +210,12 @@ fn __serverStops(listener: Int, workers: Int, all: Int) {
         if __cas(__jobWords(i - workers) + 8, 0, 2) && __word(__httpSlot(i)) > 0 { __sys(62, __word(__httpSlot(i)), 9, 0, 0, 0, 0) }
     }
     __sys(233, __queueAt(0), 2, listener, __EVENT, 0, 0)
-    var fd = __sys(288, listener, 0, 0, 526336, 0, 0)
+    var fd = __nextClient(listener)
     while fd >= 0 || fd == -4 || fd == -103 {
         if fd >= __word(pool + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 {
             __httpWait(fd, __httpAdmit(fd), __word(pool + 16) + __slowTicks())
         }
-        fd = __sys(288, listener, 0, 0, 526336, 0, 0)
+        fd = __nextClient(listener)
     }
     __sys(3, listener, 0, 0, 0, 0, 0)
 }
@@ -328,6 +329,7 @@ fn __serverEnds() {
         if __word(__httpEntry(fd)) != 0 { __httpClose(fd, __httpEntry(fd)) }
     }
     __closeQueues()
+    __doorCloses()
     __store(__LISTENER, 0)
     __sys(14, 2, __word(__SIGNALS) + 128, 0, 8, 0, 0)
     // The program goes on without the pool and still knows which files have failed.

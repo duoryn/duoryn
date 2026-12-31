@@ -1,0 +1,789 @@
+use hpack
+use http2line
+use web
+
+// Processes of their own speak HTTP/2 with the visitors. They turn each request into one of HTTP/1.1 and
+// give it to the workers over a connection inside of the server, so for a handler nothing is different.
+
+// Requests of one visitor at the same time
+private const H2_MOST = 128
+// What a visitor may send before somebody has taken it, for a request and for all of them together
+private const H2_ROOM = 262144
+private const H2_ALL = 1048576
+
+// Somebody with HTTP/2. `data` has come and is not understood yet, and `out` still goes out behind `sent`.
+// `stage` is 0 before its first words, 1 before its first settings, 2 while it may ask, 3 when no new request
+// comes and 4 after a mistake. `block` are the headers so far of request `blockOf`. `open` has the inside connection
+// of each request, `leaving` those that it has given up while a worker may still be busy with them.
+private record H2Visitor {
+    data: Bytes = "", out: Bytes = "", sent: Int = 0, stage: Int = 0
+    table: HpackTable = HpackTable {}, block: Bytes = "", blockOf: Int = 0, blockEnds: Bool = false, fresh: Bool = true
+    last: Int = 0, open: Map<Int, Int> = emptyMap(), leaving: List<Int> = [], turns: List<Int> = []
+    window: Int = 65535, first: Int = 65535, frame: Int = 16384, waiting: Int = 0
+    room: Int = H2_ALL, taken: Int = 0
+    heard: Int, asked: Int, stuck: Int = 0, faults: Int = 0, vain: Int = 0, vainFrom: Int = 0
+}
+
+// A request. `up` goes to the worker, with `held` bytes of the visitor in it, and `left` more have to come, or -1
+// without a length. `raw` has come from the worker and is not understood yet. `stage` tells what comes next there:
+// 0 the head, 1 a body with a length, 2 the size of a chunk, 3 its bytes, 4 the lines behind the last one, 5 nothing.
+// `rest` bytes of the body or the chunk are missing, and `body` waits for the visitor.
+private record H2Stream {
+    visitor: Int, number: Int, up: Bytes, upSent: Int = 0, held: Int = 0, room: Int = H2_ROOM, taken: Int = 0
+    complete: Bool, left: Int, headOnly: Bool
+    raw: Bytes = "", stage: Int = 0, rest: Int = 0, keep: Bool = true
+    body: Bytes = "", trailers: Bytes = "", window: Int, queued: Bool = false, stuck: Int = 0
+}
+
+// `now` is a time in milliseconds, and `share` how many descriptors this process may use.
+private record H2Hub {
+    rules: List<Int>, share: Int, now: Int = 0, visitors: Map<Int, H2Visitor> = emptyMap(), streams: Map<Int, H2Stream> = emptyMap()
+    spare: List<Int> = [], again: List<Int> = [], touched: Map<Int, Bool> = emptyMap()
+}
+
+/// Before `serveHttp`: visitors may use HTTP/2. With TLS they choose it by themselves, and without TLS those get it that
+/// begin with it, as gRPC does. The handler and all limits stay the same. So many processes do nothing else than to
+/// translate, usually one for four processors is enough.
+fn useHttp2(processes: Int) uses net, connect, clock {
+    assert(processes >= 1 && processes <= 1024, "expected 1 to 1024 processes for HTTP/2, found " + intText(processes))
+    passVisitors()
+    for _i in 0..processes { runEvery(100, () => http2Serves(processes)) }
+}
+
+private fn http2Serves(processes: Int) uses net, connect, clock {
+    let rules = visitorRules()
+    var hub = H2Hub { rules: rules, share: rules[1] / processes * 3 / 4 }
+    let door = visitorDoor()
+    if door == 0 || !watchConnection(door, true, false) { return }
+    var sweep = 0
+    var stops = false
+    while !stops || hub.visitors.len > 0 {
+        let ready = watchedConnections(if hub.again.len > 0 { 0 } else { 250 })
+        hub.now = monotonicNanos() / 1000000
+        let again = hub.again
+        hub.again = []
+        for id in again { hub = http2Turn(hub, id) }
+        for id in ready { if id == door { hub = http2Enters(hub, door) } else { hub = http2Turn(hub, id) } }
+        if hub.now >= sweep || !stops && stopping() {
+            sweep = hub.now + 500
+            stops = stopping()
+            hub = http2Sweeps(hub, stops)
+        }
+        let touched = hub.touched.keys()
+        hub.touched = emptyMap()
+        for id in touched { hub = http2Sends(hub, id) }
+    }
+}
+
+private fn http2Enters(given: H2Hub, door: Int) -> H2Hub uses net, connect {
+    var hub = given
+    for _i in 0..64 {
+        let id = nextVisitor(door)
+        if id == 0 { break }
+        if http2Used(hub) >= hub.share || !watchConnection(id, true, false) {
+            closeConnection(id)
+            continue
+        }
+        // At most so many requests at once, no pushes, and more room than the usual 65,535 bytes.
+        let settings = http2Setting(3, H2_MOST) + http2Setting(4, H2_ROOM) + http2Setting(6, hub.rules[0])
+        let hello = http2Frame(H2_SETTINGS, 0, 0, settings) + http2Frame(H2_WINDOW, 0, 0, http2Word(H2_ALL - 65535))
+        hub.visitors[id] = H2Visitor { out: hello, heard: hub.now, asked: hub.now }
+        // Its first words can be there already, in memory where no event tells of them.
+        hub.again.push(id)
+    }
+    return hub
+}
+
+// Descriptors in use. A connection inside of the server has two.
+private fn http2Used(hub: H2Hub) -> Int { return hub.visitors.len + 2 * (hub.streams.len + hub.spare.len) }
+
+private fn http2Turn(hub: H2Hub, id: Int) -> H2Hub uses net, connect {
+    if hub.visitors.has(id) { return http2Hears(hub, id) }
+    if hub.streams.has(id) { return http2Worker(hub, id) }
+    // Nothing comes from a worker without a request but the end.
+    var out = hub
+    let at = hub.spare.indexOf(id)
+    if at < hub.spare.len {
+        out.spare.remove(at)
+        closeConnection(id)
+    }
+    return out
+}
+
+// ---- frames ----
+private fn http2Says(given: H2Hub, id: Int, frame: Bytes) -> H2Hub {
+    var hub = given
+    hub.visitors[id].out += frame
+    hub.touched[id] = true
+    return hub
+}
+
+// ---- the visitor ----
+// The whole connection ends with this reason. What still comes is read and thrown away for a moment, or the
+// end would destroy the message about it.
+private fn http2Ends(given: H2Hub, id: Int, code: Int) -> H2Hub uses net, connect {
+    var hub = given
+    for inner in hub.visitors[id].open.values() { hub = http2Drops(hub, inner) }
+    hub.visitors[id].stage = 4
+    hub.visitors[id].heard = hub.now
+    hub.visitors[id].data = ""
+    return http2Says(hub, id, http2Frame(H2_GOAWAY, 0, 0, http2Word(hub.visitors[id].last) + http2Word(code)))
+}
+
+private fn http2Closes(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    for inner in hub.visitors[id].open.values() { hub = http2Drops(hub, inner) }
+    hub.visitors.remove(id)
+    hub.touched.remove(id)
+    closeConnection(id)
+    return hub
+}
+
+private fn http2Hears(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    // The event can also mean that there is room again.
+    hub.touched[id] = true
+    for _i in 0..8 {
+        // Who does not take the answers is not heard any more.
+        if hub.visitors[id].out.len - hub.visitors[id].sent > H2_ROOM && hub.visitors[id].stage < 4 { return hub }
+        match receiveData(id, 65536, 0) {
+            Ok(data) {
+                if data.len == 0 { return http2Closes(hub, id) }
+                if hub.visitors[id].stage == 4 { continue }
+                hub.visitors[id].heard = hub.now
+                hub.visitors[id].data += data
+                hub = http2Reads(hub, id)
+            }
+            Err(reason) { return if reason == "timed out" { hub } else { http2Closes(hub, id) } }
+        }
+    }
+    hub.again.push(id)
+    return hub
+}
+
+private fn http2Reads(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    let data = hub.visitors[id].data
+    var at = 0
+    if hub.visitors[id].stage == 0 {
+        let some = min(data.len, H2_START.len)
+        if data.take(some) != H2_START.asBytes().take(some) { return http2Ends(hub, id, H2_PROTOCOL) }
+        if some < H2_START.len { return hub }
+        hub.visitors[id].stage = 1
+        at = some
+    }
+    while data.len - at >= 9 && hub.visitors[id].stage < 4 {
+        let size = http2Number(data, at, 3)
+        if size > 16384 { return http2Ends(hub, id, H2_SIZE) }
+        if data.len - at < 9 + size { break }
+        let kind = data[at + 3]
+        let number = http2Number(data, at + 5, 4) % 2147483648
+        let visitor = hub.visitors[id].blockOf
+        if visitor != 0 && (kind != H2_MORE || number != visitor) || hub.visitors[id].stage == 1 && (kind != H2_SETTINGS || data[at + 4] % 2 == 1) { return http2Ends(hub, id, H2_PROTOCOL) }
+        hub = http2Takes(hub, id, kind, data[at + 4], number, data.slice(at + 9, at + 9 + size))
+        at += 9 + size
+    }
+    if hub.visitors[id].stage < 4 { hub.visitors[id].data = data.slice(at) }
+    return hub
+}
+
+// Frames that do nothing for a request cost work as well, so there is a limit for a second.
+private fn http2Vain(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    if hub.now - hub.visitors[id].vainFrom > 1000 {
+        hub.visitors[id].vainFrom = hub.now
+        hub.visitors[id].vain = 0
+    }
+    hub.visitors[id].vain += 1
+    return if hub.visitors[id].vain > 2000 { http2Ends(hub, id, H2_CALM) } else { hub }
+}
+
+private fn http2Takes(given: H2Hub, id: Int, kind: Int, flags: Int, number: Int, data: Bytes) -> H2Hub uses net, connect {
+    var hub = given
+    let inner = hub.visitors[id].open.getOr(number, 0)
+    // A request that nobody has made yet
+    let unknown = number == 0 || number % 2 == 0 || number > hub.visitors[id].last
+    match kind {
+        0, 1 {
+            if number % 2 == 0 || kind == H2_DATA && unknown { return http2Ends(hub, id, H2_PROTOCOL) }
+            // Empty bytes at the end, and in front of headers a weight that nobody looks at
+            let from = (if bitAnd(flags, 8) != 0 { 1 } else { 0 }) + if kind == H2_HEADERS && bitAnd(flags, 32) != 0 { 5 } else { 0 }
+            let to = data.len - if bitAnd(flags, 8) != 0 && data.len > 0 { data[0] } else { 0 }
+            if from > to { return http2Ends(hub, id, H2_PROTOCOL) }
+            if kind == H2_DATA { return http2Body(hub, id, inner, data.slice(from, to), data.len, flags % 2 == 1) }
+            hub.visitors[id].blockOf = number
+            hub.visitors[id].blockEnds = flags % 2 == 1
+            hub.visitors[id].block = data.slice(from, to)
+            return if bitAnd(flags, 4) != 0 { http2Asks(hub, id) } else { hub }
+        }
+        2 { return if data.len != 5 || number == 0 { http2Ends(hub, id, H2_SIZE) } else { http2Vain(hub, id) } }
+        3 {
+            if data.len != 4 { return http2Ends(hub, id, H2_SIZE) }
+            if unknown { return http2Ends(hub, id, H2_PROTOCOL) }
+            if inner == 0 { return http2Vain(hub, id) }
+            hub = http2Drops(hub, inner)
+            // Who asks and gives up again and again only makes work.
+            hub.visitors[id].faults += 1
+            return if hub.visitors[id].faults > 500 { http2Ends(hub, id, H2_CALM) } else { hub }
+        }
+        4 { return http2Settings(hub, id, flags, number, data) }
+        6 {
+            if data.len != 8 { return http2Ends(hub, id, H2_SIZE) }
+            if number != 0 { return http2Ends(hub, id, H2_PROTOCOL) }
+            if flags % 2 == 0 { hub = http2Says(hub, id, http2Frame(H2_PING, 1, 0, data)) }
+            return http2Vain(hub, id)
+        }
+        7 {
+            if number != 0 { return http2Ends(hub, id, H2_PROTOCOL) }
+            hub.visitors[id].stage = 3
+            return hub
+        }
+        8 {
+            if data.len != 4 { return http2Ends(hub, id, H2_SIZE) }
+            let more = http2Number(data, 0, 4) % 2147483648
+            if number == 0 {
+                if more == 0 { return http2Ends(hub, id, H2_PROTOCOL) }
+                hub.visitors[id].window += more
+                return if hub.visitors[id].window > 2147483647 { http2Ends(hub, id, H2_FLOW) } else { hub }
+            }
+            if unknown { return http2Ends(hub, id, H2_PROTOCOL) }
+            // Usual clients still send this for an answer that is complete.
+            if inner == 0 { return hub }
+            if more == 0 { return http2Breaks(hub, inner, H2_PROTOCOL) }
+            hub.streams[inner].window += more
+            return if hub.streams[inner].window > 2147483647 { http2Breaks(hub, inner, H2_FLOW) } else { http2Queues(hub, inner) }
+        }
+        9 {
+            if number == 0 || number != hub.visitors[id].blockOf { return http2Ends(hub, id, H2_PROTOCOL) }
+            hub.visitors[id].block += data
+            if hub.visitors[id].block.len > hub.rules[0] + 16384 { return http2Ends(hub, id, H2_CALM) }
+            return if bitAnd(flags, 4) != 0 { http2Asks(hub, id) } else { http2Vain(hub, id) }
+        }
+        5 { return http2Ends(hub, id, H2_PROTOCOL) }
+        else { return http2Vain(hub, id) }
+    }
+}
+
+private fn http2Settings(given: H2Hub, id: Int, flags: Int, number: Int, data: Bytes) -> H2Hub uses net, connect {
+    var hub = given
+    if number != 0 { return http2Ends(hub, id, H2_PROTOCOL) }
+    if data.len % 6 != 0 || flags % 2 == 1 && data.len > 0 { return http2Ends(hub, id, H2_SIZE) }
+    if hub.visitors[id].stage == 1 { hub.visitors[id].stage = 2 }
+    if flags % 2 == 1 { return http2Vain(hub, id) }
+    for i in 0..data.len / 6 {
+        let name = http2Number(data, 6 * i, 2)
+        let value = http2Number(data, 6 * i + 2, 4)
+        if name == 2 && value > 1 || name == 5 && (value < 16384 || value > 16777215) { return http2Ends(hub, id, H2_PROTOCOL) }
+        if name == 5 { hub.visitors[id].frame = value }
+        if name == 4 {
+            if value > 2147483647 { return http2Ends(hub, id, H2_FLOW) }
+            let change = value - hub.visitors[id].first
+            hub.visitors[id].first = value
+            // It also holds for requests that have begun, whose room can become less than nothing.
+            for inner in hub.visitors[id].open.values() {
+                hub.streams[inner].window += change
+                if hub.streams[inner].window > 2147483647 { return http2Ends(hub, id, H2_FLOW) }
+                hub = http2Queues(hub, inner)
+            }
+        }
+    }
+    return http2Vain(http2Says(hub, id, http2Frame(H2_SETTINGS, 1, 0, "")), id)
+}
+
+// ---- a request ----
+// The headers are complete.
+private fn http2Asks(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    let number = hub.visitors[id].blockOf
+    let ends = hub.visitors[id].blockEnds
+    let block = hub.visitors[id].block
+    hub.visitors[id].blockOf = 0
+    hub.visitors[id].block = ""
+    let table = hub.visitors[id].table
+    hub.visitors[id].table = HpackTable {}
+    match hpackRead(table, block, hub.rules[0] + 32 * 200) {
+        Err(_reason) { return http2Ends(hub, id, H2_HEADER) }
+        Ok(head) {
+            hub.visitors[id].table = head.table
+            let inner = hub.visitors[id].open.getOr(number, 0)
+            if inner != 0 {
+                // Headers behind the body, which handlers do not get
+                if !ends || hub.streams[inner].complete { return http2Breaks(hub, inner, H2_PROTOCOL) }
+                return http2Body(hub, id, inner, "", 0, true)
+            }
+            // One that has ended in the meantime
+            if number <= hub.visitors[id].last { return http2Vain(hub, id) }
+            hub.visitors[id].last = number
+            hub.visitors[id].asked = hub.now
+            if head.size > hub.rules[0] + 32 * 200 { return http2Refuses(hub, id, number, ends, "431") }
+            match http2Request(head.fields, ends) {
+                Err(reason) { return if reason == "" { http2Says(hub, id, http2Frame(H2_RESET, 0, number, http2Word(H2_PROTOCOL))) } else { http2Refuses(hub, id, number, ends, reason) } }
+                Ok(stream) { return http2Begins(hub, id, number, stream) }
+            }
+        }
+    }
+}
+
+// An answer of this process with nothing but its status
+private fn http2Refuses(given: H2Hub, id: Int, number: Int, ends: Bool, status: Text) -> H2Hub {
+    var hub = given
+    let front = http2Front(hub, id)
+    hub.visitors[id].fresh = false
+    hub = http2Says(hub, id, http2Block(number, front + hpackWrite(":status", status) + hpackWrite("content-length", "0"), true, 16384))
+    return if ends { hub } else { http2Says(hub, id, http2Frame(H2_RESET, 0, number, http2Word(H2_FINE))) }
+}
+
+// The first headers say that this side uses no table for them.
+private fn http2Front(hub: H2Hub, id: Int) -> Bytes { return if hub.visitors[id].fresh { bytes(1, 32) } else { "" } }
+
+private fn http2Begins(given: H2Hub, id: Int, number: Int, stream: H2Stream) -> H2Hub uses net, connect {
+    var hub = given
+    if hub.visitors[id].open.len + hub.visitors[id].leaving.len >= H2_MOST { hub.visitors[id].leaving = hub.visitors[id].leaving.filter(inner => insideOpen(inner)) }
+    var inner = 0
+    if hub.visitors[id].stage == 2 && hub.visitors[id].open.len + hub.visitors[id].leaving.len < H2_MOST {
+        while inner == 0 && hub.spare.len > 0 {
+            inner = hub.spare[hub.spare.len - 1]
+            hub.spare.dropLast()
+            if !moveInside(inner, id) {
+                closeConnection(inner)
+                inner = 0
+            }
+        }
+        if inner == 0 && http2Used(hub) < hub.share { inner = openInside(id).getOr(0) }
+    }
+    if inner == 0 {
+        hub.visitors[id].faults += 1
+        hub = http2Says(hub, id, http2Frame(H2_RESET, 0, number, http2Word(H2_REFUSED)))
+        return if hub.visitors[id].faults > 500 { http2Ends(hub, id, H2_CALM) } else { hub }
+    }
+    var its = stream
+    its.visitor = id
+    its.number = number
+    its.window = hub.visitors[id].first
+    its.stuck = hub.now
+    hub.visitors[id].open[number] = inner
+    hub.streams[inner] = its
+    return http2Up(hub, inner)
+}
+
+// The request as HTTP/1.1 writes it. The error is a status, or empty for a request that breaks the rules. Nothing in it
+// can begin another line, or the worker would read more than one request.
+private fn http2Request(fields: List<HpackField>, ends: Bool) -> Result<H2Stream> {
+    var method = bytes(0)
+    var path = bytes(0)
+    var scheme = bytes(0)
+    var host = bytes(0)
+    var lines = bytes(0)
+    var cookies = bytes(0)
+    var length = -1
+    var usual = false
+    for field in fields {
+        let value = field.value
+        for c in value { if c < 32 && c != 9 || c == 127 { return Err("") } }
+        if value.len > 0 && (value[0] == 32 || value[0] == 9 || value[value.len - 1] == 32 || value[value.len - 1] == 9) { return Err("") }
+        if field.name.len > 0 && field.name[0] == 58 {
+            if usual || value.len == 0 && field.name != ":authority" { return Err("") }
+            // Each of them comes once.
+            if field.name == ":method" && method.len == 0 { method = value } else if field.name == ":path" && path.len == 0 { path = value } else if field.name == ":scheme" && scheme.len == 0 { scheme = value } else if field.name == ":authority" && host.len == 0 { host = value } else { return Err("") }
+            continue
+        }
+        usual = true
+        if !http2Token(field.name) { return Err("") }
+        match field.name.asText() {
+            "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" { return Err("") }
+            "te" { if value != "trailers" { return Err("") } }
+            "host" {
+                if host.len > 0 && host != value { return Err("") }
+                host = value
+                continue
+            }
+            "cookie" {
+                cookies = if cookies.len == 0 { value } else { cookies + "; " + value }
+                continue
+            }
+            "content-length" {
+                let size = http2Count(value)
+                if size < 0 || length >= 0 && length != size { return Err("") }
+                length = size
+                continue
+            }
+            else {}
+        }
+        lines += field.name + ": " + value + "\r\n"
+    }
+    if method == "CONNECT" { return Err("501") }
+    for c in method { if !(c >= 65 && c <= 90 || c == 45 || c == 95) { return Err("501") } }
+    if method.len == 0 || scheme.len == 0 || path.len == 0 || path[0] != 47 && !(path == "*" && method == "OPTIONS") { return Err("") }
+    for c in path { if c < 33 { return Err("") } }
+    for c in host { if c < 33 { return Err("") } }
+    if ends && length > 0 { return Err("") }
+    var head = method + " " + path + " HTTP/1.1\r\nhost: " + host + "\r\n" + lines
+    if cookies.len > 0 { head += "cookie: " + cookies + "\r\n" }
+    if length >= 0 { head += "content-length: " + intText(length) + "\r\n" } else if !ends { head += "transfer-encoding: chunked\r\n" }
+    return Ok(H2Stream { visitor: 0, number: 0, window: 0, up: head + "\r\n", complete: ends, left: length, headOnly: method == "HEAD" })
+}
+
+private fn http2Body(given: H2Hub, id: Int, inner: Int, data: Bytes, size: Int, ends: Bool) -> H2Hub uses net, connect {
+    var hub = given
+    hub.visitors[id].room -= size
+    if hub.visitors[id].room < 0 { return http2Ends(hub, id, H2_FLOW) }
+    if inner == 0 {
+        // The rest for a request that has ended. The others need its room.
+        return http2Vain(http2Room(hub, id, size), id)
+    }
+    if hub.streams[inner].complete { return http2Breaks(http2Room(hub, id, size), inner, H2_CLOSED) }
+    hub.streams[inner].room -= size
+    hub.streams[inner].held += size
+    let left = hub.streams[inner].left
+    if hub.streams[inner].room < 0 { return http2Breaks(hub, inner, H2_FLOW) }
+    if left >= 0 && (data.len > left || ends && data.len < left) { return http2Breaks(hub, inner, H2_PROTOCOL) }
+    if left >= 0 {
+        hub.streams[inner].left = left - data.len
+        hub.streams[inner].up += data
+    } else {
+        if data.len > 0 { hub.streams[inner].up += http2Hex(data.len) + data + "\r\n" }
+        if ends { hub.streams[inner].up += "0\r\n\r\n" }
+    }
+    hub.streams[inner].complete = ends
+    hub = http2Up(hub, inner)
+    return if data.len == 0 && !ends { http2Vain(hub, id) } else { hub }
+}
+
+private fn http2Hex(size: Int) -> Bytes {
+    var out = bytes(0)
+    var rest = size
+    while rest > 0 {
+        let digit = rest % 16
+        out = bytes(1, if digit < 10 { 48 + digit } else { 87 + digit }) + out
+        rest /= 16
+    }
+    return out + "\r\n"
+}
+
+// The visitor may send so many bytes more, over all requests.
+private fn http2Room(given: H2Hub, id: Int, size: Int) -> H2Hub {
+    var hub = given
+    hub.visitors[id].taken += size
+    let taken = hub.visitors[id].taken
+    if taken < H2_ALL / 4 { return hub }
+    hub.visitors[id].taken = 0
+    hub.visitors[id].room += taken
+    return http2Says(hub, id, http2Frame(H2_WINDOW, 0, 0, http2Word(taken)))
+}
+
+// Pass on what the worker takes without waiting.
+private fn http2Up(given: H2Hub, inner: Int) -> H2Hub uses net, connect {
+    var hub = given
+    if hub.streams[inner].up.len > 0 {
+        match sendSome(inner, hub.streams[inner].up, hub.streams[inner].upSent) {
+            Ok(at) { hub.streams[inner].upSent = at }
+            // It has answered and gone, or its answer tells what has happened.
+            Err(_reason) {
+                hub.streams[inner].upSent = hub.streams[inner].up.len
+                hub.streams[inner].keep = false
+            }
+        }
+        if hub.streams[inner].upSent == hub.streams[inner].up.len {
+            let held = hub.streams[inner].held
+            let number = hub.streams[inner].number
+            hub.streams[inner].up = ""
+            hub.streams[inner].upSent = 0
+            hub.streams[inner].held = 0
+            hub.streams[inner].taken += held
+            let taken = hub.streams[inner].taken
+            let id = hub.streams[inner].visitor
+            if taken >= H2_ROOM / 4 && !hub.streams[inner].complete {
+                hub.streams[inner].taken = 0
+                hub.streams[inner].room += taken
+                hub = http2Says(hub, id, http2Frame(H2_WINDOW, 0, number, http2Word(taken)))
+            }
+            hub = http2Room(hub, id, held)
+        }
+    }
+    return http2Looks(hub, inner)
+}
+
+// Whether an event of the worker is of any use now. An answer waits there while its visitor takes nothing.
+private fn http2Looks(hub: H2Hub, inner: Int) -> H2Hub uses connect {
+    let size = hub.streams[inner].body.len
+    // One that nobody reads must not hold up the others, so each may have something here.
+    let wants = hub.streams[inner].stage < 5 && (size == 0 || size < 65536 && hub.visitors[hub.streams[inner].visitor].waiting < H2_ALL)
+    watchConnection(inner, wants, hub.streams[inner].up.len > 0)
+    return hub
+}
+
+// The end of a request on this side. The worker finds out that nobody waits any more.
+private fn http2Drops(given: H2Hub, inner: Int) -> H2Hub uses net, connect {
+    var hub = given
+    let id = hub.streams[inner].visitor
+    hub.visitors[id].open.remove(hub.streams[inner].number)
+    hub.visitors[id].leaving.push(insideNumber(inner))
+    hub.visitors[id].waiting -= hub.streams[inner].body.len
+    hub.visitors[id].asked = hub.now
+    let held = hub.streams[inner].held
+    hub.streams.remove(inner)
+    closeConnection(inner)
+    return http2Room(hub, id, held)
+}
+
+private fn http2Breaks(hub: H2Hub, inner: Int, code: Int) -> H2Hub uses net, connect {
+    let frame = http2Frame(H2_RESET, 0, hub.streams[inner].number, http2Word(code))
+    let id = hub.streams[inner].visitor
+    return http2Says(http2Drops(hub, inner), id, frame)
+}
+
+// ---- the answer ----
+private fn http2Worker(given: H2Hub, inner: Int) -> H2Hub uses net, connect {
+    var hub = given
+    if hub.streams[inner].up.len > 0 { hub = http2Up(hub, inner) }
+    if hub.streams[inner].stage == 5 || hub.streams[inner].body.len >= 65536 { return hub }
+    match receiveData(inner, 65536, 0) {
+        Ok(data) {
+            if data.len == 0 {
+                if hub.streams[inner].stage == 1 && hub.streams[inner].rest < 0 {
+                    hub.streams[inner].stage = 5
+                    hub.streams[inner].keep = false
+                    return http2Queues(hub, inner)
+                }
+                // Without a single byte nobody has begun with it.
+                return http2Breaks(hub, inner, if hub.streams[inner].stage == 0 && hub.streams[inner].raw.len == 0 { H2_REFUSED } else { H2_FAILED })
+            }
+            hub.streams[inner].raw += data
+            return http2Answers(hub, inner)
+        }
+        Err(reason) { return if reason == "timed out" { hub } else { http2Breaks(hub, inner, H2_FAILED) } }
+    }
+}
+
+// Understand what has come from the worker, as far as it goes.
+private fn http2Answers(given: H2Hub, inner: Int) -> H2Hub uses net, connect {
+    var hub = given
+    let raw = hub.streams[inner].raw
+    let before = hub.streams[inner].body.len
+    var at = 0
+    while true {
+        let stage = hub.streams[inner].stage
+        if stage == 0 {
+            let end = raw.indexOf("\r\n\r\n".asBytes(), at)
+            if end == raw.len { break }
+            hub = http2Head(hub, inner, raw.slice(at, end + 2))
+            at = end + 4
+            if !hub.streams.has(inner) { return hub }
+        } else if stage == 1 || stage == 3 {
+            let rest = hub.streams[inner].rest
+            // Two bytes follow each chunk.
+            let size = if rest < 0 { raw.len - at } else { min(raw.len - at, rest) }
+            if size > 0 {
+                hub.streams[inner].body += raw.slice(at, at + size)
+                at += size
+                if rest > 0 { hub.streams[inner].rest = rest - size }
+            }
+            if hub.streams[inner].rest != 0 || stage == 3 && raw.len - at < 2 { break }
+            if stage == 3 { at += 2 }
+            hub.streams[inner].stage = if stage == 3 { 2 } else { 5 }
+        } else if stage == 2 {
+            let end = raw.indexOf(10, at)
+            if end == raw.len { break }
+            var size = 0
+            for i in at..end - 1 { size = 16 * size + if raw[i] < 58 { raw[i] - 48 } else { raw[i] % 32 + 9 } }
+            hub.streams[inner].rest = size
+            hub.streams[inner].stage = if size == 0 { 4 } else { 3 }
+            at = end + 1
+        } else if stage == 4 {
+            let end = raw.indexOf(10, at)
+            if end == raw.len { break }
+            let line = raw.slice(at, end - 1)
+            at = end + 1
+            if line.len == 0 { hub.streams[inner].stage = 5 } else {
+                let mark = line.indexOf(58)
+                hub.streams[inner].trailers += hpackWrite(lossyText(line.take(mark)).asciiLower(), http2Value(line, mark))
+            }
+        } else { break }
+    }
+    hub.streams[inner].raw = raw.slice(at)
+    let id = hub.streams[inner].visitor
+    hub.visitors[id].waiting += hub.streams[inner].body.len - before
+    return http2Queues(hub, inner)
+}
+
+private fn http2Value(line: Bytes, mark: Int) -> Bytes { return line.slice(min(line.len, if mark + 1 < line.len && line[mark + 1] == 32 { mark + 2 } else { mark + 1 })) }
+
+private fn http2Head(given: H2Hub, inner: Int, head: Bytes) -> H2Hub uses net, connect {
+    var hub = given
+    let id = hub.streams[inner].visitor
+    let status = lossyText(head.slice(min(9, head.len), min(12, head.len)))
+    var block = http2Front(hub, id) + hpackWrite(":status", status)
+    var length = -1
+    var chunked = false
+    var at = head.indexOf(10) + 1
+    while at < head.len {
+        let end = head.indexOf(10, at)
+        let line = head.slice(at, end - 1)
+        at = end + 1
+        let mark = line.indexOf(58)
+        let name = lossyText(line.take(mark)).asciiLower()
+        let value = http2Value(line, mark)
+        match name {
+            "connection" { if lossyText(value).asciiLower().contains("close") { hub.streams[inner].keep = false } }
+            "transfer-encoding" { chunked = true }
+            "keep-alive", "proxy-connection", "upgrade", "trailer" {}
+            else {
+                if name == "content-length" { length = parseInt(lossyText(value)).getOr(-1) }
+                block += hpackWrite(name, value)
+            }
+        }
+    }
+    if status == "101" || status.len != 3 { return http2Breaks(hub, inner, H2_FAILED) }
+    hub.visitors[id].fresh = false
+    let empty = hub.streams[inner].headOnly || status == "204" || status == "304" || length == 0 && !chunked
+    // Another answer follows one such as 100.
+    let early = status < "200"
+    let done = empty && !early
+    hub = http2Says(hub, id, http2Block(hub.streams[inner].number, block, done, hub.visitors[id].frame))
+    if early { return hub }
+    if done { return http2Done(hub, inner) }
+    hub.streams[inner].rest = length
+    hub.streams[inner].stage = if chunked { 2 } else { 1 }
+    return hub
+}
+
+// The visitor has the whole answer. The connection to the worker can serve the next request.
+private fn http2Done(given: H2Hub, inner: Int) -> H2Hub uses net, connect {
+    var hub = given
+    let id = hub.streams[inner].visitor
+    let number = hub.streams[inner].number
+    let complete = hub.streams[inner].complete
+    hub.visitors[id].faults = max(0, hub.visitors[id].faults - 1)
+    if !complete || hub.streams[inner].up.len > 0 || !hub.streams[inner].keep || hub.spare.len >= 256 {
+        hub = http2Drops(hub, inner)
+        // It need not send the rest.
+        return if complete { hub } else { http2Says(hub, id, http2Frame(H2_RESET, 0, number, http2Word(H2_FINE))) }
+    }
+    hub.visitors[id].open.remove(number)
+    hub.visitors[id].asked = hub.now
+    hub.streams.remove(inner)
+    hub.spare.push(inner)
+    watchConnection(inner, true, false)
+    return hub
+}
+
+// Something of this answer may go out now.
+private fn http2Queues(given: H2Hub, inner: Int) -> H2Hub {
+    var hub = given
+    let id = hub.streams[inner].visitor
+    hub.touched[id] = true
+    if hub.streams[inner].queued { return hub }
+    if hub.streams[inner].body.len > 0 || hub.streams[inner].stage == 5 {
+        hub.streams[inner].queued = true
+        hub.visitors[id].turns.push(inner)
+    }
+    return hub
+}
+
+// One frame of each answer in turn, as long as the visitor takes them
+private fn http2Fills(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    while hub.visitors[id].turns.len > 0 && hub.visitors[id].out.len - hub.visitors[id].sent < H2_ROOM / 2 {
+        let turns = hub.visitors[id].turns
+        hub.visitors[id].turns = []
+        var some = false
+        for inner in turns {
+            // Its request can have ended meanwhile.
+            if !hub.streams.has(inner) || hub.streams[inner].visitor != id { continue }
+            let all = hub.streams[inner].body.len
+            let size = max(0, min(min(all, 16384), min(hub.streams[inner].window, hub.visitors[id].window)))
+            let done = hub.streams[inner].stage == 5 && size == all
+            let trailers = hub.streams[inner].trailers
+            let number = hub.streams[inner].number
+            if size > 0 || done {
+                some = true
+                let last = done && trailers.len == 0
+                if size > 0 || last { hub = http2Says(hub, id, http2Frame(H2_DATA, if last { 1 } else { 0 }, number, hub.streams[inner].body.take(size))) }
+                if done && trailers.len > 0 { hub = http2Says(hub, id, http2Block(number, trailers, true, hub.visitors[id].frame)) }
+                hub.streams[inner].body = hub.streams[inner].body.slice(size)
+                hub.streams[inner].window -= size
+                hub.streams[inner].stuck = hub.now
+                hub.visitors[id].window -= size
+                hub.visitors[id].waiting -= size
+                if done {
+                    hub = http2Done(hub, inner)
+                    continue
+                }
+            }
+            if hub.streams[inner].window > 0 && hub.streams[inner].body.len > 0 { hub.visitors[id].turns.push(inner) } else { hub.streams[inner].queued = false }
+            hub = http2Looks(hub, inner)
+        }
+        // Without room for the whole connection all of them wait here.
+        if !some { break }
+    }
+    return hub
+}
+
+private fn http2Sends(given: H2Hub, id: Int) -> H2Hub uses net, connect {
+    var hub = given
+    if !hub.visitors.has(id) { return hub }
+    while true {
+        if hub.visitors[id].stage < 4 { hub = http2Fills(hub, id) }
+        if hub.visitors[id].out.len == 0 { break }
+        match sendSome(id, hub.visitors[id].out, hub.visitors[id].sent) {
+            Ok(at) {
+                if at > hub.visitors[id].sent || hub.visitors[id].stuck == 0 { hub.visitors[id].stuck = hub.now }
+                hub.visitors[id].sent = at
+            }
+            Err(_reason) { return http2Closes(hub, id) }
+        }
+        if hub.visitors[id].sent < hub.visitors[id].out.len {
+            if hub.visitors[id].sent > H2_ROOM {
+                hub.visitors[id].out = hub.visitors[id].out.slice(hub.visitors[id].sent)
+                hub.visitors[id].sent = 0
+            }
+            break
+        }
+        hub.visitors[id].out = ""
+        hub.visitors[id].sent = 0
+        hub.visitors[id].stuck = 0
+    }
+    let waits = hub.visitors[id].out.len - hub.visitors[id].sent
+    if waits == 0 && hub.visitors[id].stage == 3 && hub.visitors[id].open.len == 0 { return http2Closes(hub, id) }
+    watchConnection(id, waits <= H2_ROOM || hub.visitors[id].stage == 4, waits > 0)
+    return hub
+}
+
+// ---- the clock ----
+private fn http2Sweeps(given: H2Hub, stops: Bool) -> H2Hub uses net, connect {
+    var hub = given
+    var held = 0
+    var most = 0
+    var largest = 0
+    let slow = hub.now - hub.rules[3]
+    for id in hub.visitors.keys() {
+        let stage = hub.visitors[id].stage
+        let waits = hub.visitors[id].out.len - hub.visitors[id].sent
+        let half = stage < 2 || hub.visitors[id].blockOf != 0 || hub.visitors[id].data.len > 0
+        if stage == 4 && hub.visitors[id].heard < hub.now - 1000 || hub.visitors[id].stuck != 0 && hub.visitors[id].stuck < slow || stage < 4 && half && hub.visitors[id].heard < slow {
+            hub = http2Closes(hub, id)
+            continue
+        }
+        var size = waits + hub.visitors[id].data.len + hub.visitors[id].waiting
+        for inner in hub.visitors[id].open.values() {
+            size += hub.streams[inner].up.len
+            if hub.streams[inner].body.len > 0 && hub.streams[inner].stuck < slow { hub = http2Breaks(hub, inner, H2_CANCEL) }
+        }
+        held += size
+        if size > most {
+            most = size
+            largest = id
+        }
+        if stage == 2 && (stops || hub.visitors[id].open.len == 0 && (hub.visitors[id].asked < hub.now - hub.rules[2] || http2Used(hub) >= hub.share && hub.visitors[id].asked < hub.now - 1000)) {
+            hub.visitors[id].stage = 3
+            hub = http2Says(hub, id, http2Frame(H2_GOAWAY, 0, 0, http2Word(hub.visitors[id].last) + http2Word(H2_FINE)))
+        }
+    }
+    // After a time with many requests the connections to the workers go again, the oldest first.
+    for _i in 0..(hub.spare.len + 7) / 8 {
+        closeConnection(hub.spare[0])
+        hub.spare.remove(0)
+    }
+    if held > hub.rules[4] { hub = http2Closes(hub, largest) }
+    return hub
+}

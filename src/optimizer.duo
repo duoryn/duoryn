@@ -70,8 +70,8 @@ fn noteTraits() uses workspace, console {
     giveTrait(ENDLESS, "__fail")
     // Helpers for rare cases. They give back every register as they found it, so
     // the code around their calls need not care about them.
-    giveTrait(KEEPS_ALL, "__own __ownAt __peek __put")
-    giveTrait(QUIET, "__drop __own __peek __listPush __listReplace __replacePair __listInsert __listRemove __dropLast __listSlice __tryListSlice __listJoin __listGet __listFind __roomLike __filledList __reversed")
+    giveTrait(KEEPS_ALL, "__own __ownAt __peek __peekEight __put")
+    giveTrait(QUIET, "__drop __own __peek __peekEight __listPush __listReplace __replacePair __listInsert __listRemove __dropLast __listSlice __tryListSlice __listJoin __listGet __listFind __roomLike __filledList __reversed")
     giveTrait(QUIET, "__rows __rowsLike __rowRoom __rowGap __rowOwn __filledRows")
     giveTrait(QUIET, "__field __record __group __packed __references __add __bytes __len __at __tryByte __tryToInt")
     giveTrait(QUIET, "__isText __same __sameDrop __sameValues __orderText __checkedDivision __arithmeticError __lesserFloat __wholeFloat __floatRest __wholeInt __intText __floatText __fixed")

@@ -58,9 +58,14 @@ fn choice(wanted: Int, settled: Bool) -> Int uses workspace, console {
     return t
 }
 
+// The type that a part should have when it is the body behind a =>: that of a return before its
+// last line, if there is one.
+const SETTLED_BEFORE = -2
+
 // One part in braces. The answer is its type, or 0 when it leaves. The names
 // that its arm has declared since first end with it.
 fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
+    var asked = wanted
     want(123)
     let own = locals()
     let at = lastStatement(cursor())
@@ -116,7 +121,14 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
         return 0
     }
     if word == 125 || named(word, "let") || named(word, "var") || named(word, "for") || named(word, "while") || word >= 1120000 && assignment(token(pathEnd(at))) { stop(noValue()) }
-    expect(wanted)
+    noteStatement(at)
+    if wanted == SETTLED_BEFORE {
+        // The second pass asks for what the first one knew here.
+        let note = noteIR()
+        if workGet(40) == 1 && !isUnsettled(workGet(active() + 4)) { workSet(note, workGet(active() + 4)) }
+        asked = workGet(note)
+    }
+    expect(asked)
     // The parts of this choice can end with others.
     let outer = workGet(MAY_LEAVE)
     let mayLeave = endsWithChoice(at)
@@ -130,11 +142,11 @@ fn part(first: Int, wanted: Int, settled: Bool) -> Int uses workspace, console {
         return 0
     }
     if t == 0 || current() != 125 { stop(noValue()) }
-    if suits(t, wanted) { t = wanted }
-    if settled && t != wanted {
+    if suits(t, asked) { t = asked }
+    if settled && t != asked {
         workSet(2, at)
-        exactTooLate(t, wanted)
-        checkType(t, wanted)
+        exactTooLate(t, asked)
+        checkType(t, asked)
     }
     advance()
     var owned = false

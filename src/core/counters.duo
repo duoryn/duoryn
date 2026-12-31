@@ -152,10 +152,10 @@ fn __poolCount(place: Int) -> Int {
 
 // The address of the client at the other end, or an empty text.
 fn __requestAddress() -> Int {
-    let place = __SCRATCH
-    __store(place + 64, 28)
-    if __word(__CLIENT) == 0 || __sys(52, __word(__CLIENT) - 1, place, place + 64, 0, 0, 0) != 0 { return "" }
-    return __addressName(place)
+    if __word(__CLIENT) == 0 { return "" }
+    let fd = __outsideOf(__word(__CLIENT) - 1)
+    let pool = __word(__POOL)
+    return if fd < 0 { "" } else { __addressName(pool + __visitorAddress(fd, __word(pool + 40))) }
 }
 
 // The other way round. Empty for a text that is no numeric address.

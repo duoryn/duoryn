@@ -1,12 +1,12 @@
-# Production readiness of 0.20.0
+# Production readiness of 0.21.0
 
 Checked on 30 December 2026 with the compiler of the release on Linux x86-64 with 4 KiB pages.
 
 ## Decision
 
-**Duoryn 0.20.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
+**Duoryn 0.21.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
 
-| Use | With 0.20.0 |
+| Use | With 0.21.0 |
 | --- | --- |
 | Command-line tools and jobs on Linux x86-64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |
@@ -29,13 +29,13 @@ Checked on 30 December 2026 with the compiler of the release on Linux x86-64 wit
 | Is the connection of clients to a server safe? | 46,708 altered greetings compared with a model of the rules, each with the right alert, and altered, cut, repeated and exchanged messages and records. 23 planted faults were all noticed. Trials with OpenSSL, curl and Python, and with killed workers under load. | Browsers on real networks. Nobody outside of the project has reviewed it. |
 | Does it withstand attacks? | Before 0.12.0 we went through a list of known ways to attack servers, TLS, clients, stores, the compiler and the memory of its programs, each with programs that try it: 210,000 altered requests, 65,000 WebSockets, 72,000 chains of certificates, 21,000 random programs against the memory and 40,000 killed workers among others. The [changelog](../CHANGELOG.md) names the faults that came out, all repaired. The new parts of each version since then went through the same before their release. | What nobody has thought of. The list was ours. |
 | Is it fast enough? | [The comparison](comparison.md) with C, C++, Rust and Zig on one machine | Other processors, and your program |
-| Does the portable edition work? | GitHub runs it on Linux, macOS and Windows, each on x86-64 and ARM64. | Anything but console programs |
+| Does the portable edition work? | GitHub runs it on Linux, macOS and Windows, each on x86-64 and ARM64. | Servers, databases and parallel workers |
 
 The testers are in the folder `tests/` of the repository and run for every change on GitHub, and each night with new random numbers. [Tests under load](server-trials.md#tests-under-load) says how to run them.
 
 ## Before you run a service
 
-1. Put a proxy such as nginx in front, for limits on clients, for TLS 1.2 and for HTTP/2. For TLS 1.3 alone the server needs none, see [a server with https](language.md#a-server-with-https), but nobody outside of the project has reviewed this part yet. [Services on Linux](server-trials.md) has files for nginx, systemd and a container.
+1. Put a proxy such as nginx in front, for limits on clients and for TLS 1.2. The module `http2` speaks [HTTP/2](language.md#http2), and it is new, so nobody outside of the project has tried it yet. For TLS 1.3 alone the server needs none, see [a server with https](language.md#a-server-with-https), but nobody outside of the project has reviewed this part yet. [Services on Linux](server-trials.md) has files for nginx, systemd and a container.
 2. Give the service a user of its own, a folder of its own, and limits for memory and processes.
 3. Copy its store regularly with `duoryn db backup`, and check the copy with `duoryn db verify`. Keep a copy on another machine.
 4. Answer a health check, publish `metricsText()` on a path that only the collector can reach, and write a log line for each request.
@@ -49,7 +49,7 @@ The testers are in the folder `tests/` of the repository and run for every chang
 
 - Native programs need Linux on x86-64 with 4 KiB pages. They are loaded at fixed addresses.
 - A worker handles one request at a time in a process of its own. Workers share a store, counters, connections and what `shareMemory` gives them, but no variables.
-- TLS 1.2, client certificates and the check for revoked certificates need a gateway, in both directions.
+- Client certificates and the check for revoked certificates need a gateway, in both directions, and so does TLS 1.2 for clients of a server.
 - An answer of PostgreSQL holds at most 64 MiB, one of MySQL as well unless `maxBytes` allows more, one of `fetch` 8 MiB unless the request allows more, and the headers that a handler adds 32 KiB.
 - A store holds up to 240 MiB of current data on a local file system. Larger data and several machines need PostgreSQL.
 - The memory of a program is what the compiler can prove plus what the program keeps. Shared parts and unpredictable indexes can hold a whole buffer. Set a limit in the operating system as well.

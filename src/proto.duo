@@ -1,0 +1,605 @@
+// duoryn proto: reads a .proto file and writes a module with a record for each message, a constant for each value of an
+// enum and each function of a service, and functions that make bytes out of the records and records out of bytes.
+
+record ProtoWord { text: Text, line: Int, quoted: Bool = false }
+
+// `how` is empty, optional, repeated, map or the name of a oneof. `scope` is the message around the field.
+record ProtoPart { name: Text, type: Text, number: Int, how: Text = "", key: Text = "", scope: Text, line: Int, place: Text }
+
+record ProtoMessage { path: Text, package: Text, parts: List<ProtoPart> = [], doc: Text = "" }
+record ProtoEnum { path: Text, package: Text, names: List<Text> = [], values: List<Text> = [], doc: Text = "" }
+record ProtoCall { path: Text, package: Text, asks: Text, gives: Text, manyIn: Bool, manyOut: Bool, scope: Text, place: Text, doc: Text = "" }
+
+// All that the files say. `missing` has the files that were not found, which matters only when a type is unknown.
+record ProtoAll { messages: List<ProtoMessage> = [], enums: List<ProtoEnum> = [], calls: List<ProtoCall> = [], files: List<Text> = [], missing: List<Text> = [] }
+
+// A file while it is read
+record ProtoText { path: Text, words: List<ProtoWord>, docs: Map<Int, Text>, at: Int = 0, package: Text = "", all: ProtoAll }
+
+// How a type travels: its type here, its kind on the wire, and the parts of the code around a value
+record ProtoWay { type: Text, wire: Int, before: Text, behind: Text, read: Text, empty: Text }
+
+const PROTO_FIRST = "// Written by duoryn proto from "
+
+// What everybody has at hand without a file of his own
+const PROTO_KNOWN = """
+    timestamp message Timestamp { int64 seconds = 1; int32 nanos = 2; }
+    duration message Duration { int64 seconds = 1; int32 nanos = 2; }
+    empty message Empty {}
+    any message Any { string type_url = 1; bytes value = 2; }
+    field_mask message FieldMask { repeated string paths = 1; }
+    source_context message SourceContext { string file_name = 1; }
+    wrappers message DoubleValue { double value = 1; } message FloatValue { float value = 1; } message Int64Value { int64 value = 1; } message UInt64Value { uint64 value = 1; } message Int32Value { int32 value = 1; } message UInt32Value { uint32 value = 1; } message BoolValue { bool value = 1; } message StringValue { string value = 1; } message BytesValue { bytes value = 1; }
+    struct message Struct { map<string, Value> fields = 1; } message Value { oneof kind { NullValue null_value = 1; double number_value = 2; string string_value = 3; bool bool_value = 4; Struct struct_value = 5; ListValue list_value = 6; } } enum NullValue { NULL_VALUE = 0; } message ListValue { repeated Value values = 1; }
+    """
+
+fn protoCommand() uses args, files, workspace, console {
+    var from = ""
+    var to = ""
+    var i = 1
+    while i < argCount() {
+        if arg(i) == "-o" && i + 1 < argCount() && to == "" {
+            i += 1
+            to = arg(i)
+        } else if from == "" && !arg(i).startsWith("-") { from = arg(i) } else { wrongUse("proto") }
+        i += 1
+    }
+    if !from.endsWith(".proto") { wrongUse("proto") }
+    if to == "" { to = from.slice(0, from.len - 6) + ".duo" }
+    match readText(to, 67108864) {
+        Ok(old) { if !old.startsWith(PROTO_FIRST) { failure("duoryn proto has not written " + to + ", so it does not replace it, choose another file with -o") } }
+        Err(reason) { if !reason.startsWith("no such file or folder") { failure(reason) } }
+    }
+    let all = protoFile(ProtoAll {}, from, from, true)
+    let made = protoModule(all, from.slice(directory(from).len))
+    done(writeFile(to, renderSource(made.asBytes(), false)))
+    print("Written " + shown(to))
+}
+
+// ---- reading ----
+fn protoStops(place: Text, reason: Text) uses console { failure(place + "  " + "E114" + "  " + reason) }
+
+fn protoFails(s: ProtoText, line: Int, reason: Text) uses console { protoStops(s.path + ":" + intText(line), reason) }
+
+fn protoFile(given: ProtoAll, path: Text, name: Text, first: Bool) -> ProtoAll uses files, console {
+    var all = given
+    if all.files.contains(name) { return all }
+    all.files.push(name)
+    var source = ""
+    var place = path
+    if name.startsWith("google/protobuf/") {
+        for line in PROTO_KNOWN.lines() { if name == "google/protobuf/" + line.slice(0, line.indexOf(" ")) + ".proto" { source = "syntax = \"proto3\"; package google.protobuf;" + line.slice(line.indexOf(" ")) } }
+        place = name
+    }
+    if source == "" {
+        if !first { place = protoPlace(path, name) }
+        match if place == "" { Err<Text>("no such file or folder") } else { readText(place, 16777216) } {
+            Ok(text) { source = text }
+            Err(reason) {
+                if first { failure(reason) }
+                all.missing.push(name)
+                return all
+            }
+        }
+    }
+    var s = protoWords(place, source, all)
+    if protoIs(s, "syntax") {
+        s.at += 1
+        s = protoSkips(s, "=")
+        if s.words[s.at].text != "proto3" { protoFails(s, s.words[s.at].line, "duoryn proto reads files with syntax = \"proto3\", found " + quoted(s.words[s.at].text)) }
+        s.at += 1
+        s = protoSkips(s, ";")
+    } else { protoFails(s, s.words[s.at].line, "expected syntax = \"proto3\" at the beginning, older forms and editions are not supported") }
+    var others = emptyList<Text>()
+    while s.at < s.words.len - 1 {
+        let word = protoWord(s)
+        s.at += 1
+        match word {
+            "package" {
+                s.package = "." + protoWord(s)
+                s.at += 1
+                s = protoSkips(s, ";")
+            }
+            "import" {
+                if protoIs(s, "public") || protoIs(s, "weak") { s.at += 1 }
+                others.push(protoWord(s))
+                s.at += 1
+                s = protoSkips(s, ";")
+            }
+            "message" { s = protoMessageIn(s, s.package) }
+            "enum" { s = protoEnumIn(s, s.package) }
+            "service" { s = protoServiceIn(s) }
+            "option" { s = protoPasses(s) }
+            // Only options of one's own are extensions here.
+            "extend" { s = protoPasses(s) }
+            ";" {}
+            else { protoFails(s, s.words[s.at - 1].line, "expected message, enum, service, import, package or option, found " + quoted(word)) }
+        }
+    }
+    // The names of this file come first, see protoNames.
+    for other in others { s.all = protoFile(s.all, path, other, false) }
+    return s.all
+}
+
+// An imported file is named from a folder that nobody tells. It is the one of the first file or one around it.
+fn protoPlace(path: Text, name: Text) -> Text uses files {
+    var folder = directory(path)
+    while true {
+        if fileInfo(folder + name).isOk() { return folder + name }
+        if folder == "" || folder == "/" { return "" }
+        folder = directory(folder.slice(0, folder.len - 1))
+    }
+}
+
+fn protoWords(path: Text, source: Text, all: ProtoAll) -> ProtoText uses console {
+    var s = ProtoText { path: path, words: [], docs: emptyMap(), all: all }
+    let data = source.asBytes()
+    var line = 1
+    var doc = ""
+    var at = 0
+    // A comment belongs to what stands in the line behind it.
+    var docLine = 0
+    while at < data.len {
+        let c = data[at]
+        let from = at
+        at += 1
+        if c == 10 { line += 1 } else if c <= 32 {} else if c == 47 && at < data.len && data[at] == 47 {
+            while at < data.len && data[at] != 10 { at += 1 }
+            let words = data.slice(from, at).asText().trim()
+            var skip = 2
+            while skip < words.len && words.asBytes()[skip] == 47 { skip += 1 }
+            let alone = s.words.len == 0 || s.words[s.words.len - 1].line < line
+            if alone {
+                doc = (if docLine == line { doc } else { "" }) + "/// " + words.slice(skip).trim() + "\n"
+                docLine = line + 1
+                s.docs[docLine] = doc
+            }
+        } else if c == 47 && at < data.len && data[at] == 42 {
+            at += 1
+            while at + 1 < data.len && !(data[at] == 42 && data[at + 1] == 47) {
+                if data[at] == 10 { line += 1 }
+                at += 1
+            }
+            if at + 1 >= data.len { protoFails(s, line, "a comment without its end") }
+            at += 2
+        } else if c == 34 || c == 39 {
+            var text = bytes(0)
+            while at < data.len && data[at] != c {
+                if data[at] == 10 { protoFails(s, line, "a text without its end") }
+                // Escapes stand only in options, which nobody reads.
+                if data[at] == 92 && at + 1 < data.len { at += 1 }
+                text += bytes(1, data[at])
+                at += 1
+            }
+            if at >= data.len { protoFails(s, line, "a text without its end") }
+            at += 1
+            s.words.push(ProtoWord { text: text.asText(), line: line, quoted: true })
+        } else {
+            if protoLetter(c) { while at < data.len && (protoLetter(data[at]) || data[at] == 46 || (data[at] == 43 || data[at] == 45) && (data[at - 1] == 101 || data[at - 1] == 69) && data[from] <= 57) { at += 1 } }
+            s.words.push(ProtoWord { text: data.slice(from, at).asText(), line: line })
+        }
+    }
+    s.words.push(ProtoWord { text: "", line: line })
+    return s
+}
+
+// Letters, digits, the underscore, and signs that belong nowhere but stay together
+fn protoLetter(c: Int) -> Bool { return letter(c) || digit(c) || c > 127 }
+
+// Where a sign stands for the last time, or -1
+fn protoLast(text: Text, sign: Int) -> Int {
+    let data = text.asBytes()
+    var at = data.len - 1
+    while at >= 0 && data[at] != sign { at -= 1 }
+    return at
+}
+
+fn protoIs(s: ProtoText, word: Text) -> Bool { return s.words[s.at].text == word && !s.words[s.at].quoted }
+
+fn protoWord(s: ProtoText) -> Text uses console {
+    if s.at >= s.words.len - 1 { protoFails(s, s.words[s.words.len - 1].line, "the file ends too early") }
+    return s.words[s.at].text
+}
+
+fn protoSkips(given: ProtoText, word: Text) -> ProtoText uses console {
+    var s = given
+    if !protoIs(s, word) { protoFails(s, s.words[s.at].line, "expected " + quoted(word) + ", found " + if s.at == s.words.len - 1 { "the end of the file" } else { quoted(s.words[s.at].text) }) }
+    s.at += 1
+    return s
+}
+
+// A name that is declared here
+fn protoName(s: ProtoText) -> Text uses console {
+    let word = protoWord(s)
+    let first = word.asBytes()
+    if s.words[s.at].quoted || first.len == 0 || !letter(first[0]) || word.contains(".") { protoFails(s, s.words[s.at].line, "expected a name, found " + quoted(word)) }
+    return word
+}
+
+// The name of a type, with the dots in it
+fn protoTypeName(given: ProtoText) -> ProtoWord uses console {
+    var s = given
+    var name = ""
+    if protoIs(s, ".") {
+        name = "."
+        s.at += 1
+    }
+    let word = protoWord(s)
+    if !letter(word.asBytes()[0]) || s.words[s.at].quoted { protoFails(s, s.words[s.at].line, "expected a type, found " + quoted(word)) }
+    // `line` is the place behind it here.
+    return ProtoWord { text: name + word, line: s.at + 1 }
+}
+
+// Everything up to the semicolon or the closing brace of a part that means nothing here
+fn protoPasses(given: ProtoText) -> ProtoText uses console {
+    var s = given
+    var depth = 0
+    while true {
+        let word = if s.words[s.at].quoted { "" } else { protoWord(s) }
+        s.at += 1
+        if word == "{" { depth += 1 }
+        if word == "}" { depth -= 1 }
+        if depth == 0 && (word == ";" || word == "}") { return s }
+        if depth < 0 { protoFails(s, s.words[s.at - 1].line, "a closing brace too many") }
+    }
+}
+
+// The options in brackets behind a field
+fn protoOptions(given: ProtoText) -> ProtoText uses console {
+    var s = given
+    if protoIs(s, "[") {
+        while !protoIs(s, "]") {
+            let _ = protoWord(s)
+            s.at += 1
+        }
+        s.at += 1
+    }
+    return protoSkips(s, ";")
+}
+
+fn protoDoc(s: ProtoText) -> Text { return s.docs.getOr(s.words[s.at - 1].line, "") }
+
+fn protoMessageIn(given: ProtoText, scope: Text) -> ProtoText uses console {
+    var s = given
+    var made = ProtoMessage { path: scope + "." + protoName(s), package: s.package, doc: protoDoc(s) }
+    s.at += 1
+    s = protoSkips(s, "{")
+    // The message has its place in front of those inside of it.
+    let place = s.all.messages.len
+    s.all.messages.push(made)
+    var oneof = ""
+    while true {
+        let word = protoWord(s)
+        s.at += 1
+        if word == "}" {
+            if oneof == "" { break }
+            oneof = ""
+            continue
+        }
+        let nested = !protoIs(s, "=") && !protoIs(s, ".") && oneof == ""
+        if word == ";" { continue }
+        if word == "option" || word == "reserved" || word == "extensions" || word == "extend" {
+            s = protoPasses(s)
+            continue
+        }
+        if nested && word == "message" && s.words[s.at + 1].text == "{" {
+            s = protoMessageIn(s, made.path)
+            continue
+        }
+        if nested && word == "enum" && s.words[s.at + 1].text == "{" {
+            s = protoEnumIn(s, made.path)
+            continue
+        }
+        if nested && word == "oneof" && s.words[s.at + 1].text == "{" {
+            // No field can have a name with a dot.
+            oneof = "." + protoName(s)
+            s.at += 2
+            continue
+        }
+        if word == "required" || word == "group" { protoFails(s, s.words[s.at - 1].line, word + " belongs to an older form of these files") }
+        var part = ProtoPart { name: "", type: "", number: 0, how: oneof, scope: made.path, line: s.words[s.at - 1].line, place: s.path + ":" + intText(s.words[s.at - 1].line) }
+        if (word == "optional" || word == "repeated") && oneof == "" { part.how = word } else { s.at -= 1 }
+        if protoIs(s, "map") && s.words[s.at + 1].text == "<" {
+            if part.how != "" { protoFails(s, part.line, "a map stands alone, without " + part.how) }
+            part.how = "map"
+            s.at += 2
+            part.key = protoWord(s)
+            if !["int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string"].contains(part.key) { protoFails(s, part.line, "the key of a map is a whole number, a bool or a string, found " + quoted(part.key)) }
+            s.at += 1
+            s = protoSkips(s, ",")
+        }
+        let type = protoTypeName(s)
+        part.type = type.text
+        s.at = type.line
+        if part.how == "map" { s = protoSkips(s, ">") }
+        part.name = protoName(s)
+        s.at += 1
+        s = protoSkips(s, "=")
+        part.number = protoWhole(protoWord(s)).getOr(0)
+        if part.number < 1 || part.number > 536870911 || part.number >= 19000 && part.number < 20000 { protoFails(s, part.line, "expected a number from 1 to 536870911 for the field, and none from 19000 to 19999, found " + quoted(protoWord(s))) }
+        if made.parts.any(other => other.number == part.number) { protoFails(s, part.line, "two fields with the number " + intText(part.number)) }
+        if made.parts.any(other => protoCamel(other.name, false) == protoCamel(part.name, false)) { protoFails(s, part.line, "two fields with the name " + part.name) }
+        s.at += 1
+        s = protoOptions(s)
+        made.parts.push(part)
+    }
+    s.all.messages[place] = made
+    return s
+}
+
+// A number as it stands in such a file, also in base 16 or 8
+fn protoWhole(word: Text) -> Result<Int> {
+    let small = word.lower()
+    let base = if small.startsWith("0x") { 16 } else if small.len > 1 && small.startsWith("0") { 8 } else { 10 }
+    if base == 10 { return parseInt(small) }
+    var value = 0
+    let digits = small.asBytes().slice(if base == 16 { 2 } else { 1 }, small.len)
+    if digits.len == 0 || digits.len > 11 { return Err("no number") }
+    for c in digits {
+        let one = hexDigit(c)
+        if one < 0 || one >= base { return Err("no number") }
+        value = value * base + one
+    }
+    return Ok(value)
+}
+
+fn protoEnumIn(given: ProtoText, scope: Text) -> ProtoText uses console {
+    var s = given
+    var made = ProtoEnum { path: scope + "." + protoName(s), package: s.package, doc: protoDoc(s) }
+    s.at += 1
+    s = protoSkips(s, "{")
+    while !protoIs(s, "}") {
+        if protoIs(s, ";") {
+            s.at += 1
+            continue
+        }
+        if (protoIs(s, "option") || protoIs(s, "reserved")) && s.words[s.at + 1].text != "=" {
+            s = protoPasses(s)
+            continue
+        }
+        let line = s.words[s.at].line
+        made.names.push(protoName(s))
+        s.at += 1
+        s = protoSkips(s, "=")
+        let below = protoIs(s, "-")
+        if below { s.at += 1 }
+        let value = protoWhole(protoWord(s)).getOr(9223372036854775807)
+        if value > 2147483648 || value == 2147483648 && !below { protoFails(s, line, "expected a number of 32 bits, found " + quoted(protoWord(s))) }
+        if made.values.len == 0 && value != 0 { protoFails(s, line, "the first value of an enum is 0") }
+        made.values.push(intText(if below { -value } else { value }))
+        s.at += 1
+        s = protoOptions(s)
+    }
+    if made.names.len == 0 { protoFails(s, s.words[s.at].line, "an enum needs a value") }
+    s.at += 1
+    s.all.enums.push(made)
+    return s
+}
+
+fn protoServiceIn(given: ProtoText) -> ProtoText uses console {
+    var s = given
+    let scope = s.package + "." + protoName(s)
+    s.at += 1
+    s = protoSkips(s, "{")
+    while !protoIs(s, "}") {
+        if protoIs(s, ";") {
+            s.at += 1
+            continue
+        }
+        if protoIs(s, "option") {
+            s = protoPasses(s)
+            continue
+        }
+        s = protoSkips(s, "rpc")
+        var call = ProtoCall { path: "/" + scope.slice(1) + "/" + protoName(s), package: s.package, asks: "", gives: "", manyIn: false, manyOut: false, scope: scope, place: s.path + ":" + intText(s.words[s.at].line), doc: protoDoc(s) }
+        s.at += 1
+        for side in 0..2 {
+            if side == 1 { s = protoSkips(s, "returns") }
+            s = protoSkips(s, "(")
+            let many = protoIs(s, "stream") && s.words[s.at + 1].text != ")"
+            if many { s.at += 1 }
+            let type = protoTypeName(s)
+            s.at = type.line
+            s = protoSkips(s, ")")
+            if side == 0 {
+                call.asks = type.text
+                call.manyIn = many
+            } else {
+                call.gives = type.text
+                call.manyOut = many
+            }
+        }
+        if protoIs(s, "{") { s = protoPasses(s) } else { s = protoSkips(s, ";") }
+        s.all.calls.push(call)
+    }
+    s.at += 1
+    return s
+}
+
+// ---- names ----
+// item_id becomes itemId, or ItemId with `large`.
+fn protoCamel(name: Text, large: Bool) -> Text {
+    var out = bytes(0)
+    var up = large
+    for c in name.asBytes() {
+        if c == 95 || c == 46 { up = up || out.len > 0 } else {
+            out += bytes(1, if up && c >= 97 && c <= 122 { c - 32 } else if out.len == 0 && !large && c >= 65 && c <= 90 { c + 32 } else { c })
+            up = false
+        }
+    }
+    return out.asText()
+}
+
+// GetItem becomes GET_ITEM.
+fn protoUpper(name: Text) -> Text {
+    let data = name.asBytes()
+    var out = bytes(0)
+    for i in 0..data.len {
+        let c = data[i]
+        let big = c >= 65 && c <= 90
+        if big && i > 0 && data[i - 1] != 95 && data[i - 1] != 46 && (data[i - 1] > 90 || data[i - 1] < 65 || i + 1 < data.len && data[i + 1] >= 97) { out += "_" }
+        out += bytes(1, if c == 46 { 95 } else if c >= 97 && c <= 122 { c - 32 } else { c })
+    }
+    return out.asText()
+}
+
+// The names of the language, and those that every handler needs
+const PROTO_TAKEN = " Int Float Bool Text Bytes List Map Option Result Some None Ok Err Decimal Request Response "
+
+// The name of each type here by its full name there. The second one with the same name gets its package in front.
+fn protoNames(all: ProtoAll) -> Map<Text, Text> uses console {
+    var names = emptyMap<Text, Text>()
+    var used = emptyMap<Text, Bool>()
+    for one in all.messages {
+        var name = protoCamel(one.path.slice(one.package.len), true)
+        if PROTO_TAKEN.contains(" " + name + " ") { name += "Message" }
+        if used.has(name) { name = protoCamel(one.package, true) + name }
+        if used.has(name) || names.has(one.path) { failure("two messages have the name " + one.path.slice(1)) }
+        used[name] = true
+        names[one.path] = name
+    }
+    for one in all.enums { names[one.path] = "" }
+    return names
+}
+
+// The full name of a type. It is looked for from the inside to the outside.
+fn protoFull(names: Map<Text, Text>, type: Text, scope: Text) -> Text {
+    if type.startsWith(".") { return if names.has(type) { type } else { "" } }
+    var around = scope
+    while true {
+        if names.has(around + "." + type) { return around + "." + type }
+        if around == "" { return "" }
+        around = around.slice(0, protoLast(around, 46))
+    }
+}
+
+fn protoFound(all: ProtoAll, names: Map<Text, Text>, type: Text, scope: Text, place: Text) -> Text uses console {
+    let full = protoFull(names, type, scope)
+    if full == "" { protoStops(place, "unknown type " + type + " in " + scope.slice(1) + if all.missing.len > 0 { ", and these imported files were not found: " + all.missing.join(", ") } else { "" }) }
+    return full
+}
+
+fn protoWay(all: ProtoAll, names: Map<Text, Text>, type: Text, scope: Text, place: Text) -> ProtoWay uses console {
+    match type {
+        "int64", "uint64" { return protoNumberWay(0, "protoNumber(", ")", "protoReadInt") }
+        "int32" { return protoNumberWay(0, "protoNumber(", ")", "protoReadInt32") }
+        "uint32" { return protoNumberWay(0, "protoNumber(", ")", "protoReadUint32") }
+        "sint32", "sint64" { return protoNumberWay(0, "protoNumber(protoZigzag(", "))", "protoReadSigned") }
+        "fixed64", "sfixed64" { return protoNumberWay(1, "protoFixed(", ", 8)", "protoReadFixed64") }
+        "fixed32" { return protoNumberWay(5, "protoFixed(", ", 4)", "protoReadFixed32") }
+        "sfixed32" { return protoNumberWay(5, "protoFixed(", ", 4)", "protoReadSfixed32") }
+        "bool" { return ProtoWay { type: "Bool", wire: 0, before: "protoNumber(if ", behind: " { 1 } else { 0 })", read: "protoReadBool", empty: "false" } }
+        "double" { return ProtoWay { type: "Float", wire: 1, before: "protoFixed(floatBits(", behind: "), 8)", read: "protoReadDouble", empty: "0.0" } }
+        "float" { return ProtoWay { type: "Float", wire: 5, before: "bytes32([", behind: "])", read: "protoReadFloat", empty: "0.0" } }
+        "string" { return ProtoWay { type: "Text", wire: 2, before: "protoSized(", behind: ")", read: "protoReadText", empty: "\"\"" } }
+        "bytes" { return ProtoWay { type: "Bytes", wire: 2, before: "protoSized(", behind: ")", read: "protoReadBytes", empty: "bytes(0)" } }
+        else {
+            let name = names.getOr(protoFound(all, names, type, scope, place), "")
+            if name == "" { return protoNumberWay(0, "protoNumber(", ")", "protoReadInt32") }
+            // `read` is empty for a message, whose function has the depth with it.
+            return ProtoWay { type: name, wire: 2, before: "protoSized(" + protoCamel(name, false) + "Bytes(", behind: "))", read: "", empty: name + " {}" }
+        }
+    }
+}
+
+fn protoNumberWay(wire: Int, before: Text, behind: Text, read: Text) -> ProtoWay { return ProtoWay { type: "Int", wire: wire, before: before, behind: behind, read: read, empty: "0" } }
+
+// ---- writing ----
+fn protoField(part: ProtoPart) -> Text {
+    let name = protoCamel(part.name, false)
+    return if ["break", "continue", "if", "else", "match", "while", "for", "let", "var", "return", "true", "false", "fn", "in", "as"].contains(name) { name + "Value" } else { name }
+}
+
+fn protoModule(all: ProtoAll, from: Text) -> Text uses console {
+    let names = protoNames(all)
+    var out = PROTO_FIRST + from + ". Change that file and not this one.\n" + (if all.calls.len > 0 { "use grpc\n" } else { "" }) + (if all.messages.len > 0 { "use protobuf\n" } else { "" })
+    var constants = emptyMap<Text, Bool>()
+    for one in all.enums {
+        let inside = one.path.slice(one.package.len + 1)
+        // Values of an enum in a message have the name of the message in front.
+        let front = if inside.contains(".") { protoUpper(inside.slice(0, protoLast(inside, 46))) + "_" } else { "" }
+        out += "\n" + if one.doc != "" { one.doc } else { "/// Values of " + inside + "\n" }
+        for i in 0..one.names.len {
+            var name = front + one.names[i]
+            if constants.has(name) { name = protoUpper(protoCamel(one.path, true)) + "_" + one.names[i] }
+            if constants.has(name) { failure("two values of an enum have the name " + name) }
+            constants[name] = true
+            out += "const " + name + " = " + one.values[i] + "\n"
+        }
+    }
+    for one in all.messages {
+        let name = names.getOr(one.path, "")
+        let small = protoCamel(name, false)
+        var fields = emptyMap<Int, Text>()
+        var writes = ""
+        var starts = ""
+        var reads = ""
+        var ends = ""
+        // The bytes have the order of the numbers, and the record that of the file.
+        for part in one.parts.sortedBy(part => part.number) {
+            let way = protoWay(all, names, part.type, part.scope, part.place)
+            let field = protoField(part)
+            let number = intText(part.number)
+            let key = "protoKey(" + number + ", " + intText(way.wire) + ")"
+            let inner = way.read == ""
+            let maybe = part.how == "optional" || part.how.startsWith(".") || part.how == "" && inner
+            // The other members of the same oneof
+            var clears = ""
+            if part.how.startsWith(".") { for other in one.parts { if other.how == part.how && other.number != part.number { clears += "out." + protoField(other) + " = None\n" + if protoWay(all, names, other.type, other.scope, other.place).read == "" { "part" + intText(other.number) + " = None\n" } else { "" } } } }
+            if part.how == "map" {
+                let first = protoWay(all, names, part.key, part.scope, part.place)
+                // A map here has no Bool as its key, so it is 0 or 1.
+                let keys = if part.key == "bool" { protoNumberWay(0, "protoNumber(", ")", "protoReadInt") } else { first }
+                fields[part.number] = field + ": Map<" + keys.type + ", " + way.type + "> = emptyMap()"
+                writes += "for key in value." + field + ".keys() {\nlet one = value." + field + "[key]\nout += protoMessage(" + number + ", protoKey(1, " + intText(keys.wire) + ") + " + keys.before + "key" + keys.behind + " + protoKey(2, " + intText(way.wire) + ") + " + way.before + "one" + way.behind + ")\n}\n"
+                reads += number + " {\nvar key = " + keys.empty + "\nvar one = " + way.empty + "\nfor part in protoFields(protoReadBytes(field)?)? {\nmatch part.number {\n1 { key = " + keys.read + "(part)? }\n2 { one = " + (if inner { protoCamel(way.type, false) + "At(protoReadBytes(part)?, deep - 1)?" } else { way.read + "(part)?" }) + " }\nelse { }\n}\n}\nout." + field + "[key] = one\n}\n"
+            } else if part.how == "repeated" {
+                fields[part.number] = field + ": List<" + way.type + "> = []"
+                if way.wire == 2 {
+                    writes += "for one in value." + field + " { out += " + key + " + " + way.before + "one" + way.behind + " }\n"
+                    reads += number + " { out." + field + ".push(" + (if inner { protoCamel(way.type, false) + "At(protoReadBytes(field)?, deep - 1)?" } else { way.read + "(field)?" }) + ") }\n"
+                } else {
+                    writes += "if value." + field + ".len > 0 {\nvar all = bytes(0)\nfor one in value." + field + " { all += " + way.before + "one" + way.behind + " }\nout += protoMessage(" + number + ", all)\n}\n"
+                    reads += number + " { for one in protoUnpacked(field, " + intText(way.wire) + ")? { out." + field + ".push(" + way.read + "(one)?) } }\n"
+                }
+            } else if maybe {
+                fields[part.number] = field + ": Option<" + way.type + "> = None"
+                writes += "match value." + field + " { Some(one) { out += " + key + " + " + way.before + "one" + way.behind + " } None { } }\n"
+                if inner {
+                    // Several of them are parts of one message, which stand one behind the other.
+                    starts += "var part" + number + ": Option<Bytes> = None\n"
+                    reads += number + " {\n" + clears + "part" + number + " = Some(part" + number + ".getOr(bytes(0)) + protoReadBytes(field)?)\n}\n"
+                    ends += "match part" + number + " { Some(data) { out." + field + " = Some(" + protoCamel(way.type, false) + "At(data, deep - 1)?) } None { } }\n"
+                } else { reads += number + " {\n" + clears + "out." + field + " = Some(" + way.read + "(field)?)\n}\n" }
+            } else {
+                fields[part.number] = field + ": " + way.type + " = " + way.empty
+                let given = if way.type == "Bool" { "value." + field } else if way.type == "Float" { "floatBits(value." + field + ") != 0" } else if way.wire == 2 { "value." + field + ".len > 0" } else { "value." + field + " != 0" }
+                writes += "if " + given + " { out += " + key + " + " + way.before + "value." + field + way.behind + " }\n"
+                reads += number + " { out." + field + " = " + way.read + "(field)? }\n"
+            }
+        }
+        out += "\n" + one.doc + "record " + name + " {" + (if fields.len > 0 { "\n" + one.parts.map(part => fields[part.number]).join("\n") + "\n" } else { "" }) + "}\n\n"
+        out += "fn " + small + "Bytes(" + (if fields.len > 0 { "value" } else { "_value" }) + ": " + name + ") -> Bytes {\n" + (if fields.len > 0 { "var out = bytes(0)\n" + writes + "return out\n" } else { "return bytes(0)\n" }) + "}\n\n"
+        out += "fn " + small + "From(data: Bytes) -> Result<" + name + "> { return " + small + "At(data, 100) }\n\n"
+        out += "private fn " + small + "At(given: Bytes, deep: Int) -> Result<" + name + "> {\nif deep == 0 { return Err(\"more than 100 messages inside of each other\") }\n"
+        if fields.len == 0 { out += "let _ = protoFields(given)?\nreturn Ok(" + name + " {})\n}\n" } else { out += "var out = " + name + " {}\n" + starts + "for field in protoFields(given)? {\nmatch field.number {\n" + reads + "else { }\n}\n}\n" + ends + "return Ok(out)\n}\n" }
+    }
+    for call in all.calls {
+        let asks = names.getOr(protoFound(all, names, call.asks, call.scope, call.place), "")
+        let gives = names.getOr(protoFound(all, names, call.gives, call.scope, call.place), "")
+        if asks == "" || gives == "" { protoStops(call.place, "a function of a service takes and gives messages") }
+        let service = call.scope.slice(call.package.len + 1)
+        let method = call.path.slice(protoLast(call.path, 47) + 1)
+        var constant = protoUpper(service) + "_" + protoUpper(method)
+        if constants.has(constant) { constant = "CALL_" + constant }
+        if constants.has(constant) { failure("two functions have the name " + constant) }
+        constants[constant] = true
+        let name = protoCamel(service, false) + protoCamel(method, true)
+        if call.manyIn || call.manyOut {
+            out += "\n" + call.doc + "/// " + (if call.manyIn && call.manyOut { "Both sides send" } else if call.manyIn { "The caller sends" } else { "The answer has" }) + " any number of messages. Open it with grpcOpen(), and use " + protoCamel(asks, false) + "Bytes() and " + protoCamel(gives, false) + "From().\nconst " + constant + " = " + jsonQuote(call.path) + "\n"
+        } else {
+            out += "\nconst " + constant + " = " + jsonQuote(call.path) + "\n\n" + call.doc + "fn " + name + "(service: GrpcService, request: " + asks + ") -> Result<" + gives + "> uses connect, files, clock, random {\nmatch " + protoCamel(gives, false) + "From(grpcAsk(service, " + constant + ", " + protoCamel(asks, false) + "Bytes(request))?) { Ok(answer) { return Ok(answer) } Err(reason) { return Err(\"INTERNAL: \" + reason) } }\n}\n"
+        }
+    }
+    return out
+}

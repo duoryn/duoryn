@@ -43,6 +43,11 @@ fn requestCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__answerLater")
         return 0
     }
+    if named(id, "holdRequests") && sig == 1 {
+        effect(128)
+        runtime("__holdRequests")
+        return 0
+    }
     if named(id, "requestSecure") && sig == 0 {
         effect(128)
         runtime("__requestSecure")
@@ -67,6 +72,11 @@ fn requestCall(id: Int, sig: Int) -> Int uses workspace, console {
         effect(128)
         runtime("__bodyTooLarge")
         return 2
+    }
+    if named(id, "receiveBody") && sig == 11 {
+        effect(128)
+        runtime("__receiveBody")
+        return typeOf(2, 4)
     }
     if named(id, "clientGone") && sig == 0 {
         effect(128)
@@ -101,6 +111,11 @@ fn answerCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "sendPart") && sig == 4 {
         effect(128)
         runtime("__sendPart")
+        return 2
+    }
+    if named(id, "sendTrailer") && sig == 33 {
+        effect(128)
+        runtime("__sendTrailer")
         return 2
     }
     if named(id, "startSocket") && sig == 33 {
@@ -277,6 +292,11 @@ fn connectionCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__keepConnection")
         return 2
     }
+    if named(id, "keepConnection") && sig == 12 {
+        effect(4096)
+        runtime("__keepSpeaking")
+        return 2
+    }
     if named(id, "markConnection") && sig == 111 {
         effect(4096)
         runtime("__markConnection")
@@ -311,6 +331,61 @@ fn connectionCall(id: Int, sig: Int) -> Int uses workspace, console {
         effect(4096)
         runtime("__askConnection")
         return typeOf(2, 4)
+    }
+    if named(id, "watchConnection") && sig == 122 {
+        effect(4096)
+        runtime("__watchConnection")
+        return 2
+    }
+    if named(id, "watchedConnections") && sig == 1 {
+        effect(4096)
+        runtime("__watchedConnections")
+        return typeOf(1, 1)
+    }
+    if named(id, "passVisitors") && sig == 0 {
+        effect(128)
+        runtime("__passVisitors")
+        return 0
+    }
+    if named(id, "visitorsPass") && sig == 0 {
+        effect(128)
+        runtime("__visitorsPass")
+        return 2
+    }
+    if named(id, "visitorRules") && sig == 0 {
+        effect(128)
+        runtime("__visitorRules")
+        return typeOf(1, 1)
+    }
+    if named(id, "visitorDoor") && sig == 0 {
+        effect(128)
+        runtime("__visitorDoor")
+        return 1
+    }
+    if named(id, "nextVisitor") && sig == 1 {
+        effect(128)
+        runtime("__nextVisitor")
+        return 1
+    }
+    if named(id, "openInside") && sig == 1 {
+        effect(128)
+        runtime("__openInside")
+        return typeOf(2, 1)
+    }
+    if named(id, "moveInside") && sig == 11 {
+        effect(128)
+        runtime("__moveInside")
+        return 2
+    }
+    if named(id, "insideNumber") && sig == 1 {
+        effect(128)
+        runtime("__insideNumber")
+        return 1
+    }
+    if named(id, "insideOpen") && sig == 1 {
+        effect(128)
+        runtime("__insideOpen")
+        return 2
     }
     if named(id, "openDatagrams") && sig == 31 {
         effect(128)

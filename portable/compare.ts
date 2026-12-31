@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compile, program, runWasm } from "./host";
+import { compile, runWasm } from "./host";
 import { translate } from "./translate";
 
 const native = resolve("duoryn");
@@ -45,9 +45,9 @@ for (const [name, source] of programs) {
 	same++;
 	// An example that waits for a minute
 	if (/sleepMillis\(\d{5,}\)/.test(source)) continue;
-	const { wasm, workspace } = program(other.image);
-	const second = runWasm(wasm, workspace, "one\ntwo\n", ["3", "4"]);
-	if (/needs? Duoryn for Linux/.test(second.stderr)) continue;
+	const second = runWasm(translate(other.image), "one\ntwo\n", ["3", "4"]);
+	// What only Linux has: the network, other programs and processes
+	if (/needs? Duoryn for Linux|the system does not offer this|cannot start another process/.test(second.stdout + second.stderr)) continue;
 	const first = spawnSync("./program", ["3", "4"], { cwd: folder, input: "one\ntwo\n", timeout: 20000 });
 	const told = [first.status, first.stdout.toString(), first.stderr.toString()];
 	run++;

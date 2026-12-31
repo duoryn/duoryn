@@ -440,7 +440,7 @@ This prints `84 after 3 attempts`. The rules:
 - A function can call itself with its own parameter. With a new `=>` in each step it would need code without an end, which is an error.
 - `serveHttp`, `runEvery` and `parallelMap` call their function in another process. It has the variables around it as they were at that call, and it cannot change them. A connection or a listener that `main` has opened belongs to `main` alone, so its number is of no use there. Open it in the function that needs it.
 
-The compiler makes a version of the function for each argument, so nothing is looked up while the program runs. A body that is used once stands in the place of its call and costs the same as a loop written by hand. The variables that a body uses count as parameters, and a function has at most 16 of them.
+The compiler makes a version of the function for each argument, so nothing is looked up while the program runs. A body that is used once stands in the place of its call and costs the same as a loop written by hand. A body can read any number of variables around it. When it changes one of them, all that it uses count as parameters, of which a function has at most 16.
 
 ### Functions as values
 
@@ -478,6 +478,7 @@ fn main() uses console, net {
 The value is what stands behind `=>`, the name of a function, or another such value. It is called like every function: `f(x)`, `route.handle(request)`, `steps[i](text)`, `greeting("Ada")(request)`. The rules:
 
 - The type has to be known, from the field, the result, the parameter or the variable: `let f: fn(Int) -> Int = x => x + 1`.
+- It can call itself by the name behind `let`: `let f: fn(Int) -> Int = n => if n < 2 { 1 } else { n * f(n - 1) }`.
 - What stands behind `=>` keeps the variables that it reads as they are at that moment. A later change of the variable does not reach it, and it cannot change them. Give a new value back as the result instead, as in `total = add(total, 5)`.
 - The type tells the permissions: `fn(Text) uses files`, `fn()` for `console`, `fn() uses none` for nothing. Whoever calls the function declares them. Whoever only holds it needs none.
 - Such values have no equality and no JSON. Compare a name or a number that stands beside the function.
@@ -686,7 +687,7 @@ Method syntax places the receiver first. `data.take(8)` and `take(data, 8)` call
 
 ## Parallel work
 
-`items.parallelMap(work)` gives the results of a function for all items of a list, in their order, and uses every processor for it, up to 64:
+`items.parallelMap(work)` gives the results of a function for all items of a list, in their order, and uses every processor for it:
 
 ```duoryn
 fn words(page: Text) -> Int { return page.split(" ").len }
@@ -699,11 +700,44 @@ fn main() {
 }
 ```
 
-The function has one parameter and is a name or stands behind `=>`, where it can use the variables around it. Its result may have any type, also a record, a list, a map or a Result, and comes back as a copy. Lists, records and variants in it can nest up to 1000 levels deep. Every processor gets a process with a copy of the program's memory, so a function sees all values that its item leads to and changes nothing outside. It can use no permission, neither files nor the network. The compiler checks this, also for the functions that it calls. The processes take items until none is left, a slow item holds up only its own process.
+The function has one parameter and is a name or stands behind `=>`, where it can use the variables around it. Its result may have any type, also a record, a list, a map or a Result, and comes back as a copy. Lists, records and variants in it can nest up to 1000 levels deep. Every processor gets a process with a copy of the program's memory, so a function sees all values that its item leads to, and its changes of variables do not come back. The processes take items until none is left, a slow item holds up only its own process.
 
-When the function fails for one item, the others stop and the reason names it: `item 3 of parallelMap failed: report.duo:12: division by zero`. The whole work may take 30 seconds. `items.parallelMap(work, 120000)` allows two minutes, and up to 86,400,000 ms are possible.
+When the function fails for one item, the others stop and the reason names it: `item 3 of parallelMap failed: report.duo:12: division by zero`. The whole work may take 30 seconds. `items.parallelMap(work, 120000)` allows two minutes, and up to 86,400,000 ms are possible. A third number says how many processes work at most: `items.parallelMap(work, 30000, 4)` leaves the other processors of a server to other requests. With 0 it is one for each processor.
 
-Starting the processes takes less than a millisecond, and more in a program with a lot of data in memory. So all items together should be work for several milliseconds. See [parallel.duo](../examples/parallel.duo).
+The function can read and write files, use the clock, random numbers, a store and `workspace`, and print. The function around it needs the same permissions. `input`, `net`, `connect` and `process` are not possible, because the processes have no sockets in common with their caller. What belongs to the program behaves like this:
+
+| | In the function |
+| --- | --- |
+| Shared memory: `shareMemory`, `mapShared`, `shareWork` | The same for all. Writes come back at once. |
+| Other cells of `workSet` | A copy, as with variables |
+| Files that the caller opened with `openFile` | Open under the same number. `writeAt` in several processes is fine for different places. Only the caller can call `syncFile`, once after `parallelMap`, and so it learns of every write that failed. |
+| Files that the function opens | Its own. They close at the end of the process, and their numbers mean nothing to the caller. |
+| A lock from `lockFile` | It stays with the caller for the whole time. The function cannot take another one then, nor replace the locked file. Without a lock of the caller it can take its own. |
+| `exitProgram` | It ends only this process, and `parallelMap` gives an error. |
+
+When an item fails or the time is over, all processes are stopped wherever they are. Variables are safe from that, but shared memory and files opened with `openFile` keep what was written until then, also half of a longer write. So let the caller mark a result as complete, after `parallelMap` has given `Ok`.
+
+Starting takes about 0.3 milliseconds for one process and 0.8 for sixteen on as many processors, because those that are there already help to start the others. Data in variables make it slower, because the system prepares a copy: with 30 MB it is about 2 milliseconds for one and 6 for sixteen, and with 200 MB about 20 and 50. Shared memory costs nothing, whatever its size. So all items together should be work for several milliseconds. See [parallel.duo](../examples/parallel.duo).
+
+### Waiting for several things
+
+`together` calls several functions and gives their results in the same order. While one waits for a server, a database or a time, the others go on, so all of them take as long as the slowest one:
+
+```duoryn
+fn price(item: Text) -> Int uses clock {
+    sleepMillis(20)
+    return item.len
+}
+
+fn main() uses clock, console {
+    print(toJson(together([() => price("tea"), () => price("coffee")])))
+    print(toJson(["bread", "salt", "rice"].togetherMap(price)))
+}
+```
+
+`togetherMap` hands every item to one function. The results may have any type, and all have the same one. A `Result` stays a `Result`, so one failure does not end the others.
+
+The functions run in the same process, one at a time. Another one gets its turn only where a function waits: in `sleepMillis`, for the answer of a server and for a free connection. So work without waiting is not faster this way, `parallelMap` is for that. At most 32 functions are at work at the same time, and `together(functions, 100)` allows 100. Each of them has a stack of its own. A function may call `together` itself. When one ends the program with a failure, all of them end.
 
 ## Files and names
 
@@ -736,8 +770,9 @@ The compiler carries these modules. Load one with `use NAME`.
 | `http` | The records `Request`, `Response` and `Message`, `jsonResponse(status, text)`, and `serverState()` with the state of the server. `Response { body: text }` has the status 200 and the type `text/plain`. The body is `Bytes`, where a `Text` can stand as well. In a test `Request { path: "/orders" }` is a `GET` without a body. |
 | `web` | `staticFile(root, request)` with validators, byte ranges and compression, `compressed(response)`, `negotiated(type)`, `queryValue(name)`, `formFields(text)`, `formValues(text, name)`, `formParts(request)` for a `List<FormPart>`, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for texts in a page, `lossyText(bytes)`, `cookie(name)`, `setCookie(name, value, seconds)`, `sendCookie(cookie)`, `headerList(name)`, `headerHas(name, word)`, `sameOrigin()`, `openSocket(request, tag)`, `httpDate(seconds)`, `mimeType(name)`, `publicPath(path)` |
 | `https` | `useCertificate(chain, key)` before `serveHttp` lets a server answer `https` and `wss` requests itself, see [a server with https](#a-server-with-https) |
+| `certificates` | `selfSignedCertificate(names, days)`, `newAuthority(name, days)`, `signedCertificate(authority, names, days)` and `certificateRequest(names, key)`, see [certificates of your own](#certificates-of-your-own) |
 | `csv` | `csvRows(text, separator)`, `csvMaps(text, separator)`, `csvText(rows, separator)`, `csvLine(fields, separator)`. See [CSV files](#csv-files). |
-| `unicode` | `plainLetters(text)` for a text without accents. Two words that differ only in capitals and accents have the same `plainLetters(text.lower())`, which is what a search needs. |
+| `unicode` | `plainLetters(text)` for a text without accents. Two words that differ only in capitals and accents have the same `plainLetters(text.lower())`, which is what a search needs. `nfc(text)` gives the usual form of a text whose accents are characters of their own, `nfd`, `nfkc` and `nfkd` the other three forms of Unicode. Compare names of users and keys in one of these forms. |
 | `utf16` | Positions, lengths and order of texts as JavaScript, Java and editors count them: `utf16Length(text)`, `utf16Slice(text, from, to)`, `tryUtf16Slice(text, from, to)`, `utf16At(text, at)`, `utf16Position(text, place)`, `utf16Units(text)`, `utf16Text(units)` and `utf16Compare(a, b)`. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript. |
 | `json` | The type `Json` for [JSON](#json) whose form nobody knows before, `jsonAt(value, place)`, `jsonText`, `jsonInt`, `jsonFloat` and `jsonBool`. `toJson` and `fromJson` need no module. |
 | `cron` | `parseCron(text)` and `nextRun(cron, zone, after)` tell when a cron expression comes up next. For work at such times see [schedules](#schedules). |
@@ -748,14 +783,17 @@ The compiler carries these modules. Load one with `use NAME`.
 | `postgres` | `postgresAt(url)`, `pgSelect<T>(db, sql, values)` for rows as records, `pgQuery(db, sql, values)`, `pgValue(rows, row, column)`, `pgQueryAll(db, statements)` with `pgStatement(sql, values)` and `pgRecords<T>(answer)` for several statements in one round trip, and `pgBegin(db)`, `pgSelectOn<T>(id, db, sql, values)`, `pgQueryOn(id, db, sql, values)`, `pgFinish(id, db)` for transactions. See [PostgreSQL](#postgresql). |
 | `mysql` | `mysqlAt(url)`, `mysqlSelect<T>(db, sql, values)` for rows as records, `mysqlQuery(db, sql, values)`, `mysqlValue(rows, row, column)`, and `mysqlBegin(db)`, `mysqlSelectOn<T>(id, db, sql, values)`, `mysqlQueryOn(id, db, sql, values)`, `mysqlFinish(id, db)` for transactions, also for MariaDB. See [MySQL and MariaDB](#mysql-and-mariadb). |
 | `redis` | `redisAt(url)`, `redisCommand(db, words)`, `redisAll(db, commands)`, `redisGet`, `redisSet` and more, see [Redis](#redis) |
+| `mqtt` | Messages of devices and between programs: `mqttSend(server, messages)`, `mqttOpen(server)`, `mqttListen(client, topics, quality)`, `mqttNext(client, millis)`, see [MQTT](#mqtt) |
+| `kafka` | Records of topics in Kafka: `kafkaSend(server, records)`, `kafkaListen(server, group, topics)`, `kafkaNext(reader, millis)`, see [Kafka](#kafka) |
 | `proxy` | Let another server answer a request: `passOn(request, PassTo { server: "127.0.0.1:3000" })`, see [passing requests on](#passing-requests-on) |
 | `udp` | Packets over UDP: `openUdp(host, port)`, `nextPacket(id, millis)`, `sendPacket(id, address, data)`, `packetPlace(address)`, see [UDP packets](#udp-packets) |
 | `websocket` | A client: `connectSocket(SocketRequest { url: url })`, `nextMessage(socket, millis)`, `sendMessage(socket, text)`, see [WebSocket connections to others](#websocket-connections-to-others) |
 | `mail` | `mailServer(url)` and `sendMail(server, message)`, see [sending mail](#sending-mail) |
 | `s3` | `s3Put`, `s3Get`, `s3PutFile`, `s3GetFile`, `s3List`, `s3Link` and more for stores that speak the S3 protocol, see [files in an object store](#files-in-an-object-store) |
 | `quantum` | [Keys and signatures](#keys-and-signatures) that withstand quantum computers too: `mlkemKey`, `mlkemWrap`, `mlkemOpen`, `mldsaKey`, `mldsaSign` and `mldsaSigned`, and the strongest level with `mlkem1024Key`, `mlkem1024Wrap`, `mlkem1024Open`, `mldsa87Key`, `mldsa87Sign` and `mldsa87Signed` |
-| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256`, `hmacSha256`, `blake2b`, `argon2id`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `fromHex`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` exists for old protocols only. |
-| `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `decompress(encoding, bytes, most)` for `"gzip"`, `"deflate"` and `"raw"`, where more than `most` bytes are an error, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
+| `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256`, `sha384`, `sha512`, `hmacSha256`, `hmacSha384`, `hmacSha512`, `blake2b`, `argon2id`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `fromHex`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` and `md5` exist for old formats and protocols only: neither is secure. |
+| `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `decompress(encoding, bytes, most)` for `"gzip"`, `"br"`, `"deflate"` and `"raw"`, where more than `most` bytes are an error, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
+| `unpack` | `unpackZstd(data, most)`, `unpackLz4(data, most)` and `unpackSnappy(data, most)` for what other programs have packed, and the digests `xxh64` and `xxh32` that find faults |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
 | `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text. `startCommand(command)` lets a program run beside this one, `statusOf(id)` and `stopCommand(id, millis)` look after it |
 | `decimal` | Exact decimal numbers of any size, such as `let price: Decimal = 0.1`, with `+`, `-`, `*` and comparisons, `decimal(value)`, `dividedBy`, `rounded`, `decimalFixed`, `shares` and more. See [money and other exact numbers](#money-and-other-exact-numbers). |
@@ -798,6 +836,87 @@ Up to 1,024 requests wait at the same time beside the workers, and later ones wa
 A request that waits for something that another process of the same program does needs no process at all, see [answers that come later](#answers-that-come-later).
 
 A request that computes for long gives up its place in the same way, so short ones still get through. The server notices it after about half a second at most, or after 50 milliseconds when others compute already. That also holds for `parallelMap` and for programs that `runProgram` starts. The processors do not get more by that: long calculations share them, and each one takes longer. So when more than eight of them compute for each processor, the next ones are given more time before another process stands in for them. On four processors the first 32 give up their place soon, the next four after 200 milliseconds, then after 0.8 and 3.2 seconds, and so on up to half of the time limit of `serveHttp`. Until then a short request can have to wait. These requests count towards `waitLimit` and appear in `serverState()` as waiting. At the limit they keep their worker, and with `waitLimit(0)` they always do. While a request computes, the time limit of `serveHttp` leaves out the time in which it had to wait for a processor, except with `waitLimit(0)`. So it does not fail because others compute too, but it can take longer than the limit, up to twenty times as long when the processors are very busy. All other waiting counts, also for a disk, for `parallelMap` or for a program. For calculations of many seconds, a job with `runEvery` is the better place.
+
+### A pause for new requests
+
+A program that allows only so many requests at a time or in a second can let the others wait without a process. `holdRequests(until)` tells all workers of the server not to begin with a request before this time of `monotonicNanos()`:
+
+```duoryn
+use http
+
+const NEXT = 0
+const EACH = 50000
+
+// 20,000 requests in a second. Each one takes the next free time.
+fn turn() uses workspace, net, clock {
+    while true {
+        let now = monotonicNanos()
+        let last = workGet(NEXT)
+        let own = max(last, now)
+        if !workSwap(NEXT, last, own + EACH) { continue }
+        // Those that nobody has begun with wait in their connections, and this one here.
+        if own - now > 1000000 {
+            holdRequests(own)
+            sleepMillis((own - now) / 1000000)
+        }
+        return
+    }
+}
+
+fn handle(_req: Request) -> Response uses workspace, net, clock {
+    turn()
+    return Response { body: "hello" }
+}
+
+fn main() uses workspace, net, clock {
+    listen(8080)?
+    shareWork(0, 512)
+    serveHttp(handle, 8)
+}
+```
+
+Requests that have begun go on, and so do answers that come later, functions of `runEvery` and WebSockets. The server also accepts new connections. Afterwards those that waited begin in the order in which they came, and one that comes meanwhile stands behind them. The last call counts, whoever makes it: a later time makes the pause longer, an earlier one shorter, and 0 ends it. When the server is asked to stop, the pause ends by itself. It is meant for milliseconds: for a pause of seconds an answer with the status 503 is better, because the client then knows about it.
+
+### Large uploads
+
+Usually a handler begins when the whole body of a request is there, up to 1 MiB or what `bodyLimit` says. For large files and long streams it can read the body itself while it comes in. A rule in `main` says for which requests:
+
+```duoryn
+use http
+
+fn store(_req: Request) -> Result<Int> uses net, files {
+    var size = 0
+    writeFile("upload.new", "")?
+    let file = openFile("upload.new", true)?
+    while true {
+        let part = receiveBody(262144, 10000)?
+        if part.len == 0 { break }
+        size += part.len
+        if size > 5000000000 { return Err("at most 5 GB") }
+        writeAt(file, size - part.len, part)?
+    }
+    syncFile(file)?
+    closeFile(file)?
+    return Ok(size)
+}
+
+fn handle(req: Request) -> Response uses net, files {
+    return match store(req) {
+        Ok(size) { Response { status: 201, body: intText(size) + " bytes" } }
+        Err(reason) { Response { status: 400, body: reason } }
+    }
+}
+
+fn main() uses net, files {
+    listen(8080)?
+    bodyInParts(req => req.path == "/upload")
+    serveHttp(handle, 8)
+}
+```
+
+`receiveBody(max, millis)` gives what has come, at most `max` bytes, and empty bytes at the end. A client that sends faster than the handler reads is held back, so a body of any size needs only the memory of one part. The handler counts the bytes itself, because `bodyLimit` does not hold here. The time limit of `serveHttp` starts anew after every 4 KiB: an upload may take hours, and a client that only sends a byte now and then may not. A waiting handler is one of those that `waitLimit` counts.
+
+The handler can answer while the body still comes, also in parts, so both sides can talk at the same time. If it ends without reading everything, the client gets the answer and then the connection ends. That is also the way to refuse an upload by its headers. A client that sends `Expect: 100-continue` then sends nothing at all.
 
 ### Answers that come later
 
@@ -1020,6 +1139,34 @@ The second line prints `Your parcel...`. The modules of the compiler do the same
 
 Use a simple `[dependencies]` section with one line for each package. Each file is loaded once, and two packages may contain files of the same name. Your program may use names that a standard module has too: your code then means yours, and the standard modules keep their own. A package cannot take the place of anything that way. When a package and a standard module have the same name, the compiler asks which one you mean, as in `prices.total(...)`, and an operation of the language goes before a function of a package that takes the same values. Imports never download packages or run setup scripts.
 
+### Packages of others
+
+A package that others use is a folder with `src/lib.duo` and a name and a version in its `duoryn.toml`:
+
+```toml
+[package]
+name = "prices"
+version = "1.2.0"
+```
+
+`duoryn pack` checks it and writes `prices-1.2.0.duopack` with the sources, `duoryn.toml`, `README.md` and `LICENSE`. Put this file on any server with https, or give it away as it is. Somebody else adds it like this, with the permissions that it may have:
+
+```sh
+duoryn add prices https://example.org/prices-1.2.0.duopack files clock
+```
+
+The sources then stand in the folder `packages/prices`, and the line in `duoryn.toml` has the version and a SHA-256 of all files:
+
+```toml
+[dependencies]
+prices = { path = "packages/prices", version = "1.2.0", sum = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", from = "https://example.org/prices-1.2.0.duopack", uses = ["files", "clock"] }
+```
+
+- **Every build compares the files with this sum.** One changed byte is the error [E115](errors.md#e115-a-published-package-has-other-files). `duoryn pack` prints the sum, so its author can publish it at a second place, and you can compare.
+- **What a package needs itself comes along**, from the lines in its own `duoryn.toml` and with their sums. A program has one version of each package. When two packages need different ones, the command says so.
+- `duoryn add` alone fetches what is missing in `packages`, for example after a fresh checkout. The same command with a new file or address changes the version, and the permissions stay unless you name others.
+- Only `duoryn add` uses the network. A package never runs a script.
+
 Run `duoryn lock [FILE]` to save the source bytes of imported modules beside the entry file in `duoryn.lock`. The snapshot excludes the entry file and includes the transitive imports in load order. It may contain private source, so review it before sharing. Run `duoryn lock [FILE] --check` to verify the snapshot before a build. Build, run, test, simulate and profile also verify an existing lock. When a source differs, the message names the file. After reading an intended change, run `duoryn lock [FILE]` again. An application without a lock still builds. From a project root, `duoryn add webtext ../duoryn-packages/webtext` adds a local dependency, `duoryn tree [FILE] --json` shows resolved modules and `duoryn remove webtext` edits the manifest. Add `use webtext` in source to load it.
 
 ## Tests
@@ -1095,6 +1242,29 @@ fn main() uses net, console {
 
 It can also stand in for a service of somebody else: write a small handler that answers like it, and give its address to the code under test. A test may start several servers. Each has a free port and two workers, and the clock of the test holds for them too. Settings such as `bodyLimit` belong in front of `testServer`, like in front of `serveHttp`. After `useCertificate` the address starts with `https://localhost`. When the test ends, its servers end before its folder disappears.
 
+### A debugger
+
+`duoryn build app.duo --debug` makes a program for `gdb`, which stops at a line and shows the variables:
+
+```text
+$ gdb ./app
+(gdb) break app.duo:12 if total > 100
+(gdb) run
+(gdb) info locals
+(gdb) print person.name
+(gdb) backtrace
+(gdb) next
+```
+
+`break area` stops at the start of a function, `step` goes into the next call, `finish` out of it, and `print` also takes one item or field, as in `print people[2].home`. An enum, an Option and a Result show the number of their variant and its values. A map shows its `keys` and `values` in the order of insertion.
+
+- A text, a list or a record is given back right after its last use. From there on `gdb` calls it `<optimized out>`, just as a variable whose block has ended.
+- Inside a record a text, a list or another record appears as an address. `print person.tags` shows what stands there.
+- A text that is still in several pieces, as after joining long parts, appears as an empty one.
+- The program does exactly what it does without `--debug`, but it can take twice as long and the file is larger. Build the one for your users without it.
+
+Editors that work with `gdb` show the same in their own windows.
+
 ### Tests with random values
 
 A test can have parameters. Then it says something that holds for all values, and `duoryn test` runs it 100 times with different ones:
@@ -1141,7 +1311,7 @@ The server finds the program of a module by itself: an open document or a file i
 VS Code needs the extension in [editors/vscode](../editors/vscode/README.md), which adds colours and commands to run a program and its tests. Each [release](https://github.com/duoryn/duoryn/releases) has it as a file, and `python3 editors/vscode/package.py build` makes the same one from the sources:
 
 ```sh
-code --install-extension duoryn-0.20.0.vsix
+code --install-extension duoryn-0.21.0.vsix
 ```
 
 In Neovim 0.11 and later these lines are enough:
@@ -1386,7 +1556,7 @@ The module `pattern` offers these functions. A backslash is written twice in a t
 | `pattern(text)` | A pattern that stands in the program. A mistake in it stops the program. A `pattern("...")` inside of a function is prepared once, not at every call. |
 | `tryPattern(text)` | A pattern from outside, such as a search field. The error names the place: `wrong pattern at position 2: a set without an end` |
 | `matches(p, text)` | Whether the pattern matches somewhere. With `^` in front and `$` at the end it has to match the whole text. |
-| `firstMatch(p, text)`, `matchFrom(p, text, start)` | The first match, in the whole text or from this byte on, as an `Option<PatternMatch>`. Its `start` and `end` are positions of bytes, as in `text.slice`. `groups[0]` is the matched text and `groups[1]` that of the first pair of parentheses. A group without a part in the match is empty. |
+| `firstMatch(p, text)`, `matchFrom(p, text, start)` | The first match, in the whole text or from this byte on, as an `Option<PatternMatch>`. Its `start` and `end` are positions of bytes, as in `text.slice`. `groups[0]` is the matched text and `groups[1]` that of the first pair of parentheses. A group without a part in the match is empty. `places` has the start and the end of each group, those of `groups[i]` at `2 * i` and `2 * i + 1`. Both are -1 when it took no part, which tells it from a group that matched nothing. |
 | `allMatches(p, text)` | All matches from left to right, without overlaps |
 | `namedGroup(p, found, name)` | The text of the group `(?<name>...)` |
 | `replaceMatches(p, text, new)` | The text with every match replaced. `$1` or `$<name>` in the new text stands for a group, `$&` for the match and `$$` for a dollar sign. |
@@ -1454,10 +1624,34 @@ prices.total({ cents: [1250, 399] }); // { net: 1649, tax: 313 }
 - **Which functions.** All functions of the file itself that are not `private`. The file can use modules, and `use` alone does not offer their functions. Parameters and results have a type with a [JSON form](#json). For `Bytes` use a Text such as `base64(data)`.
 - **Values.** They arrive as JSON describes them: a record is an object, a list an array, `None` is `null`, and an enum a text or an object. A field with a default value and an `Option` may be missing. TypeScript finds a wrong value while you write, and Duoryn checks each one again when the call arrives.
 - **Large numbers.** A number of JavaScript holds an Int exactly up to 2^53 and a `Decimal` with up to 15 digits. A result that it would round is a `RangeError` instead. Let such values travel as Text. A parameter of the type `Decimal` also takes a string such as `"19.99"`.
-- **Errors.** An `Err` becomes a `DuorynError` with the reason as its message. When a function stops because of a mistake, such as an index outside of a list, the error has the file and the line, and its field `failed` is true. The next call works as usual.
-- **Time and memory.** A call blocks until its result is there. A small one takes about 10 microseconds. The memory stays with the library for the next call, about 13 MB for each `load`, unless a call needed more than 64 MB.
-- **Cryptography.** Digests, `encryptBytes`, `decryptBytes` and the module `quantum` work in a browser too, so a page can agree on a key with your server that also withstands quantum computers. An `mlkem1024Wrap` or an `mldsa87Sign` takes about 10 to 20 milliseconds there, and 64 KiB about 15. Signatures with elliptic curves and RSA need Linux.
-- **Permissions.** The console, the clock and random numbers work, and `print` writes to `console.log`. Files, the network and other programs need Linux, and a function that uses them fails when somebody calls it.
+- **Errors.** An `Err` becomes a `DuorynError` with the reason as its message. When a function stops because of a mistake, such as an index outside of a list, the error has the file and the line, and its field `failed` is true. The next call works as usual, unless the library keeps something.
+- **Time and memory.** A call blocks until its result is there. A small one takes about 10 microseconds. The memory stays with the library for the next call, about 13 MB for each `load`. It can use up to 256 MB, and `--max-memory 1024` behind `build` allows it another amount in MiB, up to 4096.
+- **Cryptography.** Digests, `encryptBytes`, `decryptBytes` and the module `quantum` work in a browser too, so a page can agree on a key with your server that also withstands quantum computers. An `mlkem1024Wrap` takes about 0.3 milliseconds there, an `mldsa87Sign` about 4, and `encryptBytes` for 64 KiB about 0.2. Signatures and key agreement with elliptic curves take about a millisecond, and a signature with RSA some ten.
+- **What stays.** Variables outside of functions, the cells of `workGet`, the shared memory and open files are still there at the next call. So a library can open its files once and answer many calls with them. When a function with `uses workspace` or `uses files` stops because of a mistake, what it kept is half done. So the library ends, every later call says so, and `load` makes a new one. `close(prices)`, which stands beside `load` in the module, closes the files and gives the locks back.
+- **Permissions.** The console, the clock and random numbers work, and `print` writes to `console.log`. Files work in Node.js, Bun and Deno, with [a few differences](../portable/README.md#files), and in a browser as the next section shows. The network and other programs need Linux, and a function that uses them fails when somebody calls it.
+
+### Files in a browser
+
+A library can also keep files in a browser, so a page has its data without a server. They stand in the folder that the browser keeps for each website, and no other website can read it. This works in a dedicated worker of a page with `https`, because only there a function can write and wait for the disk:
+
+```js
+// worker.js, which the page starts with new Worker("worker.js", { type: "module" })
+import load, { browserFiles, close } from "./notes.js";
+
+const files = await browserFiles("notes");
+const notes = load(await WebAssembly.compileStreaming(fetch("notes.wasm")), files);
+notes.add("buy bread"); // a function with uses files, which writes to /notes.txt
+
+// At the end, so that somebody else can have the files
+close(notes);
+await files.close();
+```
+
+- **One owner.** Each name is a set of files of its own, and only one worker can have it. While another tab has the page open, `browserFiles` fails at once and says so. When the tab closes or crashes, the name is free again.
+- **What is safe.** As on Linux, `syncFile` and `writeFile` return when the browser says that the data is on the disk. After a crash the names of the files are those of the last such moment or later, and never half of a change.
+- **New files.** A browser opens files only between two calls, so some empty ones stand ready. One call can make up to 64 new files, and `browserFiles("notes", { spare: 500 })` allows more. A file above that is an `Err`, as is a disk or a website without room.
+- **Speed.** A small change with `syncFile` takes about 0.3 ms in Chromium, and some milliseconds in Firefox and Safari. The first `browserFiles` for a name takes up to a second in Firefox.
+- **How long they stay.** A visitor can delete them together with the data of the website, and so can a browser that needs room. `navigator.storage.persist()` asks it not to do that by itself.
 
 `duoryn doc FILE --json` describes the same functions and all types in them for other tools.
 
@@ -1504,11 +1698,17 @@ fn main() uses connect, files, clock, random, console {
 
 `fetch(request)` sends one request and returns the whole answer as a `Result`. Any status is an `Ok`. `fetchAll(requests)` sends several at the same time, so three calls of 50 ms take about 50 ms. The results stand in the order of the requests. Each one is a `Result` of its own, and a slow or broken server does not touch the answers of the others. Name lookup, connection, TLS handshake and large bodies all go on side by side. Up to 32 requests of one call are under way at once, and the next one starts as soon as another is done. `fetchAllWith(requests, 200)` sets another number.
 
-A `FetchRequest` needs a `url`. The other fields are `method`, `"GET"` if you leave it out, `headers` with entries such as `"Accept: text/plain"`, `body`, `timeoutMillis`, `maxBytes` for the answer, 8 MiB unless you choose another limit, `gateway` and `roots`. `fetchRequest(method, url, body)` is the short form for a request with a body. The time limit covers everything from the start of this request to the last byte of its answer, ten seconds unless you choose another one.
+A `FetchRequest` needs a `url`. The other fields are `method`, `"GET"` if you leave it out, `headers` with entries such as `"Accept: text/plain"`, `body`, `timeoutMillis`, `maxBytes` for the answer, 8 MiB unless you choose another limit, `gateway`, `roots` and `onlyPublic`. `fetchRequest(method, url, body)` is the short form for a request with a body. The time limit covers everything from the start of this request to the last byte of its answer, ten seconds unless you choose another one.
 
 Connections stay open for later requests to the same server, in every worker. A server may close such a connection just when it is used again. `GET`, `HEAD`, `PUT`, `DELETE` and `OPTIONS` then go out a second time. For the others the result is `connection closed before the response`, since nobody knows whether the server has seen the request.
 
+**With `http2: true`** the requests of one `fetchAll` to the same server share a connection, so a hundred of them need one TLS handshake instead of a hundred. Over `https` the server chooses, and one that only knows HTTP/1.1 is asked with that. With an `http` address nobody can ask before, so the server has to know HTTP/2. `trailers` in the answer are headers behind its body. When a server says that it has not touched a request, that request goes out again, up to five times within its time limit. A server that wants fewer at once gets half as many. For a single request over a connection that is open already, HTTP/1.1 is just as fast.
+
 `fetch` does not follow redirects. A status such as 302 comes back as it is, and `fetchedHeader(response, "Location")` has the new address, which you check before you go there. A request names itself `User-Agent: Duoryn`. An entry `"User-Agent: shop/2"` in `headers` replaces that, and `"Host: name"` replaces the host of the address. `Content-Length`, `Connection` and other headers about the connection itself belong to `fetch`, which refuses them.
+
+`fetchPacked(request)` asks the server for a compressed answer and unpacks it, up to `maxBytes`. For the answers of `fetchAll` there is `unpackedResponse(response, most)`, with `"Accept-Encoding: br, gzip"` in the `headers` of the requests.
+
+**When a visitor chooses the URL**, as for a webhook or a preview, set `onlyPublic: true`. The request then refuses this machine, private networks and every other address that does not belong to the public internet, such as the one with which a cloud tells its secrets. `fetch` checks the very address to which it connects, so a name that leads elsewhere a moment later does not help. A redirect is a new request with a new check. `isPublicAddress("10.0.0.7")` tells the same about one address. A public address of this machine itself counts as public.
 
 A reason says what has happened, at which step, and with which server:
 
@@ -1791,7 +1991,7 @@ have by default, a value that does not fit is an error.
 
 ### Encryption and passwords of MySQL
 
-Every host but this machine needs TLS 1.3 and a certificate for its name. Name
+Every host but this machine needs TLS and a certificate for its name. Name
 an authority of your own with `?roots=/etc/app/ca.pem`.
 
 | In the address | Effect |
@@ -1878,7 +2078,7 @@ fn main() uses net, connect, files, clock, random, console {
 
 | Function | Meaning |
 | --- | --- |
-| `redisAt(url)` | Reads `redis://user:password@host:6379/0`, `rediss://` for TLS 1.3 or `unix:///run/redis.sock?db=0` |
+| `redisAt(url)` | Reads `redis://user:password@host:6379/0`, `rediss://` for TLS or `unix:///run/redis.sock?db=0` |
 | `redisCommand(db, ["HSET", "cart/7", "tea", "2"])` | Any command. The answer is `Nothing`, `Number(value)`, `Data(value)`, `Items(items)` or `Refused(reason)`. Each word arrives as it is, so a value can never become another command. |
 | `redisGet`, `redisSet`, `redisSetNew`, `redisDelete`, `redisIncrement`, `redisExpire`, `redisPublish` | The most frequent commands with fitting results. `redisSet(db, key, value, 60000)` keeps a value for one minute, and 0 keeps it for good. |
 | `redisAll(db, commands)` | Many commands in one round trip, with one result for each |
@@ -1886,6 +2086,137 @@ fn main() uses net, connect, files, clock, random, console {
 | `redisSubscribe(db, channels)`, `redisReceive(id, db, millis)` | Messages of channels, on a connection of its own. `closeConnection(id)` ends it. |
 
 All workers together keep up to `db.connections` connections open. `db.timeoutMillis` limits a whole call and `db.maxBytes` its answers. After a time-out the command may have run or not, and the module never sends it twice. Commands that change a shared connection, such as `SELECT` or `WATCH`, are an error. Use `EVAL` for a step that depends on a value read before. The module does not follow the redirects of a cluster.
+
+## MQTT
+
+The module `mqtt` speaks to servers for MQTT 5 and 3.1.1, through which devices and programs send each other messages. Every message has a topic such as `house/kitchen/heat`, and the server hands it to all who listen to this topic. This program listens for good and opens a new connection when one ends:
+
+```duoryn
+use mqtt
+
+fn work(server: MqttServer) -> Result<Bool> uses connect, files, clock, random, console {
+    var client = mqttListen(mqttOpen(server)?, ["house/+/heat"], 1)?
+    while true {
+        client = mqttNext(client, 10000)?
+        match client.message {
+            Some(message) { print(message.topic + ": " + lossyText(message.data)) }
+            None {}
+        }
+    }
+}
+
+fn main() uses env, connect, files, clock, random, console {
+    let server = MqttServer { url: environment("MQTT_URL")?, name: "heating", keepsSeconds: 86400 }
+    while true {
+        match work(server) {
+            Ok(_done) {}
+            Err(reason) { eprint(reason) }
+        }
+        sleepMillis(1000)
+    }
+}
+```
+
+The server keeps the topics and messages of the name `heating` for a day while the program is away. Each program needs a name of its own. Go on with the client that comes back from each call, as above.
+
+A server for HTTP publishes without a connection of its own. All its workers share a few that stay open:
+
+```duoryn
+use http
+use mqtt
+
+fn handle(req: Request) -> Response uses connect, files, clock, random, console {
+    match mqttSend(MqttServer { url: "mqtt://127.0.0.1:1883" }, [MqttMessage { topic: "house/door", data: req.body, quality: 1 }]) {
+        Ok(_sent) { return Response { status: 204 } }
+        Err(reason) {
+            eprint(reason)
+            return jsonResponse(503, "\"please try again\"")
+        }
+    }
+}
+
+fn main() uses net, connect, files, clock, random, console {
+    listen(8080)?
+    serveHttp(handle, 8)
+}
+```
+
+| Function | Meaning |
+| --- | --- |
+| `mqttSend(server, messages)` | Publishes and waits until the server has confirmed the messages with a quality of 1 or 2 |
+| `mqttOpen(server)` | A connection of your own, for listening or for many messages |
+| `mqttListen(client, topics, quality)`, `mqttLeave(client, topics)` | Begins or ends to listen. `+` stands for one part of a topic and `#` at the end for all the rest. |
+| `mqttNext(client, millis)` | Waits for the next message, which stands in `message`, or `None` when the time is over |
+| `mqttPublish(client, messages)` | Publishes on this connection |
+| `mqttClose(client)` | Closes it. The server then does not publish the `farewell`. |
+
+With the quality 0 a message can get lost, with 1 it arrives at least once, and with 2 exactly once as long as the connection stands. After a new connection the last ones may come again, so work that must not happen twice needs a mark in the message, for example in a table with a unique column. A message counts as received when the program asks for the next one. When it ends before that, the server sends the message again.
+
+Call `mqttNext` more often than every `alive` seconds, which are 60, because it also tells the server that the program is still there. `mqtts://` stands for TLS, and `roots` names the certificate of an authority of your own. The fields of `MqttServer` set all limits: the time of each step, the size of a message and how many are on their way at once.
+
+## Kafka
+
+The module `kafka` speaks to Kafka from version 2.1 on. A topic keeps records in their order, and any number of groups read them. This program does the work of the group `billing`. Start it several times, and each one gets a share:
+
+```duoryn
+use kafka
+
+fn work(server: Kafka) -> Result<Bool> uses connect, files, clock, random, console {
+    var reader = kafkaListen(server, "billing", ["orders"])?
+    while true {
+        reader = kafkaNext(reader, 1000)?
+        for order in reader.records { print(tryText(order.value)?, order.partition, order.offset) }
+    }
+}
+
+fn main() uses env, connect, files, clock, random, console {
+    let server = Kafka { servers: environment("KAFKA_SERVERS")? }
+    while true {
+        match work(server) {
+            Ok(_done) {}
+            Err(reason) { eprint(reason) }
+        }
+        sleepMillis(1000)
+    }
+}
+```
+
+`servers` names one or more servers of a cluster, such as `one:9092,two:9092`. The module finds the others and goes on when one of them fails. A handler of a server sends like this:
+
+```duoryn
+use http
+use kafka
+
+fn handle(req: Request) -> Response uses connect, files, clock, random, console {
+    match kafkaSend(Kafka { servers: "127.0.0.1:9092" }, [KafkaRecord { topic: "orders", key: Some(req.path), value: req.body }]) {
+        Ok(_sent) { return Response { status: 204 } }
+        Err(reason) {
+            eprint(reason)
+            return jsonResponse(503, "\"please try again\"")
+        }
+    }
+}
+
+fn main() uses net, connect, files, clock, random, console {
+    listen(8080)?
+    serveHttp(handle, 8)
+}
+```
+
+| Function | Meaning |
+| --- | --- |
+| `kafkaSend(server, records)` | Sends records and waits until every server that keeps a copy has them. The result has their partitions and offsets. |
+| `kafkaListen(server, group, topics)` | Joins a group. With `""` as the group a program reads everything for itself. |
+| `kafkaNext(reader, millis)` | Waits for the next records, at most `atOnce` of them, which stand in `records` |
+| `kafkaFrom(reader, topic, partition, offset)` | Goes on at another record, for a program that keeps its place in its own database |
+| `kafkaClose(reader)` | Leaves the group, and the others get the share at once |
+
+- **Records with the same key stay in their order.** They go to the same partition, the same one that the clients for Java choose.
+- **A record can come twice, but none is left out.** Records count as done when the program asks for the next ones. When it ends before that, another reader of the group gets them again. Work that must not happen twice needs a mark, for example a table with a unique column.
+- **An error of `kafkaSend` says how many records are stored.** After a time-out nobody knows about the others, and the module does not send them again by itself.
+- Call `kafkaNext` again within `awayMillis`, which are 45 seconds, or the group gives the share to others.
+- Records of a transaction that was taken back are left out. The module reads what is packed with gzip, Snappy, LZ4 or Zstandard, and `gzip: true` packs what it sends. It does not send transactions.
+- `user`, `password` and `login` are for servers with a login, and `secure` stands for TLS.
 
 ## WebSocket connections from browsers
 
@@ -2445,7 +2776,7 @@ with Argon2id, 19 MiB of memory, two rounds and a random salt. Store it as it is
 tells that a text is older or weaker than new ones. Then store a new one after the
 next successful login, when the password is there.
 
-- One call takes about 80 ms of processor time and 19 MiB of memory. Its worker is
+- One call takes about 25 ms of processor time and 19 MiB of memory. Its worker is
   busy that long. Limit the attempts per account and per address, or strangers can
   keep all workers busy.
 - An empty or damaged text never matches and takes as long as a good one. The
@@ -2571,10 +2902,32 @@ Take `randomBytes(32)?` for every new secret. A signature with P-256 takes about
 - `signWith` checks an RSA signature before it gives it to you, since a fault of the processor could reveal the key. It does not check the other kinds.
 - A secret stays in the memory of the process after its use, until something else takes the place.
 
+### Certificates of your own
+
+For tests and for services within a network of your own, a program makes its certificates itself:
+
+```duoryn
+use certificates
+
+fn main() uses files, random, clock, console {
+    let authority = newAuthority("Shop internal", 3650)?
+    let server = signedCertificate(authority, ["db.shop.internal", "10.0.0.5"], 90)?
+    writeFile("authority.pem", authority.chain.asBytes())?
+    writeFile("db.pem", server.chain.asBytes())?
+    writeFile("db.key", server.key.asBytes())?
+    print("certificates written")
+}
+```
+
+- The server takes `db.pem` and `db.key` with [`useCertificate`](#a-server-with-https), and clients name the file `authority.pem` in `roots`. Keep the key of the authority where no server can read it, because with it anybody makes certificates that your clients accept.
+- `selfSignedCertificate(["localhost"], 30)` is enough for a test. The client names this certificate itself in `roots`.
+- A name can begin with `*.`, which stands for one more part in front. All new keys are for P-256.
+- For a certificate that browsers accept, a public authority signs a request. `certificateRequest(["www.example.com"], key)` makes it from a key such as that of `newPrivateKey()`. The protocol ACME, with which Let's Encrypt works, takes it as `base64Url(request)`.
+
 ## Encrypted connections
 
-`fetch` and the modules `postgres`, `mysql`, `redis` and `mail` speak TLS 1.3
-themselves. An `https` address needs no further setting, and there is no way to
+`fetch` and the modules `postgres`, `mysql`, `redis`, `mail` and `websocket` speak
+TLS 1.3 themselves, and TLS 1.2 with a server that knows nothing better. An `https` address needs no further setting, and there is no way to
 switch the checks off. For `mysql` see
 [its own settings](#encryption-and-passwords-of-mysql).
 
@@ -2595,6 +2948,7 @@ fn main() uses connect, files, clock, random, console {
 | Setting | Effect |
 | --- | --- |
 | `roots` in a `FetchRequest`, `sslrootcert` in a PostgreSQL address | Trust the authorities in this PEM file instead of those of the system. |
+| `onlyTls13: true` in a `FetchRequest` | Send nothing to a server that only knows TLS 1.2. |
 | `sslmode=verify-full` or `sslmode=require` | Encrypt and check the certificate with its host name. Unlike in libpq, `require` checks as much as `verify-full`. |
 | `sslmode=verify-ca` | Encrypt and check the certificate, but not its host name. This needs an authority of your own in `sslrootcert`, because everybody can get a certificate from a public one. |
 | `sslmode=disable`, or no `sslmode` | Do not encrypt. `prefer` and `allow` are errors, because an attacker could switch encryption off. |
@@ -2605,7 +2959,8 @@ others. The client checks the validity period, the names, the permitted uses,
 the length of the path and name constraints. Only alternative names count,
 and a star stands for one whole label at the start. It accepts RSA keys from
 2,048 to 8,192 bits and the curves P-256 and P-384 with SHA-256, SHA-384 or
-SHA-512. An unknown extension that is marked critical is refused.
+SHA-512, and also Ed25519, ML-DSA-65 and ML-DSA-87. The last two withstand
+quantum computers and need TLS 1.3. An unknown extension that is marked critical is refused.
 
 Errors that begin with `TLS:` come from these checks and say what was found.
 `TLS refused by the server:` gives the reason of the other side. The end names
@@ -2617,14 +2972,20 @@ TLS: certificate has expired at 2026-11-30T23:59:59.000Z: shop.internal:443
 TLS: unknown certificate authority "Example CA", a PEM file with its certificate can be named in roots: shop.internal:443
 ```
 
-- There is no TLS 1.2, no client certificate and no check for revoked
+- With TLS 1.2 the client takes only what is still safe: a fresh key for each
+  connection from X25519, P-256 or P-384, AES-GCM or ChaCha20-Poly1305, no SHA-1,
+  no second handshake, and the extended master secret of RFC 7627. A server
+  without one of these is refused, and the error says so. TLS 1.2 has no
+  protection against quantum computers: somebody who records such a connection now
+  may read it one day.
+- There is no client certificate and no check for revoked
   certificates. For a server that needs one of these, use the
   [gateway](server-trials.md#outgoing-requests).
 - The connection uses AES-GCM, or ChaCha20-Poly1305 when the processor has no
   instructions for AES. The keys come from ML-KEM-768 together with X25519
   when the server knows this pair, so that nobody can record the connection
   now and read it with a quantum computer later. Otherwise they come from
-  X25519 or P-256.
+  X25519, P-256 or P-384.
 - Kept connections stay encrypted when another worker continues them, so a
   service pays for the handshake once. A handshake takes about 1.3
   milliseconds of processor time.
@@ -2658,14 +3019,124 @@ app.duo:9: the private key in /etc/app/api.key does not belong to the first cert
 
 - **New certificates need no restart.** Each worker looks at the files before a handshake. New ones count from the next connection on, and open connections go on. While the two files do not fit together, or for two seconds after a change, the old certificate stays, and the server writes the reason on standard error.
 - **One port speaks one protocol.** The answer to plain HTTP on this port is a 400 with the text `This port speaks HTTPS, not plain HTTP`. A second small server on port 80 can send browsers to the `https` address.
-- **What it speaks.** TLS 1.3 with AES-GCM and ChaCha20-Poly1305, keys from ML-KEM-768 together with X25519, from X25519 or from P-256, and HTTP/1.1. Browsers since 2020 and current programs know all this. There is no TLS 1.2, no HTTP/2, no client certificate, no early data, and no short second handshake for clients that come back.
+- **What it speaks.** TLS 1.3 with AES-GCM and ChaCha20-Poly1305, keys from ML-KEM-768 together with X25519, from X25519 or from P-256, HTTP/1.1, and [HTTP/2](#http2) when you turn it on. Browsers since 2020 and current programs know all this. There is no TLS 1.2, no client certificate, no early data, and no short second handshake for clients that come back.
 - **Choose a key for P-256 or Ed25519.** A new connection with its handshake and one request then takes about 0.8 milliseconds of processor time. With RSA of 2,048 bits it takes almost 7.
 - **Limits.** A client has ten seconds for its handshake, or what `slowLimit` says, a greeting has at most 16 KiB, and unfinished handshakes hold at most a quarter of the places for connections. `serverState()` and `metricsText()` count finished and failed handshakes. A flood of complete greetings still costs processor time, so a server that is open to everybody needs a limit for new connections of one address in the firewall.
 - **Keys** leave the shared memory when a connection ends. The [architecture](architecture.md#tls-for-clients-of-the-server) says what stays in the memory of a worker.
 
+### HTTP/2
+
+A browser that loads a page with many small parts asks for all of them at once over a single connection with HTTP/2. With HTTP/1.1 it opens up to six connections, and each of them carries one request after the other. The module `http2` adds it to a server with one line:
+
+```duoryn
+use http
+use http2
+use https
+
+fn handle(req: Request) -> Response { return Response { body: "hello from " + req.path } }
+
+fn main() uses net, connect, clock, files, random {
+    listen(443)?
+    useCertificate("/etc/app/fullchain.pem", "/etc/app/key.pem")?
+    useHttp2(2)
+    serveHttp(handle, 8)
+}
+```
+
+Nothing changes for the handler. Streams, bodies in parts, answers that come later, files, `passOn` and all limits work as before, and the same port still speaks HTTP/1.1. With TLS each client says what it knows. Without TLS a client has to begin with HTTP/2, as programs inside of a network do. Browsers never do that.
+
+- **Its own processes.** The number says how many processes translate between HTTP/2 and the workers. One of them handles about 45,000 small requests in a second, so one for four processors is usually enough.
+- **Limits.** One client can have 128 requests open at the same time. That also counts those that it has given up while a worker is still busy with them. A client that begins and gives up requests again and again, or sends thousands of frames without a purpose, loses its connection. `headerLimit`, `bodyLimit`, `uploadLimit`, `slowLimit` and `idleLimit` hold as they do for HTTP/1.1.
+- **Trailers.** `sendTrailer` reaches every client with HTTP/2. Headers behind the body of a request do not reach the handler.
+- **What it leaves out.** The server never sends what nobody has asked for (push), and browsers have given that up too. For a WebSocket, a browser opens a second connection with HTTP/1.1 by itself.
+
+### gRPC
+
+Services that call each other with gRPC share a `.proto` file, which says what they send and which functions they have:
+
+```text
+syntax = "proto3";
+package shop;
+
+message ItemRequest { int64 id = 1; }
+message Item { int64 id = 1; string name = 2; repeated string tags = 3; }
+
+service Shop {
+  // Finds one item.
+  rpc GetItem(ItemRequest) returns (Item);
+  rpc Watch(ItemRequest) returns (stream Item);
+}
+```
+
+`duoryn proto shop.proto` writes the module `shop.duo` beside it. Every message becomes a record, here with `itemBytes(item)` and `itemFrom(data)?` for its bytes. Every function with one message in each direction becomes a function that calls it, and every path a constant. Run the command again when the file has changed.
+
+The caller needs an address, and errors are results as everywhere:
+
+```text
+use grpc
+use shop
+
+fn main() uses connect, files, clock, random, console, args {
+    let there = GrpcService { url: arg(0) }
+    match shopGetItem(there, ItemRequest { id: 7 }) {
+        Ok(item) { print(item.name) }
+        Err(reason) { print(grpcCode(reason), reason) }
+    }
+    var call = grpcOpen(there, SHOP_WATCH)?
+    call = grpcFinish(grpcSend(call, itemRequestBytes(ItemRequest { id: 7 }))?)?
+    while true {
+        call = grpcNext(call, 5000)?
+        if call.over { break }
+        match call.message { Some(data) { print(itemFrom(data)?.name) } None { print("nothing for five seconds") } }
+    }
+}
+```
+
+The other side is a usual server with HTTP/2:
+
+```text
+use grpc
+use http
+use http2
+use shop
+
+fn itemFor(req: Request) -> Result<Bytes> uses net {
+    let asked = itemRequestFrom(grpcMessage(req)?)?
+    if asked.id != 7 { return Err("NOT_FOUND: there is no item " + intText(asked.id)) }
+    return Ok(itemBytes(Item { id: 7, name: "tea" }))
+}
+
+fn handle(req: Request) -> Response uses net, console {
+    if req.path == SHOP_GET_ITEM { return grpcAnswer(itemFor(req)) }
+    if req.path == SHOP_WATCH {
+        let _ = grpcStart()
+        for name in ["tea", "coffee"] { if !grpcReply(itemBytes(Item { name: name })) { break } }
+        return grpcEnd(Ok(true))
+    }
+    return grpcAnswer(Err("UNIMPLEMENTED: " + req.path))
+}
+
+fn main() uses net, connect, clock, files, random, console {
+    print(listen(0)?)
+    useHttp2(2)
+    serveHttp(handle, 8)
+}
+```
+
+- **Errors.** Every reason begins with a name of gRPC, such as `NOT_FOUND`, `INVALID_ARGUMENT` or `UNAVAILABLE`, and `grpcCode(reason)` gives this name. When your handler returns an error without one, the caller only gets `UNKNOWN: the service failed`, and the server writes the real reason to its errors. So nothing from the inside gets out by accident.
+- **Streams.** `grpcSend` and `grpcNext` can take turns as you like, so both sides can talk at the same time. The server reads a stream of messages with `grpcReceive(most, millis)?`, and `bodyInParts(req => req.path == PATH)` has to be true for these paths. `grpcCancel(call)` gives a call up, and then `grpcReply` is `false` on the other side.
+- **Many calls.** `grpcAskAll(there, path, messages)` makes any number of calls over one connection, up to 100 at the same time.
+- **Limits.** `GrpcService` has `timeoutMillis`, 10 seconds without another value, and `maxBytes`, 4 MiB. `headers` go along with each call. The server learns from the caller how long it waits, in `requestHeader("grpc-timeout")`, but does not stop a handler for it.
+- **Fields.** All whole numbers are an `Int`, and a `uint64` from 2^63 on is below zero there. A field that is a message, `optional` or a member of a `oneof` is an `Option`. Of a `oneof` set only one: when several are set, the last one counts for the reader. An enum is an `Int` with a constant for each value. A map with `bool` keys has 0 and 1 as its keys. Fields that nobody knows are left out.
+- **Files.** `duoryn proto` reads `syntax = "proto3"`. It finds imported files from the folder of the first one and the folders around it, puts all messages into the one module, and knows the usual files in `google/protobuf`. Options have no effect.
+
+A message without a file is a few calls of the module `protobuf`, such as `protoInt(1, 7) + protoText(2, "tea")`, and `protoFields(data)?` lists what is in one.
+
 The operations `sealBytes`, `openBytes`, `curveKey`, `curveShared`,
 `curveVerify`, `curveSign`, `edwardsKey`, `edwardsSum`, `edwardsVerify`,
-`rsaPower`, `rsaSecretPower`, `sponge`, `pemBlocks`, `cipherSuites`,
+`rsaPower`, `rsaSecretPower`, `sponge`, `argonFill`, `pemBlocks`, `cipherSuites`,
 `secureConnection`, `alertConnection`, `answerHandshakes`, `keepCertificates`
-and `keptCertificates` are the parts beneath. They serve the modules `tls`,
-`https`, `crypto` and `quantum`. Applications should use the modules.
+`keptCertificates`, `passVisitors`, `visitorsPass`, `visitorRules`,
+`visitorDoor`, `nextVisitor`, `openInside`, `moveInside`, `insideNumber`
+and `insideOpen` are the parts beneath. They serve the modules `tls`,
+`https`, `http2`, `crypto` and `quantum`. Applications should use the modules.

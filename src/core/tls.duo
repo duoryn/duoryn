@@ -1,11 +1,11 @@
-// Records of TLS 1.3 for connections to other servers.
+// Records of TLS 1.3 for connections to other servers, and those of TLS 1.2.
 
 // Records of TLS 1.3. Once a connection is secured, sendData() and
 // receiveData() work with its plain contents. Slot +40 of its record holds the
 // cipher suite plus one, +48 a private block of the owner and +56 how it
-// ended: 1 after a proper goodbye, 2 when it was cut, and a negative code of
+// ended: 1 after a proper goodbye, 2 when it was cut, 3 when only sending is over, and a negative code of
 // __secureOpen when something was wrong with a record. Slot +64 is a block
-// with sealed records that have not left completely. It starts with its size,
+// with sealed records that have not left completely, and +72 is 1 for a visitor, see inside.duo. The block starts with its size,
 // the position and the end behind its first 1,024 bytes and the number of
 // plain bytes in it.
 //
@@ -15,7 +15,8 @@
 // to skip of a later message at +40, its header with the count at +48, the
 // secrets at +64 and +112, starting values at +160 and +176 and keys at +192
 // and +224. Sending comes first in each pair. Stage 0 has no keys yet, 1 is the
-// rest of the handshake and 2 is for data.
+// rest of the handshake and 2 is for data. For TLS 1.2 +56 is not 0: 1 until the server
+// changes to its keys, and then 2. There are no secrets then, only the keys.
 fn __vault(fd: Int) -> Int {
     let table = __linkTable()
     return table + 4096 + 256 * (__word(table + 40) + fd)
@@ -49,10 +50,22 @@ fn __vaultTurn(v: Int, secret: Int, start: Int, key: Int) {
     __vaultKeys(v, secret, start, key)
 }
 
+// The stage 3 stands for TLS 1.2: both sides have a key and behind it the start of the nonces. All
+// but the last message of the next sendData() still leaves without encryption. With 4 the handshake
+// is over, and the keys and numbers stay.
 fn __secureConnection(id: Int, suite: Int, stage: Int, sending: Int, receiving: Int) -> Bool {
     let e = __linkEntry(id)
-    let size = __suiteBits(suite) / 8
-    var ok = e != 0 && stage >= 0 && stage <= 2
+    let key = if suite == 1 { 16 } else { 32 }
+    let size = if stage == 3 { key + if suite == 3 { 12 } else { 4 } } else { __suiteBits(suite) / 8 }
+    if stage == 4 {
+        __drop(sending)
+        __drop(receiving)
+        let v = __vault(id % 4294967296)
+        if e == 0 || __word(e + 40) == 0 || __word(e + 56) != 0 || __word(e + 64) != 0 || __word(v + 24) != 1 || __word(v + 56) != 2 { return false }
+        __store(v + 24, 2)
+        return true
+    }
+    var ok = e != 0 && stage >= 0 && stage <= 3
     if stage > 0 && (suite < 1 || suite > 3 || __word(sending) != size || __word(receiving) != size || suite < 3 && __processor() % 4 != 3) { ok = false }
     if ok && stage > 0 && (__word(e + 40) == 0 || __word(e + 56) != 0) { ok = false }
     // Whatever came too early or has not left yet belongs to the old keys.
@@ -61,8 +74,15 @@ fn __secureConnection(id: Int, suite: Int, stage: Int, sending: Int, receiving: 
         let v = __vault(id % 4294967296)
         __fill(v, 0, 256)
         __store(v, suite)
-        __store(v + 24, stage)
-        if stage > 0 {
+        __store(v + 24, if stage == 3 { 1 } else { stage })
+        if stage == 3 {
+            __store(v + 56, 1)
+            for side in 0..2 {
+                let keys = if side == 0 { sending } else { receiving }
+                __viewCopy(v + 192 + 32 * side, keys, 0, key)
+                __viewCopy(v + 160 + 16 * side, keys, key, size - key)
+            }
+        } else if stage > 0 {
             __flatten(v + 64, sending)
             __flatten(v + 112, receiving)
             __vaultKeys(v, v + 64, v + 160, v + 192)
@@ -81,7 +101,24 @@ fn __vaultNonce(out: Int, start: Int, number: Int) {
     __store(out + 4, __xor(__word(out + 4), __word(out + 16)))
 }
 
-// Close one record over n bytes at p + 5 and return its size. Its number is
+// How many bytes stand between the header of a record and its contents: with AES in TLS 1.2 the
+// changing part of the nonce, and nothing otherwise.
+fn __vaultFront(v: Int) -> Int { return if __word(v + 24) == 0 || __word(v + 56) == 0 || __word(v) == 3 { 0 } else { 8 } }
+
+// The nonce at k + 704 and the header at k + 752 for a record of TLS 1.2 with n bytes, whose
+// contents stand behind p + 5 and the part in front.
+fn __vaultOld(v: Int, k: Int, start: Int, number: Int, kind: Int, n: Int, p: Int) {
+    if __word(v) == 3 { __vaultNonce(k + 704, start, number) } else {
+        __copy(k + 704, start, 4)
+        __copy(k + 708, p + 5, 8)
+    }
+    __bigEndian(k + 752, number, 8)
+    __writeByte(k + 760, kind)
+    __bigEndian(k + 761, 771, 2)
+    __bigEndian(k + 763, n, 2)
+}
+
+// Close one record over n bytes at p + 5 + __vaultFront() and return its size. Its number is
 // used up before anything can leave, so no number ever serves twice.
 fn __vaultSeal(v: Int, k: Int, kind: Int, n: Int, p: Int) -> Int {
     let number = __word(v + 8)
@@ -92,6 +129,18 @@ fn __vaultSeal(v: Int, k: Int, kind: Int, n: Int, p: Int) -> Int {
         if number == 0 { __writeByte(p + 2, 1) }
         __bigEndian(p + 3, n, 2)
         return n + 5
+    }
+    if __word(v + 56) != 0 {
+        let front = __vaultFront(v)
+        let at = p + 5 + front
+        __writeByte(p, kind)
+        __bigEndian(p + 1, 771, 2)
+        __bigEndian(p + 3, front + n + 16, 2)
+        if front > 0 { __bigEndian(p + 5, number, 8) }
+        __vaultOld(v, k, v + 160, number, kind, n, p)
+        __sealMix(k, k + 704, at, at, n)
+        __sealTag(k, k + 704, k + 752, 13, at, n, at + n)
+        return front + n + 21
     }
     __writeByte(p + 5 + n, kind)
     __writeByte(p, 23)
@@ -134,7 +183,7 @@ fn __securePush(fd: Int, p: Int, n: Int, flags: Int, end: Int) -> Int {
 // Only without a time the rest of it waits for the next call.
 fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
     // After a goodbye of the other side this one may still talk.
-    if __word(e + 56) == 2 || __word(e + 56) < 0 { return -104 }
+    if __word(e + 56) > 1 || __word(e + 56) < 0 { return -104 }
     let v = __vault(fd)
     let stage = __word(v + 24)
     let n = __word(data)
@@ -145,7 +194,7 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
         let left = __word(rest + 16) - sent
         let some = __securePush(fd, rest + 1024 + sent, left, 0, end)
         if some < 0 {
-            __store(e + 56, 2)
+            __store(e + 56, __secureAfter(v, some))
             return some
         }
         __store(rest + 8, sent + some)
@@ -155,7 +204,8 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
         __free(rest, __word(rest))
     }
     if at == n { return n }
-    let room = 1152 + __min(n - at + (n - at) / 16384 * 22, 65624)
+    let room = 1152 + __min(n - at + (n - at) / 16384 * 29, 65652)
+    let front = __vaultFront(v)
     let k = __room(room)
     let p = k + 1024
     var fill = 0
@@ -163,12 +213,28 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
     if stage < 2 { kind = 22 }
     if stage > 0 { __sealKey(k, __word(v), v + 192) }
     if stage == 1 && __word(v + 8) == 0 {
-        // Old devices on the way expect this record of six bytes.
-        __bigEndian(p, 22003167789313, 6)
-        __writeByte(p, 20)
-        fill = 6
+        if __word(v + 56) != 0 && n - at > 16 {
+            // In TLS 1.2 only the last message is encrypted, and it has 16 bytes.
+            let plain = n - at - 16
+            __bigEndian(p, 1442563, 3)
+            __bigEndian(p + 3, plain, 2)
+            __viewCopy(p + 5, data, at, plain)
+            at += plain
+            fill = plain + 5
+        }
+        // Old devices on the way expect this record of six bytes, and TLS 1.2 needs it.
+        __bigEndian(p + fill, 22003167789313, 6)
+        __writeByte(p + fill, 20)
+        fill += 6
     }
-    if stage == 2 && (__word(v + 32) != 0 || __word(v + 8) >= 4194304) {
+    // TLS 1.2 has no way to change the keys, and AES should not go beyond this many records.
+    if __word(v + 56) != 0 && __word(v + 8) >= 16777216 {
+        __fill(k, 0, 1024)
+        __free(k, room)
+        __store(e + 56, 2)
+        return -104
+    }
+    if stage == 2 && __word(v + 56) == 0 && (__word(v + 32) != 0 || __word(v + 8) >= 4194304) {
         __bigEndian(p + 5, 103079215360, 5)
         __writeByte(p + 5, 24)
         fill = __vaultSeal(v, k, 22, 5, p)
@@ -180,9 +246,9 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
     var problem = 0
     while at < n && problem == 0 {
         let start = at
-        while at < n && (fill < 128 || fill + 16406 <= 65624) {
+        while at < n && (fill < 128 || fill + 16413 <= 65652) {
             let part = __min(16384, n - at)
-            __viewCopy(p + fill + 5, data, at, part)
+            __viewCopy(p + fill + 5 + front, data, at, part)
             fill += __vaultSeal(v, k, kind, part, p + fill)
             at += part
         }
@@ -203,9 +269,15 @@ fn __secureSend(fd: Int, e: Int, data: Int, from: Int, end: Int) -> Int {
     __fill(k, 0, 1024)
     __free(k, room)
     if problem == 0 { return n }
-    __store(e + 56, 2)
+    __store(e + 56, __secureAfter(v, problem))
     return problem
 }
+
+// Whether nothing more can come
+fn __secureOver(e: Int) -> Bool { return __word(e + 56) != 0 && __word(e + 56) != 3 }
+
+// When the other side has gone, its last words can still be read.
+fn __secureAfter(v: Int, problem: Int) -> Int { return if __word(v + 24) == 2 && (problem == -104 || problem == -32) { 3 } else { 2 } }
 
 // One alert without waiting. Level 1 is a goodbye and 2 an error. Nothing can
 // follow the first half of a record.
@@ -215,8 +287,9 @@ fn __secureTell(fd: Int, e: Int, level: Int, code: Int) {
     let k = __room(1152)
     let p = k + 1024
     if __word(v + 24) > 0 { __sealKey(k, __word(v), v + 192) }
-    __writeByte(p + 5, level)
-    __writeByte(p + 6, code)
+    let front = __vaultFront(v)
+    __writeByte(p + 5 + front, level)
+    __writeByte(p + 6 + front, code)
     let n = __vaultSeal(v, k, 21, 2, p)
     __httpPush(fd, p, n, 0)
     __fill(k, 0, 1024)
@@ -306,7 +379,29 @@ fn __secureOpen(v: Int, k: Int, p: Int, n: Int, to: Int, server: Bool) -> Int {
     var size = n
     var from = p + 5
     if __byte(p + 1) != 3 { return -71 }
-    if stage == 0 || stage == 1 && kind != 23 {
+    let old = __word(v + 56)
+    if old != 0 && __byte(p + 2) != 3 { return -71 }
+    if old == 1 {
+        // The server has not changed to its keys yet. This record of one byte does it, once.
+        if kind == 20 && n == 1 && __byte(from) == 1 {
+            __store(v + 56, 2)
+            return 0
+        }
+        if kind != 21 { return -11 }
+    } else if old == 2 {
+        let front = __vaultFront(v)
+        if n < front + 16 { return -21 }
+        size = n - front - 16
+        if size > 16384 { return -23 }
+        let number = __word(v + 16)
+        from += front
+        __vaultOld(v, k, v + 176, number, kind, size, p)
+        __sealTag(k, k + 704, k + 752, 13, from, size, k + 736)
+        if __tagDiffers(k + 736, from + size, 16) != 0 { return -21 }
+        __store(v + 16, number + 1)
+        __sealMix(k, k + 704, from, to, size)
+        from = to
+    } else if stage == 0 || stage == 1 && kind != 23 {
         if kind == 20 && n == 1 && __byte(from) == 1 { return 0 }
         if stage == 1 && kind == 22 { return -11 }
         if n > 16384 { return -23 }
@@ -336,6 +431,8 @@ fn __secureOpen(v: Int, k: Int, p: Int, n: Int, to: Int, server: Bool) -> Int {
     }
     if stage == 2 && kind == 23 { return size }
     if kind != 22 || size == 0 { return -11 }
+    // A server that wants to begin again with TLS 1.2 finds nobody for it.
+    if stage == 2 && old != 0 { return -11 }
     if stage == 2 { return __secureLater(v, k, to, size, server) }
     if from != to { __copy(to, from, size) }
     return size
@@ -388,10 +485,10 @@ fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
         var need = 5
         if have - at >= 5 { need = 5 + 256 * __byte(d + at + 3) + __byte(d + at + 4) }
         if have - at >= 5 && __word(v + 24) == 0 && __byte(d + at + 1) != 3 { problem = 3 } else if need > largest { problem = -23 } else if have - at >= need && need > 5 {
-            let n = __secureOpen(v, k, d + at, need - 5, d + out, false)
+            let n = __secureOpen(v, k, d + at, need - 5, d + out, __word(e + 72) != 0)
             at += need
             if n == -1000 { __store(e + 56, 1) } else if n < 0 { problem = n } else { out += n }
-            open = (out == 0 || bulk) && __word(e + 56) == 0
+            open = (out == 0 || bulk) && !__secureOver(e)
             // Records without data keep the time from being looked at. No server needs
             // so many of them.
             if out == 0 { vain += 1 }
@@ -412,7 +509,7 @@ fn __secureReceive(fd: Int, e: Int, most: Int, end: Int) -> Int {
     }
     var rest = have - at
     // Whatever stands behind a goodbye is nobody's business any more.
-    if __word(e + 56) != 0 { rest = 0 }
+    if __secureOver(e) { rest = 0 }
     if problem < 0 && out > 0 {
         // Hand over what was still in order. The next call reports the error.
         __store(e + 56, problem)

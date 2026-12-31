@@ -135,7 +135,10 @@ fn readsItself(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
     // Only a list takes an expression with =>. A function of the program has the
     // first right to the name when it can take the list.
     if kind(receiver) == 1 && eachKind(id) != 0 && (arrow(cursor() + 1) && !takesFunctions(called(id)) || !takes(called(id), receiver)) { return eachCall(id, receiver, eachKind(id)) }
-    if (kind(receiver) == 2 || kind(receiver) == 5) && called(id) == 0 && named(id, "getOr") { return valueOr(receiver) }
+    if kind(receiver) == 2 || kind(receiver) == 5 {
+        if called(id) == 0 && named(id, "getOr") { return valueOr(receiver) }
+        if named(id, "map") && (called(id) == 0 || !takes(called(id), receiver)) { return insideCall(id, receiver) }
+    }
     return -1
 }
 

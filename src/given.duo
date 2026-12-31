@@ -32,7 +32,7 @@
 //   6 what stands there in place of code: 0 nothing, a function of the program by its name,
 //     OPERATION for one of the language, STAND_IN, or one of the three words in stored.duo
 //   7 the next function that a name or a type has made
-//   8 1 when parallelMap calls it
+//   8 1 when parallelMap calls it, 2 when it may use what the function around may, 3 for both, see workers.duo
 //   9 what a stored function takes along, see stored.duo
 // Its word +48 is 5 when it stands behind => or in the place of a name.
 const TAKES_FUNCTIONS = 2
@@ -402,6 +402,15 @@ fn withVariable(list: List<Int>, id: Int, changes: Int) -> List<Int> {
     return all
 }
 
+// Whether a function behind => reads more variables than fit beside so many other parameters. As a
+// stored function it has them in its block, where any number fits, but cannot change them.
+fn readsMany(names: List<Int>, first: Int, others: Int) -> Bool uses workspace {
+    let variables = needsBetween(names, first, behindFunction(first - 1)).variables
+    if max(names.len, others - 1) + variables.len / 2 <= 16 { return false }
+    for i in 0..variables.len / 2 { if variables[2 * i + 1] != 0 { return false } }
+    return true
+}
+
 // The function behind the => of a call, with the names in front of it. Its type can have
 // type parameters that only its body settles.
 fn functionBehind(start: Int, t: Int, names: List<Int>, first: Int) -> Int uses workspace, console {
@@ -543,8 +552,9 @@ fn unnamedBody(f: Int) uses workspace, console {
     } else {
         let open = isUnsettled(resultAsked(f))
         var t = 0
-        if current() == 123 { t = part(locals(), if open { 0 } else { wanted }, false) } else {
+        if current() == 123 { t = part(locals(), if open { SETTLED_BEFORE } else { wanted }, false) } else {
             expect(if open { 0 } else { wanted })
+            noteStatement(at)
             t = expression(1)
             if t == 0 { givesNothing() }
         }
@@ -728,6 +738,14 @@ fn functionArgument(f: Int, i: Int, args: Int, wanted: Int, last: Bool) -> List<
         if names.len != parts.len {
             workSet(2, at)
             notThisFunction(f, i, ", got " + if names.len == 1 { "1 name" } else { intText(names.len) + " names" } + " in front of =>")
+        }
+        let wide = noteIR()
+        if workGet(40) == 1 { workSet(wide, if readsMany(names, cursor(), workGet(f + 3)) { 1 } else { 0 }) }
+        if workGet(wide) == 1 {
+            workSet(2, at)
+            workSet(94, functionTypeOf(parts, result, allowedBy(t)))
+            workSet(95, at)
+            return valueArgument(f, i)
         }
         let note = noteIR()
         if workGet(40) == 1 {

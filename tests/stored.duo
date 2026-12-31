@@ -262,3 +262,28 @@ fn keepsAny<T>(f: fn(Int) -> Int, _value: T) -> Keeper uses none { return Keeper
 test "who only keeps a function needs none of its permissions" {
     assert(keepsBoth(x => x * 2)[0].f(4) == 8 && keepsBoth(x => x * 2)[1].f(4) == 9 && keepsAny(x => x, "").f(3) == 3)
 }
+
+fn told(r: Result<Bool>) -> Text { return match r { Ok(done) { if done { "done" } else { "no" } } Err(e) { e } } }
+
+// The compiler did not come to an end here before 0.21.0.
+test "functions that pass over their value and use a variable" {
+    let file = 2
+    let items = [4, 5]
+    assert(told([1].parallelMap(_ => Ok(file > 1))?[0]) == "done")
+    var sum = 0
+    for n in [100] { sum += n }
+    let good = items.parallelMap(i => Ok(i > 4))?.count(r => r.isOk())
+    assert(good == 2 && sum == 100)
+    assert(["a", "b"].map(_ => "x".repeat(file)).join(" ") == "xx xx")
+}
+
+test "the last line behind => has the type of a return before it" {
+    let tried = [1, 5].map(n => { if n > 2 { return Ok(n) } Err("no") })
+    assert(tried[0].isErr() && tried[1] == Ok(5))
+    let some = [1, 5].map(n => { if n > 2 { return Some(n) } None })
+    assert(some[0].isNone() && some[1].isSome())
+    let lists = [1, 5].map(n => { if n > 2 { return [n] } [] })
+    assert(lists[0].len == 0 && lists[1] == [5])
+    let word = "a"
+    assert([1, 5].parallelMap(n => { if n > 2 { return Ok(word) } Err("no") })?.count(r => r.isOk()) == 1)
+}

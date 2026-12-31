@@ -162,7 +162,7 @@ class Plan:
             kinds["lost to a closing server"] += 1
             return None
         if self.good is None:
-            wanted = {"status": self.status, "headers": self.lines, "digest": digest(self.body), "problem": ""}
+            wanted = {"status": self.status, "headers": self.lines, "digest": digest(self.body), "problem": "", "trailers": 0}
             return None if got == wanted else f"expected {wanted}"
         return None if any(reason.startswith(good) for good in self.good) else f"expected one of {sorted(self.good)}"
 

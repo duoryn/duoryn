@@ -1,0 +1,1575 @@
+// Machine code for ARM64, made from the finished code for x86-64.
+//
+// The optimizer, the routines of machine.s and those of ciphers.s all give x86-64. For the other
+// processor the linker hands the whole program to this file. It follows all ways from the entry
+// point, so data between the code is never read as instructions, and writes each instruction anew.
+// Nothing is guessed: an instruction that is not known here ends the build.
+//
+// Every instruction is read twice by the same code: first to find the ways and who asks for the
+// flags, and then to write. Each register has a fixed one on the other side, chosen so that a
+// call of the system finds its values where they are. X16, X17, X26 and X27 serve single steps, X28
+// holds the address of the global words, and X20 is the stack, because SP cannot move by 8 bytes.
+
+const ARM_REGISTERS: List<Int> = [8, 6, 2, 19, 20, 21, 1, 0, 4, 5, 3, 7, 22, 23, 24, 25]
+const ARM_STACK = 20
+const ARM_FRAME = 21
+
+// Cells of this file. The tables have a cell for each byte of the old code: its new place, the
+// flags in front of an instruction plus 1 or 0 for data, the conditions that somebody asks of the flags
+// that it sets, the function to which it belongs, and whether it is called (1), returns (2) or belongs to a routine of
+// ciphers.s (4), or that a function of the program starts there (8), or works on memory that several processes
+// have (16).
+const ARM_END = 3700100
+const ARM_PLACES = 3700101
+const ARM_SEEN = 3700102
+const ARM_ASKED = 3700103
+const ARM_OWNER = 3700104
+const ARM_MARKS = 3700105
+const ARM_FIXES = 3700106
+const ARM_FIX_COUNT = 3700107
+const ARM_OLD = 3700108
+const ARM_PC = 3700109
+const ARM_WRITES = 3700110
+const ARM_START = 3700111
+const ARM_AT = 3700112
+// The flags in front of the instruction and behind it. The lowest four bits are their kind, then follows
+// the instruction that set them, and from bit 40 on what INC or DEC has changed since: its register plus 1,
+// and 32 more for 64 bits. These two write no flags, so an older carry stays.
+const ARM_BEFORE = 3700113
+const ARM_AFTER = 3700114
+// How it goes on: 0 with the next one, 1 not at all, 2 there or with the next one, 3 only there, 4 behind
+// a call, 5 not at all because the function returns
+const ARM_FLOW = 3700115
+const ARM_GOAL = 3700116
+// The operand: a register, or -1 and an address of a register, another one with its scale, and a distance.
+// The base -1 is none and -2 a place in the old code, which then stands in the distance.
+const ARM_REGISTER = 3700117
+const ARM_BASE = 3700118
+const ARM_INDEX = 3700119
+const ARM_SCALE = 3700120
+const ARM_OFFSET = 3700121
+const ARM_FIELD = 3700122
+
+// Where systemRoutine stands
+const ARM_SYSTEM = 3700123
+// 1 while the function at work reads and writes memory of several processes
+const ARM_SHARES = 3700124
+// 1 for an instruction that is one step for all processors
+const ARM_LOCKED = 3700125
+// The place to which others jump when they have its address from this instruction, or -1
+const ARM_JUMPS = 3700126
+
+// 1 for a program that runs on ARM64
+const ARM64 = 996
+
+// What the flags come from
+const FROM_NOTHING = 0
+const FROM_SUB = 1
+const FROM_ADD = 2
+const FROM_LOGIC = 3
+const FROM_FLOAT = 4
+const FROM_PRODUCT = 5
+
+// The conditions of ARM64 for those of x86-64 behind each kind of flags: 14 always, 15 never, 16 needs
+// two steps, 17 not possible
+const ARM_CONDITIONS: List<List<Int>> = [
+    [17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17],
+    [6, 7, 3, 2, 0, 1, 9, 8, 4, 5, 17, 17, 11, 10, 13, 12],
+    [6, 7, 2, 3, 0, 1, 17, 17, 4, 5, 17, 17, 11, 10, 13, 12],
+    [15, 14, 15, 14, 0, 1, 0, 1, 4, 5, 17, 17, 11, 10, 13, 12],
+    [17, 17, 11, 10, 16, 16, 13, 12, 17, 17, 6, 7, 17, 17, 17, 17],
+    [1, 0, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17]
+]
+
+fn oldByte(at: Int) -> Int uses workspace { return workGet(workGet(ARM_OLD) + at) }
+
+fn nextByte() -> Int uses workspace {
+    let at = workGet(ARM_AT)
+    workSet(ARM_AT, at + 1)
+    return oldByte(at)
+}
+
+fn nextShort() -> Int uses workspace {
+    let b = nextByte()
+    return if b < 128 { b } else { b - 256 }
+}
+
+fn nextWord() -> Int uses workspace {
+    workSet(ARM_AT, workGet(ARM_AT) + 4)
+    return rawWord(workGet(ARM_OLD) + workGet(ARM_AT) - 4)
+}
+
+fn nextNumber(size: Int) -> Int uses workspace { return if size == 1 { nextShort() } else { nextWord() } }
+
+fn unknownInstruction() uses workspace, console {
+    var hex = ""
+    for i in 0..12 { hex += " " + hexText(bytes(1, oldByte(workGet(ARM_START) + i))) }
+    stop("E415 the compiler cannot translate its own machine code for ARM64 at " + intText(workGet(ARM_START)) + ":" + hex + ". Please report this")
+}
+
+// ---- writing ----
+
+// The cell for a byte of the new code. The old one stands at the end of the same table, and what has been read of it
+// may go.
+fn freeCell(place: Int) -> Int uses workspace, console {
+    let cell = workGet(1016) + place
+    if cell >= workGet(ARM_OLD) + workGet(ARM_START) { tooLarge("E406", "bytes of machine code", 1016, 1) }
+    return cell
+}
+
+// Whether a word changes this register
+fn changes(word: Int, r: Int) -> Bool {
+    let kind = shiftRight(word, 25) % 16
+    let low = shiftRight(word, 10) % 64
+    // Jumps, calls and words for the system
+    if kind / 2 == 5 { return false }
+    if kind % 2 == 0 && kind / 4 % 2 == 1 {
+        // Loads and stores: the register that is loaded, and an address that moves on
+        if shiftRight(word, 27) % 8 == 7 && shiftRight(word, 24) % 2 == 0 && shiftRight(word, 21) % 2 == 0 && low % 2 == 1 && shiftRight(word, 5) % 32 == r { return true }
+        return word % 32 == r && kind / 2 % 2 == 0 && shiftRight(word, 22) % 4 != 0
+    }
+    // Vectors, but for the few words that take a number out of one
+    if kind % 8 == 7 && !(shiftRight(word, 24) % 128 == 30 && low == 0) && !(shiftRight(word, 24) % 64 == 14 && (low == 15 || low == 11)) { return false }
+    return word % 32 == r
+}
+
+fn put(word: Int) uses workspace, console {
+    // A register that still shows the flags of INC, DEC or a shift gets another value. Then nobody knows them any more.
+    let counted = shiftRight(workGet(ARM_AFTER), 40)
+    if counted > 0 && counted < 64 && changes(word, oldRegister((counted - 1) % 32)) { workSet(ARM_AFTER, workGet(ARM_AFTER) % 1099511627776 + shiftLeft(64, 40)) }
+    if workGet(ARM_WRITES) == 0 { return }
+    let at = freeCell(workGet(ARM_PC) + 3) - 3
+    for i in 0..4 { workSet(at + i, bitAnd(shiftRight(word, 8 * i), 255)) }
+    workSet(ARM_PC, workGet(ARM_PC) + 4)
+}
+
+// An instruction with three registers, or with two of them and a field from bit 10 on
+fn put3(code: Int, to: Int, a: Int, b: Int) uses workspace, console { put(code + 65536 * b + 32 * a + to) }
+
+fn putField(code: Int, to: Int, a: Int, field: Int) uses workspace, console { put(code + 1024 * field + 32 * a + to) }
+
+// The same for half words. The upper bit of the code says how many bits count.
+fn sized(code: Int, w: Int) -> Int { return if w == 8 { code } else { code - 2147483648 } }
+
+fn putMove(to: Int, from: Int) uses workspace, console { if to != from { put3(0xaa0003e0, to, 0, from) } }
+
+fn putNumber(to: Int, k: Int) uses workspace, console {
+    // Four parts of 16 bits. Those that are all zeros or all ones need no instruction.
+    var zeros = 0
+    var ones = 0
+    for i in 0..4 {
+        let part = bitAnd(shiftRight(k, 16 * i), 65535)
+        if part == 0 { zeros += 1 }
+        if part == 65535 { ones += 1 }
+    }
+    let usual = if ones > zeros { 65535 } else { 0 }
+    var first = true
+    for i in 0..4 {
+        let part = bitAnd(shiftRight(k, 16 * i), 65535)
+        if part != usual {
+            if !first { put(0xf2800000 + 2097152 * i + 32 * part + to) } else if usual == 0 { put(0xd2800000 + 2097152 * i + 32 * part + to) } else { put(0x92800000 + 2097152 * i + 32 * (65535 - part) + to) }
+            first = false
+        }
+    }
+    if first { put((if usual == 0 { 0xd2800000 } else { 0x92800000 }) + to) }
+}
+
+// The field of a constant for AND, OR and XOR, or -1 when they cannot hold it: a run of ones that
+// moves around in a part of 2 to 64 bits, which fills the register again and again
+fn maskField(k: Int, w: Int) -> Int {
+    var value = k
+    if w == 4 {
+        value = bitAnd(k, 0xffffffff)
+        value = bitOr(value, shiftLeft(value, 32))
+    }
+    if value == 0 || value == -1 { return -1 }
+    var size = 64
+    while size > 2 && bitAnd(value, partMask(size / 2)) == bitAnd(shiftRight(value, size / 2), partMask(size / 2)) { size /= 2 }
+    let part = bitAnd(value, partMask(size))
+    var ones = 0
+    for i in 0..size { ones += bitAnd(shiftRight(part, i), 1) }
+    for turn in 0..size {
+        // The run of ones turned to the right by so many bits
+        let run = partMask(ones)
+        let turned = if turn == 0 { run } else { bitAnd(bitOr(shiftRight(run, turn), shiftLeft(run, size - turn)), partMask(size)) }
+        if turned == part { return (if size == 64 { 4096 } else { 0 }) + 64 * turn + bitAnd(64 - 2 * size, 63) * (if size == 64 { 0 } else { 1 }) + ones - 1 }
+    }
+    return -1
+}
+
+fn partMask(bits: Int) -> Int { return shiftRight(-1, 64 - bits) }
+// ADD or SUB with a constant. With flags the code of the instruction is higher.
+fn putAdd(to: Int, from: Int, k: Int, w: Int, flags: Bool) uses workspace, console {
+    let size = if k < 0 && k != -9223372036854775807 - 1 { -k } else { k }
+    let code = (if k < 0 { 0xd1000000 } else { 0x91000000 }) + if flags { 536870912 } else { 0 }
+    if size >= 0 && size < 4096 { putField(sized(code, w), to, from, size) } else if size > 0 && size % 4096 == 0 && size < 16777216 { putField(sized(code + 4194304, w), to, from, size / 4096) } else if !flags && size > 0 && size < 16777216 {
+        putField(sized(code + 4194304, w), to, from, size / 4096)
+        putField(sized(code, w), to, to, size % 4096)
+    } else {
+        putNumber(17, k)
+        put3(sized(if flags { 0xab000000 } else { 0x8b000000 }, w), to, from, 17)
+    }
+}
+
+// Shift by a constant: 4 left, 5 right with zeros, 7 right with the sign, 1 around
+fn putShift(op: Int, to: Int, from: Int, n: Int, w: Int) uses workspace, console {
+    let bits = 8 * w
+    let wide = if w == 8 { 0x80400000 } else { 0 }
+    if op == 4 { putField(0x53000000 + wide, to, from, 64 * ((bits - n) % bits) + bits - 1 - n) } else if op == 5 { putField(0x53000000 + wide, to, from, 64 * n + bits - 1) } else if op == 7 { putField(0x13000000 + wide, to, from, 64 * n + bits - 1) } else { put3(0x13800000 + wide + 1024 * n, to, from, from) }
+}
+
+// The lowest bytes of a register with zeros in front of them
+fn putLow(to: Int, from: Int, bytes: Int) uses workspace, console { putField(0x53000000, to, from, 8 * bytes - 1) }
+
+// A place in the old code. The new one is known at the end. Kind 0 is a jump, 1 one with a condition,
+// 2 an address nearby, 3 one in two steps, 4 a call or the address of a function, which begins 4 bytes earlier,
+// 5 such an address in two steps, 6 one nearby, 7 a call of the system.
+fn putToward(code: Int, kind: Int, goal: Int) uses workspace, console {
+    if workGet(ARM_WRITES) == 0 { return }
+    let fix = workGet(ARM_FIXES) + 3 * workGet(ARM_FIX_COUNT)
+    if fix + 3 > workGet(1021) { tooLarge("E406", "bytes of machine code", 1016, 1) }
+    workSet(fix, workGet(ARM_PC))
+    workSet(fix + 1, kind)
+    workSet(fix + 2, goal)
+    workSet(ARM_FIX_COUNT, workGet(ARM_FIX_COUNT) + 1)
+    put(code)
+    if kind == 3 || kind == 5 { putField(0x91000000, code % 32, code % 32, 0) }
+}
+
+// The code grows to less than four times its size, and a jump with a condition reaches 1 MB.
+fn isNear(goal: Int) -> Bool uses workspace { return goal - workGet(ARM_START) < 200000 && workGet(ARM_START) - goal < 200000 }
+
+fn putPlace(to: Int, goal: Int) uses workspace, console { if isNear(goal) { putToward(0x10000000 + to, 2, goal) } else { putToward(0x90000000 + to, 3, goal) } }
+
+fn putJump(goal: Int) uses workspace, console { putToward(0x14000000, 0, goal) }
+
+// A jump whose opposite only needs one more bit in its code
+fn putBranch(code: Int, opposite: Int, goal: Int) uses workspace, console {
+    if isNear(goal) { putToward(code, 1, goal) } else {
+        put(opposite + 64)
+        putJump(goal)
+    }
+}
+
+fn fixPlaces() uses workspace, console {
+    workSet(ARM_START, workGet(ARM_END))
+    for i in 0..workGet(ARM_FIX_COUNT) {
+        let fix = workGet(ARM_FIXES) + 3 * i
+        let at = workGet(fix)
+        let kind = workGet(fix + 1)
+        let goal = if kind == 7 { workGet(ARM_SYSTEM) } else { workGet(workGet(ARM_PLACES) + workGet(fix + 2)) - if kind > 3 { 4 } else { 0 } }
+        let distance = goal - at
+        workSet(ARM_PC, at)
+        let cells = workGet(1016) + at
+        let code = bitAnd(rawWord(cells), 0xffffffff)
+        if kind == 0 || kind == 4 || kind == 7 { put(code + bitAnd(distance / 4, 67108863)) } else if kind == 1 {
+            if distance < -1048576 || distance > 1048572 { tooLarge("E406", "bytes of machine code", 1016, 1) }
+            put(code + 32 * bitAnd(distance / 4, 524287))
+        } else if kind == 2 || kind == 6 {
+            if distance < -1048576 || distance > 1048575 { tooLarge("E406", "bytes of machine code", 1016, 1) }
+            put(code + 536870912 * bitAnd(distance, 3) + 32 * bitAnd(shiftRight(bitAnd(distance, 2097151), 2), 524287))
+        } else {
+            let pages = shiftRight(goal, 12) - shiftRight(at, 12)
+            put(code + 536870912 * bitAnd(pages, 3) + 32 * bitAnd(shiftRight(bitAnd(pages, 2097151), 2), 524287))
+            put(bitAnd(rawWord(cells + 4), 0xffffffff) + 1024 * bitAnd(goal, 4095))
+        }
+    }
+}
+
+// ---- operands ----
+
+// Read the byte that names a register and an operand.
+fn readOperand(rex: Int) uses workspace, console {
+    let m = nextByte()
+    let mode = m / 64
+    var base = m % 8
+    workSet(ARM_FIELD, m / 8 % 8 + if bitAnd(rex, 4) != 0 { 8 } else { 0 })
+    workSet(ARM_REGISTER, -1)
+    workSet(ARM_INDEX, -1)
+    workSet(ARM_SCALE, 0)
+    workSet(ARM_OFFSET, 0)
+    let high = if bitAnd(rex, 1) != 0 { 8 } else { 0 }
+    if mode == 3 {
+        workSet(ARM_REGISTER, base + high)
+        return
+    }
+    var none = false
+    if base == 4 {
+        let s = nextByte()
+        let index = s / 8 % 8 + if bitAnd(rex, 2) != 0 { 8 } else { 0 }
+        if index != 4 { workSet(ARM_INDEX, ARM_REGISTERS[index]) }
+        workSet(ARM_SCALE, s / 64)
+        base = s % 8
+        none = base == 5 && mode == 0
+        if none { workSet(ARM_OFFSET, nextWord()) }
+    } else if base == 5 && mode == 0 {
+        // The distance counts from the end of the instruction, which goOnBehind knows.
+        workSet(ARM_BASE, -2)
+        workSet(ARM_OFFSET, nextWord())
+        workSet(ARM_OFFSET, workGet(ARM_OFFSET) + workGet(ARM_AT))
+        return
+    }
+    workSet(ARM_BASE, if none { -1 } else { ARM_REGISTERS[base + high] })
+    if mode == 1 { workSet(ARM_OFFSET, nextShort()) }
+    if mode == 2 { workSet(ARM_OFFSET, nextWord()) }
+}
+
+// A constant behind such a distance moves the end of the instruction.
+fn numberBehind(size: Int) -> Int uses workspace {
+    if workGet(ARM_REGISTER) < 0 && workGet(ARM_BASE) == -2 { workSet(ARM_OFFSET, workGet(ARM_OFFSET) + size) }
+    return nextNumber(size)
+}
+
+fn oldRegister(r: Int) -> Int { return ARM_REGISTERS[r] }
+
+// Load or store with the code of the form that has a distance without a sign, for 2 to the power of `shift` bytes
+//
+// Other processes see all writes of x86-64 in their order, and a processor for ARM64 may turn them round, and reads as
+// well. So in functions that work on shared memory each read is done before whatever follows, and each write comes
+// after all that stands before it. The stack and the words at fixed places belong to one process, except for cells.
+fn putAccess(code: Int, shift: Int, r: Int) uses workspace, console {
+    let base = workGet(ARM_BASE)
+    let isCell = base == -1 && workGet(ARM_OFFSET) >= 553648128
+    let ordered = isCell || workGet(ARM_SHARES) == 1 && base >= 0 && base != ARM_STACK && base != ARM_FRAME
+    let reads = bitAnd(code, 4194304) != 0
+    if ordered && !reads { put(0xd5033bbf) }
+    putPlainAccess(code, shift, r)
+    if ordered && reads { put(0xd50339bf) }
+}
+
+fn putPlainAccess(code: Int, shift: Int, r: Int) uses workspace, console {
+    var base = workGet(ARM_BASE)
+    var offset = workGet(ARM_OFFSET)
+    let index = workGet(ARM_INDEX)
+    let near = code - 16777216
+    if base == -2 {
+        putPlace(16, offset)
+        put3(code, r, 16, 0)
+        return
+    }
+    if index >= 0 {
+        if offset == 0 && base >= 0 && (workGet(ARM_SCALE) == 0 || workGet(ARM_SCALE) == shift) {
+            put3(near + 2123776 + if workGet(ARM_SCALE) > 0 { 4096 } else { 0 }, r, base, index)
+            return
+        }
+        if base < 0 {
+            putNumber(16, offset)
+            offset = 0
+            base = 16
+        }
+        put3(0x8b000000 + 1024 * workGet(ARM_SCALE), 16, base, index)
+        base = 16
+    } else if base < 0 {
+        base = 28
+        offset -= 268435456
+    }
+    let size = shiftLeft(1, shift)
+    if offset >= 0 && offset % size == 0 && offset / size < 4096 { putField(code, r, base, offset / size) } else if offset >= -256 && offset < 256 { put3(near + 4096 * bitAnd(offset, 511), r, base, 0) } else {
+        putNumber(17, offset)
+        put3(near + 2123776, r, base, 17)
+    }
+}
+
+fn putLoad(w: Int, r: Int) uses workspace, console { if w == 8 { putAccess(0xf9400000, 3, r) } else if w == 4 { putAccess(0xb9400000, 2, r) } else if w == 2 { putAccess(0x79400000, 1, r) } else { putAccess(0x39400000, 0, r) } }
+
+fn putStore(w: Int, r: Int) uses workspace, console { if w == 8 { putAccess(0xf9000000, 3, r) } else if w == 4 { putAccess(0xb9000000, 2, r) } else if w == 2 { putAccess(0x79000000, 1, r) } else { putAccess(0x39000000, 0, r) } }
+
+// The address of the operand in a register
+fn putAddress(to: Int) uses workspace, console {
+    let base = workGet(ARM_BASE)
+    let offset = workGet(ARM_OFFSET)
+    let index = workGet(ARM_INDEX)
+    if base == -2 { putPlace(to, offset) } else if index >= 0 && base >= 0 {
+        let sum = if offset == 0 { to } else { 16 }
+        put3(0x8b000000 + 1024 * workGet(ARM_SCALE), sum, base, index)
+        if offset != 0 { putAdd(to, 16, offset, 8, false) }
+    } else if index >= 0 {
+        putShift(4, 16, index, workGet(ARM_SCALE), 8)
+        putAdd(to, 16, offset, 8, false)
+    } else if base >= 0 { if offset == 0 { putMove(to, base) } else { putAdd(to, base, offset, 8, false) } } else { putNumber(to, offset) }
+}
+
+// Without a REX prefix, 4 to 7 mean the second byte of a register, which no code of Duoryn uses.
+fn checkByte(r: Int, rex: Int) uses workspace, console { if r > 3 && r < 8 && rex == 0 { unknownInstruction() } }
+
+// The register with the value of the operand, which can be the given one. A byte has zeros in front of it.
+fn operandIn(spare: Int, w: Int, rex: Int) -> Int uses workspace, console {
+    let r = workGet(ARM_REGISTER)
+    if r < 0 {
+        putLoad(w, spare)
+        return spare
+    }
+    return registerIn(spare, r, w, rex)
+}
+
+fn registerIn(spare: Int, r: Int, w: Int, rex: Int) -> Int uses workspace, console {
+    if w > 2 { return oldRegister(r) }
+    if w == 1 { checkByte(r, rex) }
+    putLow(spare, oldRegister(r), w)
+    return spare
+}
+
+// Store a value of w bytes into the operand. Half words in a register have zeros in front of them already.
+fn putResult(from: Int, w: Int, rex: Int) uses workspace, console {
+    let r = workGet(ARM_REGISTER)
+    if r < 0 { putStore(w, from) } else { putRegister(r, from, w, rex) }
+}
+
+fn putRegister(r: Int, from: Int, w: Int, rex: Int) uses workspace, console {
+    if w == 1 { checkByte(r, rex) }
+    if w > 2 { putMove(oldRegister(r), from) } else { putField(0xb3400000, oldRegister(r), from, 8 * w - 1) }
+}
+
+// ---- flags ----
+
+fn setsFlags(kind: Int) uses workspace { workSet(ARM_AFTER, kind + 16 * workGet(ARM_START)) }
+
+// The conditions that somebody asks of the flags of this instruction
+fn asked() -> Int uses workspace { return workGet(workGet(ARM_ASKED) + workGet(ARM_START)) }
+
+fn asksSign() -> Bool uses workspace { return bitAnd(asked(), 0xf303) != 0 }
+
+// The register that INC, DEC or a shift has changed last, when this condition is about it, or 0. When it has another
+// value since then, nobody knows the answer any more.
+fn countedFor(cc: Int, state: Int) -> Int { return if cc / 2 == 2 || cc / 2 == 4 { shiftRight(state, 40) } else { 0 } }
+
+fn noteAsked(cc: Int, state: Int) uses workspace {
+    if countedFor(cc, state) > 0 { return }
+    let cell = workGet(ARM_ASKED) + shiftRight(state, 4) % 68719476736
+    workSet(cell, bitOr(workGet(cell), shiftLeft(1, cc)))
+}
+
+// Where the flags for this condition come from. When two ways meet here, it has to be the same for both.
+fn flagsFor(cc: Int) -> Int uses workspace, console {
+    let state = workGet(ARM_BEFORE)
+    let known = workGet(workGet(ARM_SEEN) + workGet(ARM_START)) - 1
+    let counted = countedFor(cc, state)
+    if countedFor(cc, known) != counted || counted == 0 && known % 16 != state % 16 { unknownInstruction() }
+    return state
+}
+
+// What this processor calls a condition
+fn armCondition(cc: Int) -> Int uses workspace, console {
+    let state = flagsFor(cc)
+    if workGet(ARM_WRITES) == 0 { noteAsked(cc, state) }
+    let counted = countedFor(cc, state)
+    if counted == 64 { unknownInstruction() }
+    if counted > 0 {
+        // The comparison takes the place of the flags that were there.
+        workSet(ARM_AFTER, shiftLeft(counted, 40))
+        let w = if counted > 32 { 8 } else { 4 }
+        put3(sized(0xea00001f, w), 0, oldRegister((counted - 1) % 32), oldRegister((counted - 1) % 32))
+        return [0, 1, 17, 17, 4, 5][cc - 4]
+    }
+    let found = ARM_CONDITIONS[state % 16][cc]
+    if found == 17 { unknownInstruction() }
+    return found
+}
+
+// Go to a place when the condition holds.
+fn jumpWhen(cc: Int, goal: Int) uses workspace, console {
+    workSet(ARM_FLOW, 2)
+    workSet(ARM_GOAL, goal)
+    let counted = countedFor(cc, flagsFor(cc))
+    if counted > 0 && counted < 64 && cc < 6 {
+        // Zero or not, without the flags
+        let code = sized(0xb4000000, if counted > 32 { 8 } else { 4 }) + oldRegister((counted - 1) % 32)
+        let jump = 16777216 * (cc - 4)
+        putBranch(code + jump, code + 16777216 - jump, goal)
+        return
+    }
+    let is = armCondition(cc)
+    if is == 14 { putJump(goal) } else if is == 16 {
+        // Decimals are not equal when one of them is no number.
+        if cc == 4 {
+            putBranch(0x54000000, 0x54000001, goal)
+            putBranch(0x54000006, 0x54000007, goal)
+        } else {
+            // Over the next jump
+            put(0x54000046 + if isNear(goal) { 0 } else { 32 })
+            putBranch(0x54000001, 0x54000000, goal)
+        }
+    } else if is < 14 { putBranch(0x54000000 + is, 0x54000000 + bitXor(is, 1), goal) }
+}
+
+// 1 or 0 in a register
+fn putSet(cc: Int, to: Int) uses workspace, console {
+    let is = armCondition(cc)
+    if is == 14 || is == 15 { putNumber(to, 15 - is) } else if is == 16 {
+        // CSET for one half, and CSEL or CSINC with the other
+        if cc == 4 {
+            putSetWhen(to, 0)
+            put3(0x1a9f0400 + 4096 * 7, to, to, 0)
+        } else {
+            putSetWhen(to, 1)
+            put3(0x1a800000 + 4096 * 7, to, to, 31)
+        }
+    } else { putSetWhen(to, is) }
+}
+
+fn putSetWhen(to: Int, is: Int) uses workspace, console { put(0x1a9f07e0 + 4096 * bitXor(is, 1) + to) }
+
+// Take the first register when the condition holds, or else the second one.
+fn putChoose(cc: Int, to: Int, yes: Int, no: Int, w: Int) uses workspace, console {
+    let is = armCondition(cc)
+    if is == 14 || is == 15 { put3(sized(0xaa0003e0, w), to, 0, if is == 14 { yes } else { no }) } else if is == 16 {
+        if cc == 4 {
+            put3(sized(0x9a800000, w), 26, yes, no)
+            put3(sized(0x9a800000 + 4096 * 6, w), to, yes, 26)
+        } else {
+            put3(sized(0x9a800000 + 4096, w), 26, yes, no)
+            put3(sized(0x9a800000 + 4096 * 7, w), to, 26, no)
+        }
+    } else { put3(sized(0x9a800000 + 4096 * is, w), to, yes, no) }
+}
+
+// ADC and SBB want the carry as this processor sets it: after a sum the same, after a difference the opposite.
+fn putCarry(forSum: Bool) uses workspace, console {
+    let state = flagsFor(2)
+    if workGet(ARM_WRITES) == 0 { noteAsked(2, state) }
+    let kind = state % 16
+    if kind == FROM_NOTHING || kind > FROM_LOGIC { unknownInstruction() }
+    if forSum == (kind == FROM_SUB) {
+        putSetWhen(16, 2)
+        put3(0xeb0003ff, 0, 0, 16)
+    }
+}
+
+// ---- instructions ----
+
+// One of the eight basic operations: 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP. The right side is a register
+// or, with -1, the constant k.
+fn putBasic(op: Int, w: Int, to: Int, left: Int, right: Int, k: Int) uses workspace, console {
+    let flags = asked() != 0
+    if op == 1 || op == 4 || op == 6 {
+        setsFlags(FROM_LOGIC)
+        let code = if op == 1 { 0xaa000000 } else if op == 4 { 0x8a000000 } else { 0xca000000 }
+        let field = if right < 0 { maskField(k, w) } else { -1 }
+        if field >= 0 { putField(sized(code + 134217728, w), to, left, field) } else {
+            if right < 0 { putNumber(27, k) }
+            put3(sized(code, w), to, left, if right < 0 { 27 } else { right })
+        }
+        if flags { putTest(to, to, w) }
+        return
+    }
+    if op == 2 || op == 3 {
+        putCarry(op == 2)
+        setsFlags(if op == 2 { FROM_ADD } else { FROM_SUB })
+        if right < 0 { putNumber(27, k) }
+        put3(sized((if op == 2 { 0x9a000000 } else { 0xda000000 }) + if flags { 536870912 } else { 0 }, w), to, left, if right < 0 { 27 } else { right })
+        return
+    }
+    setsFlags(if op == 0 { FROM_ADD } else { FROM_SUB })
+    if op == 7 {
+        if !flags { return }
+        if w == 1 && asksSign() {
+            putShift(4, 26, left, 24, 4)
+            if right < 0 { putNumber(27, bitAnd(k, 255) * 16777216) } else { putShift(4, 27, right, 24, 4) }
+            put3(0x6b00001f, 0, 26, 27)
+            return
+        }
+    } else if w == 1 && flags { unknownInstruction() }
+    let small = if w == 1 { bitAnd(k, 255) } else { k }
+    if right >= 0 { put3(sized((if op == 0 { 0x8b000000 } else { 0xcb000000 }) + if flags { 536870912 } else { 0 }, w), to, left, right) } else if small == 0 && flags && op != 0 { putField(sized(0xf1000000, w), to, left, 0) } else { putAdd(to, left, if op == 0 { small } else { -small }, if w == 1 { 4 } else { w }, flags) }
+}
+
+// The flags of a result
+fn putTest(left: Int, right: Int, w: Int) uses workspace, console {
+    if w == 1 && asksSign() {
+        put3(0x0a000000, 27, left, right)
+        putShift(4, 27, 27, 24, 4)
+        put3(0x6a00001f, 0, 27, 27)
+    } else { put3(sized(0xea00001f, w), 0, left, right) }
+}
+
+fn basicOnOperand(op: Int, w: Int, right: Int, k: Int, rex: Int) uses workspace, console {
+    let r = workGet(ARM_REGISTER)
+    let left = operandIn(26, w, rex)
+    if op == 7 {
+        putBasic(7, w, 31, left, right, k)
+        return
+    }
+    let to = if r >= 0 && w > 2 { left } else { 26 }
+    putBasic(op, w, to, left, right, k)
+    if to == 26 { putResult(26, w, rex) }
+}
+
+// Around a call in a function on shared memory, because the called one may know nothing of it: what stands before
+// is written before all that the other one writes, and what that one read counts before all that follows. The same
+// holds for the function itself, at its start and at its end.
+fn putAround(before: Bool) uses workspace, console { if workGet(ARM_SHARES) == 1 { put(if before { 0xd5033abf } else { 0xd50339bf }) } }
+
+// Fill or copy as often as RCX says. It has no flags, like the original.
+fn putRepeat(copies: Bool, w: Int) uses workspace, console {
+    putAround(true)
+    if !copies { put3(if w == 1 { 0x4e010c00 } else { 0x4e080c00 }, 16, 8, 0) }
+    let some = 16 / w
+    // Sixteen bytes at once as long as there are so many
+    putAdd(16, 6, -some, 8, false)
+    put(0xb7f80000 + 32 * (if copies { 5 } else { 4 }) + 16)
+    if copies { put3(0x3cc10400, 16, 1, 0) }
+    put3(0x3c810400, 16, 0, 0)
+    putMove(6, 16)
+    put(0x14000000 + 67108864 - if copies { 5 } else { 4 })
+    put(0xb4000006 + 32 * (if copies { 5 } else { 4 }))
+    if copies { put3(if w == 1 { 0x38401400 } else { 0xf8408400 }, 16, 1, 0) }
+    put3(if w == 1 { 0x38001400 } else { 0xf8008400 }, if copies { 16 } else { 8 }, 0, 0)
+    putAdd(6, 6, -1, 8, false)
+    put(0x14000000 + 67108864 - if copies { 4 } else { 3 })
+    putAround(false)
+}
+
+// Instructions for ciphers that not every processor has. The program asks for the features first, so it
+// never comes to them.
+fn neverHere() uses workspace, console { if bitAnd(workGet(workGet(ARM_MARKS) + workGet(ARM_START)), 4) != 0 { stopsHere() } else { unknownInstruction() } }
+
+fn stopsHere() uses workspace, console {
+    put(0)
+    workSet(ARM_FLOW, 1)
+}
+
+// Read one instruction, write it anew and say how it goes on.
+fn armInstruction(at: Int, before: Int) uses workspace, console {
+    workSet(ARM_START, at)
+    workSet(ARM_AT, at)
+    workSet(ARM_BEFORE, before)
+    workSet(ARM_AFTER, before)
+    workSet(ARM_FLOW, 0)
+    var wide = false
+    var again = 0
+    var isCode = false
+    workSet(ARM_LOCKED, 0)
+    workSet(ARM_JUMPS, -1)
+    var b = nextByte()
+    while b == 102 || b == 242 || b == 243 || b == 46 || b == 54 || b == 62 || b == 240 {
+        if b == 102 { wide = true } else if b == 46 || b == 62 { isCode = true } else if b == 54 { workSet(ARM_JUMPS, 0) } else if b == 240 { workSet(ARM_LOCKED, 1) } else { again = b }
+        b = nextByte()
+    }
+    var rex = 0
+    if b >= 64 && b < 80 {
+        rex = b
+        b = nextByte()
+    }
+    let w = if rex >= 72 { 8 } else if wide { 2 } else { 4 }
+    if workGet(ARM_LOCKED) == 1 && b != 15 && b != 255 { unknownInstruction() }
+    let high = if bitAnd(rex, 1) != 0 { 8 } else { 0 }
+    if b == 15 {
+        armExtended(wide, again, rex)
+        return
+    }
+    if wide && b != 137 && b != 144 { unknownInstruction() }
+    // Registers of 32 bytes are never claimed, see CPUID.
+    if b == 196 || b == 197 { stopsHere() return }
+    if b < 64 && b % 8 < 6 {
+        let size = if b % 2 == 1 { w } else { 1 }
+        if b % 8 > 3 {
+            workSet(ARM_REGISTER, 0)
+            basicOnOperand(b / 8, size, -1, nextNumber(size), 1)
+            return
+        }
+        readOperand(rex)
+        let field = workGet(ARM_FIELD)
+        if b / 8 == 6 && field == workGet(ARM_REGISTER) && size > 2 {
+            // The usual way to write zero
+            setsFlags(FROM_LOGIC)
+            putNumber(oldRegister(field), 0)
+            if asked() != 0 { put(0xea1f03ff) }
+        } else if b % 8 < 2 { basicOnOperand(b / 8, size, registerIn(27, field, size, rex), 0, rex) } else {
+            let right = operandIn(27, size, rex)
+            let left = registerIn(26, field, size, rex)
+            let to = if b / 8 == 7 { 31 } else if size > 2 { left } else { 26 }
+            putBasic(b / 8, size, to, left, right, 0)
+            if to == 26 { putRegister(field, 26, size, rex) }
+        }
+    } else if b >= 80 && b < 88 { put(0xf81f8c00 + 32 * ARM_STACK + oldRegister(b % 8 + high)) } else if b >= 88 && b < 96 { put(0xf8408400 + 32 * ARM_STACK + oldRegister(b % 8 + high)) } else if b == 99 {
+        readOperand(rex)
+        putField(0x93400000, oldRegister(workGet(ARM_FIELD)), operandIn(26, 4, rex), 31)
+    } else if b == 104 || b == 106 {
+        putNumber(26, nextNumber(if b == 104 { 4 } else { 1 }))
+        put(0xf81f8c00 + 32 * ARM_STACK + 26)
+    } else if b == 105 || b == 107 {
+        readOperand(rex)
+        let k = numberBehind(if b == 105 { 4 } else { 1 })
+        let left = operandIn(26, w, rex)
+        putNumber(27, k)
+        putProduct(workGet(ARM_FIELD), left, 27, w)
+    } else if b >= 112 && b < 128 {
+        let way = nextShort()
+        jumpWhen(b - 112, workGet(ARM_AT) + way)
+    } else if b == 128 || b == 129 || b == 131 {
+        let size = if b == 128 { 1 } else { w }
+        readOperand(rex)
+        let k = numberBehind(if b == 129 { 4 } else { 1 })
+        basicOnOperand(workGet(ARM_FIELD) % 8, size, -1, k, rex)
+    } else if b == 132 || b == 133 {
+        let size = if b == 132 { 1 } else { w }
+        readOperand(rex)
+        setsFlags(FROM_LOGIC)
+        let left = operandIn(26, size, rex)
+        if asked() != 0 { putTest(left, if workGet(ARM_FIELD) == workGet(ARM_REGISTER) { left } else { registerIn(27, workGet(ARM_FIELD), size, rex) }, size) }
+    } else if b == 135 {
+        readOperand(rex)
+        let field = oldRegister(workGet(ARM_FIELD))
+        if workGet(ARM_REGISTER) >= 0 {
+            let other = oldRegister(workGet(ARM_REGISTER))
+            put3(sized(0xaa0003e0, w), 16, 0, other)
+            put3(sized(0xaa0003e0, w), other, 0, field)
+            putMove(field, 16)
+        } else {
+            // With memory it is always one step for all processors.
+            putAddress(16)
+            put(0xd5033bbf)
+            putExclusive(0x885ffc00, 17, 16, w)
+            putExclusive(0x881afc00, field, 16, w)
+            put(0x35ffffc0 + 26)
+            put(0xd5033bbf)
+            putMove(field, 17)
+        }
+    } else if b == 136 || b == 137 {
+        let size = if b == 136 { 1 } else { w }
+        readOperand(rex)
+        if size == 1 { checkByte(workGet(ARM_FIELD), rex) }
+        let from = oldRegister(workGet(ARM_FIELD))
+        if workGet(ARM_REGISTER) >= 0 && size == 4 { put3(0x2a0003e0, oldRegister(workGet(ARM_REGISTER)), 0, from) } else { putResult(from, size, rex) }
+    } else if b == 138 || b == 139 {
+        let size = if b == 138 { 1 } else { w }
+        readOperand(rex)
+        let field = workGet(ARM_FIELD)
+        if workGet(ARM_REGISTER) >= 0 && size == 4 { put3(0x2a0003e0, oldRegister(field), 0, oldRegister(workGet(ARM_REGISTER))) } else if workGet(ARM_REGISTER) < 0 && size > 2 { putLoad(size, oldRegister(field)) } else { putRegister(field, operandIn(26, size, rex), size, rex) }
+    } else if b == 141 {
+        readOperand(rex)
+        let to = oldRegister(workGet(ARM_FIELD))
+        if isCode {
+            markCalled(workGet(ARM_OFFSET))
+            if isNear(workGet(ARM_OFFSET)) { putToward(0x10000000 + to, 6, workGet(ARM_OFFSET)) } else { putToward(0x90000000 + to, 5, workGet(ARM_OFFSET)) }
+        } else {
+            if workGet(ARM_JUMPS) == 0 { workSet(ARM_JUMPS, workGet(ARM_OFFSET)) }
+            putAddress(to)
+            if w == 4 { put3(0x2a0003e0, to, 0, to) }
+        }
+    } else if b == 144 {} else if b == 152 && w == 8 { putField(0x93400000, 8, 8, 31) } else if b == 153 && w == 8 { putShift(7, 2, 8, 63, 8) } else if again == 243 && (b == 170 || b == 171 && w == 8) { putRepeat(false, if b == 170 { 1 } else { 8 }) } else if again == 243 && (b == 164 || b == 165 && w == 8) { putRepeat(true, if b == 164 { 1 } else { 8 }) } else if b == 168 || b == 169 {
+        let size = if b == 168 { 1 } else { w }
+        let k = nextNumber(if size == 1 { 1 } else { 4 })
+        testNumber(registerIn(26, 0, size, 1), k, size)
+    } else if b >= 184 && b < 192 {
+        let r = oldRegister(b % 8 + high)
+        let low = bitAnd(nextWord(), 0xffffffff)
+        putNumber(r, if w == 8 { low + shiftLeft(nextWord(), 32) } else { low })
+    } else if b == 193 || b == 209 || b == 211 {
+        readOperand(rex)
+        workSet(ARM_AFTER, 0)
+        let op = workGet(ARM_FIELD) % 8
+        if op != 0 && op != 1 && op != 4 && op != 5 && op != 7 { unknownInstruction() }
+        let n = if b == 193 { bitAnd(numberBehind(1), 8 * w - 1) } else { 1 }
+        let from = operandIn(26, w, rex)
+        let to = if workGet(ARM_REGISTER) >= 0 { from } else { 26 }
+        if b != 211 { putShift(if op == 0 { 1 } else { op }, to, from, if op == 0 { (8 * w - n) % (8 * w) } else { n }, w) } else if op == 0 {
+            put3(0x4b0003e0, 27, 0, 6)
+            put3(sized(0x9ac02c00, w), to, from, 27)
+        } else { put3(sized(0x9ac02000 + 1024 * (if op == 1 { 3 } else { op % 4 + if op == 7 { -1 } else { 0 } }), w), to, from, 6) }
+        // Whether the result is zero or negative can still be seen in the register.
+        if to == 26 { putResult(26, w, rex) } else if n > 0 && b != 211 && op > 1 && w > 2 { workSet(ARM_AFTER, shiftLeft(workGet(ARM_REGISTER) + 1 + if w == 8 { 32 } else { 0 }, 40)) }
+    } else if b == 195 {
+        putAround(true)
+        put(0xf8408400 + 32 * ARM_STACK + 30)
+        put(0xd65f03c0)
+        workSet(ARM_FLOW, 5)
+    } else if b == 198 || b == 199 {
+        let size = if b == 198 { 1 } else { w }
+        readOperand(rex)
+        let k = numberBehind(if b == 198 { 1 } else { 4 })
+        if workGet(ARM_REGISTER) >= 0 && size > 2 { putNumber(oldRegister(workGet(ARM_REGISTER)), if size == 8 { k } else { bitAnd(k, 0xffffffff) }) } else if k == 0 { putResult(31, size, rex) } else {
+            putNumber(26, k)
+            putResult(26, size, rex)
+        }
+    } else if b == 201 {
+        putMove(ARM_STACK, ARM_FRAME)
+        put(0xf8408400 + 32 * ARM_STACK + ARM_FRAME)
+    } else if b == 232 {
+        let way = nextWord()
+        workSet(ARM_GOAL, workGet(ARM_AT) + way)
+        workSet(ARM_FLOW, 4)
+        workSet(ARM_AFTER, 0)
+        markCalled(workGet(ARM_GOAL))
+        putAround(true)
+        putToward(0x94000000, 4, workGet(ARM_GOAL))
+        putAround(false)
+    } else if b == 233 || b == 235 {
+        let way = if b == 233 { nextWord() } else { nextShort() }
+        workSet(ARM_GOAL, workGet(ARM_AT) + way)
+        workSet(ARM_FLOW, 3)
+        if bitAnd(workGet(workGet(ARM_MARKS) + workGet(ARM_GOAL)), 8) != 0 { putAround(true) }
+        putJump(workGet(ARM_GOAL))
+    } else if b == 246 || b == 247 { armUnary(if b == 246 { 1 } else { w }, rex) } else if b == 255 {
+        readOperand(rex)
+        let op = workGet(ARM_FIELD) % 8
+        if op < 2 { putCount(op, w, rex) } else {
+            let to = operandIn(16, 8, rex)
+            if op == 2 {
+                putAround(true)
+                put(0xd63f0000 + 32 * to)
+                putAround(false)
+                workSet(ARM_AFTER, 0)
+            } else if op == 4 {
+                put(0xd61f0000 + 32 * to)
+                workSet(ARM_FLOW, 5)
+            } else if op == 6 { put(0xf81f8c00 + 32 * ARM_STACK + to) } else { unknownInstruction() }
+        }
+    } else { unknownInstruction() }
+}
+
+// Load or store with a mark on the address. The code is that for half words.
+fn putExclusive(code: Int, r: Int, address: Int, w: Int) uses workspace, console { put(code + (if w == 8 { 1073741824 } else { 0 }) + 32 * address + r) }
+
+fn testNumber(left: Int, k: Int, w: Int) uses workspace, console {
+    setsFlags(FROM_LOGIC)
+    if asked() == 0 { return }
+    let number = if w == 1 { bitAnd(k, 255) } else { k }
+    let field = maskField(number, if w == 1 { 4 } else { w })
+    if field >= 0 && !(w == 1 && asksSign()) { putField(sized(0xf200001f, w), 0, left, field) } else {
+        putNumber(27, number)
+        putTest(left, 27, w)
+    }
+}
+
+fn putCount(op: Int, w: Int, rex: Int) uses workspace, console {
+    let r = workGet(ARM_REGISTER)
+    if r >= 0 {
+        putAdd(oldRegister(r), oldRegister(r), 1 - 2 * op, w, false)
+        workSet(ARM_AFTER, workGet(ARM_BEFORE) % 1099511627776 + shiftLeft(r + 1 + if w == 8 { 32 } else { 0 }, 40))
+        return
+    }
+    if workGet(ARM_LOCKED) == 1 {
+        putAddress(16)
+        putExclusive(0x885ffc00, 17, 16, w)
+        putAdd(17, 17, 1 - 2 * op, w, false)
+        putExclusive(0x881afc00, 17, 16, w)
+        put(0x35ffffa0 + 26)
+        workSet(ARM_AFTER, 0)
+        return
+    }
+    putLoad(w, 26)
+    setsFlags(if op == 0 { FROM_ADD } else { FROM_SUB })
+    if bitAnd(asked(), 12) != 0 { unknownInstruction() }
+    putAdd(26, 26, 1 - 2 * op, w, asked() != 0)
+    putResult(26, w, rex)
+}
+
+fn putProduct(field: Int, left: Int, right: Int, w: Int) uses workspace, console {
+    setsFlags(FROM_PRODUCT)
+    let to = oldRegister(field)
+    if asked() == 0 {
+        put3(sized(0x9b007c00, w), to, left, right)
+        return
+    }
+    if w != 8 { unknownInstruction() }
+    // It fits when the upper half only repeats the sign.
+    put3(0x9b407c00, 16, left, right)
+    put3(0x9b007c00, to, left, right)
+    put3(0xeb80fc1f, 0, 16, to)
+}
+
+fn armUnary(w: Int, rex: Int) uses workspace, console {
+    readOperand(rex)
+    let op = workGet(ARM_FIELD) % 8
+    if op == 0 {
+        let k = numberBehind(if w == 1 { 1 } else { 4 })
+        testNumber(operandIn(26, w, rex), k, w)
+        return
+    }
+    if w < 4 { unknownInstruction() }
+    let from = operandIn(26, w, rex)
+    if op == 2 || op == 3 {
+        let to = if workGet(ARM_REGISTER) >= 0 { from } else { 26 }
+        if op == 2 { put3(sized(0xaa2003e0, w), to, 0, from) } else {
+            setsFlags(FROM_SUB)
+            put3(sized(if asked() != 0 { 0xeb0003e0 } else { 0xcb0003e0 }, w), to, 0, from)
+        }
+        if to == 26 { putResult(26, w, rex) }
+        return
+    }
+    workSet(ARM_AFTER, 0)
+    if w != 8 { unknownInstruction() }
+    if op == 4 || op == 5 {
+        put3(if op == 4 { 0x9bc07c00 } else { 0x9b407c00 }, 16, 8, from)
+        put3(0x9b007c00, 8, 8, from)
+        putMove(2, 16)
+    } else if op == 7 {
+        // RDX only holds the sign of RAX.
+        put3(0x9ac00c00, 16, 8, from)
+        put(0x9b008000 + 65536 * from + 1024 * 8 + 32 * 16 + 2)
+        putMove(8, 16)
+    } else { unknownInstruction() }
+}
+
+// ---- decimals and vectors ----
+
+// The vector register with the operand, or with `shift` 2, 3 or 4 its first bytes from memory
+fn vectorIn(spare: Int, shift: Int) -> Int uses workspace, console {
+    if workGet(ARM_REGISTER) >= 0 { return workGet(ARM_REGISTER) }
+    putAccess(if shift == 4 { 0x3dc00000 } else if shift == 3 { 0xfd400000 } else { 0xbd400000 }, shift, spare)
+    return spare
+}
+
+// The lower half gets a result, and the upper half stays, as in the original.
+fn putLowHalf(to: Int) uses workspace, console { put3(0x6e080400, to, 16, 0) }
+
+// Instructions with two vectors that differ only in their code
+fn vectorCode(b: Int) -> Int {
+    return match b {
+        20, 108 { 0x4ec03800 }
+        21 { 0x4ec07800 }
+        88 { 0x4e60d400 }
+        89 { 0x6e60dc00 }
+        96 { 0x4e003800 }
+        97 { 0x4e403800 }
+        98 { 0x4e803800 }
+        100 { 0x4e203400 }
+        116 { 0x6e208c00 }
+        212 { 0x4ee08400 }
+        218 { 0x6e206c00 }
+        219 { 0x4e201c00 }
+        235 { 0x4ea01c00 }
+        239 { 0x6e201c00 }
+        252 { 0x4e208400 }
+        254 { 0x4ea08400 }
+        else { 0 }
+    }
+}
+
+// Instructions behind the byte 0F
+fn armExtended(wide: Bool, again: Int, rex: Int) uses workspace, console {
+    let b = nextByte()
+    let w = if rex >= 72 { 8 } else { 4 }
+    let high = if bitAnd(rex, 1) != 0 { 8 } else { 0 }
+    if b == 5 {
+        putToward(0x94000000, 7, 0)
+        workSet(ARM_AFTER, 0)
+        return
+    }
+    if b == 11 || b == 1 { stopsHere() return }
+    if b >= 128 && b < 144 {
+        let way = nextWord()
+        jumpWhen(b - 128, workGet(ARM_AT) + way)
+        return
+    }
+    if b >= 200 && b < 208 {
+        let r = oldRegister(b % 8 + high)
+        put3(if w == 8 { 0xdac00c00 } else { 0x5ac00800 }, r, r, 0)
+        return
+    }
+    if b == 162 {
+        // The features as x86-64 would tell them: decimals and shuffles always, AES with carry-less products and
+        // CRC-32C when the register ID_AA64ISAR0_EL1 names them. No others, so the program takes no way to them.
+        put(0xd5380600 + 16)
+        putNumber(6, 524800)
+        putField(0xd3400000, 17, 16, 64 * 4 + 7)
+        putField(0xf100001f, 0, 17, 2)
+        putSetWhen(17, 2)
+        putNumber(26, 33554434)
+        put3(0x9b000000 + 1024 * 6, 6, 17, 26)
+        putField(0xd3400000, 17, 16, 64 * 16 + 16)
+        putNumber(26, 1048576)
+        put3(0x9b000000 + 1024 * 6, 6, 17, 26)
+        putNumber(8, 1)
+        putNumber(19, 0)
+        putNumber(2, 1)
+        return
+    }
+    if b == 56 || b == 58 { armCipher(b, wide, again, w, rex) return }
+    readOperand(rex)
+    let field = workGet(ARM_FIELD)
+    let r = workGet(ARM_REGISTER)
+    if b == 24 { return }
+    if b == 31 {
+        // In front of a routine of ciphers.s stands a NOP with its length.
+        for i in 0..bitAnd(workGet(ARM_OFFSET), 65535) {
+            let cell = workGet(ARM_MARKS) + workGet(ARM_AT) + i
+            workSet(cell, bitOr(workGet(cell), 4))
+        }
+        return
+    }
+    if b >= 64 && b < 80 {
+        let to = oldRegister(field)
+        putChoose(b - 64, to, operandIn(27, w, rex), to, w)
+        return
+    }
+    if b >= 144 && b < 160 {
+        // Mostly the same register gets the byte extended with zeros.
+        let next = workGet(ARM_AT)
+        let more = if oldByte(next) / 16 == 4 { 1 } else { 0 }
+        if r >= 0 && oldByte(next + more) == 15 && oldByte(next + more + 1) == 182 && oldByte(next + more + 2) == 192 + r % 8 * 9 && (if more == 1 { bitAnd(oldByte(next), 5) } else { 0 }) == (if r > 7 { 5 } else { 0 }) {
+            putSet(b - 144, oldRegister(r))
+            workSet(ARM_AT, next + more + 3)
+            return
+        }
+        putSet(b - 144, 26)
+        putResult(26, 1, rex)
+        return
+    }
+    if b == 163 || b == 171 || b == 186 {
+        let from = operandIn(26, w, rex)
+        let op = if b == 163 { 4 } else if b == 171 { 5 } else { field % 8 }
+        if b == 186 { putNumber(27, bitAnd(numberBehind(1), 8 * w - 1)) } else { putMove(27, oldRegister(field)) }
+        if op == 4 {
+            setsFlags(FROM_ADD)
+            put3(sized(0x9ac02400, w), 16, from, 27)
+            putField(0x12000000, 16, 16, 0)
+            if asked() != 0 { putField(0x7100001f, 0, 16, 1) }
+            return
+        }
+        if op != 5 { unknownInstruction() }
+        workSet(ARM_AFTER, 0)
+        let to = if r >= 0 { from } else { 26 }
+        putNumber(16, 1)
+        put3(sized(0x9ac02000, w), 16, 16, 27)
+        put3(sized(0xaa000000, w), to, from, 16)
+        if to == 26 { putResult(26, w, rex) }
+        return
+    }
+    if b == 164 && w == 8 {
+        // The free places take the upper bits of the other register.
+        let n = bitAnd(numberBehind(1), 63)
+        let from = operandIn(26, w, rex)
+        workSet(ARM_AFTER, 0)
+        put(0x93c00000 + 65536 * oldRegister(field) + 1024 * (64 - n) + 32 * from + if r >= 0 { from } else { 26 })
+        if r < 0 { putResult(26, w, rex) }
+        return
+    }
+    if b == 175 {
+        putProduct(field, oldRegister(field), operandIn(26, w, rex), w)
+        return
+    }
+    if b == 177 {
+        // The whole step is one for all processors, and nothing passes it on either side.
+        if r >= 0 { unknownInstruction() }
+        setsFlags(FROM_SUB)
+        putAddress(16)
+        put(0xd5033bbf)
+        putExclusive(0x885ffc00, 17, 16, w)
+        put3(sized(0xeb00001f, w), 0, 17, 8)
+        put(0x54000061)
+        putExclusive(0x881afc00, oldRegister(field), 16, w)
+        put(0x35ffff80 + 26)
+        put(0xd5033bbf)
+        putMove(8, 17)
+        return
+    }
+    if b == 182 {
+        let from = operandIn(oldRegister(field), 1, rex)
+        if r >= 0 { putLow(oldRegister(field), oldRegister(r), 1) } else if from != oldRegister(field) { unknownInstruction() }
+        return
+    }
+    if b == 183 {
+        if r >= 0 { putLow(oldRegister(field), oldRegister(r), 2) } else { putLoad(2, oldRegister(field)) }
+        return
+    }
+    if b == 188 || b == 189 {
+        workSet(ARM_AFTER, 0)
+        let to = oldRegister(field)
+        let from = operandIn(26, w, rex)
+        if b == 188 {
+            put3(sized(0xdac00000, w), to, from, 0)
+            put3(sized(0xdac01000, w), to, to, 0)
+        } else {
+            put3(sized(0xdac01000, w), to, from, 0)
+            putNumber(16, 8 * w - 1)
+            put3(sized(0xcb000000, w), to, 16, to)
+        }
+        return
+    }
+    armVector(b, wide, again, w, rex)
+}
+
+fn armVector(b: Int, wide: Bool, again: Int, w: Int, rex: Int) uses workspace, console {
+    let field = workGet(ARM_FIELD)
+    let r = workGet(ARM_REGISTER)
+    if (b == 40 || b == 111 || b == 16 && wide) && (b == 40 || wide || again == 243) {
+        if r >= 0 { if r != field { put3(0x4ea01c00, field, r, r) } } else { putAccess(0x3dc00000, 4, field) }
+        return
+    }
+    if (b == 41 || b == 127 || b == 17 && wide) && (b == 41 || wide || again == 243) {
+        if r >= 0 { put3(0x4ea01c00, r, field, field) } else { putAccess(0x3d800000, 4, field) }
+        return
+    }
+    if (b == 16 || b == 17) && again == 242 && r < 0 {
+        putAccess(if b == 16 { 0xfd400000 } else { 0xfd000000 }, 3, field)
+        return
+    }
+    if (b == 87 || b == 239) && r == field {
+        put(0x6f00e400 + field)
+        return
+    }
+    if wide && b == 110 {
+        let from = operandIn(26, w, rex)
+        put3(if w == 8 { 0x9e670000 } else { 0x1e270000 }, field, from, 0)
+        return
+    }
+    if wide && b == 126 {
+        put3(if w == 8 { 0x9e660000 } else { 0x1e260000 }, if r >= 0 { oldRegister(r) } else { 26 }, field, 0)
+        if r < 0 { putStore(w, 26) }
+        return
+    }
+    if again == 243 && b == 126 {
+        // Half of a vector, with zeros in the other half
+        if r >= 0 { put3(0x1e604000, field, r, 0) } else { putAccess(0xfd400000, 3, field) }
+        return
+    }
+    if wide && b == 214 && r < 0 {
+        putAccess(0xfd000000, 3, field)
+        return
+    }
+    if wide && b == 46 {
+        setsFlags(FROM_FLOAT)
+        let right = vectorIn(17, 3)
+        if asked() != 0 { put3(0x1e602000, 0, field, right) }
+        return
+    }
+    if again == 242 && b != 112 {
+        let code = match b { 81 { 0x1e61c000 } 88 { 0x1e602800 } 89 { 0x1e600800 } 92 { 0x1e603800 } 94 { 0x1e601800 } else { 0 } }
+        if code != 0 {
+            let right = vectorIn(17, 3)
+            if b == 81 { put3(code, 16, right, 0) } else { put3(code, 16, field, right) }
+            putLowHalf(field)
+        } else if b == 42 {
+            put3(if w == 8 { 0x9e620000 } else { 0x1e620000 }, 16, operandIn(26, w, rex), 0)
+            putLowHalf(field)
+        } else if b == 44 && w == 8 {
+            // Outside of 64 bits the result is the smallest number, and the flags stay as they are.
+            let from = vectorIn(17, 3)
+            let to = oldRegister(field)
+            putNumber(16, 0x43e0000000000000)
+            put3(0x9e670000, 18, 16, 0)
+            put3(0x7ee0e400, 18, 18, from)
+            put3(0x9e780000, to, from, 0)
+            put3(0x9e660000, 16, 18, 0)
+            put3(0x8a000000, to, to, 16)
+            put3(0xaa2003e0, 16, 0, 16)
+            putField(0x92410000, 16, 16, 0)
+            put3(0xaa000000, to, to, 16)
+        } else { neverHere() }
+        return
+    }
+    if b == 90 && !wide {
+        // Single precision to double: one of them or two
+        if again == 243 {
+            put3(0x1e22c000, 16, vectorIn(17, 2), 0)
+            putLowHalf(field)
+        } else { put3(0x0e617800, field, vectorIn(17, 3), 0) }
+        return
+    }
+    if b == 112 && again != 0 {
+        // The four half words of one side change their places.
+        let order = numberBehind(1)
+        let from = vectorIn(17, 4)
+        let side = if again == 243 { 4 } else { 0 }
+        put3(0x4ea01c00, 16, from, from)
+        for i in 0..4 { put3(0x6e020400 + 262144 * (side + i) + 4096 * (side + bitAnd(shiftRight(order, 2 * i), 3)), 16, from, 0) }
+        put3(0x4ea01c00, field, 16, 16)
+        return
+    }
+    if !wide { neverHere() return }
+    if b == 198 {
+        // One half of each
+        let halves = numberBehind(1)
+        let from = vectorIn(17, 4)
+        put3(0x4e080400 + 1048576 * bitAnd(halves, 1), 16, field, 0)
+        put3(0x6e180400 + 8192 * bitAnd(halves, 2), 16, from, 0)
+        put3(0x4ea01c00, field, 16, 16)
+        return
+    }
+    if b == 215 && r >= 0 {
+        // One bit for each byte, from its sign. V31 has the bits of eight bytes, twice.
+        put3(0x4f090400, 16, r, 0)
+        put3(0x4e201c00, 16, 16, 31)
+        for i in 0..3 { put3(0x4e20bc00, 16, 16, 16) }
+        put3(0x0e023c00, oldRegister(field), 16, 0)
+        return
+    }
+    if b == 112 {
+        let order = numberBehind(1)
+        let from = vectorIn(17, 4)
+        if order == 78 { put3(0x6e004000, field, from, from) } else if bitAnd(order, 255) == bitAnd(order, 3) * 85 { put3(0x4e040400 + 524288 * bitAnd(order, 3), field, from, 0) } else {
+            for i in 0..4 { put3(0x6e040400 + 524288 * i + 8192 * bitAnd(shiftRight(order, 2 * i), 3), 16, from, 0) }
+            put3(0x4ea01c00, field, 16, 16)
+        }
+        return
+    }
+    if (b == 114 || b == 115) && r >= 0 {
+        // Shifts of each part, and of the whole vector by bytes
+        let op = field % 8
+        let n = numberBehind(1)
+        let bits = if b == 114 { 32 } else { 64 }
+        if op == 2 { put3(0x6f000400 + 65536 * (2 * bits - n), r, r, 0) } else if op == 6 { put3(0x4f005400 + 65536 * (bits + n), r, r, 0) } else if op == 4 && b == 114 { put3(0x4f000400 + 65536 * (64 - n), r, r, 0) } else if b == 115 && (op == 3 || op == 7) {
+            put(0x6f00e410)
+            if op == 3 { put3(0x6e000000 + 2048 * n, r, r, 16) } else { put3(0x6e000000 + 2048 * (16 - n), r, 16, r) }
+        } else { neverHere() }
+        return
+    }
+    let right = vectorIn(17, 4)
+    if b == 245 {
+        put3(0x0e60c000, 16, field, right)
+        put3(0x4e60c000, 18, field, right)
+        put3(0x4ea0bc00, field, 16, 18)
+        return
+    }
+    if b == 223 {
+        put3(0x4e601c00, field, right, field)
+        return
+    }
+    if b == 244 {
+        // The product of the lower halves of both words
+        put3(0x0ea12800, 16, field, 0)
+        put3(0x0ea12800, 18, right, 0)
+        put3(0x2ea0c000, field, 16, 18)
+        return
+    }
+    let code = vectorCode(b)
+    if code == 0 { neverHere() return }
+    put3(code, field, field, right)
+}
+
+// Instructions of ciphers.s with three bytes for their code. Every processor for ARM64 has most of them,
+// and those for AES and GHASH stand behind a question, see CPUID. V18 serves for a second step.
+fn armCipher(group: Int, wide: Bool, again: Int, w: Int, rex: Int) uses workspace, console {
+    let b = nextByte()
+    readOperand(rex)
+    let field = workGet(ARM_FIELD)
+    if group == 56 && again == 242 && (b == 240 || b == 241) {
+        // CRC32 with the polynomial of Castagnoli
+        let from = operandIn(26, if b == 240 { 1 } else { w }, rex)
+        let to = oldRegister(field)
+        put3(if b == 240 { 0x1ac05000 } else if w == 8 { 0x9ac05c00 } else { 0x1ac05800 }, to, to, from)
+        return
+    }
+    if !wide { neverHere() return }
+    if group == 56 {
+        if b != 0 && b != 4 && b != 220 && b != 221 { neverHere() return }
+        let right = vectorIn(17, 4)
+        if b == 0 {
+            // Only the lowest four bits and the highest one of a place count.
+            put(0x4f04e5f2)
+            put3(0x4e201c00, 18, 18, right)
+            put3(0x4e000000, field, field, 18)
+        } else if b == 4 {
+            // Bytes without a sign times bytes with one, and the sum of each pair, which fits here
+            put3(0x2f08a400, 16, field, 0)
+            put3(0x0f08a400, 18, right, 0)
+            put3(0x4e609c00, 16, 16, 18)
+            put3(0x6f08a400, 19, field, 0)
+            put3(0x4f08a400, 18, right, 0)
+            put3(0x4e609c00, 18, 19, 18)
+            put3(0x4e60bc00, field, 16, 18)
+        } else {
+            // AESE adds its key before the round, so it gets none here.
+            put(0x6f00e412)
+            put3(0x4e284800, field, 18, 0)
+            if b == 220 { put3(0x4e286800, field, field, 0) }
+            put3(0x6e201c00, field, field, right)
+        }
+        return
+    }
+    if b == 34 {
+        let place = bitAnd(numberBehind(1), 3)
+        put3(0x4e041c00 + 524288 * place, field, operandIn(26, 4, rex), 0)
+        return
+    }
+    if b != 14 && b != 15 && b != 68 && b != 223 { neverHere() return }
+    let k = bitAnd(numberBehind(1), 255)
+    let right = vectorIn(17, 4)
+    if b == 14 { for i in 0..8 { if bitAnd(shiftRight(k, i), 1) == 1 { put3(0x6e020400 + 262144 * i + 4096 * i, field, right, 0) } } } else if b == 15 {
+        if k > 15 { neverHere() return }
+        put3(0x6e000000 + 2048 * k, field, right, field)
+    } else if b == 68 {
+        // The product of two polynomials, each from the lower or the upper half
+        if k == 0 { put3(0x0ee0e000, field, field, right) } else if k == 17 { put3(0x4ee0e000, field, field, right) } else if k == 1 {
+            put3(0x6e004000, 18, field, field)
+            put3(0x0ee0e000, field, 18, right)
+        } else {
+            put3(0x6e004000, 18, right, right)
+            put3(0x0ee0e000, field, field, 18)
+        }
+    } else {
+        // AESKEYGENASSIST: four equal words stay in their places in AESE, so only the table is left.
+        for i in 0..2 {
+            put3(0x4e0c0400 + 1048576 * i, 18, right, 0)
+            put(0x6f00e410)
+            put3(0x4e284800, 18 + 0, 16, 0)
+            put3(0x1e260000, 16 + 10 * i, 18, 0)
+        }
+        put3(0x1e270000, field, 16, 0)
+        putNumber(27, k)
+        putShift(1, 16, 16, 8, 4)
+        put3(0x4a000000, 16, 16, 27)
+        put3(0x4e0c1c00, field, 16, 0)
+        put3(0x4e141c00, field, 26, 0)
+        putShift(1, 26, 26, 8, 4)
+        put3(0x4a000000, 26, 26, 27)
+        put3(0x4e1c1c00, field, 26, 0)
+    }
+}
+
+// ---- the way through the code ----
+
+// Whether MOV takes an address of the memory that all processes of a program have
+fn isShared(at: Int) -> Bool uses workspace {
+    if oldByte(at + 1) / 8 != 23 { return false }
+    var number = 0
+    for i in 0..8 { number = number * 256 + oldByte(at + 9 - i) % (if i == 0 { 128 } else { 256 }) }
+    return number >= 17592186044416 && number < 26388279066624
+}
+
+fn markCalled(goal: Int) uses workspace {
+    let cell = workGet(ARM_MARKS) + goal
+    workSet(cell, bitOr(workGet(cell), 1))
+}
+
+fn returnsBack(f: Int) -> Bool uses workspace { return bitAnd(workGet(workGet(ARM_MARKS) + f), 2) != 0 }
+
+// Find all instructions. What stands behind a call only counts when the function comes back.
+fn exploreCode(starts: List<Int>) uses workspace, console {
+    var ways = emptyList<Int>()
+    // The callee, the caller, the place behind the call or -1 for a way into the code of another function
+    var waiting = emptyList<Int>()
+    for start in starts {
+        markCalled(start)
+        ways += [start, start, 0]
+    }
+    while ways.len > 0 {
+        while ways.len > 0 {
+            var state = ways[ways.len - 1]
+            var at = ways[ways.len - 2]
+            let f = ways[ways.len - 3]
+            for i in 0..3 { ways = ways.dropLast() }
+            while true {
+                let cell = workGet(ARM_SEEN) + at
+                if at != f && bitAnd(workGet(workGet(ARM_MARKS) + at), 8) != 0 {
+                    // A jump to another function, which may come back to the caller of this one
+                    waiting += [at, f, -1]
+                    if workGet(cell) == 0 { ways += [at, at, 0] }
+                    break
+                }
+                if workGet(cell) != 0 {
+                    let owner = workGet(workGet(ARM_OWNER) + at)
+                    if owner != f { waiting += [owner, f, -1] }
+                    if workGet(cell) != state + 1 { askLater(at, state) }
+                    break
+                }
+                workSet(cell, state + 1)
+                workSet(workGet(ARM_OWNER) + at, f)
+                armInstruction(at, state)
+                if workGet(ARM_AT) - at == 10 && isShared(at) { workSet(workGet(ARM_MARKS) + f, bitOr(workGet(workGet(ARM_MARKS) + f), 16)) }
+                state = workGet(ARM_AFTER)
+                let flow = workGet(ARM_FLOW)
+                let goal = workGet(ARM_GOAL)
+                if flow == 2 { ways += [f, goal, state] }
+                if workGet(ARM_JUMPS) > 0 { ways += [f, workGet(ARM_JUMPS), 0] }
+                if flow == 4 {
+                    if workGet(workGet(ARM_SEEN) + goal) == 0 { ways += [goal, goal, 0] }
+                    waiting += [goal, f, workGet(ARM_AT)]
+                }
+                if workGet(ARM_BASE) == -2 && workGet(ARM_REGISTER) < 0 && flow == 0 && isCalled(workGet(ARM_OFFSET)) && workGet(workGet(ARM_SEEN) + workGet(ARM_OFFSET)) == 0 { ways += [workGet(ARM_OFFSET), workGet(ARM_OFFSET), 0] }
+                if flow == 5 { workSet(workGet(ARM_MARKS) + f, bitOr(workGet(workGet(ARM_MARKS) + f), 2)) }
+                if flow == 1 || flow == 4 || flow == 5 { break }
+                at = if flow == 3 { goal } else { workGet(ARM_AT) }
+            }
+        }
+        // Who calls a function that comes back goes on behind the call.
+        var changed = true
+        while changed {
+            changed = false
+            var kept = 0
+            for i in 0..waiting.len / 3 {
+                let callee = waiting[3 * i]
+                let caller = waiting[3 * i + 1]
+                let place = waiting[3 * i + 2]
+                if returnsBack(callee) {
+                    if place >= 0 { ways += [caller, place, 0] } else if !returnsBack(caller) {
+                        workSet(workGet(ARM_MARKS) + caller, bitOr(workGet(workGet(ARM_MARKS) + caller), 2))
+                        changed = true
+                    }
+                } else {
+                    waiting[3 * kept] = callee
+                    waiting[3 * kept + 1] = caller
+                    waiting[3 * kept + 2] = place
+                    kept += 1
+                }
+            }
+            waiting = waiting.slice(0, 3 * kept)
+        }
+    }
+}
+
+fn isCalled(at: Int) -> Bool uses workspace { return at >= 0 && at < workGet(ARM_END) && bitAnd(workGet(workGet(ARM_MARKS) + at), 1) != 0 }
+
+// Two ways meet here, and the flags come from different instructions. Both have to set them when somebody
+// asks, and in the same way.
+fn askLater(from: Int, before: Int) uses workspace, console {
+    var ways = [from, before]
+    var been = emptyList<Int>()
+    while ways.len > 0 {
+        var state = ways[ways.len - 1]
+        var at = ways[ways.len - 2]
+        ways = ways.slice(0, ways.len - 2)
+        while !been.contains(128 * at + shiftRight(state, 40)) && workGet(workGet(ARM_SEEN) + at) != 0 {
+            been.push(128 * at + shiftRight(state, 40))
+            armInstruction(at, state)
+            let after = workGet(ARM_AFTER)
+            if after % 1099511627776 != state % 1099511627776 || workGet(ARM_FLOW) == 1 || workGet(ARM_FLOW) > 3 { break }
+            state = after
+            if workGet(ARM_FLOW) > 1 { ways += [workGet(ARM_GOAL), state] }
+            if workGet(ARM_FLOW) == 3 { break }
+            at = workGet(ARM_AT)
+        }
+    }
+}
+
+// ---- calls of the system ----
+
+// The numbers of the functions of Linux on ARM64 for those of 0 to 325 on x86-64, with three digits each. 999
+// stands for those that have another form there. From 326 on, both have the same numbers.
+const ARM_NUMBERS = "063064999057999999999999062222226215214134135139029067068065066999999999124216227232233194196195023999999101102999103172071198203202206207211212210200201204205199208209220999999221093260129160190193191197186189188187025032082083045046999017049050999999999999999999999999999052999055999166169163165179153117174116176146144175177154173999157145143158159147148149150155151152156090091136137138133132999999999092999043044999141140118121119120125126127228229230231058999041999167999171164051081089170040039224225142161162999999999105106999999060042999999999999999178213005006007008009010011012013014015016130999098122123999000001004002003999018999999999234061096128192223107110108109111112113114115094999999131999999235237236180181182183184185104095217218219030031999027028238999034033054999079035038037036078053048072073097099100076077084075239088022999085999047086087242074019020024059026069070240241243262263261264265266267269268168270271272273274275276277278279294280281282283284"
+
+// All registers but RAX, RCX and R11 have to stay as they are.
+const ARM_SAVED: List<Int> = [0, 1, 2, 3, 4, 5, 7, 8, 19, 22, 23, 24, 25, 30]
+
+// The one place that calls the system. It changes the number, or it calls __armSys.
+fn systemRoutine() uses workspace, console {
+    let table = workGet(ARM_PC)
+    let digits = ARM_NUMBERS.asBytes()
+    for i in 0..163 { put(oldNumber(digits, 2 * i) + 65536 * oldNumber(digits, 2 * i + 1)) }
+    workSet(ARM_SYSTEM, workGet(ARM_PC))
+    putMove(17, 0)
+    // With 65536 more or from 326 on: the lower half is the number.
+    put3(0x53003c00, 16, 8, 0)
+    put3(0xf105141f, 0, 8, 0)
+    put(0x540000a8)
+    let distance = table - workGet(ARM_PC)
+    put(0x10000000 + 32 * bitAnd(distance / 4, 524287) + 16)
+    put3(0x78607800, 16, 16, 8)
+    // To __armSys for 999
+    putField(0x7100001f, 0, 16, 999)
+    put(0x54000000 + 32 * 15)
+    // The last two arguments of clone stand the other way round. Its child may share the stack with its
+    // parent, so nothing of this may lie there.
+    putMove(8, 16)
+    putMove(26, 3)
+    putMove(27, 4)
+    putField(0x7100001f, 0, 16, 220)
+    put3(0x9a800000, 3, 27, 3)
+    put3(0x9a800000, 4, 26, 4)
+    put(0xd5033bbf)
+    put(0xd4000001)
+    putMove(3, 26)
+    putMove(4, 27)
+    putMove(8, 0)
+    putMove(0, 17)
+    put(0xd65f03c0)
+    put(0)
+
+    let f = workGet(symbol("__armSys") + 4)
+    let room = 8 * ARM_SAVED.len
+    putAdd(ARM_STACK, ARM_STACK, -room, 8, false)
+    for i in 0..ARM_SAVED.len { putField(0xf9000000, ARM_SAVED[i], ARM_STACK, i) }
+    let given = [8, 0, 1, 2, 3, 4, 5]
+    var pushed = 0
+    for i in 0..7 {
+        if arrival(f, i) < 0 {
+            put(0xf81f8c00 + 32 * ARM_STACK + given[i])
+            pushed += 1
+        }
+    }
+    for i in 0..7 { if arrival(f, i) >= 0 { putField(0xf9400000, oldRegister(arrival(f, i)), ARM_STACK, ARM_SAVED.indexOf(given[i]) + pushed) } }
+    putToward(0x94000000, 4, workGet(f + 14))
+    if pushed > 0 { putAdd(ARM_STACK, ARM_STACK, 8 * pushed, 8, false) }
+    for i in 0..ARM_SAVED.len { if ARM_SAVED[i] != 8 { putField(0xf9400000, ARM_SAVED[i], ARM_STACK, i) } }
+    putAdd(ARM_STACK, ARM_STACK, room, 8, false)
+    put(0xd65f03c0)
+}
+
+fn oldNumber(digits: Bytes, i: Int) -> Int { return 100 * digits[3 * i] + 10 * digits[3 * i + 1] + digits[3 * i + 2] - 5328 }
+
+// Take the place of the old code from the first instruction on. Nothing but code and its data may stand
+// there yet. Afterwards placeNow knows where everything went.
+fn toArm64(first: Int, starts: List<Int>, shared: List<Int>, handlers: List<Int>, signals: Int) uses workspace, console {
+    let end = pc()
+    // The old code goes to the end of its table, and the new one takes its place from the start on.
+    workSet(ARM_OLD, workGet(1017) - end)
+    for i in 1..end + 1 { workSet(workGet(1017) - i, workGet(workGet(1016) + end - i)) }
+    workSet(ARM_END, end)
+    // The notes about it stand where the code generator had those about a single function.
+    let tables = workGet(1020)
+    if tables + 5 * (end + 1) > workGet(1021) { tooLarge("E406", "bytes of machine code", 1016, 1) }
+    for i in 0..6 { workSet(ARM_PLACES + i, tables + i * (end + 1)) }
+    clearCells(tables, tables + 5 * (end + 1))
+    workSet(ARM_FIX_COUNT, 0)
+    workSet(ARM_WRITES, 0)
+    workSet(ARM_SHARES, 0)
+    for start in starts { workSet(workGet(ARM_MARKS) + start, 8) }
+    for start in shared { workSet(workGet(ARM_MARKS) + start, 24) }
+    exploreCode([first, workGet(workGet(symbol("__armSys") + 4) + 14)] + handlers)
+
+    workSet(ARM_WRITES, 1)
+    workSet(ARM_PC, first)
+    workSet(ARM_START, first)
+    for i in 0..first { workSet(workGet(ARM_PLACES) + i, i) }
+    // The stack, the global words and the bits for PMOVMSKB. The program keeps its stack in a register of its own, and
+    // the one that the system knows gets a place where only signals write.
+    put(0x910003f4)
+    putNumber(16, signals)
+    put(0x9100021f)
+    putNumber(28, 268435456)
+    putNumber(16, -0x7fbfdfeff7fbfdff)
+    put3(0x4e080c00, 31, 16, 0)
+    var at = first
+    var follows = false
+    while at < end {
+        let state = workGet(workGet(ARM_SEEN) + at)
+        if state == 0 {
+            // Data keeps its bytes and its distance to a multiple of 4.
+            let place = workGet(ARM_PC)
+            var count = 0
+            while at < end && workGet(workGet(ARM_SEEN) + at) == 0 {
+                workSet(ARM_START, at)
+                workSet(freeCell(place + count), oldByte(at))
+                workSet(workGet(ARM_PLACES) + at, place + count)
+                count += 1
+                at += 1
+            }
+            while count % 4 != 0 {
+                workSet(freeCell(place + count), 0)
+                count += 1
+            }
+            workSet(ARM_PC, place + count)
+            follows = false
+        } else {
+            if isCalled(at) && at != first {
+                // A call leaves the way back in a register. Who comes from above has it on the stack already.
+                if follows { put(0x14000002) }
+                put(0xf81f8c00 + 32 * ARM_STACK + 30)
+            }
+            workSet(workGet(ARM_PLACES) + at, workGet(ARM_PC))
+            let owner = workGet(workGet(ARM_OWNER) + at)
+            workSet(ARM_SHARES, bitAnd(workGet(workGet(ARM_MARKS) + owner), 16) / 16)
+            if owner == at { putAround(false) }
+            armInstruction(at, state - 1)
+            follows = workGet(ARM_FLOW) == 0 || workGet(ARM_FLOW) == 2 || workGet(ARM_FLOW) == 4
+            for i in at + 1..workGet(ARM_AT) { workSet(workGet(ARM_PLACES) + i, workGet(ARM_PC)) }
+            at = workGet(ARM_AT)
+        }
+    }
+    workSet(workGet(ARM_PLACES) + end, workGet(ARM_PC))
+    workSet(ARM_SHARES, 0)
+    workSet(ARM_START, end)
+    systemRoutine()
+    let size = workGet(ARM_PC)
+    fixPlaces()
+    workSet(9, size)
+    // The processor, and pages of up to 64 KiB
+    workSet(workGet(1016) + 18, 183)
+    workSet(workGet(1016) + 114, 1)
+    workSet(workGet(1016) + 113, 0)
+}
+
+// Where a function or its end stands now
+fn placeNow(at: Int) -> Int uses workspace { return workGet(workGet(ARM_PLACES) + at) - if isCalled(at) { 4 } else { 0 } }

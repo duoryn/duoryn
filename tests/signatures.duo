@@ -1,0 +1,36 @@
+// Curves and RSA with many numbers. The portable edition has to give the same answers, see
+// portable/files-check.ts. The argument is an RSA key in PEM.
+use crypto
+
+fn changed(data: Bytes, i: Int) -> Bytes {
+    var all = data
+    let at = i * 7 % data.len
+    all[at] = bitXor(all[at], 1 + i % 255)
+    return all
+}
+
+fn main() uses args, clock, console {
+    var sum = bytes(0)
+    let rounds = parseInt(arg(1))?
+    for i in 0..rounds {
+        let mine = sha256(sum + bytes(1, i % 256))
+        let theirs = sha256(mine)
+        let message = sum + mine
+        let key = exchangeKey(mine)?
+        let both = sharedSecret(theirs, key)?
+        assert(both == sharedSecret(mine, exchangeKey(theirs)?)?)
+        let edwards = ed25519Key(mine)?
+        let first = ed25519Sign(mine, message)?
+        assert(ed25519Signed(edwards, message, first) && !ed25519Signed(edwards, message, changed(first, i)) && !ed25519Signed(edwards, changed(message, i), first))
+        let nist = p256Key(mine)?
+        let second = p256Sign(mine, message)?
+        assert(p256Signed(nist, message, second) && !p256Signed(nist, message, changed(second, i)) && !p256Signed(nist, changed(message, i), second))
+        sum = sha256(sum + key + both + edwards + first + nist + second)
+    }
+    print(hexText(sum))
+    let pem = privateKey(arg(0))?
+    let seal = signWith(pem, sum)?
+    print(hexText(sha256(seal)), seal.len, publicJson(pem, "k")?.len)
+    let token = signTokenWith("{\"sub\":\"a\",\"exp\":99999999999}", pem, "k")?
+    print(hexText(sha256(token)))
+}

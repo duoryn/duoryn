@@ -1,0 +1,234 @@
+// Several functions of one process, see together and togetherMap. Each has a stack of its own, and one goes
+// on while the others wait for the network or the clock. Nothing else interrupts a function.
+//
+// The one that runs has its record at __FIBER, which is 0 as long as nobody has called
+// one of them. The record of a function stands above its stack, and that of the caller is a block.
+// All of them are a ring, with the next one at +0. At +8 is the place in the stack where it goes on and
+// at +16 the end of the stack. At +24 is what it waits for, as poll() takes it, at +32 how many of these,
+// at +40 up to when and at +48 how many came. At +56 is how many functions it has started that
+// still run, at +64 its reserved place among the connections, at +72 the state: 0 it can go on, 1 it waits
+// for something of its own, 2 for one of its functions. At +80 is its memory, or 0 for the caller, at +88 who has
+// started it, at +96 what its functions have left of their stacks, and at +104, +112 and +120 what to
+// call, with which item, and where the answer goes. The block of a function that is an item itself
+// stands at +48, and at +32 how many words of a record the answer has, 0 for its value alone.
+//
+// Each item goes to the function, or it is one itself, and then words is -1. An item takes so many
+// words in its list, 0 for a value of its own. The answers do as well, with -1 for those that somebody owns.
+fn __together(items: Int, block: Int, code: Int, atOnce: Int, words: Int, made: Int) -> Int {
+    if atOnce < 1 { __end(__found("expected at least one function at a time", atOnce)) }
+    let n = __word(items)
+    let callback = if words < 0 { code } else { __pairOf(block, code) }
+    let answers = if made < 0 { __references(n) } else { __rows(n, __max(made, 1)) }
+    if n > 0 { __store(answers, n) }
+    if !__ownStacks() {
+        for i in 0..n { __fiberAnswer(callback, __togetherItem(items, i, words), answers + 32 + 8 * __max(made, 1) * i, __max(made, 0), words < 0) }
+        if words >= 0 { __dropPair(callback) }
+        __drop(items)
+        return answers
+    }
+    let outer = __word(__FIBER)
+    let me = if outer != 0 { outer } else { __room(128) }
+    if outer == 0 {
+        __fill(me, 0, 128)
+        __store(me, me)
+        __store(__FIBER, me)
+    }
+    var next = 0
+    while next < n || __word(me + 56) > 0 {
+        if next < n && __word(me + 56) < atOnce {
+            __fiberStart(me, callback, __togetherItem(items, next, words), answers + 32 + 8 * __max(made, 1) * next, __max(made, 0), words < 0)
+            next += 1
+        } else {
+            __store(me + 72, 2)
+            __fiberNext(__word(me))
+        }
+    }
+    var left = __word(me + 96)
+    __store(me + 96, 0)
+    while left != 0 {
+        let f = left
+        left = __word(f)
+        __sys(11, __word(f + 80), f + 128 - __word(f + 80), 0, 0, 0, 0)
+    }
+    if outer == 0 {
+        __store(__FIBER, 0)
+        __free(me, 128)
+    }
+    if words >= 0 { __dropPair(callback) }
+    __drop(items)
+    return answers
+}
+
+fn __togetherItem(items: Int, i: Int, words: Int) -> Int {
+    if words > 0 { return __rowRecord(items + 32 + 8 * words * i, words) }
+    return if words < 0 { __word(items + 32 + 8 * i) } else { __child(items, i) }
+}
+
+// The portable edition cannot change its stack, so there one function runs after the other. It
+// names no feature of a processor, not even the one for numbers with a point.
+fn __ownStacks() -> Bool {
+    if __word(__STACKS) == 0 {
+        let out = __POLL
+        __cpuid(1, out)
+        __store(__STACKS, 1 + __byte(out + 12) % 2)
+    }
+    return __word(__STACKS) == 2
+}
+
+// Call it and put its answer into the list.
+fn __fiberAnswer(callback: Int, item: Int, place: Int, made: Int, isWork: Bool) {
+    var answer = 0
+    if isWork {
+        __store(__CALLED_BLOCK, item)
+        answer = __apply(callback, 0)
+    } else { answer = __call(callback, item) }
+    if made == 0 { __store(place, answer) } else {
+        __copy(place, answer + 32, 8 * made)
+        __drop(answer)
+    }
+}
+
+// It runs at once up to the place where it waits first.
+fn __fiberStart(me: Int, callback: Int, item: Int, place: Int, made: Int, isWork: Bool) {
+    var f = __word(me + 96)
+    if f != 0 { __store(me + 96, __word(f)) } else {
+        // As large as the stack of the process. The system gives only the pages that are used.
+        let size = if __word(me + 80) != 0 { me + 128 - __word(me + 80) } else { __max(1048576, (__word(__STACK_START) - __word(__STACK_LIMIT)) / 4096 * 4096) }
+        let from = __sys(9, 0, size, 3, 16418, -1, 0)
+        if from <= 0 { __fail("no memory for the stack of another function\n") }
+        f = from + size - 128
+        __fill(f, 0, 128)
+        __store(f + 80, from)
+    }
+    __store(f + 16, __word(f + 80) + 65536)
+    __store(f + 32, made)
+    __store(f + 48, if isWork { 1 } else { 0 })
+    __store(f + 64, 0)
+    __store(f + 72, 0)
+    __store(f + 88, me)
+    __store(f + 104, callback)
+    __store(f + 112, item)
+    __store(f + 120, place)
+    __store(f, __word(me))
+    __store(me, f)
+    __store(me + 56, __word(me + 56) + 1)
+    __store(me + 72, 0)
+    __fiberTurn(me, f)
+    // The rest of this function runs on both stacks.
+    if __splitStack(me + 8, f - 64) != 0 { __fiberRuns() }
+}
+
+fn __fiberRuns() {
+    let f = __word(__FIBER)
+    __fiberAnswer(__word(f + 104), __word(f + 112), __word(f + 120), __word(f + 32), __word(f + 48) != 0)
+    // A place for a connection that it never opened.
+    if __word(__RESERVED) != 0 { __linkYield(__linkTable()) }
+    var before = __word(f)
+    while __word(before) != f { before = __word(before) }
+    let next = __word(f)
+    __store(before, next)
+    let caller = __word(f + 88)
+    __store(caller + 56, __word(caller + 56) - 1)
+    if __word(caller + 72) == 2 { __store(caller + 72, 0) }
+    __store(f, __word(caller + 96))
+    __store(caller + 96, f)
+    __fiberNext(next)
+}
+
+// What belongs to one function and stands at a fixed place.
+fn __fiberTurn(from: Int, to: Int) {
+    __store(from + 16, __word(__STACK_LIMIT))
+    __store(from + 64, __word(__RESERVED))
+    __store(__STACK_LIMIT, __word(to + 16))
+    __store(__RESERVED, __word(to + 64))
+    __store(__FIBER, to)
+}
+
+// Go on with the first one that can, from this one on. This function returns when it is the
+// turn of its caller again.
+fn __fiberNext(from: Int) {
+    let me = __word(__FIBER)
+    while true {
+        var f = from
+        while __word(f + 72) != 0 && __word(f) != from { f = __word(f) }
+        if __word(f + 72) == 0 {
+            if f != me {
+                __fiberTurn(me, f)
+                __switchStack(me + 8, __word(f + 8))
+            }
+            return
+        }
+        __fiberPoll(from)
+    }
+}
+
+// All of them wait, so the process does.
+fn __fiberPoll(from: Int) {
+    var entries = 0
+    var end = 0
+    var f = from
+    var more = true
+    while more {
+        if __word(f + 72) == 1 {
+            entries += __word(f + 32)
+            if end == 0 || __word(f + 40) < end { end = __word(f + 40) }
+        }
+        f = __word(f)
+        more = f != from
+    }
+    let set = __room(8 * entries + 8)
+    var at = 0
+    more = true
+    while more {
+        if __word(f + 72) == 1 {
+            __copy(set + 8 * at, __word(f + 24), 8 * __word(f + 32))
+            at += __word(f + 32)
+        }
+        f = __word(f)
+        more = f != from
+    }
+    let count = __waitAll(set, entries, __httpLater(0, end - __nanos() + 999999) / 1000000)
+    let now = __nanos()
+    at = 0
+    more = count != -4
+    while more {
+        if __word(f + 72) == 1 {
+            var came = 0
+            for i in 0..__word(f + 32) { if __word(set + 8 * (at + i)) >= 281474976710656 || __word(set + 8 * (at + i)) < 0 { came += 1 } }
+            __copy(__word(f + 24), set + 8 * at, 8 * __word(f + 32))
+            at += __word(f + 32)
+            if came > 0 || count < 0 || now >= __word(f + 40) {
+                __store(f + 48, if count < 0 { count } else { came })
+                __store(f + 72, 0)
+            }
+        }
+        f = __word(f)
+        more = f != from
+    }
+    __free(set, 8 * entries + 8)
+}
+
+// Wait for so many entries of poll(), for some milliseconds. The process does not wait while
+// another function can go on.
+fn __awaits(set: Int, entries: Int, left: Int) -> Int {
+    let me = __word(__FIBER)
+    if me == 0 || left <= 0 { return __waitAll(set, entries, left) }
+    // The place can be one that all share.
+    let own = __room(8 * entries + 8)
+    __copy(own, set, 8 * entries)
+    __store(me + 24, own)
+    __store(me + 32, entries)
+    __store(me + 40, __nanos() + 1000000 * left)
+    __store(me + 72, 1)
+    __fiberNext(__word(me))
+    __copy(set, own, 8 * entries)
+    __free(own, 8 * entries + 8)
+    return __word(me + 48)
+}
+
+fn __waitAll(set: Int, entries: Int, left: Int) -> Int {
+    if left > 0 { __handlerWaits() }
+    let count = __sys(7, set, entries, left, 0, 0, 0)
+    __handlerGoesOn()
+    return count
+}

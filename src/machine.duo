@@ -516,16 +516,31 @@ fn machineCode(id: Int, signature: Int) -> Int uses workspace, console {
     // __guardCode: cell -> the cell, which gets the address of a handler for the signal SIGBUS
     if named(id, "__guardCode") {
         checkType(signature, 1)
-        emit("59 0f 1f 84 00 2c 01 02 80 0f 1f 84 00 c7 0f 00 00 e9 12 01 00 00 48 8b 7e 10 48 81 e7 00 f0 ff")
+        emit("59 0f 1f 84 00 2f 01 02 80 0f 1f 84 00 c7 0f 00 00 e9 14 01 00 00 48 8b 7e 10 48 81 e7 00 f0 ff")
         emit("ff 48 89 f8 48 2b 04 25 e0 03 01 10 48 3b 04 25 e8 03 01 10 73 34 be 00 10 00 00 ba 01 00 00 00")
         emit("41 ba 32 00 00 00 49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05 48 39 f8 75 0e 48 c7 04 25")
-        emit("f0 03 01 10 01 00 00 00 eb 39 b8 01 00 00 00 bf 02 00 00 00 48 8d 35 30 00 00 00 ba 7d 00 00 00")
+        emit("f0 03 01 10 01 00 00 00 eb 39 b8 01 00 00 00 bf 02 00 00 00 48 8d 35 32 00 00 00 ba 7d 00 00 00")
         emit("0f 05 31 c0 50 50 50 50 bf 07 00 00 00 48 89 e6 31 d2 41 ba 08 00 00 00 b8 0d 00 00 00 0f 05 48")
-        emit("83 c4 20 58 b8 0f 00 00 00 0f 05 64 75 6f 72 79 6e 3a 20 61 20 70 61 67 65 20 6f 66 20 73 68 61")
-        emit("72 65 64 20 6d 65 6d 6f 72 79 20 63 6f 75 6c 64 20 6e 6f 74 20 62 65 20 75 73 65 64 3a 20 74 68")
-        emit("65 20 6d 65 6d 6f 72 79 20 6f 72 20 74 68 65 20 64 69 73 6b 20 6f 66 20 74 68 65 20 6d 61 63 68")
-        emit("69 6e 65 20 69 73 20 66 75 6c 6c 2c 20 6f 72 20 74 68 65 20 66 69 6c 65 20 69 73 20 73 68 6f 72")
-        emit("74 65 72 20 6e 6f 77 0a 48 8d 05 e7 fe ff ff 48 89 01 48 89 c8")
+        emit("83 c4 20 58 b8 0f 00 00 00 0f 05 0f 0b 64 75 6f 72 79 6e 3a 20 61 20 70 61 67 65 20 6f 66 20 73")
+        emit("68 61 72 65 64 20 6d 65 6d 6f 72 79 20 63 6f 75 6c 64 20 6e 6f 74 20 62 65 20 75 73 65 64 3a 20")
+        emit("74 68 65 20 6d 65 6d 6f 72 79 20 6f 72 20 74 68 65 20 64 69 73 6b 20 6f 66 20 74 68 65 20 6d 61")
+        emit("63 68 69 6e 65 20 69 73 20 66 75 6c 6c 2c 20 6f 72 20 74 68 65 20 66 69 6c 65 20 69 73 20 73 68")
+        emit("6f 72 74 65 72 20 6e 6f 77 0a 3e 48 8d 05 e4 fe ff ff 48 89 01 48 89 c8")
+        return 1
+    }
+    // __switchStack: place, stack
+    if named(id, "__switchStack") {
+        checkType(signature, 11)
+        emit("5a 59 0f 1f 84 00 2e 00 06 80 0f 1f 84 00 07 00 00 00 53 55 41 54 41 55 41 56 41 57 36 48 8d 05")
+        emit("0a 00 00 00 50 48 89 21 48 89 d4 58 ff e0 41 5f 41 5e 41 5d 41 5c 5d 5b")
+        return 0
+    }
+    // __splitStack: place, top -> 1 on the new stack, and 0 when somebody goes on with the old one
+    if named(id, "__splitStack") {
+        checkType(signature, 11)
+        emit("5a 59 0f 1f 84 00 40 00 06 80 0f 1f 84 00 47 00 00 00 48 89 e6 53 55 41 54 41 55 41 56 41 57 36")
+        emit("48 8d 05 17 00 00 00 50 48 89 21 48 83 e2 f0 83 e6 0f 48 8d 64 32 f0 b8 01 00 00 00 eb 0c 41 5f")
+        emit("41 5e 41 5d 41 5c 5d 5b 31 c0")
         return 1
     }
     return -1

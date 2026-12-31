@@ -1,0 +1,1296 @@
+use client
+use compress
+use crypto
+use tls
+use unpack
+
+// A client for Kafka 2.1 and newer: records to topics, and groups that share the work of topics.
+
+/// How to reach Kafka. `servers` names one or more of its servers, such as "one:9092,two:9092", and the others are found
+/// from there. `login` is "SCRAM-SHA-512", "SCRAM-SHA-256" or "PLAIN" and matters with a `user` only. PLAIN sends the
+/// password itself, so use it with `secure`, which stands for TLS. The time limit covers each step, and `maxBytes` what one
+/// server sends at once and what a batch may have unpacked. All workers together keep up to `connections` open to each
+/// server. A reader that is silent for `awayMillis` loses its share to the others of its group. `fromStart` tells whether
+/// a new group begins with the oldest records or with what comes from now on.
+record Kafka {
+    servers: Text
+    user: Text = ""
+    password: Text = ""
+    login: Text = "SCRAM-SHA-512"
+    secure: Bool = false
+    roots: Text = ""
+    timeoutMillis: Int = 10000
+    maxBytes: Int = 16777216
+    connections: Int = 4
+    gzip: Bool = false
+    batchBytes: Int = 900000
+    fromStart: Bool = true
+    atOnce: Int = 500
+    awayMillis: Int = 45000
+}
+
+/// A record of a topic. Those with the same key stay in their order, because they go to the same partition. Without a key a
+/// call chooses one by chance, unless `partition` names it. `deleted` stands for a record without a value, which
+/// removes the older ones of its key in a compacted topic. `at` is a time in milliseconds, or 0 for now.
+record KafkaRecord {
+    topic: Text
+    value: Bytes = bytes(0)
+    key: Option<Bytes> = None
+    headers: List<KafkaHeader> = []
+    partition: Int = -1
+    offset: Int = -1
+    at: Int = 0
+    deleted: Bool = false
+}
+
+record KafkaHeader { name: Text, value: Bytes }
+
+/// A reader of topics. `records` is what the last kafkaNext() has found. The other fields belong to this module.
+record KafkaReader {
+    records: List<KafkaRecord> = []
+    server: Kafka
+    group: Text
+    topics: List<Text>
+    // The server that coordinates the group, or any one without a group
+    home: Int = 0
+    turn: Int = 1
+    member: Text = ""
+    generation: Int = -1
+    joins: Bool = false
+    beatAt: Int = 0
+    hosts: List<KafkaHost> = []
+    links: List<KafkaLink> = []
+    parts: List<KafkaPart> = []
+    // What only others of the group read, when this reader shares out the partitions for all
+    others: List<Text> = []
+    // How many partitions the topics had, and when that was
+    sizes: Map<Text, Int> = emptyMap()
+    seenAt: Int = 0
+    stale: Bool = false
+    // What has come and was not given out, from the position `from` on
+    held: List<KafkaRecord> = []
+    from: Int = 0
+    spin: Int = 0
+    // A trouble that may pass, since when, and until when to wait before the next try
+    trouble: Text = ""
+    troubleAt: Int = 0
+    pauseTo: Int = 0
+    // Why this reader is over
+    fault: Text = ""
+}
+
+private record KafkaHost { node: Int, host: Text, port: Int }
+
+// A connection to the server of some partitions. Since `asked` it waits for an answer, or 0.
+private record KafkaLink { node: Int, id: Int, asked: Int = 0, raw: Bytes = bytes(0) }
+
+// The next record to ask for, the next one to give out, the one that the group knows, and what was asked last
+private record KafkaPart { topic: Text, index: Int, leader: Int = -1, next: Int = -1, given: Int = -1, kept: Int = -1, asked: Int = -1 }
+
+private record KafkaTopics { hosts: List<KafkaHost>, leaders: Map<Text, List<Int>>, faults: Map<Text, Int> }
+
+private const KAFKA_WRONG = "the server breaks the rules of Kafka"
+private const KAFKA_WAIT = 500
+
+// ---- sending ----
+/// Send records. It comes back when all servers that keep a copy have them, with the partition and the offset of each
+/// one. A topic that does not exist comes into being when the server allows it. The module sends nothing twice unless
+/// the server has certainly not taken it, so after an error such as a time-out some records have arrived or not.
+fn kafkaSend(server: Kafka, records: List<KafkaRecord>) -> Result<List<KafkaRecord>> uses connect, files, clock, random {
+    var hosts = kafkaHosts(server)?
+    var out = records
+    var open = emptyList<Int>()
+    var names = emptyMap<Text, Int>()
+    for i in 0..records.len {
+        let r = records[i]
+        let fault = kafkaNameFault(r.topic)
+        if fault != "" { return Err(fault) }
+        if r.at < 0 { return Err("expected a time from 0 in at, found " + intText(r.at)) }
+        for h in r.headers { if h.name == "" { return Err("a header of a record needs a name") } }
+        names[r.topic] = -1
+        open.push(i)
+    }
+    var end = clientEnd(server.timeoutMillis)?
+    var topics = KafkaTopics { hosts: [], leaders: emptyMap(), faults: emptyMap() }
+    var known = false
+    var later = ""
+    while open.len > 0 {
+        let stored = ", " + intText(records.len - open.len) + " of " + intText(records.len) + " records are stored"
+        if later != "" {
+            if monotonicNanos() + 100000000 >= end { return Err("timed out after " + intText(server.timeoutMillis) + " ms, " + later + stored) }
+            sleepMillis(100)
+            known = false
+        }
+        if !known {
+            topics = match kafkaTopics(server, hosts, names.keys(), true, end) { Ok(found) { found } Err(reason) { return Err(reason + stored) } }
+            known = true
+            later = ""
+            for name in names.keys() {
+                let code = topics.faults.getOr(name, 0)
+                if code != 0 {
+                    later = "topic " + quoted(name) + ": " + kafkaReason(code)
+                    if !kafkaPasses(code) { return Err(later + stored) }
+                }
+            }
+            if later != "" { continue }
+            if topics.hosts.len > 0 { hosts = topics.hosts }
+        }
+        // One batch for each partition, with the first records that are still open
+        var slots = emptyList<KafkaSlot>()
+        var places = emptyMap<Text, Int>()
+        for i in open {
+            var r = out[i]
+            let leaders = topics.leaders[r.topic]
+            if r.partition < 0 {
+                match r.key {
+                    Some(key) { r.partition = kafkaHash(key) % leaders.len }
+                    None {
+                        if names[r.topic] < 0 { names[r.topic] = randomBytes(4)?.numberAt(0, 4) }
+                        r.partition = names[r.topic] % leaders.len
+                    }
+                }
+                out[i] = r
+            }
+            if r.partition >= leaders.len { return Err("the topic " + quoted(r.topic) + " has " + intText(leaders.len) + " partitions, found the number " + intText(r.partition) + stored) }
+            let place = r.topic + "/" + intText(r.partition)
+            let size = r.value.len + 100 + match r.key { Some(key) { key.len } None { 0 } }
+            let at = places.getOr(place, slots.len)
+            if at == slots.len {
+                places[place] = at
+                slots.push(KafkaSlot { topic: r.topic, index: r.partition, leader: leaders[r.partition] })
+            }
+            var slot = slots[at]
+            if slot.full || slot.items.len > 0 && slot.size + size > server.batchBytes { slot.full = true } else {
+                slot.items.push(i)
+                slot.size += size
+            }
+            slots[at] = slot
+        }
+        // Ask all servers at once. They come in their order, so two calls never wait for each other's connections.
+        var asked = emptyList<KafkaAsked>()
+        var problem = ""
+        for host in topics.hosts.sortedBy(h => h.node) {
+            let mine = slots.filter(s => s.leader == host.node)
+            if mine.len == 0 || problem != "" { continue }
+            let body = kafkaPut(-1, 2) + kafkaPut(-1, 2) + kafkaPut(server.timeoutMillis, 4) + kafkaNamed(mine.map(s => KafkaNamed { topic: s.topic, data: kafkaPut(s.index, 4) + kafkaSized(kafkaBatch(server, s.items.map(i => out[i]))) }))
+            match kafkaReach(server, host, true, end) {
+                Ok(id) {
+                    match kafkaSays(id, 0, 7, body, end) {
+                        Ok(_sent) { asked.push(KafkaAsked { id: id, host: host }) }
+                        Err(reason) {
+                            closeConnection(id)
+                            problem = kafkaAt(reason, host)
+                        }
+                    }
+                }
+                // Nothing has left yet, so another try is safe.
+                Err(reason) { later = reason }
+            }
+        }
+        if slots.any(s => !topics.hosts.any(h => h.node == s.leader)) { later = "a partition has no server at the moment" }
+        var done = emptyMap<Int, Bool>()
+        for a in asked {
+            let answer = match kafkaHears(a.id, "[s[42888]]4", 1048576 + 200 * slots.len, end) {
+                Ok(values) {
+                    keepConnection(a.id)
+                    values
+                }
+                Err(reason) {
+                    closeConnection(a.id)
+                    problem = kafkaAt(reason, a.host)
+                    emptyList<KafkaValue>()
+                }
+            }
+            if answer.len == 0 { continue }
+            for topic in kafkaRows(answer, 0) {
+                for part in kafkaRows(topic, 1) {
+                    let at = places.getOr(kafkaName(topic, 0) + "/" + intText(kafkaNumber(part, 0)), -1)
+                    if at < 0 { return Err(KAFKA_WRONG) }
+                    let code = kafkaNumber(part, 1)
+                    if code == 0 {
+                        for n in 0..slots[at].items.len {
+                            let i = slots[at].items[n]
+                            var r = out[i]
+                            r.offset = kafkaNumber(part, 2) + n
+                            out[i] = r
+                            done[i] = true
+                        }
+                    } else {
+                        let words = "topic " + quoted(slots[at].topic) + ": " + kafkaReason(code)
+                        // With these two codes nobody knows whether the records are stored.
+                        if kafkaPasses(code) && code != 7 && code != 20 { later = words } else { problem = words }
+                    }
+                }
+            }
+        }
+        if done.len > 0 {
+            open = open.filter(i => !done.has(i))
+            end = clientEnd(server.timeoutMillis)?
+        }
+        if problem != "" { return Err(problem + ", " + intText(records.len - open.len) + " of " + intText(records.len) + " records are stored") }
+        if done.len == 0 && later == "" { return Err(KAFKA_WRONG) }
+    }
+    return Ok(out)
+}
+
+private record KafkaSlot { topic: Text, index: Int, leader: Int, items: List<Int> = [], size: Int = 0, full: Bool = false }
+
+private record KafkaAsked { id: Int, host: KafkaHost }
+
+// ---- reading ----
+/// Begin to read topics. All readers with the same `group` share the records, and each partition belongs to one of them.
+/// The server keeps how far the group has come. With "" as the group this reader gets all records and nobody keeps
+/// its place. In a server the reader ends with the request that opened it, so read in a function of runEvery().
+fn kafkaListen(server: Kafka, group: Text, topics: List<Text>) -> Result<KafkaReader> uses connect, files, clock, random {
+    let hosts = kafkaHosts(server)?
+    if topics.len == 0 { return Err("expected at least one topic") }
+    for topic in topics {
+        let fault = kafkaNameFault(topic)
+        if fault != "" { return Err(fault) }
+    }
+    if group.len > 30000 { return Err("the name of a group has at most 30000 bytes") }
+    if server.atOnce < 1 { return Err("expected at least 1 in atOnce, found " + intText(server.atOnce)) }
+    if server.awayMillis < 1000 || server.awayMillis > 86400000 { return Err("expected awayMillis from 1000 to 86400000, found " + intText(server.awayMillis)) }
+    var c = KafkaReader { server: server, group: group, topics: kafkaOnce(topics), hosts: hosts }
+    c = kafkaJoins(c)
+    return kafkaReturns(c)
+}
+
+/// Wait up to this many milliseconds for records, which stand in `records` then. Go on with the reader that comes back, as in
+/// `reader = kafkaNext(reader, 1000)?`. The records of the call before count as done from now on, and the group
+/// does not get them again. When a program ends before that, another one gets them, so a record can come twice. Call
+/// this again within `awayMillis`. It can take longer than the time given when the group shares out its partitions anew.
+/// After an error the reader is closed.
+fn kafkaNext(reader: KafkaReader, millis: Int) -> Result<KafkaReader> uses connect, files, clock, random {
+    if millis < 0 || millis > 3600000 { return Err("expected a time limit from 0 to 3600000 ms, found " + intText(millis)) }
+    kafkaStands(reader)?
+    var c = reader
+    let end = monotonicNanos() + millis * 1000000
+    c.records = []
+    c = kafkaKeeps(c)
+    var looked = false
+    while c.fault == "" {
+        c = kafkaBeats(c)
+        if c.fault != "" { break }
+        if c.from < c.held.len {
+            let to = min(c.held.len, c.from + c.server.atOnce)
+            c.records = c.held.slice(c.from, to)
+            c.from = to
+            if to == c.held.len {
+                c.held = []
+                c.from = 0
+            }
+            // The last record of each partition tells how far it was given out.
+            var i = c.records.len - 1
+            var seen = emptyMap<Text, Bool>()
+            var last = KafkaRecord { topic: "" }
+            while i >= 0 {
+                let r = c.records[i]
+                if r.partition != last.partition || r.topic != last.topic {
+                    let name = r.topic + "/" + intText(r.partition)
+                    if !seen.has(name) {
+                        seen[name] = true
+                        for p in 0..c.parts.len { if c.parts[p].index == r.partition && c.parts[p].topic == r.topic { c.parts[p].given = r.offset + 1 } }
+                    }
+                    last = r
+                }
+                i -= 1
+            }
+            break
+        }
+        if looked && monotonicNanos() >= end { break }
+        looked = true
+        c = kafkaFetches(c, end)
+    }
+    return kafkaReturns(c)
+}
+
+/// Go on with another record of a partition, for a program that keeps its place itself, for example in the same transaction
+/// as its results. In a group this has to be repeated when the reader gets the partition anew.
+fn kafkaFrom(reader: KafkaReader, topic: Text, partition: Int, offset: Int) -> Result<KafkaReader> uses connect, clock {
+    kafkaStands(reader)?
+    if offset < 0 { return Err("expected an offset from 0, found " + intText(offset)) }
+    var c = reader
+    for i in 0..c.parts.len {
+        if c.parts[i].topic == topic && c.parts[i].index == partition {
+            c.parts[i].next = offset
+            c.parts[i].given = offset
+            c.parts[i].asked = -1
+            c.held = c.held.slice(c.from).filter(r => r.topic != topic || r.partition != partition)
+            c.from = 0
+            return kafkaReturns(c)
+        }
+    }
+    return Err("this reader does not have the partition " + intText(partition) + " of " + quoted(topic))
+}
+
+/// Close a reader. Its last records count as done, and the others of its group get its share at once.
+fn kafkaClose(reader: KafkaReader) -> Result<Bool> uses connect, files, clock, random {
+    kafkaStands(reader)?
+    var c = kafkaKeeps(reader)
+    let fault = c.fault
+    kafkaEnds(c)
+    return if fault == "" { Ok(true) } else { Err(fault) }
+}
+
+// The connection knows the current copy. A reader that has just lost it can still hold records, and goes on.
+private fn kafkaStands(c: KafkaReader) -> Result<Bool> uses connect { return if c.home == 0 && c.turn > 0 || connectionMark(c.home, 0) == c.turn { Ok(true) } else { Err("this reader of Kafka is closed, or this is an older copy of it, go on with the one that the last call has returned") } }
+
+private fn kafkaReturns(reader: KafkaReader) -> Result<KafkaReader> uses connect, clock {
+    var c = reader
+    if c.fault != "" {
+        kafkaEnds(c)
+        return Err(c.fault)
+    }
+    c.turn += 1
+    markConnection(c.home, 0, c.turn)
+    return Ok(c)
+}
+
+private fn kafkaEnds(c: KafkaReader) uses connect, clock {
+    for link in c.links { closeConnection(link.id) }
+    if c.home != 0 {
+        // Without a word the group would wait for this reader until `awayMillis` are over.
+        if c.member != "" { let _ = kafkaAsk(c.home, 13, 2, kafkaText(c.group) + kafkaText(c.member), "42", 65536, monotonicNanos() + min(c.server.timeoutMillis, 1000) * 1000000) }
+        markConnection(c.home, 0, 0)
+        closeConnection(c.home)
+    }
+}
+
+// Something that may pass. It becomes the fault of the reader when it lasts.
+private fn kafkaTrouble(reader: KafkaReader, reason: Text) -> KafkaReader uses clock {
+    var c = reader
+    let now = monotonicNanos()
+    if c.trouble == "" { c.troubleAt = now }
+    c.trouble = reason
+    c.stale = true
+    c.pauseTo = now + 200000000
+    if now - c.troubleAt > c.server.timeoutMillis * 1000000 { c.fault = reason }
+    return c
+}
+
+private fn kafkaPauses(c: KafkaReader) uses clock {
+    let left = (c.pauseTo - monotonicNanos()) / 1000000
+    if left > 0 { sleepMillis(left) }
+}
+
+private fn kafkaLeavesHome(reader: KafkaReader, reason: Text) -> KafkaReader uses connect, clock {
+    var c = reader
+    if c.home != 0 { closeConnection(c.home) }
+    c.home = 0
+    return kafkaTrouble(c, reason)
+}
+
+// A connection to the server that coordinates the group
+private fn kafkaGoesHome(reader: KafkaReader) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    while c.home == 0 && c.fault == "" {
+        kafkaPauses(c)
+        let end = monotonicNanos() + c.server.timeoutMillis * 1000000
+        var hosts = c.hosts
+        if c.group != "" {
+            match kafkaAnywhere(c.server, c.hosts, 10, 1, kafkaText(c.group) + bytes(1), "42s4s4", 65536, end) {
+                Ok(answer) {
+                    let code = kafkaNumber(answer, 1)
+                    if code != 0 {
+                        c = if kafkaPasses(code) { kafkaTrouble(c, kafkaReason(code)) } else { kafkaFails(c, kafkaReason(code)) }
+                        continue
+                    }
+                    hosts = [KafkaHost { node: kafkaNumber(answer, 3), host: kafkaName(answer, 4), port: kafkaNumber(answer, 5) }]
+                }
+                Err(reason) {
+                    c = kafkaTrouble(c, reason)
+                    continue
+                }
+            }
+        }
+        for host in hosts {
+            if c.home == 0 { match kafkaReach(c.server, host, false, end) { Ok(id) { c.home = id } Err(reason) { c = kafkaTrouble(c, reason) } } }
+        }
+    }
+    if c.home != 0 { markConnection(c.home, 0, c.turn) }
+    return c
+}
+
+private fn kafkaFails(reader: KafkaReader, reason: Text) -> KafkaReader {
+    var c = reader
+    c.fault = reason
+    return c
+}
+
+// Tell the group how far its records are done.
+private fn kafkaKeeps(reader: KafkaReader) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    if c.group == "" || c.joins { return c }
+    var names = emptyList<KafkaNamed>()
+    for p in c.parts { if p.given != p.kept && p.given >= 0 { names.push(KafkaNamed { topic: p.topic, data: kafkaPut(p.index, 4) + kafkaPut(p.given, 8) + kafkaPut(-1, 4) + kafkaText("") }) } }
+    while names.len > 0 && c.fault == "" && !c.joins {
+        c = kafkaGoesHome(c)
+        if c.fault != "" { break }
+        let body = kafkaText(c.group) + kafkaPut(c.generation, 4) + kafkaText(c.member) + kafkaPut(-1, 2) + kafkaNamed(names)
+        match kafkaAsk(c.home, 8, 7, body, "4[s[42]]", 1048576 + 100 * names.len, monotonicNanos() + c.server.timeoutMillis * 1000000) {
+            Ok(answer) {
+                var worst = 0
+                for topic in kafkaRows(answer, 1) { for part in kafkaRows(topic, 1) { if kafkaNumber(part, 1) != 0 { worst = kafkaNumber(part, 1) } } }
+                match worst {
+                    0 {
+                        for i in 0..c.parts.len { c.parts[i].kept = c.parts[i].given }
+                        c.trouble = ""
+                        return c
+                    }
+                    // Another reader has these partitions by now and gets the records again.
+                    22, 25, 27 {
+                        c.joins = true
+                        if worst == 25 { c.member = "" }
+                    }
+                    14, 15, 16 { c = kafkaLeavesHome(c, kafkaReason(worst)) }
+                    else { c = if kafkaPasses(worst) { kafkaTrouble(c, kafkaReason(worst)) } else { kafkaFails(c, kafkaReason(worst)) } }
+                }
+            }
+            Err(reason) { c = kafkaLeavesHome(c, reason) }
+        }
+    }
+    return c
+}
+
+// Show the group that this reader is there, and join it anew when it shares out its partitions.
+private fn kafkaBeats(reader: KafkaReader) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    if c.group == "" { return if c.home == 0 { kafkaGoesHome(c) } else { c } }
+    if !c.joins && c.home != 0 && monotonicNanos() - c.beatAt < c.server.awayMillis * 66667 { return c }
+    if !c.joins {
+        c = kafkaGoesHome(c)
+        if c.fault != "" { return c }
+        match kafkaAsk(c.home, 12, 3, kafkaText(c.group) + kafkaPut(c.generation, 4) + kafkaText(c.member) + kafkaPut(-1, 2), "42", 65536, monotonicNanos() + c.server.timeoutMillis * 1000000) {
+            Ok(answer) {
+                let code = kafkaNumber(answer, 1)
+                match code {
+                    0 { c.beatAt = monotonicNanos() }
+                    22, 25, 27 {
+                        c.joins = true
+                        if code == 25 { c.member = "" }
+                    }
+                    14, 15, 16 { return kafkaLeavesHome(c, kafkaReason(code)) }
+                    else { return kafkaFails(c, kafkaReason(code)) }
+                }
+            }
+            Err(reason) { return kafkaLeavesHome(c, reason) }
+        }
+    }
+    return if c.joins { kafkaJoins(c) } else { c }
+}
+
+// Join the group and find out which partitions this reader has and where they go on.
+private fn kafkaJoins(reader: KafkaReader) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    c.held = []
+    c.from = 0
+    c.parts = []
+    c.troubleAt = monotonicNanos()
+    c.trouble = "no place in the group"
+    while c.fault == "" {
+        kafkaPauses(c)
+        c = kafkaGoesHome(c)
+        if c.fault != "" { break }
+        let limit = c.server.timeoutMillis * 1000000
+        if c.group == "" {
+            c = kafkaLearns(c)
+            if c.fault != "" || c.stale { continue }
+            for topic in c.topics { for i in 0..c.sizes[topic] { c.parts.push(KafkaPart { topic: topic, index: i }) } }
+            return kafkaPlaces(c)
+        }
+        let wish = kafkaPut(0, 2) + kafkaList(c.topics.map(t => kafkaText(t))) + kafkaPut(-1, 4)
+        let body = kafkaText(c.group) + kafkaPut(c.server.awayMillis, 4) + kafkaPut(c.server.awayMillis, 4) + kafkaText(c.member) + kafkaPut(-1, 2) + kafkaText("consumer") + kafkaList([kafkaText("range") + kafkaSized(wish)])
+        // The others may still work on their records, and the group waits for them. That is no trouble.
+        let asked = monotonicNanos()
+        let joined = match kafkaAsk(c.home, 11, 5, body, "424sss[ssb]", c.server.maxBytes, monotonicNanos() + limit + c.server.awayMillis * 1000000) {
+            Ok(answer) { answer }
+            Err(reason) {
+                c = kafkaLeavesHome(c, reason)
+                continue
+            }
+        }
+        let refused = kafkaNumber(joined, 1)
+        if refused == 79 {
+            c.member = kafkaName(joined, 5)
+            continue
+        }
+        if refused != 0 {
+            c = kafkaRefused(c, refused)
+            continue
+        }
+        c.troubleAt += monotonicNanos() - asked
+        c.generation = kafkaNumber(joined, 2)
+        c.member = kafkaName(joined, 5)
+        var shares = emptyList<Bytes>()
+        c.others = []
+        if kafkaName(joined, 4) == c.member {
+            match kafkaShares(c, kafkaRows(joined, 6)) {
+                Ok(found) {
+                    shares = found.shares
+                    c.others = found.sizes.keys().filter(name => !c.topics.contains(name))
+                    c.sizes = found.sizes
+                    c.seenAt = monotonicNanos()
+                }
+                Err(reason) {
+                    c = kafkaTrouble(c, reason)
+                    continue
+                }
+            }
+        }
+        let head = kafkaText(c.group) + kafkaPut(c.generation, 4) + kafkaText(c.member) + kafkaPut(-1, 2)
+        match kafkaAsk(c.home, 14, 3, head + kafkaList(shares), "42b", c.server.maxBytes, monotonicNanos() + limit + c.server.awayMillis * 1000000) {
+            Ok(answer) {
+                let code = kafkaNumber(answer, 1)
+                if code != 0 {
+                    c = kafkaRefused(c, code)
+                    continue
+                }
+                let share = kafkaData(answer, 2)
+                var parts = emptyList<KafkaPart>()
+                if share.len > 0 {
+                    match kafkaTake(share, 0, "2[s[4]]", 0, 7) {
+                        Ok(row) { for topic in kafkaRows(row.values, 1) { for part in kafkaRows(topic, 1) { parts.push(KafkaPart { topic: kafkaName(topic, 0), index: kafkaNumber(part, 0) }) } } }
+                        Err(reason) { return kafkaFails(c, reason) }
+                    }
+                }
+                if parts.any(p => p.index < 0) { return kafkaFails(c, KAFKA_WRONG) }
+                c.parts = parts
+                c.joins = false
+                c.beatAt = monotonicNanos()
+                c = kafkaLearns(c)
+                return kafkaPlaces(c)
+            }
+            Err(reason) { c = kafkaLeavesHome(c, reason) }
+        }
+    }
+    return c
+}
+
+private fn kafkaRefused(reader: KafkaReader, code: Int) -> KafkaReader uses connect, clock {
+    var c = reader
+    if code == 25 { c.member = "" }
+    if code == 22 || code == 25 || code == 27 { return kafkaTrouble(c, kafkaReason(code)) }
+    if code == 14 || code == 15 || code == 16 { return kafkaLeavesHome(c, kafkaReason(code)) }
+    return kafkaFails(c, kafkaReason(code))
+}
+
+// The first reader of a group shares out the partitions: of each topic everybody gets a range of the same size.
+private fn kafkaShares(c: KafkaReader, members: List<List<KafkaValue>>) -> Result<KafkaShares> uses connect, files, clock, random {
+    var wishes = emptyMap<Text, List<Int>>()
+    var ids = members.map(m => kafkaName(m, 0)).sorted()
+    for i in 0..ids.len {
+        for m in members {
+            if kafkaName(m, 0) != ids[i] { continue }
+            for topic in kafkaRows(kafkaTake(kafkaData(m, 2), 0, "2[s]", 0, 4)?.values, 1) {
+                let name = kafkaName(topic, 0)
+                var all = wishes.getOr(name, [])
+                if !all.contains(i) { all.push(i) }
+                wishes[name] = all
+            }
+        }
+    }
+    let names = wishes.keys().sorted()
+    let topics = kafkaTopics(c.server, c.hosts, names, false, monotonicNanos() + c.server.timeoutMillis * 1000000)?
+    var shares = filledList(ids.len, emptyList<KafkaNamed>())
+    var sizes = emptyMap<Text, Int>()
+    for name in names {
+        let code = topics.faults.getOr(name, 0)
+        // A topic that only others want may be missing. For all else another try helps, or no reader could work.
+        if code != 0 && (code != 3 || c.topics.contains(name)) { return Err("topic " + quoted(name) + ": " + kafkaReason(code)) }
+        let count = topics.leaders.getOr(name, []).len
+        sizes[name] = count
+        let readers = wishes[name]
+        var at = 0
+        for n in 0..readers.len {
+            for _i in 0..count / readers.len + if n < count % readers.len { 1 } else { 0 } {
+                shares[readers[n]].push(KafkaNamed { topic: name, data: kafkaPut(at, 4) })
+                at += 1
+            }
+        }
+    }
+    var out = emptyList<Bytes>()
+    for i in 0..ids.len { out.push(kafkaText(ids[i]) + kafkaSized(kafkaPut(0, 2) + kafkaNamed(shares[i]) + kafkaPut(-1, 4))) }
+    return Ok(KafkaShares { shares: out, sizes: sizes })
+}
+
+private record KafkaShares { shares: List<Bytes>, sizes: Map<Text, Int> }
+
+// Look up which servers have the partitions now.
+private fn kafkaLearns(reader: KafkaReader) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    let topics = match kafkaTopics(c.server, c.hosts, c.topics + c.others, false, monotonicNanos() + c.server.timeoutMillis * 1000000) { Ok(found) { found } Err(reason) { return kafkaTrouble(c, reason) } }
+    for topic in c.topics {
+        let code = topics.faults.getOr(topic, 0)
+        if code != 0 {
+            let words = "topic " + quoted(topic) + ": " + kafkaReason(code)
+            return if kafkaPasses(code) { kafkaTrouble(c, words) } else { kafkaFails(c, words) }
+        }
+        let count = topics.leaders[topic].len
+        // New partitions belong to somebody only after the group has shared them out.
+        if c.seenAt != 0 && c.group != "" && c.sizes.getOr(topic, count) != count { c.joins = true }
+        if c.seenAt != 0 && c.group == "" { for i in c.sizes.getOr(topic, count)..count { c.parts.push(KafkaPart { topic: topic, index: i, next: 0, given: 0 }) } }
+        c.sizes[topic] = count
+    }
+    for topic in c.others { if topics.faults.getOr(topic, 0) == 0 && topics.leaders[topic].len != c.sizes[topic] { c.joins = true } }
+    if topics.hosts.len > 0 { c.hosts = topics.hosts }
+    for i in 0..c.parts.len {
+        let leaders = topics.leaders.getOr(c.parts[i].topic, [])
+        c.parts[i].leader = if c.parts[i].index < leaders.len { leaders[c.parts[i].index] } else { -1 }
+    }
+    c.seenAt = monotonicNanos()
+    c.stale = false
+    return c
+}
+
+// Where the partitions go on: where the group has stopped, or at the start or the end of a new one.
+private fn kafkaPlaces(reader: KafkaReader) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    var asks = c.group != "" && c.parts.len > 0
+    while c.fault == "" {
+        kafkaPauses(c)
+        if c.stale { c = kafkaLearns(c) }
+        if c.stale || c.fault != "" { continue }
+        c = kafkaGoesHome(c)
+        if c.fault != "" { break }
+        if asks {
+            let names = c.parts.map(p => KafkaNamed { topic: p.topic, data: kafkaPut(p.index, 4) })
+            match kafkaAsk(c.home, 9, 5, kafkaText(c.group) + kafkaNamed(names), "4[s[484s2]]2", c.server.maxBytes, monotonicNanos() + c.server.timeoutMillis * 1000000) {
+                Ok(answer) {
+                    var code = kafkaNumber(answer, 2)
+                    for topic in kafkaRows(answer, 1) {
+                        for part in kafkaRows(topic, 1) {
+                            if kafkaNumber(part, 4) != 0 { code = kafkaNumber(part, 4) }
+                            for i in 0..c.parts.len {
+                                if c.parts[i].index == kafkaNumber(part, 0) && c.parts[i].topic == kafkaName(topic, 0) {
+                                    let at = kafkaNumber(part, 1)
+                                    c.parts[i].next = at
+                                    c.parts[i].given = at
+                                    c.parts[i].kept = at
+                                }
+                            }
+                        }
+                    }
+                    if code == 14 || code == 15 || code == 16 { c = kafkaLeavesHome(c, kafkaReason(code)) } else if code != 0 { c = if kafkaPasses(code) { kafkaTrouble(c, kafkaReason(code)) } else { kafkaFails(c, kafkaReason(code)) } } else { asks = false }
+                }
+                Err(reason) { c = kafkaLeavesHome(c, reason) }
+            }
+            continue
+        }
+        // Those without a place, server by server
+        let lost = c.parts.filter(p => p.next < 0)
+        if lost.len == 0 {
+            c.trouble = ""
+            return c
+        }
+        let leader = lost[0].leader
+        let mine = lost.filter(p => p.leader == leader).map(p => KafkaNamed { topic: p.topic, data: kafkaPut(p.index, 4) + kafkaPut(if c.server.fromStart { -2 } else { -1 }, 8) })
+        let hosts = c.hosts.filter(h => h.node == leader)
+        if hosts.len == 0 {
+            c = kafkaTrouble(c, "a partition has no server at the moment")
+            continue
+        }
+        match kafkaAnywhere(c.server, hosts, 2, 2, kafkaPut(-1, 4) + bytes(1, 1) + kafkaNamed(mine), "4[s[4288]]", c.server.maxBytes, monotonicNanos() + c.server.timeoutMillis * 1000000) {
+            Ok(answer) {
+                for topic in kafkaRows(answer, 1) {
+                    for part in kafkaRows(topic, 1) {
+                        let code = kafkaNumber(part, 1)
+                        if code != 0 { c = if kafkaPasses(code) { kafkaTrouble(c, kafkaReason(code)) } else { kafkaFails(c, "topic " + quoted(kafkaName(topic, 0)) + ": " + kafkaReason(code)) } }
+                        for i in 0..c.parts.len {
+                            if code == 0 && c.parts[i].index == kafkaNumber(part, 0) && c.parts[i].topic == kafkaName(topic, 0) {
+                                c.parts[i].next = max(0, kafkaNumber(part, 3))
+                                c.parts[i].given = c.parts[i].next
+                            }
+                        }
+                    }
+                }
+                if c.parts.filter(p => p.next < 0).len == lost.len && !c.stale { c = kafkaTrouble(c, KAFKA_WRONG) }
+            }
+            Err(reason) { c = kafkaTrouble(c, reason) }
+        }
+    }
+    return c
+}
+
+// Ask every server for new records and take in what has come.
+private fn kafkaFetches(reader: KafkaReader, end: Int) -> KafkaReader uses connect, files, clock, random {
+    var c = reader
+    let server = c.server
+    if monotonicNanos() < c.pauseTo { sleepMillis(max(0, min(clientTime(c.pauseTo), clientTime(end)))) }
+    if c.stale || monotonicNanos() - c.seenAt > 60000000000 {
+        c = kafkaLearns(c)
+        if c.fault != "" || c.stale || c.joins { return c }
+    }
+    if c.parts.any(p => p.next < 0) { return kafkaPlaces(c) }
+    // One question for each server that has partitions of this reader
+    c.spin += 1
+    for host in c.hosts {
+        var at = -1
+        for i in 0..c.links.len { if c.links[i].node == host.node { at = i } }
+        if at >= 0 && c.links[at].asked != 0 { continue }
+        var names = emptyList<KafkaNamed>()
+        for n in 0..c.parts.len {
+            // Begin with another one each time, because a server fills its answer in this order.
+            let i = (n + c.spin) % c.parts.len
+            let p = c.parts[i]
+            if p.leader != host.node { continue }
+            c.parts[i].asked = p.next
+            names.push(KafkaNamed { topic: p.topic, data: kafkaPut(p.index, 4) + kafkaPut(-1, 4) + kafkaPut(p.next, 8) + kafkaPut(-1, 8) + kafkaPut(min(1048576, server.maxBytes), 4) })
+        }
+        if names.len == 0 { continue }
+        if at < 0 {
+            match kafkaReach(server, host, false, monotonicNanos() + server.timeoutMillis * 1000000) {
+                Ok(id) {
+                    at = c.links.len
+                    c.links.push(KafkaLink { node: host.node, id: id })
+                }
+                Err(reason) { return kafkaTrouble(c, reason) }
+            }
+        }
+        let body = kafkaPut(-1, 4) + kafkaPut(KAFKA_WAIT, 4) + kafkaPut(1, 4) + kafkaPut(server.maxBytes, 4) + bytes(1, 1) + kafkaPut(0, 4) + kafkaPut(-1, 4) + kafkaNamed(names) + kafkaPut(0, 4)
+        match kafkaSays(c.links[at].id, 1, 10, body, monotonicNanos() + server.timeoutMillis * 1000000) {
+            Ok(_sent) { c.links[at].asked = monotonicNanos() }
+            Err(reason) { return kafkaCuts(c, at, reason) }
+        }
+    }
+    let waiting = c.links.filter(l => l.asked != 0).map(l => l.id)
+    let until = min(end, monotonicNanos() + server.awayMillis * 66667)
+    if waiting.len == 0 {
+        // More readers than partitions
+        if c.parts.len > 0 { return kafkaTrouble(c, "a partition has no server at the moment") }
+        sleepMillis(min(clientTime(until), KAFKA_WAIT))
+        return c
+    }
+    let ready = waitConnections(waiting, [], clientTime(until))
+    var at = 0
+    while at < c.links.len {
+        let link = c.links[at]
+        if !ready.contains(link.id) {
+            if link.asked != 0 && monotonicNanos() - link.asked > (server.timeoutMillis + KAFKA_WAIT) * 1000000 { return kafkaCuts(c, at, "timed out after " + intText(server.timeoutMillis) + " ms without an answer") }
+            at += 1
+            continue
+        }
+        match receiveData(link.id, 1048576, 0) {
+            Ok(part) {
+                if part.len == 0 { return kafkaCuts(c, at, "the server has closed the connection") }
+                if link.raw.len == 0 { c.links[at].raw = part } else { c.links[at].raw += part }
+                match kafkaWhole(c.links[at].raw, server.maxBytes + 1048576) {
+                    Ok(size) {
+                        if size > 0 {
+                            let raw = c.links[at].raw
+                            c.links[at].raw = bytes(0)
+                            c.links[at].asked = 0
+                            if kafkaInt(raw, 4, 4) != connectionMark(link.id, 1) { return kafkaFails(c, KAFKA_WRONG) }
+                            c = kafkaTakes(c, raw.slice(8))
+                            if c.fault != "" { return c }
+                        }
+                    }
+                    Err(reason) { return kafkaFails(c, reason) }
+                }
+            }
+            Err(reason) { if reason != "timed out" { return kafkaCuts(c, at, reason) } }
+        }
+        at += 1
+    }
+    return c
+}
+
+private fn kafkaCuts(reader: KafkaReader, at: Int, reason: Text) -> KafkaReader uses connect, clock {
+    var c = reader
+    var words = reason
+    for h in c.hosts { if h.node == c.links[at].node { words = kafkaAt(reason, h) } }
+    closeConnection(c.links[at].id)
+    c.links = c.links.slice(0, at) + c.links.slice(at + 1)
+    return kafkaTrouble(c, words)
+}
+
+// The answer of a server with records
+private fn kafkaTakes(reader: KafkaReader, raw: Bytes) -> KafkaReader uses clock {
+    var c = reader
+    let answer = match kafkaAnswer(raw, "424[s[42888[88]b]]") { Ok(values) { values } Err(reason) { return kafkaFails(c, reason) } }
+    if kafkaNumber(answer, 1) != 0 { return kafkaTrouble(c, kafkaReason(kafkaNumber(answer, 1))) }
+    var fine = true
+    for topic in kafkaRows(answer, 3) {
+        let name = kafkaName(topic, 0)
+        for part in kafkaRows(topic, 1) {
+            var at = -1
+            for i in 0..c.parts.len { if c.parts[i].index == kafkaNumber(part, 0) && c.parts[i].topic == name { at = i } }
+            // Meanwhile it belongs to another reader, or this one goes on somewhere else.
+            if at < 0 || c.parts[at].asked != c.parts[at].next || c.parts[at].next < 0 { continue }
+            c.parts[at].asked = -1
+            let code = kafkaNumber(part, 1)
+            if code == 1 {
+                // The records there have expired.
+                c.parts[at].next = -1
+                fine = false
+                continue
+            }
+            if code != 0 {
+                let words = "topic " + quoted(name) + ": " + kafkaReason(code)
+                if !kafkaPasses(code) { return kafkaFails(c, words) }
+                c = kafkaTrouble(c, words)
+                fine = false
+                continue
+            }
+            let from = c.parts[at].next
+            match kafkaRecords(kafkaData(part, 6), name, c.parts[at].index, from, kafkaRows(part, 5), c.server.maxBytes) {
+                Ok(found) {
+                    c.parts[at].next = found.next
+                    if found.records.len > 0 { c.held = if c.held.len == 0 { found.records } else { c.held + found.records } } else if c.parts[at].given == from { c.parts[at].given = found.next }
+                }
+                Err(reason) { return kafkaFails(c, "topic " + quoted(name) + ", partition " + intText(c.parts[at].index) + ": " + reason) }
+            }
+        }
+    }
+    if fine { c.trouble = "" }
+    return c
+}
+
+// ---- connections and answers ----
+private fn kafkaHosts(server: Kafka) -> Result<List<KafkaHost>> uses clock {
+    var hosts = emptyList<KafkaHost>()
+    for place in server.servers.split(",") {
+        match hostAndPort(place.trim(), 9092) {
+            Ok(found) { hosts.push(KafkaHost { node: -1, host: found.host, port: found.port }) }
+            Err(_reason) { return Err("expected servers such as \"one:9092,two:9092\", found " + quoted(place.trim())) }
+        }
+    }
+    if server.user != "" && !["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"].contains(server.login) { return Err("expected the login PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512, found " + quoted(server.login)) }
+    if server.user.contains("\u0000") || server.password.contains("\u0000") { return Err("a user and a password have no zero byte") }
+    if server.roots != "" && !server.secure { return Err("roots needs TLS, set secure") }
+    clientEnd(server.timeoutMillis)?
+    if server.maxBytes < 1024 || server.maxBytes > 1073741824 { return Err("expected maxBytes from 1024 to 1073741824, found " + intText(server.maxBytes)) }
+    if server.batchBytes < 1 || server.batchBytes > 1073741824 { return Err("expected batchBytes from 1 to 1073741824, found " + intText(server.batchBytes)) }
+    if server.connections < 1 { return Err("expected at least 1 in connections, found " + intText(server.connections)) }
+    return Ok(hosts)
+}
+
+private fn kafkaNameFault(topic: Text) -> Text {
+    let data = topic.asBytes()
+    var right = topic != "" && topic.len < 250 && topic != "." && topic != ".."
+    for i in 0..data.len { if !(data[i] > 96 && data[i] < 123 || data[i] > 64 && data[i] < 91 || data[i] > 47 && data[i] < 58 || data[i] == 45 || data[i] == 46 || data[i] == 95) { right = false } }
+    return if right { "" } else { "the name of a topic has up to 249 letters, digits, points, _ and -, found " + quoted(topic.slice(0, min(topic.len, 100))) }
+}
+
+private fn kafkaOnce(items: List<Text>) -> List<Text> {
+    var seen = emptyMap<Text, Bool>()
+    for item in items { seen[item] = true }
+    return seen.keys()
+}
+
+private fn kafkaAt(reason: Text, host: KafkaHost) -> Text { return reason + ": " + placeText(host.host, host.port) }
+
+// An open connection, one that is shared or one of its own
+private fn kafkaReach(server: Kafka, host: KafkaHost, shared: Bool, end: Int) -> Result<Int> uses connect, files, clock, random {
+    var name = ""
+    if shared {
+        name = "kafka " + hexText(sha256(toJson([host.host, intText(host.port), server.user, hexText(sha256(server.password)), server.login, server.roots, if server.secure { "tls" } else { "" }])))
+        match keptConnection(name, server.connections, clientTime(end)) {
+            Ok(id) { if id != 0 { return Ok(id) } }
+            Err(_reason) { return Err(kafkaAt("no free connection in time, " + intText(server.connections) + " in use", host)) }
+        }
+    }
+    let id = dial(host.host, host.port, name, end)?
+    var fault = ""
+    if server.secure { match tlsStart(id, host.host, "", server.roots, end) { Ok(_binding) {} Err(reason) { fault = if reason == "timed out" { "timed out in the TLS handshake" } else { reason } } } }
+    if fault == "" && server.user != "" { match kafkaLogin(id, server, end) { Ok(_done) {} Err(reason) { fault = reason } } }
+    if fault == "" { return Ok(id) }
+    closeConnection(id)
+    return Err(kafkaAt(fault, host))
+}
+
+private fn kafkaLogin(id: Int, server: Kafka, end: Int) -> Result<Bool> uses connect, clock, random {
+    let known = kafkaAsk(id, 17, 1, kafkaText(server.login), "2[s]", 65536, end)?
+    if kafkaNumber(known, 0) != 0 { return Err("the server does not take the login " + server.login + ", it has " + kafkaRows(known, 1).map(row => kafkaName(row, 0)).join(", ")) }
+    if server.login == "PLAIN" {
+        kafkaProves(id, "\u0000" + server.user + "\u0000" + server.password, end)?
+        return Ok(true)
+    }
+    let long = server.login == "SCRAM-SHA-512"
+    let own = base64(randomBytes(18)?)
+    let first = "n=" + server.user.replace("=", "=3D").replace(",", "=2C") + ",r=" + own
+    let challenge = tryText(kafkaProves(id, "n,," + first, end)?)?
+    let parts = challenge.split(",")
+    if parts.len < 3 || !parts[0].startsWith("r=" + own) || parts[0].len <= own.len + 2 || !parts[1].startsWith("s=") || !parts[2].startsWith("i=") { return Err(KAFKA_WRONG) }
+    let salt = fromBase64(parts[1].slice(2))?
+    let rounds = parseInt(parts[2].slice(2))?
+    if rounds < 1 || rounds > 1000000 { return Err(KAFKA_WRONG) }
+    var salted = bytes(0)
+    if long {
+        var last = hmacSha512(server.password, salt + kafkaPut(1, 4))
+        salted = last
+        for _i in 1..rounds {
+            last = hmacSha512(server.password, last)
+            for k in 0..8 { salted.putInt(8 * k, bitXor(salted.intAt(8 * k), last.intAt(8 * k))) }
+        }
+    } else { salted = pbkdf2Sha256(server.password, salt, rounds) }
+    let key = if long { hmacSha512(salted, "Client Key") } else { hmacSha256(salted, "Client Key") }
+    let last = "c=biws," + parts[0]
+    let all = first + "," + challenge + "," + last
+    var mine = if long { hmacSha512(sha512(key), all) } else { hmacSha256(sha256(key), all) }
+    for i in 0..mine.len { mine[i] = bitXor(mine[i], key[i]) }
+    let proof = if long { hmacSha512(hmacSha512(salted, "Server Key"), all) } else { hmacSha256(hmacSha256(salted, "Server Key"), all) }
+    let answer = tryText(kafkaProves(id, last + ",p=" + base64(mine), end)?)?
+    if !sameSecret(answer, "v=" + base64(proof)) { return Err("the server did not prove that it knows the password, so it may be another one") }
+    return Ok(true)
+}
+
+private fn kafkaProves(id: Int, message: Bytes, end: Int) -> Result<Bytes> uses connect, clock {
+    let answer = kafkaAsk(id, 36, 0, kafkaSized(message), "2sb", 65536, end)?
+    if kafkaNumber(answer, 0) != 0 { return Err(kafkaReason(kafkaNumber(answer, 0))) }
+    return Ok(kafkaData(answer, 2))
+}
+
+// Ask the first of these servers that answers.
+private fn kafkaAnywhere(server: Kafka, hosts: List<KafkaHost>, kind: Int, version: Int, body: Bytes, form: Text, most: Int, end: Int) -> Result<List<KafkaValue>> uses connect, files, clock, random {
+    var problem = "no server is known"
+    for i in 0..hosts.len {
+        let now = monotonicNanos()
+        if now >= end { break }
+        // Each one gets its share of the time.
+        let share = now + (end - now) / (hosts.len - i)
+        match kafkaReach(server, hosts[i], true, share) {
+            Ok(id) {
+                match kafkaAsk(id, kind, version, body, form, most, share) {
+                    Ok(answer) {
+                        keepConnection(id)
+                        return Ok(answer)
+                    }
+                    Err(reason) {
+                        closeConnection(id)
+                        problem = kafkaAt(reason, hosts[i])
+                    }
+                }
+            }
+            Err(reason) { problem = reason }
+        }
+    }
+    return Err(problem)
+}
+
+private fn kafkaTopics(server: Kafka, hosts: List<KafkaHost>, names: List<Text>, makes: Bool, end: Int) -> Result<KafkaTopics> uses connect, files, clock, random {
+    let answer = kafkaAnywhere(server, hosts, 3, 4, kafkaList(names.map(n => kafkaText(n))) + bytes(1, if makes { 1 } else { 0 }), "4[4s4s]s4[2s1[244[4][4]]]", server.maxBytes, end)?
+    var found = KafkaTopics { hosts: kafkaRows(answer, 1).map(h => KafkaHost { node: kafkaNumber(h, 0), host: kafkaName(h, 1), port: kafkaNumber(h, 2) }), leaders: emptyMap(), faults: emptyMap() }
+    for topic in kafkaRows(answer, 4) {
+        let name = kafkaName(topic, 1)
+        let parts = kafkaRows(topic, 3)
+        var leaders = filledList(parts.len, -1)
+        for part in parts {
+            let index = kafkaNumber(part, 1)
+            if index < 0 || index >= parts.len { return Err(KAFKA_WRONG) }
+            leaders[index] = kafkaNumber(part, 2)
+        }
+        found.leaders[name] = leaders
+        // A topic without partitions is still being made.
+        found.faults[name] = if kafkaNumber(topic, 0) == 0 && parts.len == 0 { 5 } else { kafkaNumber(topic, 0) }
+    }
+    for name in names { if !found.leaders.has(name) { return Err(KAFKA_WRONG) } }
+    return Ok(found)
+}
+
+private fn kafkaAsk(id: Int, kind: Int, version: Int, body: Bytes, form: Text, most: Int, end: Int) -> Result<List<KafkaValue>> uses connect, clock {
+    kafkaSays(id, kind, version, body, end)?
+    return kafkaHears(id, form, most, end)
+}
+
+private fn kafkaSays(id: Int, kind: Int, version: Int, body: Bytes, end: Int) -> Result<Bool> uses connect, clock {
+    let number = connectionMark(id, 1) % 2000000000 + 1
+    markConnection(id, 1, number)
+    return sendData(id, kafkaSized(kafkaPut(kind, 2) + kafkaPut(version, 2) + kafkaPut(number, 4) + kafkaText("duoryn") + body), clientTime(end))
+}
+
+private fn kafkaHears(id: Int, form: Text, most: Int, end: Int) -> Result<List<KafkaValue>> uses connect, clock {
+    var raw = bytes(0)
+    while kafkaWhole(raw, most)? == 0 {
+        if monotonicNanos() >= end { return Err("timed out") }
+        let part = receiveData(id, 1048576, clientTime(end))?
+        if part.len == 0 { return Err("the server has closed the connection") }
+        if raw.len == 0 { raw = part } else { raw += part }
+    }
+    if kafkaInt(raw, 4, 4) != connectionMark(id, 1) { return Err(KAFKA_WRONG) }
+    return kafkaAnswer(raw.slice(8), form)
+}
+
+// The size of an answer, or 0 as long as it is not whole
+private fn kafkaWhole(raw: Bytes, most: Int) -> Result<Int> {
+    if raw.len < 4 { return Ok(0) }
+    let size = kafkaInt(raw, 0, 4)
+    if size < 4 { return Err(KAFKA_WRONG) }
+    if size > most { return Err("an answer of the server has " + intText(size) + " bytes, more than maxBytes allows") }
+    if raw.len > size + 4 { return Err(KAFKA_WRONG) }
+    return Ok(if raw.len == size + 4 { size } else { 0 })
+}
+
+// ---- the form of messages ----
+private enum KafkaValue {
+    Number(value: Int)
+    Data(data: Bytes)
+    Rows(rows: List<List<KafkaValue>>)
+}
+
+private record KafkaRow { values: List<KafkaValue>, at: Int }
+
+private record KafkaNamed { topic: Text, data: Bytes }
+
+private fn kafkaPut(value: Int, size: Int) -> Bytes {
+    var out = bytes(size)
+    for i in 0..size { out[size - 1 - i] = bitAnd(shiftRight(value, 8 * i), 255) }
+    return out
+}
+
+private fn kafkaText(text: Text) -> Bytes { return kafkaPut(text.len, 2) + text }
+
+private fn kafkaSized(data: Bytes) -> Bytes { return kafkaPut(data.len, 4) + data }
+
+private fn kafkaList(items: List<Bytes>) -> Bytes {
+    var out = kafkaPut(items.len, 4)
+    for item in items { out += item }
+    return out
+}
+
+// A list of topics, each with the list of what belongs to it
+private fn kafkaNamed(items: List<KafkaNamed>) -> Bytes {
+    var topics = emptyMap<Text, List<Bytes>>()
+    for item in items {
+        var all = topics.getOr(item.topic, [])
+        all.push(item.data)
+        topics[item.topic] = all
+    }
+    return kafkaList(topics.keys().map(name => kafkaText(name) + kafkaList(topics[name])))
+}
+
+private fn kafkaInt(data: Bytes, at: Int, size: Int) -> Int {
+    var value = if data[at] > 127 { -1 } else { 0 }
+    for i in 0..size { value = bitOr(shiftLeft(value, 8), data[at + i]) }
+    return value
+}
+
+private fn kafkaAnswer(data: Bytes, form: Text) -> Result<List<KafkaValue>> {
+    let row = kafkaTake(data, 0, form, 0, form.len)?
+    if row.at != data.len { return Err(KAFKA_WRONG) }
+    return Ok(row.values)
+}
+
+// Read values of a form: 1, 2, 4 and 8 are numbers with so many bytes, s is a text and b are bytes with their size in
+// front, where a size of -1 stands for none, and [ ] is a list of rows.
+private fn kafkaTake(data: Bytes, start: Int, form: Text, from: Int, to: Int) -> Result<KafkaRow> {
+    let kinds = form.asBytes()
+    var values = emptyList<KafkaValue>()
+    var at = start
+    var i = from
+    while i < to {
+        let kind = kinds[i]
+        let wide = if kind == 91 || kind == 98 { 4 } else if kind == 115 { 2 } else { kind - 48 }
+        if at + wide > data.len { return Err(KAFKA_WRONG) }
+        let number = kafkaInt(data, at, wide)
+        at += wide
+        i += 1
+        if kind < 58 { values.push(KafkaValue.Number(number)) } else if kind != 91 {
+            let size = max(0, number)
+            if size > data.len - at { return Err(KAFKA_WRONG) }
+            values.push(KafkaValue.Data(data.slice(at, at + size)))
+            at += size
+        } else {
+            var close = i
+            var deep = 1
+            while deep > 0 {
+                if kinds[close] == 91 { deep += 1 } else if kinds[close] == 93 { deep -= 1 }
+                close += 1
+            }
+            // Each row has a byte at least.
+            if number > data.len - at { return Err(KAFKA_WRONG) }
+            var rows = emptyList<List<KafkaValue>>()
+            for _n in 0..max(0, number) {
+                let row = kafkaTake(data, at, form, i, close - 1)?
+                rows.push(row.values)
+                at = row.at
+            }
+            values.push(KafkaValue.Rows(rows))
+            i = close
+        }
+    }
+    return Ok(KafkaRow { values: values, at: at })
+}
+
+private fn kafkaNumber(row: List<KafkaValue>, at: Int) -> Int { return match row[at] { Number(value) { value } else { 0 } } }
+
+private fn kafkaData(row: List<KafkaValue>, at: Int) -> Bytes { return match row[at] { Data(data) { data } else { bytes(0) } } }
+
+private fn kafkaName(row: List<KafkaValue>, at: Int) -> Text { return tryText(kafkaData(row, at)).getOr("") }
+
+private fn kafkaRows(row: List<KafkaValue>, at: Int) -> List<List<KafkaValue>> { return match row[at] { Rows(rows) { rows } else { [] } } }
+
+// ---- records ----
+// A number that takes as few bytes as it needs, with its sign in the lowest bit
+private fn kafkaSmall(value: Int) -> Bytes {
+    var rest = bitXor(shiftLeft(value, 1), if value < 0 { -1 } else { 0 })
+    var out = bytes(0)
+    while shiftRight(rest, 7) != 0 {
+        out += bytes(1, 128 + bitAnd(rest, 127))
+        rest = shiftRight(rest, 7)
+    }
+    return out + bytes(1, rest)
+}
+
+private fn kafkaBatch(server: Kafka, records: List<KafkaRecord>) -> Bytes uses clock {
+    let now = unixMillis()
+    let first = if records[0].at > 0 { records[0].at } else { now }
+    var latest = first
+    var body = bytes(0)
+    for i in 0..records.len {
+        let r = records[i]
+        let time = if r.at > 0 { r.at } else { now }
+        latest = max(latest, time)
+        var one = bytes(1) + kafkaSmall(time - first) + kafkaSmall(i)
+        match r.key { Some(key) { one += kafkaSmall(key.len) + key } None { one += kafkaSmall(-1) } }
+        if r.deleted { one += kafkaSmall(-1) } else { one += kafkaSmall(r.value.len) + r.value }
+        one += kafkaSmall(r.headers.len)
+        for h in r.headers { one += kafkaSmall(h.name.len) + h.name + kafkaSmall(h.value.len) + h.value }
+        body += kafkaSmall(one.len)
+        body += one
+    }
+    let head = kafkaPut(if server.gzip { 1 } else { 0 }, 2) + kafkaPut(records.len - 1, 4) + kafkaPut(first, 8) + kafkaPut(latest, 8) + kafkaPut(-1, 8) + kafkaPut(-1, 2) + kafkaPut(-1, 4) + kafkaPut(records.len, 4)
+    let rest = head + if server.gzip { compress("gzip", body) } else { body }
+    return kafkaPut(0, 8) + kafkaPut(rest.len + 9, 4) + kafkaPut(-1, 4) + bytes(1, 2) + kafkaPut(crc32c(rest), 4) + rest
+}
+
+private record KafkaFound { records: List<KafkaRecord>, next: Int }
+
+private record KafkaSmall { value: Int, at: Int }
+
+private fn kafkaLittle(data: Bytes, from: Int) -> Result<KafkaSmall> {
+    var value = 0
+    for i in 0..10 {
+        if from + i >= data.len { break }
+        value = bitOr(value, shiftLeft(bitAnd(data[from + i], 127), 7 * i))
+        if data[from + i] < 128 { return Ok(KafkaSmall { value: bitXor(shiftRight(value, 1), -bitAnd(value, 1)), at: from + i + 1 }) }
+    }
+    return Err(KAFKA_WRONG)
+}
+
+// The records of some batches from an offset on, without those of transactions that were taken back
+private fn kafkaRecords(data: Bytes, topic: Text, index: Int, from: Int, taken: List<List<KafkaValue>>, most: Int) -> Result<KafkaFound> {
+    var found = KafkaFound { records: [], next: from }
+    var back = taken
+    var at = 0
+    // The last batch may be cut off.
+    while data.len - at >= 17 {
+        let base = kafkaInt(data, at, 8)
+        let size = kafkaInt(data, at + 8, 4)
+        if size < 9 || base < 0 { return Err(KAFKA_WRONG) }
+        if size > data.len - at - 12 { break }
+        let end = at + 12 + size
+        if data[at + 16] < 2 { return Err("these records have the form of Kafka before 0.11, which this module does not read") }
+        if size < 49 || data[at + 16] != 2 { return Err(KAFKA_WRONG) }
+        if crc32c(data.slice(at + 21, end)) != bitAnd(kafkaInt(data, at + 17, 4), 4294967295) { return Err("the checksum of the records is wrong") }
+        let flags = kafkaInt(data, at + 21, 2)
+        let first = kafkaInt(data, at + 27, 8)
+        let latest = kafkaInt(data, at + 35, 8)
+        let producer = kafkaInt(data, at + 43, 8)
+        let count = kafkaInt(data, at + 57, 4)
+        let last = base + kafkaInt(data, at + 23, 4)
+        if last < base || count < 0 { return Err(KAFKA_WRONG) }
+        var body = data.slice(at + 61, end)
+        at = end
+        if last < found.next { continue }
+        let isBack = bitAnd(flags, 16) != 0 && back.any(b => kafkaNumber(b, 0) == producer && kafkaNumber(b, 1) <= last)
+        // The end of a transaction is a record of its own, which only counts for those that were taken back.
+        if bitAnd(flags, 32) != 0 {
+            if isBack {
+                var kept = emptyList<List<KafkaValue>>()
+                var gone = false
+                for b in back { if !gone && kafkaNumber(b, 0) == producer { gone = true } else { kept.push(b) } }
+                back = kept
+            }
+            found.next = last + 1
+            continue
+        }
+        if !isBack {
+            body = match bitAnd(flags, 7) {
+                0 { body }
+                1 { decompress("gzip", body, most)? }
+                2 { unpackSnappy(body, most)? }
+                3 { unpackLz4(body, most)? }
+                4 { unpackZstd(body, most)? }
+                else { return Err(KAFKA_WRONG) }
+            }
+            if count > body.len { return Err(KAFKA_WRONG) }
+            var p = 0
+            for _n in 0..count {
+                let long = kafkaLittle(body, p)?
+                let stop = long.at + long.value
+                if long.value < 0 || stop > body.len || long.at >= stop { return Err(KAFKA_WRONG) }
+                let time = kafkaLittle(body, long.at + 1)?
+                let delta = kafkaLittle(body, time.at)?
+                let key = kafkaLittle(body, delta.at)?
+                if key.value > stop - key.at { return Err(KAFKA_WRONG) }
+                let value = kafkaLittle(body, key.at + max(0, key.value))?
+                if value.value > stop - value.at { return Err(KAFKA_WRONG) }
+                let more = kafkaLittle(body, value.at + max(0, value.value))?
+                p = more.at
+                var headers = emptyList<KafkaHeader>()
+                for _h in 0..max(0, more.value) {
+                    let name = kafkaLittle(body, p)?
+                    if name.value < 0 || name.value > stop - name.at { return Err(KAFKA_WRONG) }
+                    let content = kafkaLittle(body, name.at + name.value)?
+                    if content.value > stop - content.at { return Err(KAFKA_WRONG) }
+                    p = content.at + max(0, content.value)
+                    headers.push(KafkaHeader { name: tryText(body.slice(name.at, name.at + name.value))?, value: body.slice(content.at, p) })
+                }
+                if p != stop || delta.value < 0 || delta.value > last - base { return Err(KAFKA_WRONG) }
+                if base + delta.value < from { continue }
+                found.records.push(KafkaRecord {
+                    topic: topic, partition: index, offset: base + delta.value, at: if bitAnd(flags, 8) != 0 { latest } else { wrapAdd(first, time.value) },
+                    key: if key.value < 0 { None } else { Some(body.slice(key.at, key.at + key.value)) },
+                    value: body.slice(value.at, value.at + max(0, value.value)), deleted: value.value < 0, headers: headers
+                })
+            }
+            if p != body.len { return Err(KAFKA_WRONG) }
+        }
+        found.next = last + 1
+    }
+    return Ok(found)
+}
+
+// The number by which all clients of Kafka choose the partition of a key (murmur2)
+private fn kafkaHash(key: Bytes) -> Int {
+    let m = 1540483477
+    let low = 4294967295
+    var h = bitXor(2538058380, key.len)
+    for i in 0..key.len / 4 {
+        var k = bitAnd(wrapMul(key.numberAt(4 * i, 4), m), low)
+        k = bitAnd(wrapMul(bitXor(k, shiftRight(k, 24)), m), low)
+        h = bitXor(bitAnd(wrapMul(h, m), low), k)
+    }
+    let rest = key.len % 4
+    if rest > 0 { h = bitAnd(wrapMul(bitXor(h, key.numberAt(key.len - rest, rest)), m), low) }
+    h = bitAnd(wrapMul(bitXor(h, shiftRight(h, 13)), m), low)
+    return bitAnd(bitXor(h, shiftRight(h, 15)), 2147483647)
+}
+
+// ---- errors ----
+// Whether a try some moments later can help. The records of such an answer are not stored.
+private fn kafkaPasses(code: Int) -> Bool { return [3, 5, 6, 9, 13, 14, 15, 16, 19, 56, 74, 75, 78].contains(code) }
+
+private fn kafkaReason(code: Int) -> Text {
+    return match code {
+        3 { "the server does not have this topic or partition" }
+        5, 6, 9, 74, 75, 78 { "a partition moves to another server at the moment" }
+        7, 20 { "not all copies of the records were written in time" }
+        10, 18 { "the server does not take records of this size" }
+        14, 15, 16 { "the group has no server at the moment" }
+        17 { "the server does not take this name of a topic" }
+        19 { "too few servers have a copy of this topic at the moment" }
+        22, 25, 27 { "the group shares out its partitions anew" }
+        23 { "the other readers of this group share out partitions in another way than \"range\"" }
+        26 { "the server does not take this time in awayMillis" }
+        29 { "this user is not allowed to use the topic" }
+        30 { "this user is not allowed to use the group" }
+        31 { "this user is not allowed to do that" }
+        35 { "the server does not know this version of the protocol" }
+        44, 87 { "the server does not take these records" }
+        58 { "the user or the password is wrong" }
+        81 { "the group has as many readers as the server allows" }
+        else { "the server gives the code " + intText(code) }
+    }
+}

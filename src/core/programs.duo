@@ -359,6 +359,7 @@ fn __startFailure(code: Int) -> Int {
     if code == 7 { return ": arguments too long" }
     if code == 8 { return ": not a program for this system" }
     if code == 24 { return ": too many open files" }
+    if code == 38 { return ": the system does not offer this" }
     if code == 1000 { return ": cannot enter its folder" }
     return ": the system refused"
 }
@@ -423,12 +424,12 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
     for i in 0..3 {
         // The kernel writes the numbers where the supervisor finds them.
         __httpMark()
-        let made = __sys(293, ends + 8 * i, 524288, 0, 0, 0, 0) == 0
-        if made { __newEnds(ends, 2 * i, 2 * i + 2) }
+        let made = __sys(293, ends + 8 * i, 524288, 0, 0, 0, 0)
+        if made == 0 { __newEnds(ends, 2 * i, 2 * i + 2) }
         __httpMark()
-        if !made {
+        if made != 0 {
             __endProgram(ends)
-            return __startFailure(24)
+            return __startFailure(-made)
         }
     }
     __copy(room, ends, 24)
@@ -518,7 +519,8 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
 // One that outlives this process writes to nothing, because whoever reads this output would wait for it.
 fn __letGo(room: Int, file: Int, envp: Int, folder: Int, input: Int, outlives: Bool) -> Int {
     __needSignal(17)
-    if __sys(293, room, 524288, 0, 0, 0, 0) != 0 { return __startFailure(24) }
+    let pipes = __sys(293, room, 524288, 0, 0, 0, 0)
+    if pipes != 0 { return __startFailure(-pipes) }
     let source = __solid(__dup(input))
     let given = __word(source) == 0 || __sys(1, __number32(room + 4), __addr(source, 0), __word(source), 0, 0, 0) == __word(source)
     __drop(source)
@@ -664,7 +666,7 @@ fn __launchProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutM
         var problem = __startFailure(2)
         if file != 0 && stays { problem = if limit == 3 { __letReplace(room, file, begin, at) } else if limit == 2 || limit == 4 { __letTalk(room, file, begin, at, limit == 4) } else { __letGo(room, file, begin, at, input, limit == 1) } } else if file != 0 {
             let signals = __holdSignals(room)
-            problem = __startFailure(24)
+            problem = __startFailure(-signals)
             if signals >= 0 {
                 problem = __followProgram(room, file, begin, at, input, timeoutMs, limit, at + c + 4160, signals)
                 __releaseSignals(room, signals)

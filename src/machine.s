@@ -2410,8 +2410,64 @@
 4:      pop     rax
         mov     eax, 15
         syscall
+        .byte   0x0f, 0x0b              # it never comes back
 5:      .ascii  "duoryn: a page of shared memory could not be used: the memory or the disk of the machine is full, or the file is shorter now\n"
 6:
-2:      lea     rax, [rip+1b]
+2:      .byte   0x3e                    # LEA of a place that the system calls, see arm64.duo
+        lea     rax, [rip+1b]
         mov     [rcx], rax
         mov     rax, rcx
+
+# __switchStack: place, stack
+# Leaves this stack and goes on with another one that was left in the same way. The place
+# keeps where. It comes back behind this routine when somebody goes on with this stack.
+        pop     rdx
+        pop     rcx
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        .byte   0x36                    # LEA of a place to which others jump, see arm64.duo
+        lea     rax, [rip+1f]
+        push    rax
+        mov     [rcx], rsp
+        mov     rsp, rdx
+        pop     rax
+        jmp     rax
+1:      pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+
+# __splitStack: place, top -> 1 on the new stack, and 0 when somebody goes on with the old one
+# The same with an empty stack below this top. The function goes on there with all its registers.
+        pop     rdx
+        pop     rcx
+        mov     rsi, rsp
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        .byte   0x36                    # LEA of a place to which others jump, see arm64.duo
+        lea     rax, [rip+1f]
+        push    rax
+        mov     [rcx], rsp
+        and     rdx, -16
+        and     esi, 15
+        lea     rsp, [rdx+rsi-16]
+        mov     eax, 1
+        jmp     2f
+1:      pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        xor     eax, eax
+2:

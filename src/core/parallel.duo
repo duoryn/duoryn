@@ -28,28 +28,30 @@ fn __followParent(parent: Int) {
     }
 }
 
-// The same function for every item of a list, worked out by one process for each
-// processor. They share a mapping with their parent:
+// The same function for every item of a list, worked out by so many processes, or with 0 by
+// one for each processor. They share a mapping with their parent:
 //     +0     the next item that nobody has taken
 //     +8     how many processes have come to an end
 //     +16    the length of the first message about a failure, at +24 whether one
 //            is being written, at +32 its item plus 1, and at +64 the message
 //     +40    the bytes of all texts so far
-//     +2944  the process numbers
-//     +4096  for each process a line of 64 bytes with the item plus 1 that it
-//            works on, or -1 at its end
-//     +8192  the answers, as 8 bytes or as place and length of a text, and behind
-//            them the texts. This room takes memory only where somebody writes.
+//     +48    where the answers begin
+//     +56    how many processes were started, those that are about to be included
+//     +4096  for each process a line of 64 bytes: the item plus 1 that it works on, or -1
+//            at its end, its number for the system or -1 when it was found dead, the address
+//            of this mapping, and 1 when it starts no more others
+// The answers are 8 bytes, or place and length of a text, and behind them stand the texts.
+// This room takes memory only where somebody writes.
 // The items are rows of so many words, or with 0 single words. The answers are plain words
 // with the form 0, texts with 1, and otherwise it is the description of the whole list.
-fn __parallel(items: Int, block: Int, code: Int, timeoutMs: Int, form: Int, words: Int) -> Int {
+fn __parallel(items: Int, block: Int, code: Int, timeoutMs: Int, processes: Int, form: Int, words: Int) -> Int {
     let callback = __pairOf(block, code)
-    let out = __parallelRun(items, callback, timeoutMs, form, words)
+    let out = __parallelRun(items, callback, timeoutMs, processes, form, words)
     __dropPair(callback)
     return out
 }
 
-fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: Int) -> Int {
+fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, processes: Int, form: Int, words: Int) -> Int {
     let texts = __min(form, 1)
     var item = 0
     var fields = 0
@@ -61,15 +63,27 @@ fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: In
         __drop(items)
         return __error(__found("expected a time limit of 1 to 86400000 ms", timeoutMs))
     }
+    if processes < 0 {
+        __drop(items)
+        return __error(__found("expected a number of processes, or 0 for one for each processor", processes))
+    }
     let deadline = __nanos() + 1000000 * timeoutMs
     let n = __word(items)
+    // Every process on Linux has a parent. A system without processes says so here, before
+    // anything takes room.
+    if n > 0 && __sys(110, 0, 0, 0, 0, 0, 0) < 0 {
+        __drop(items)
+        return __error("parallelMap cannot start another process")
+    }
     var out = 0
     if fields > 0 { out = __rows(n, fields) } else if texts == 1 { out = __references(n) } else { out = __packed(n) }
     if n == 0 {
         __drop(items)
         return __success(out, 1)
     }
-    let size = (8192 + 8 * (1 + texts) * n + 4095) / 4096 * 4096
+    let workers = __min(n, if processes > 0 { processes } else { __processors(__SCRATCH) })
+    let answers = 4096 + (64 * workers + 4095) / 4096 * 4096
+    let size = (answers + 8 * (1 + texts) * n + 4095) / 4096 * 4096
     __peakCheck(size)
     var room = texts * 68719476736
     var shared = __sys(9, 0, size + room, 3, 33 + 16384 * texts, -1, 0)
@@ -79,25 +93,13 @@ fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: In
     }
     if shared < 0 { __fail("out of memory\n") }
     __bump(__MAPPED_BYTES, size)
+    __store(shared + 48, answers)
     __needSignal(17)
-    let parent = __sys(39, 0, 0, 0, 0, 0, 0)
-    let workers = __min(n, __processors(shared + 64))
-    var started = 0
-    var pid = 1
-    while started < workers && pid > 0 {
-        pid = __sys(57, 0, 0, 0, 0, 0, 0)
-        if pid == 0 {
-            __followParent(parent)
-            __parallelWork(shared, items, callback, started, workers, size, room, words, item)
-        }
-        if pid > 0 {
-            __store(shared + 2944 + 8 * started, pid)
-            started += 1
-        }
-    }
+    let number = __parallelStart(shared, n, workers)
+    if number > 0 { __parallelWork(shared, items, callback, number, workers, size, room, words, item) }
     var problem = 0
-    if started == 0 { problem = "parallelMap cannot start another process" }
-    while problem == 0 && __word(shared + 16) == 0 && __word(shared + 8) < started {
+    if __word(shared + 56) == 0 { problem = "parallelMap cannot start another process" }
+    while problem == 0 && __word(shared + 16) == 0 && __word(shared + 8) < __word(shared + 56) {
         let left = deadline - __nanos()
         if left <= 0 { problem = __join(__join("parallelMap timed out after ", __intText(timeoutMs)), " ms") } else {
             // A process that somebody has killed says nothing, so look now and then.
@@ -105,19 +107,19 @@ fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: In
             __store(__POLL, 0)
             __store(__POLL_MORE, __min(left, 10000000))
             __sys(202, shared + 8, 0, seen, __POLL, 0, 0)
-            if __word(shared + 8) == seen { problem = __parallelLoss(shared, started) }
+            if __word(shared + 8) == seen { problem = __parallelLoss(shared, workers) }
         }
     }
     let failed = __word(shared + 16)
     if problem == 0 && failed != 0 { problem = __join(__parallelItem(__word(shared + 32)), __span(shared + 64, failed)) }
     if problem == 0 {
         if texts == 0 {
-            __copy(out + 32, shared + 8192, 8 * n)
+            __copy(out + 32, shared + answers, 8 * n)
             __store(out, n)
         } else {
             for i in 0..n {
-                let place = shared + size + __word(shared + 8192 + 16 * i)
-                if form == 1 { out = __listPush(out, __span(place, __word(shared + 8200 + 16 * i))) } else {
+                let place = shared + size + __word(shared + answers + 16 * i)
+                if form == 1 { out = __listPush(out, __span(place, __word(shared + answers + 8 + 16 * i))) } else {
                     __unpackValue(item, place)
                     let value = __word(__JSON_AT)
                     if fields > 0 {
@@ -129,12 +131,21 @@ fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: In
             }
         }
     }
-    for i in 0..started {
-        let child = __word(shared + 2944 + 8 * i)
-        if child != 0 {
-            if problem != 0 { __sys(62, child, 9, 0, 0, 0, 0) }
-            while __sys(61, child, 0, 0, 0, 0, 0) == -4 {}
+    // Nobody begins with another item or process. Each one has a higher number than the one that
+    // started it, so after the last start of that one its line is there.
+    if problem != 0 { __store(shared, n) }
+    for i in 1..workers + 1 {
+        let line = __parallelLine(shared, i)
+        let child = __word(line + 8)
+        var ended = child < 1
+        while problem != 0 && !ended && __word(line + 24) == 0 {
+            __store(__POLL, 0)
+            __store(__POLL_MORE, 20000)
+            __sys(202, line + 24, 0, 0, __POLL, 0, 0)
+            ended = __sys(61, child, 0, 1, 0, 0, 0) == child
         }
+        if problem != 0 && !ended { __sys(62, child, 9, 0, 0, 0, 0) }
+        while !ended { ended = __sys(61, child, 0, 0, 0, 0, 0) != -4 }
     }
     __sys(11, shared, size + room, 0, 0, 0, 0)
     __bump(__MAPPED_BYTES, -size)
@@ -146,7 +157,37 @@ fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, form: Int, words: In
     return __success(out, 1)
 }
 
-// How many processors this process may use, up to 64. The mask takes 2 KiB.
+fn __parallelLine(shared: Int, number: Int) -> Int { return shared + 4032 + 64 * number }
+
+// Start the processes 1 to `workers` and return the number of this one, 0 for the caller. Copying
+// the tables of a large memory takes long, so everybody who is there already helps: 0 starts 1,
+// then 0 and 1 start 2 and 3, and so on. All of them are children of the caller.
+fn __parallelStart(shared: Int, n: Int, workers: Int) -> Int {
+    let caller = __sys(39, 0, 0, 0, 0, 0, 0)
+    var own = 0
+    var step = 1
+    while own + step <= workers && __word(shared) < n {
+        let next = own + step
+        let line = __parallelLine(shared, next)
+        __take64(shared + 56, 1)
+        // SIGCHLD, and CLONE_PARENT for all but the caller
+        let pid = __sys(56, if own == 0 { 17 } else { 32785 }, 0, 0, 0, 0, 0)
+        if pid < 0 {
+            __take64(shared + 56, -1)
+            break
+        }
+        if pid > 0 { __cas(line + 8, 0, pid) } else {
+            __followParent(caller)
+            __store(line + 8, __sys(39, 0, 0, 0, 0, 0, 0))
+            own = next
+        }
+        step *= 2
+    }
+    if own > 0 { __store(__parallelLine(shared, own) + 24, 1) }
+    return own
+}
+
+// How many processors this process may use. The mask takes 2 KiB.
 fn __processors(mask: Int) -> Int {
     let size = __sys(204, 0, 2048, mask, 0, 0, 0)
     var count = 0
@@ -157,20 +198,21 @@ fn __processors(mask: Int) -> Int {
             bits /= 2
         }
     }
-    return __max(1, __min(64, count))
+    return __max(1, count)
 }
 
 fn __parallelItem(number: Int) -> Int { return __join(__join("item ", __intText(number - 1)), " of parallelMap failed: ") }
 
 // Whether a process has ended without a word: 0 or the message about it.
-fn __parallelLoss(shared: Int, started: Int) -> Int {
+fn __parallelLoss(shared: Int, workers: Int) -> Int {
     let status = __POLL
-    for i in 0..started {
-        let place = shared + 2944 + 8 * i
+    for i in 1..workers + 1 {
+        let line = __parallelLine(shared, i)
+        let place = line + 8
         __store(status, 0)
-        if __word(place) != 0 && __sys(61, __word(place), status, 1, 0, 0, 0) == __word(place) {
-            __store(place, 0)
-            let item = __word(shared + 4096 + 64 * i)
+        if __word(place) > 0 && __sys(61, __word(place), status, 1, 0, 0, 0) == __word(place) {
+            __store(place, -1)
+            let item = __word(line)
             if item >= 0 && __word(shared + 16) == 0 {
                 let who = if item == 0 { "parallelMap failed: a process " } else { __join(__parallelItem(item), "its process ") }
                 let signal = __word(status) % 128
@@ -184,16 +226,20 @@ fn __parallelLoss(shared: Int, started: Int) -> Int {
 
 // One of the processes. It takes a share of the items that are left, and one
 // at a time in the end, so that all come to their end together.
-fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: Int, size: Int, room: Int, words: Int, answers: Int) {
-    let mine = shared + 4096 + 64 * number
+fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: Int, size: Int, room: Int, words: Int, form: Int) {
+    let mine = __parallelLine(shared, number)
     let n = __word(items)
+    let answers = shared + __word(shared + 48)
+    __store(mine + 16, shared)
     __store(__PARALLEL_SLOT, mine)
     // It belongs to no server.
     __store(__POOL, 0)
     __store(__WORKER, 0)
     __store(__OWNER, 0)
     __store(__LINKS_OPEN, 0)
+    __store(__FIBER, 0)
     __closeCopies()
+    __filesOfCaller()
     // Room for the texts is taken in larger pieces, because all processes wait
     // for the same word there.
     var place = 0
@@ -207,8 +253,8 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
                 var item = 0
                 if words > 0 { item = __rowRecord(items + 32 + 8 * words * i, words) } else { item = __child(items, i) }
                 var answer = __call(callback, item)
-                if answers != 0 { answer = __written(answer, answers - 24, true) }
-                if room == 0 { __store(shared + 8192 + 8 * i, answer) } else {
+                if form != 0 { answer = __written(answer, form - 24, true) }
+                if room == 0 { __store(answers + 8 * i, answer) } else {
                     let length = __word(answer)
                     if length > left {
                         left = __max(length, 65536)
@@ -216,8 +262,8 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
                         if place + left > room { __fail("the results of all items are too large together\n") }
                     }
                     __flatten(shared + size + place, answer)
-                    __store(shared + 8192 + 16 * i, place)
-                    __store(shared + 8200 + 16 * i, length)
+                    __store(answers + 16 * i, place)
+                    __store(answers + 8 + 16 * i, length)
                     __drop(answer)
                     place += length
                     left -= length
@@ -230,8 +276,8 @@ fn __parallelWork(shared: Int, items: Int, callback: Int, number: Int, workers: 
     __parallelEnd(shared, 0)
 }
 
-// A copied socket would outlive its connection. But an item can have bytes that are still
-// in their file, so regular files stay open as far as there can be one of these.
+// A copied socket would outlive its connection. Regular files stay open as far as the program
+// can still read them, also those with bytes of an item.
 fn __closeCopies() {
     let info = __FILE_INFO
     let last = __word(__LAST_VIEW)
@@ -254,9 +300,9 @@ fn __parallelEnd(shared: Int, status: Int) {
 
 // A failure in one of the processes. The first one tells its parent.
 fn __parallelFailure(mine: Int, text: Int, size: Int) {
-    let shared = mine - mine % 4096 - 4096
+    let shared = __word(mine + 16)
     if __cas(shared + 24, 0, 1) {
-        let n = __min(size, 2880)
+        let n = __min(size, 4032)
         __copy(shared + 64, text, n)
         __store(shared + 32, __word(mine))
         __store(shared + 16, n)

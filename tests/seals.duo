@@ -1,0 +1,33 @@
+use crypto
+
+// Digests and sealed data of many sizes. The portable edition has to give the same as Linux, see
+// portable/files-check.ts. The argument starts the numbers, so every run has other ones.
+fn main() uses args, console {
+    var all = sha256(arg(0).asBytes())
+    var data = bytes(0)
+    for i in 0..700 { data = data + sha256(all + bytes(1, i % 256) + bytes(1, i / 256)) }
+    for n in 0..260 {
+        let size = if n < 240 { n } else { (n - 238) * 997 }
+        let from = n % 7
+        let part = data.slice(from, from + size)
+        let extra = data.slice(n, n + n % 40)
+        let nonce = data.slice(2 * n, 2 * n + 12)
+        let digests = [sha256(part), digest(384, part), digest(512, part), keyedDigest(384, extra, part)]
+        for one in digests { all = sha256(all + one) }
+        for suite in 1..4 {
+            if suite < 3 && cipherSuites().len < 6 { continue }
+            let key = data.slice(3 * n, 3 * n + (if suite == 1 { 16 } else { 32 }))
+            let hidden = sealBytes(suite, key, nonce, extra, part)
+            all = sha256(all + hidden)
+            assert(openBytes(suite, key, nonce, extra, hidden).getOr(bytes(1)) == part)
+            var wrong = hidden
+            wrong[n % hidden.len] = bitXor(wrong[n % hidden.len], 128)
+            assert(!openBytes(suite, key, nonce, extra, wrong).isOk())
+        }
+        print(size, hexText(all.take(8)))
+    }
+    for lanes in 1..5 {
+        let key = argon2id(data.take(lanes * 9), data.slice(lanes, lanes + 16), 8 * lanes + data[lanes] * 3, 1 + lanes % 3, lanes, 20 * lanes)
+        print(lanes, hexText(key))
+    }
+}

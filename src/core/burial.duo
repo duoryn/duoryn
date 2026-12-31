@@ -26,6 +26,7 @@ fn __httpBury(index: Int, late: Int) -> Bool {
     let tag = 2 + 2 * index
     __httpHeldOn(slot)
     __cas(__word(__POOL) + 72, tag, 0)
+    __store(__lineLook(index), 0)
     // The process of a program writes its pid as the first thing it does. That can be
     // a moment after the end of the worker that has started it, and a longer one when
     // the machine is busy.
@@ -73,7 +74,7 @@ fn __httpBury(index: Int, late: Int) -> Bool {
                 var message = __httpBroken()
                 if __word(slot + 8) == -1 { message = __httpSlow() }
                 __httpTell(fd, message, __word(slot + 24) > 4294967296)
-                if __word(__TLS) != 0 { __tlsSay(fd, 0) }
+                if __tlsOf(fd) != 0 { __tlsSay(fd, 0) }
             }
             // After an answer that stopped in the middle, no goodbye may say that it was all.
             __store(__tlsBox(fd) + 56, 1)

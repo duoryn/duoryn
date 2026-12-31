@@ -58,7 +58,7 @@ We chose the list, so it favors what Duoryn was made for. Rust can also stop at 
 | --- | --- | --- | --- | --- | --- |
 | Memory | The compiler releases a value after its last use and counts owners where it cannot know that | By hand, with `malloc` and `free` | An object releases what it owns at the end of its block. References can stay longer | One owner for each value, and lifetimes in the source prove that nothing outlives it | By hand through an allocator, often with `defer` |
 | Values | Every variable holds its own value. Copies share their memory until one of them changes | Pointers to anything | Copies, and references or pointers to anything | Moved or borrowed, with one writer or many readers | Copies, and slices or pointers to anything |
-| Several requests at once | Processes behind one port. They share a store and counters, but no memory | Threads or processes, as the program does it | Threads that share all memory | Tasks on threads, and the compiler checks what they share | Threads that share all memory |
+| Several requests at once | Processes behind one port. They share a store, counters and a part of the memory for numbers and bytes | Threads or processes, as the program does it | Threads that share all memory | Tasks on threads, and the compiler checks what they share | Threads that share all memory |
 | A mistake in a request | Ends this request with the status 500 and a line in the log. A new process takes over | Can end the server, or damage it without a sign | An exception ends the request. A bad pointer can end the server, or damage it without a sign | A panic ends the task | A check that fails ends the server with a message |
 | An expected failure | A `Result`, which does not compile when nothing looks at it | A return code | An exception or a return code | A `Result`, with a warning when nothing looks at it | An error, which does not compile when nothing looks at it |
 | What a function may do | Stands in its declaration, such as `uses files`, and is checked through all calls | Not visible | Not visible | Not visible | Often visible, because the parameter `io` gives access to files and network |
@@ -69,7 +69,7 @@ We chose the list, so it favors what Duoryn was made for. Rust can also stop at 
 Each of these choices has a price:
 
 - **Memory without a collector and without lifetimes.** The memory of a service stays small and nothing pauses it. In return a record with a text, a list or another record in it is an object of its own in a list, and the program counts owners when such objects move. Records with nothing but numbers, `Bool` values and enums without values stand in the list itself, and so do enums with such values.
-- **Processes in place of threads.** No request can damage the memory of another one, and there are no locks. In return a cache in memory exists once for each worker, and whatever requests share goes through the store, a counter or a database.
+- **Processes in place of threads.** No request can damage the memory of another one, and usual programs need no locks. In return a cache in variables exists once for each worker, and whatever requests share goes through the store, a counter, shared memory or a database.
 - **A generator of its own.** One small file builds a program in 0.02 seconds, on a machine without any other tool. In return it uses no vector instructions for loops of your own, and there is native code for Linux x86-64 only.
 
 ## What comes with the toolchain
@@ -81,10 +81,11 @@ Each of these choices has a price:
 | HTTP server | yes | library | library | yes |
 | WebSocket | yes | library | library | in the server |
 | WebSocket client | yes | library | library | library |
-| HTTP client | yes, with TLS 1.3 | library | library | yes, with TLS 1.2 and 1.3 |
+| HTTP client | yes, with TLS 1.2 and 1.3 | library | library | yes, with TLS 1.2 and 1.3 |
 | TLS for incoming connections | yes, TLS 1.3 | library | library | library |
+| HTTP/2 and gRPC, server and client | yes | library | library | library |
 | JSON to and from records | yes | library | library | yes |
-| PostgreSQL, MySQL, Redis, mail and S3 stores | yes | library | library | library |
+| PostgreSQL, MySQL, Redis, Kafka, MQTT, mail and S3 stores | yes | library | library | library |
 | Signatures and keys against quantum computers | ML-KEM and ML-DSA | library | library | ML-KEM and ML-DSA |
 | A store in one file | yes | library | library | library |
 | Background jobs and schedules | yes | library | library | library |
@@ -92,7 +93,7 @@ Each of these choices has a price:
 | Regular expressions in linear time | yes | library | library | library |
 | Formatter and tests | yes | separate programs | yes | yes |
 | Language server | in the same file | a separate program | a separate program | a separate program |
-| Debugger with variables | no | yes | yes | yes |
+| Debugger with variables | `gdb` | yes | yes | yes |
 | Native programs for ARM64, macOS and Windows | no | yes | yes | yes, from any system |
 | Libraries of others | hardly any | the largest collection | a large collection | a small collection, and all of C |
 
@@ -218,10 +219,9 @@ Duoryn has one kind of build, so its finished program is also the one for tests.
 ## What Duoryn does not have
 
 - **Other systems.** Native programs run on Linux x86-64. Elsewhere the [portable edition](../portable/README.md) runs console programs and libraries for JavaScript.
-- **Libraries of others.** The standard library has an HTTP server and client, TLS 1.3 in both directions, PostgreSQL, MySQL, Redis, mail, object stores, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
-- **Threads with shared memory.** A server runs several processes. Data that requests share belongs in a store or a database.
+- **Libraries of others.** The standard library has an HTTP server and client, HTTP/2 and gRPC, TLS 1.3 in both directions and TLS 1.2 for clients, PostgreSQL, MySQL, Redis, Kafka, MQTT, mail, object stores, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
+- **Threads with shared memory.** A server runs several processes. Data that requests share belongs in a store, a database or the shared memory, which only holds numbers and bytes.
 - **Direct access to hardware and C libraries.** Duoryn has no pointers and no way to call C, so it cannot replace C, C++, Rust or Zig in firmware, drivers or games.
-- **Functions as values, and a debugger with variables.**
 - **A review from outside and years of operation.** Do not use it for payments or personal data before that. The [production review](production-readiness.md) lists what is open.
 
 ## Duoryn as the target of another compiler

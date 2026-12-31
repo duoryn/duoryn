@@ -1,0 +1,729 @@
+// Unpacks what other programs have packed with Zstandard (RFC 8878), LZ4 and Snappy. For gzip, deflate and Brotli there
+// is the module compress.
+
+private const UNPACK_SHORT = "the packed data ends too early"
+
+private fn unpackDamaged(at: Int) -> Text { return "the packed data is damaged in front of byte " + intText(at) }
+
+private fn unpackLong(most: Int) -> Text { return "the content has more than " + intText(most) + " bytes" }
+
+// More room behind what is there. The loops write up to 8 bytes too many.
+private fn unpackRoom(out: Bytes, needed: Int, most: Int) -> Bytes { return out + bytes(max(needed, min(2 * needed, most)) + 16 - out.len) }
+
+// ---- Zstandard ----
+// A table for finite state entropy: for each state the symbol, 256 times the number of bits that lead to the next state,
+// and 65536 times the state that they are added to.
+private record UnpackTable { bits: Int, states: List<Int>, at: Int = 0 }
+
+private record UnpackLetters { data: Bytes, at: Int, bits: Int, codes: List<Int> }
+
+private const ZSTD_LENGTHS: UnpackTable = UnpackTable { bits: 6, states: zstdStates([4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1], 6) }
+private const ZSTD_REPEATS: UnpackTable = UnpackTable { bits: 6, states: zstdStates([1, 4, 3, 2, 2, 2, 2, 2, 2] + filledList(37, 1) + filledList(7, -1), 6) }
+private const ZSTD_DISTANCES: UnpackTable = UnpackTable { bits: 5, states: zstdStates([1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1], 5) }
+// 256 times the smallest length of a symbol, and how many bits are added
+private const ZSTD_LENGTH_CODES: List<Int> = zstdCodes(0, 16, [1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+private const ZSTD_REPEAT_CODES: List<Int> = zstdCodes(3, 32, [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+
+private fn zstdCodes(least: Int, plain: Int, bits: List<Int>) -> List<Int> {
+    var codes = emptyList<Int>()
+    var next = least
+    for _i in 0..plain {
+        codes.push(256 * next)
+        next += 1
+    }
+    for n in bits {
+        // From here on every length is twice the one before, whatever its smallest is.
+        if n > 6 && next - least < shiftLeft(1, n) { next = shiftLeft(1, n) + least }
+        codes.push(256 * next + n)
+        next += shiftLeft(1, n)
+    }
+    return codes
+}
+
+/// Unpack Zstandard, as from the program zstd or from Kafka. More than `most` bytes are an error. Data that was packed with a
+/// dictionary cannot be read.
+fn unpackZstd(data: Bytes, most: Int) -> Result<Bytes> {
+    // With room on both sides, eight bytes can always be read at once.
+    let raw = bytes(8) + data + bytes(8)
+    let end = data.len + 8
+    var out = bytes(16)
+    var used = 0
+    var at = 8
+    if data.len == 0 { return Err(UNPACK_SHORT) }
+    while at < end {
+        if at + 5 > end { return Err(UNPACK_SHORT) }
+        let magic = raw.numberAt(at, 4)
+        if bitAnd(magic, 4294967280) == 407710288 {
+            // Something that other programs have put between
+            if at + 8 > end || raw.numberAt(at + 4, 4) > end - at - 8 { return Err(UNPACK_SHORT) }
+            at += 8 + raw.numberAt(at + 4, 4)
+            continue
+        }
+        if magic != 4247762216 { return Err(if at == 8 { "this is not Zstandard data" } else { unpackDamaged(at - 8) }) }
+        let flags = raw[at + 4]
+        let single = bitAnd(flags, 32) != 0
+        if bitAnd(flags, 8) != 0 { return Err(unpackDamaged(at - 3)) }
+        at += 5
+        var window = 0
+        if !single {
+            if at >= end { return Err(UNPACK_SHORT) }
+            window = shiftLeft(8 + raw[at] % 8, 7 + raw[at] / 8)
+            at += 1
+        }
+        let named = [0, 1, 2, 4][flags % 4]
+        let sized = [if single { 1 } else { 0 }, 2, 4, 8][flags / 64]
+        if at + named + sized > end { return Err(UNPACK_SHORT) }
+        if named > 0 && raw.numberAt(at, named) != 0 { return Err("the packed data needs a dictionary") }
+        at += named
+        var size = -1
+        if sized == 8 { size = raw.intAt(at) } else if sized > 0 { size = raw.numberAt(at, sized) + if sized == 2 { 256 } else { 0 } }
+        if sized == 8 && size < 0 || size > most - used { return Err(unpackLong(most)) }
+        at += sized
+        if single { window = size }
+        let largest = min(window, 131072)
+        let start = used
+        if size > 0 && used + min(size, 64 * data.len) + 16 > out.len { out = unpackRoom(out, used + min(size, 64 * data.len), most) }
+        var near = 1
+        var second = 4
+        var third = 8
+        var letters = UnpackLetters { data: bytes(0), at: 0, bits: 0, codes: [] }
+        var tables = [UnpackTable { bits: 0, states: [] }, UnpackTable { bits: 0, states: [] }, UnpackTable { bits: 0, states: [] }]
+        var isLast = false
+        while !isLast {
+            if at + 3 > end { return Err(UNPACK_SHORT) }
+            let head = raw.numberAt(at, 3)
+            isLast = head % 2 == 1
+            let kind = head / 2 % 4
+            let length = head / 8
+            at += 3
+            if kind == 3 || length > largest { return Err(unpackDamaged(at - 8)) }
+            if (if kind == 1 { 1 } else { length }) > end - at { return Err(UNPACK_SHORT) }
+            if used + 131072 + 16 > out.len { out = unpackRoom(out, used + 131072, most) }
+            if kind < 2 {
+                if used + length > most { return Err(unpackLong(most)) }
+                if kind == 0 {
+                    var i = 0
+                    while i < length {
+                        out.putInt(used + i, raw.intAt(at + i))
+                        i += 8
+                    }
+                    at += length
+                } else {
+                    for i in 0..length { out[used + i] = raw[at] }
+                    at += 1
+                }
+                used += length
+                continue
+            }
+            // A packed block: letters, and how they and repeated parts follow each other
+            let stop = at + length
+            letters = zstdLetters(raw, at, stop, letters)?
+            at = letters.at
+            if letters.data.len - 8 > largest { return Err(unpackDamaged(at - 8)) }
+            if at >= stop { return Err(unpackDamaged(at - 8)) }
+            var count = raw[at]
+            at += 1
+            if count > 127 {
+                if count == 255 {
+                    count = raw.numberAt(at, 2) + 32512
+                    at += 2
+                } else {
+                    count = 256 * (count - 128) + raw[at]
+                    at += 1
+                }
+            }
+            if at > stop { return Err(unpackDamaged(at - 8)) }
+            let text = letters.data
+            let textEnd = text.len - 8
+            var taken = 0
+            let limit = min(used + largest, most)
+            if count > 0 {
+                if at >= stop { return Err(unpackDamaged(at - 8)) }
+                let modes = raw[at]
+                at += 1
+                if modes % 4 != 0 { return Err(unpackDamaged(at - 8)) }
+                for t in 0..3 {
+                    match shiftRight(modes, 6 - 2 * t) % 4 {
+                        0 { tables[t] = if t == 0 { ZSTD_LENGTHS } else if t == 1 { ZSTD_DISTANCES } else { ZSTD_REPEATS } }
+                        1 {
+                            if at >= stop || raw[at] > [35, 31, 52][t] { return Err(unpackDamaged(at - 8)) }
+                            tables[t] = UnpackTable { bits: 0, states: [raw[at]] }
+                            at += 1
+                        }
+                        2 {
+                            tables[t] = zstdTable(raw, at, stop, [9, 8, 9][t], [35, 31, 52][t])?
+                            at = tables[t].at
+                        }
+                        else { if tables[t].states.len == 0 { return Err(unpackDamaged(at - 8)) } }
+                    }
+                }
+                let lengths = tables[0].states
+                let distances = tables[1].states
+                let repeats = tables[2].states
+                let lengthCodes = ZSTD_LENGTH_CODES
+                let repeatCodes = ZSTD_REPEAT_CODES
+                // The bits stand from the end to the front, and the highest one of the last byte only marks where they begin.
+                if at >= stop || raw[stop - 1] == 0 { return Err(unpackDamaged(stop - 8)) }
+                let floor = 8 * at
+                var p = 8 * stop - 8 + zstdTop(raw[stop - 1])
+                p -= tables[0].bits
+                var a = lengths[zstdBits(raw, p, tables[0].bits)]
+                p -= tables[1].bits
+                var b = distances[zstdBits(raw, p, tables[1].bits)]
+                p -= tables[2].bits
+                var c = repeats[zstdBits(raw, p, tables[2].bits)]
+                for n in 0..count {
+                    let far = bitAnd(b, 255)
+                    p -= far
+                    if p < floor { return Err(unpackDamaged(at - 8)) }
+                    let distance = shiftLeft(1, far) + bitAnd(shiftRight(raw.intAt(shiftRight(p, 3)), bitAnd(p, 7)), shiftLeft(1, far) - 1)
+                    let codeC = repeatCodes[bitAnd(c, 255)]
+                    let codeA = lengthCodes[bitAnd(a, 255)]
+                    let bitsC = bitAnd(codeC, 255)
+                    let bitsA = bitAnd(codeA, 255)
+                    // Both together have at most 32 bits.
+                    p -= bitsC + bitsA
+                    if p < floor { return Err(unpackDamaged(at - 8)) }
+                    let both = shiftRight(raw.intAt(shiftRight(p, 3)), bitAnd(p, 7))
+                    let plain = shiftRight(codeA, 8) + bitAnd(both, shiftLeft(1, bitsA) - 1)
+                    let again = shiftRight(codeC, 8) + bitAnd(shiftRight(both, bitsA), shiftLeft(1, bitsC) - 1)
+                    if n < count - 1 {
+                        // All three states together have at most 26 bits.
+                        let x = bitAnd(shiftRight(a, 8), 255)
+                        let y = bitAnd(shiftRight(c, 8), 255)
+                        let z = bitAnd(shiftRight(b, 8), 255)
+                        p -= x + y + z
+                        if p < floor { return Err(unpackDamaged(at - 8)) }
+                        let next = shiftRight(raw.intAt(shiftRight(p, 3)), bitAnd(p, 7))
+                        b = distances[shiftRight(b, 16) + bitAnd(next, shiftLeft(1, z) - 1)]
+                        c = repeats[shiftRight(c, 16) + bitAnd(shiftRight(next, z), shiftLeft(1, y) - 1)]
+                        a = lengths[shiftRight(a, 16) + bitAnd(shiftRight(next, z + y), shiftLeft(1, x) - 1)]
+                    }
+                    // The numbers 1 to 3 stand for one of the last three distances.
+                    var from = distance - 3
+                    if distance < 4 {
+                        let old = distance + if plain == 0 { 1 } else { 0 }
+                        if old == 1 { from = near } else {
+                            from = if old == 2 { second } else if old == 3 { third } else { near - 1 }
+                            if old > 2 { third = second }
+                            second = near
+                            near = from
+                        }
+                    } else {
+                        third = second
+                        second = near
+                        near = from
+                    }
+                    if plain > textEnd - taken { return Err(unpackDamaged(at - 8)) }
+                    if used + plain + again > limit { return Err(if limit == most { unpackLong(most) } else { unpackDamaged(at - 8) }) }
+                    var i = 0
+                    while i < plain {
+                        out.putInt(used + i, text.intAt(taken + i))
+                        i += 8
+                    }
+                    used += plain
+                    taken += plain
+                    if from < 1 || from > used - start { return Err(unpackDamaged(at - 8)) }
+                    if from > 7 {
+                        i = 0
+                        while i < again {
+                            out.putInt(used + i, out.intAt(used + i - from))
+                            i += 8
+                        }
+                    } else { for k in used..used + again { out[k] = out[k - from] } }
+                    used += again
+                }
+                if p != floor { return Err(unpackDamaged(at - 8)) }
+            } else if at != stop { return Err(unpackDamaged(at - 8)) }
+            at = stop
+            let rest = textEnd - taken
+            if used + rest > limit { return Err(if limit == most { unpackLong(most) } else { unpackDamaged(at - 8) }) }
+            var i = 0
+            while i < rest {
+                out.putInt(used + i, text.intAt(taken + i))
+                i += 8
+            }
+            used += rest
+        }
+        if size >= 0 && used - start != size { return Err(unpackDamaged(at - 8)) }
+        if bitAnd(flags, 4) != 0 {
+            if at + 4 > end { return Err(UNPACK_SHORT) }
+            if raw.numberAt(at, 4) != bitAnd(xxh64(out.slice(start, used)), 4294967295) { return Err("the checksum of the packed data is wrong") }
+            at += 4
+        }
+    }
+    return Ok(out.take(used))
+}
+
+// The place of the highest bit of a number above 0
+private fn zstdTop(value: Int) -> Int {
+    var n = 0
+    while shiftRight(value, n + 1) != 0 { n += 1 }
+    return n
+}
+
+// Up to 56 bits from a place on. What stands in front of the data only matters when it is damaged.
+private fn zstdBits(raw: Bytes, p: Int, bits: Int) -> Int { return if p < 0 { 0 } else { bitAnd(shiftRight(raw.intAt(shiftRight(p, 3)), bitAnd(p, 7)), shiftLeft(1, bits) - 1) } }
+
+// The letters of a block with 8 more bytes behind them, and the codes for the next block that uses them again
+private fn zstdLetters(raw: Bytes, start: Int, stop: Int, before: UnpackLetters) -> Result<UnpackLetters> {
+    var at = start
+    if at >= stop { return Err(unpackDamaged(at - 8)) }
+    let kind = raw[at] % 4
+    let form = raw[at] / 4 % 4
+    if kind < 2 {
+        let wide = if form == 1 { 2 } else if form == 3 { 3 } else { 1 }
+        if at + wide > stop { return Err(unpackDamaged(at - 8)) }
+        let size = raw.numberAt(at, wide) / if wide == 1 { 8 } else { 16 }
+        at += wide
+        let taken = if kind == 0 { size } else { 1 }
+        if taken > stop - at || size > 131072 { return Err(unpackDamaged(at - 8)) }
+        return Ok(UnpackLetters { data: if kind == 0 { raw.slice(at, at + size) + bytes(8) } else { bytes(size + 8, raw[at]) }, at: at + taken, bits: before.bits, codes: before.codes })
+    }
+    let wide = [3, 3, 4, 5][form]
+    let bits = [10, 10, 14, 18][form]
+    if at + wide > stop { return Err(unpackDamaged(at - 8)) }
+    let head = raw.numberAt(at, wide)
+    let size = bitAnd(shiftRight(head, 4), shiftLeft(1, bits) - 1)
+    let end = at + wide + shiftRight(head, 4 + bits)
+    at += wide
+    if end > stop || size > 131072 { return Err(unpackDamaged(at - 8)) }
+    var found = UnpackLetters { data: bytes(0), at: end, bits: before.bits, codes: before.codes }
+    if kind == 2 {
+        found = zstdTree(raw, at, end)?
+        at = found.at
+        found.at = end
+    }
+    if found.bits == 0 { return Err(unpackDamaged(at - 8)) }
+    // One stream of bits, or four with a quarter of the letters each
+    let parts = if form == 0 { 1 } else { 4 }
+    var ends = [end]
+    let quarter = if parts == 1 { size } else { (size + 3) / 4 }
+    if parts == 4 {
+        if end - at < 10 || 3 * quarter > size { return Err(unpackDamaged(at - 8)) }
+        let first = at + 6 + raw.numberAt(at, 2)
+        let second = first + raw.numberAt(at + 2, 2)
+        ends = [first, second, second + raw.numberAt(at + 4, 2), end]
+        at += 6
+        if ends[2] >= end { return Err(unpackDamaged(at - 8)) }
+    }
+    var data = bytes(size + 8)
+    let codes = found.codes
+    let shift = 64 - found.bits
+    var i = 0
+    for part in 0..parts {
+        let floor = 8 * at
+        at = ends[part]
+        if 8 * at <= floor || raw[at - 1] == 0 { return Err(unpackDamaged(at - 8)) }
+        // The place behind the next bit
+        var p = 8 * at - 8 + zstdTop(raw[at - 1])
+        let to = if part == parts - 1 { size } else { i + quarter }
+        while i < to {
+            // Four codes have at most 44 bits, and at least 57 are here.
+            let from = shiftRight(p + 7, 3) - 8
+            var hold = shiftLeft(raw.intAt(max(0, from)), 8 * from + 64 - p)
+            let last = min(to, i + 4)
+            while i < last {
+                let code = codes[shiftRight(hold, shift)]
+                data[i] = shiftRight(code, 4)
+                hold = shiftLeft(hold, bitAnd(code, 15))
+                p -= bitAnd(code, 15)
+                i += 1
+            }
+            if p < floor { return Err(unpackDamaged(at - 8)) }
+        }
+        if p != floor { return Err(unpackDamaged(at - 8)) }
+    }
+    found.data = data
+    return Ok(found)
+}
+
+// The codes of letters. For every start with `bits` bits it has 16 times the letter and the length of its code.
+private fn zstdTree(raw: Bytes, start: Int, stop: Int) -> Result<UnpackLetters> {
+    if start >= stop { return Err(unpackDamaged(start - 8)) }
+    let head = raw[start]
+    var at = start + 1
+    var weights = emptyList<Int>()
+    if head > 127 {
+        let count = head - 127
+        if at + (count + 1) / 2 > stop { return Err(unpackDamaged(at - 8)) }
+        for i in 0..count { weights.push(if i % 2 == 0 { raw[at + i / 2] / 16 } else { raw[at + i / 2] % 16 }) }
+        at += (count + 1) / 2
+    } else {
+        let end = at + head
+        if end > stop { return Err(unpackDamaged(at - 8)) }
+        let table = zstdTable(raw, at, end, 6, 12)?
+        if table.at >= end || raw[end - 1] == 0 { return Err(unpackDamaged(end - 8)) }
+        let floor = 8 * table.at
+        var p = 8 * end - 8 + zstdTop(raw[end - 1]) - table.bits
+        var a = zstdBits(raw, p, table.bits)
+        p -= table.bits
+        var b = zstdBits(raw, p, table.bits)
+        if p < floor { return Err(unpackDamaged(end - 8)) }
+        // Two states take turns until the bits are used up.
+        while true {
+            let entry = table.states[a]
+            weights.push(bitAnd(entry, 255))
+            let more = bitAnd(shiftRight(entry, 8), 255)
+            p -= more
+            if p < floor {
+                weights.push(bitAnd(table.states[b], 255))
+                break
+            }
+            a = b
+            b = shiftRight(entry, 16) + zstdBits(raw, p, more)
+            if weights.len > 254 { return Err(unpackDamaged(end - 8)) }
+        }
+        at = end
+    }
+    // The last letter has the weight that makes the sum a power of two.
+    var sum = 0
+    for w in weights {
+        if w > 12 { return Err(unpackDamaged(at - 8)) }
+        if w > 0 { sum += shiftLeft(1, w - 1) }
+    }
+    if sum == 0 || weights.len > 255 { return Err(unpackDamaged(at - 8)) }
+    let bits = zstdTop(sum) + 1
+    let left = shiftLeft(1, bits) - sum
+    if bits > 11 || bitAnd(left, left - 1) != 0 { return Err(unpackDamaged(at - 8)) }
+    weights.push(zstdTop(left) + 1)
+    var codes = emptyList<Int>()
+    for w in 1..bits + 1 { for i in 0..weights.len { if weights[i] == w { for _n in 0..shiftLeft(1, w - 1) { codes.push(16 * i + bits + 1 - w) } } } }
+    if codes.len != shiftLeft(1, bits) { return Err(unpackDamaged(at - 8)) }
+    return Ok(UnpackLetters { data: bytes(0), at: at, bits: bits, codes: codes })
+}
+
+// Read how often each symbol comes. These bits stand from the front to the end.
+private fn zstdTable(raw: Bytes, start: Int, stop: Int, most: Int, highest: Int) -> Result<UnpackTable> {
+    if start >= stop { return Err(unpackDamaged(start - 8)) }
+    let bits = raw[start] % 16 + 5
+    if bits > most { return Err(unpackDamaged(start - 7)) }
+    var p = 8 * start + 4
+    var left = shiftLeft(1, bits)
+    var shares = emptyList<Int>()
+    while left > 0 {
+        if shares.len > highest || p > 8 * stop { return Err(unpackDamaged(p / 8 - 8)) }
+        // A number up to `left` + 1, where the small ones take one bit less
+        let wide = zstdTop(left + 1) + 1
+        let low = shiftLeft(1, wide - 1) - 1
+        let few = shiftLeft(1, wide) - 2 - left
+        var value = zstdBits(raw, p, wide)
+        p += wide
+        if bitAnd(value, low) < few {
+            value = bitAnd(value, low)
+            p -= 1
+        } else if value > low { value -= few }
+        shares.push(value - 1)
+        left -= if value == 0 { 1 } else { value - 1 }
+        if value == 1 {
+            var more = 3
+            while more == 3 {
+                more = zstdBits(raw, p, 2)
+                p += 2
+                for _i in 0..more { shares.push(0) }
+                if shares.len > highest + 1 || p > 8 * stop { return Err(unpackDamaged(p / 8 - 8)) }
+            }
+        }
+    }
+    let at = (p + 7) / 8
+    if left != 0 || at > stop || shares.len > highest + 1 { return Err(unpackDamaged(at - 8)) }
+    return Ok(UnpackTable { bits: bits, states: zstdStates(shares, bits), at: at })
+}
+
+// The states for these shares, whose sum is 2 to the power of `bits`. -1 stands for less than one.
+private fn zstdStates(shares: List<Int>, bits: Int) -> List<Int> {
+    let size = shiftLeft(1, bits)
+    var symbols = filledList(size, 0)
+    var next = shares
+    var high = size
+    for s in 0..shares.len {
+        if shares[s] == -1 {
+            high -= 1
+            symbols[high] = s
+            next[s] = 1
+        }
+    }
+    var at = 0
+    for s in 0..shares.len {
+        for _i in 0..max(0, shares[s]) {
+            symbols[at] = s
+            at = (at + size / 2 + size / 8 + 3) % size
+            while at >= high { at = (at + size / 2 + size / 8 + 3) % size }
+        }
+    }
+    var states = emptyList<Int>()
+    for i in 0..size {
+        let s = symbols[i]
+        let n = bits - zstdTop(next[s])
+        states.push(s + 256 * n + 65536 * (shiftLeft(next[s], n) - size))
+        next[s] += 1
+    }
+    return states
+}
+
+/// The digest XXH64 with 0 as its start. It finds faults, but gives no safety against somebody who wants to deceive.
+fn xxh64(data: Bytes) -> Int {
+    let p1 = -7046029288634856825
+    let p2 = -4417276706812531889
+    let p3 = 1609587929392839161
+    let p4 = -8796714831421723037
+    let p5 = 2870177450012600261
+    var h = p5
+    var at = 0
+    if data.len > 31 {
+        var a = wrapAdd(p1, p2)
+        var b = p2
+        var c = 0
+        var d = wrapSub(0, p1)
+        while at + 32 <= data.len {
+            a = xxhRound(a, data.intAt(at))
+            b = xxhRound(b, data.intAt(at + 8))
+            c = xxhRound(c, data.intAt(at + 16))
+            d = xxhRound(d, data.intAt(at + 24))
+            at += 32
+        }
+        h = wrapAdd(wrapAdd(xxhTurn(a, 1), xxhTurn(b, 7)), wrapAdd(xxhTurn(c, 12), xxhTurn(d, 18)))
+        for lane in [a, b, c, d] { h = wrapAdd(wrapMul(bitXor(h, xxhRound(0, lane)), p1), p4) }
+    }
+    h = wrapAdd(h, data.len)
+    while at + 8 <= data.len {
+        h = wrapAdd(wrapMul(xxhTurn(bitXor(h, xxhRound(0, data.intAt(at))), 27), p1), p4)
+        at += 8
+    }
+    if at + 4 <= data.len {
+        h = wrapAdd(wrapMul(xxhTurn(bitXor(h, wrapMul(data.numberAt(at, 4), p1)), 23), p2), p3)
+        at += 4
+    }
+    for i in at..data.len { h = wrapMul(xxhTurn(bitXor(h, wrapMul(data[i], p5)), 11), p1) }
+    h = wrapMul(bitXor(h, shiftRight(h, 33)), p2)
+    h = wrapMul(bitXor(h, shiftRight(h, 29)), p3)
+    return bitXor(h, shiftRight(h, 32))
+}
+
+private fn xxhTurn(value: Int, by: Int) -> Int { return bitOr(shiftLeft(value, by), shiftRight(value, 64 - by)) }
+
+private fn xxhRound(lane: Int, word: Int) -> Int { return wrapMul(xxhTurn(wrapAdd(lane, wrapMul(word, -4417276706812531889)), 31), -7046029288634856825) }
+
+// ---- LZ4 ----
+/// The digest XXH32 with 0 as its start, as LZ4 uses it.
+fn xxh32(data: Bytes) -> Int {
+    let low = 4294967295
+    let p1 = 2654435761
+    let p2 = 2246822519
+    let p3 = 3266489917
+    let p5 = 374761393
+    var h = p5
+    var at = 0
+    if data.len > 15 {
+        var lanes = [bitAnd(p1 + p2, low), p2, 0, bitAnd(0 - p1, low)]
+        while at + 16 <= data.len {
+            for i in 0..4 { lanes[i] = bitAnd(wrapMul(xxhSmallTurn(bitAnd(wrapAdd(lanes[i], wrapMul(data.numberAt(at + 4 * i, 4), p2)), low), 13), p1), low) }
+            at += 16
+        }
+        h = xxhSmallTurn(lanes[0], 1) + xxhSmallTurn(lanes[1], 7) + xxhSmallTurn(lanes[2], 12) + xxhSmallTurn(lanes[3], 18)
+    }
+    h = bitAnd(h + data.len, low)
+    while at + 4 <= data.len {
+        h = bitAnd(wrapMul(xxhSmallTurn(bitAnd(wrapAdd(h, wrapMul(data.numberAt(at, 4), p3)), low), 17), 668265263), low)
+        at += 4
+    }
+    for i in at..data.len { h = bitAnd(wrapMul(xxhSmallTurn(bitAnd(h + data[i] * p5, low), 11), p1), low) }
+    h = bitAnd(wrapMul(bitXor(h, shiftRight(h, 15)), p2), low)
+    h = bitAnd(wrapMul(bitXor(h, shiftRight(h, 13)), p3), low)
+    return bitXor(h, shiftRight(h, 16))
+}
+
+private fn xxhSmallTurn(value: Int, by: Int) -> Int { return bitAnd(bitOr(shiftLeft(value, by), shiftRight(value, 32 - by)), 4294967295) }
+
+/// Unpack LZ4 in its usual form with frames, as from the program lz4 or from Kafka. More than `most` bytes are an error.
+fn unpackLz4(data: Bytes, most: Int) -> Result<Bytes> {
+    let raw = data + bytes(8)
+    let end = data.len
+    var out = bytes(16)
+    var used = 0
+    var at = 0
+    if end == 0 { return Err(UNPACK_SHORT) }
+    while at < end {
+        if at + 7 > end { return Err(UNPACK_SHORT) }
+        let magic = raw.numberAt(at, 4)
+        if bitAnd(magic, 4294967280) == 407710288 {
+            if at + 8 > end || raw.numberAt(at + 4, 4) > end - at - 8 { return Err(UNPACK_SHORT) }
+            at += 8 + raw.numberAt(at + 4, 4)
+            continue
+        }
+        if magic != 407708164 { return Err(if at == 0 { "this is not LZ4 data with frames" } else { unpackDamaged(at) }) }
+        let flags = raw[at + 4]
+        let kind = raw[at + 5]
+        if flags / 64 != 1 || bitAnd(flags, 2) != 0 || kind / 16 < 4 || kind / 16 > 7 || kind % 16 != 0 { return Err(unpackDamaged(at + 6)) }
+        if flags % 2 == 1 { return Err("the packed data needs a dictionary") }
+        let largest = shiftLeft(1, 8 + 2 * (kind / 16))
+        let sized = if bitAnd(flags, 8) != 0 { 8 } else { 0 }
+        if at + 7 + sized > end { return Err(UNPACK_SHORT) }
+        if raw[at + 6 + sized] != bitAnd(shiftRight(xxh32(raw.slice(at + 4, at + 6 + sized)), 8), 255) { return Err("the checksum of the packed data is wrong") }
+        let size = if sized > 0 { raw.intAt(at + 6) } else { -1 }
+        if sized > 0 && (size < 0 || size > most - used) { return Err(unpackLong(most)) }
+        at += 7 + sized
+        let start = used
+        while true {
+            if at + 4 > end { return Err(UNPACK_SHORT) }
+            let head = raw.numberAt(at, 4)
+            at += 4
+            if head == 0 { break }
+            let length = bitAnd(head, 2147483647)
+            if length > largest { return Err(unpackDamaged(at)) }
+            let stop = at + length
+            let summed = if bitAnd(flags, 16) != 0 { 4 } else { 0 }
+            if stop + summed > end { return Err(UNPACK_SHORT) }
+            if summed > 0 && raw.numberAt(stop, 4) != xxh32(raw.slice(at, stop)) { return Err("the checksum of the packed data is wrong") }
+            let from = used
+            // Independent blocks refer to nothing in front of them.
+            let floor = if bitAnd(flags, 32) != 0 { from } else { start }
+            let limit = min(used + largest, most)
+            if head > length {
+                if used + length > limit { return Err(unpackLong(most)) }
+                if used + length + 16 > out.len { out = unpackRoom(out, used + length, most) }
+                var i = 0
+                while i < length {
+                    out.putInt(used + i, raw.intAt(at + i))
+                    i += 8
+                }
+                used += length
+                at = stop
+            }
+            while at < stop {
+                let token = raw[at]
+                at += 1
+                var plain = token / 16
+                if plain == 15 {
+                    var more = 255
+                    while more == 255 {
+                        if at >= stop { return Err(unpackDamaged(at)) }
+                        more = raw[at]
+                        plain += more
+                        at += 1
+                    }
+                }
+                if plain > stop - at { return Err(unpackDamaged(at)) }
+                if used + plain > limit { return Err(if limit == most { unpackLong(most) } else { unpackDamaged(at) }) }
+                if used + plain + 16 > out.len { out = unpackRoom(out, used + plain, most) }
+                var i = 0
+                while i < plain {
+                    out.putInt(used + i, raw.intAt(at + i))
+                    i += 8
+                }
+                used += plain
+                at += plain
+                // The last part of a block has letters only.
+                if at == stop { break }
+                if at + 2 > stop { return Err(unpackDamaged(at)) }
+                let distance = raw[at] + 256 * raw[at + 1]
+                at += 2
+                var again = token % 16 + 4
+                if again == 19 {
+                    var more = 255
+                    while more == 255 {
+                        if at >= stop { return Err(unpackDamaged(at)) }
+                        more = raw[at]
+                        again += more
+                        at += 1
+                    }
+                }
+                if distance == 0 || distance > used - floor || at == stop { return Err(unpackDamaged(at)) }
+                if used + again > limit { return Err(if limit == most { unpackLong(most) } else { unpackDamaged(at) }) }
+                if used + again + 16 > out.len { out = unpackRoom(out, used + again, most) }
+                if distance > 7 {
+                    i = 0
+                    while i < again {
+                        out.putInt(used + i, out.intAt(used + i - distance))
+                        i += 8
+                    }
+                } else { for k in used..used + again { out[k] = out[k - distance] } }
+                used += again
+            }
+            at = stop + summed
+        }
+        if size >= 0 && used - start != size { return Err(unpackDamaged(at)) }
+        if bitAnd(flags, 4) != 0 {
+            if at + 4 > end { return Err(UNPACK_SHORT) }
+            if raw.numberAt(at, 4) != xxh32(out.slice(start, used)) { return Err("the checksum of the packed data is wrong") }
+            at += 4
+        }
+    }
+    return Ok(out.take(used))
+}
+
+// ---- Snappy ----
+/// Unpack Snappy: a single block, or the blocks in the form of the library for Java, which Kafka uses. More than `most`
+/// bytes are an error. This format has no checksum of its own.
+fn unpackSnappy(data: Bytes, most: Int) -> Result<Bytes> {
+    let java = data.take(8) == bytes(1, 130) + "SNAPPY\u0000"
+    let raw = data + bytes(8)
+    var out = bytes(16)
+    var used = 0
+    var at = if java { 16 } else { 0 }
+    if at >= data.len { return if java && at == data.len { Ok(bytes(0)) } else { Err(UNPACK_SHORT) } }
+    while at < data.len {
+        var stop = data.len
+        if java {
+            if at + 4 > data.len { return Err(UNPACK_SHORT) }
+            stop = at + 4 + 16777216 * raw[at] + 65536 * raw[at + 1] + 256 * raw[at + 2] + raw[at + 3]
+            at += 4
+            if stop > data.len { return Err(UNPACK_SHORT) }
+        }
+        var size = 0
+        var n = 0
+        while n < 5 {
+            if at >= stop { return Err(UNPACK_SHORT) }
+            size += shiftLeft(raw[at] % 128, 7 * n)
+            at += 1
+            n = if raw[at - 1] < 128 { 9 } else { n + 1 }
+        }
+        if n == 5 || size > 4294967295 { return Err(unpackDamaged(at)) }
+        if size > most - used { return Err(unpackLong(most)) }
+        // A byte of packed data stands for 32 at most, so a wrong size takes no memory.
+        if size > 32 * (stop - at) { return Err(unpackDamaged(at)) }
+        let start = used
+        let limit = used + size
+        if limit + 16 > out.len { out = unpackRoom(out, limit, most) }
+        while at < stop {
+            let tag = raw[at]
+            at += 1
+            var length = tag / 4 + 1
+            if tag % 4 == 0 {
+                if length > 60 {
+                    let wide = length - 60
+                    if at + wide > stop { return Err(unpackDamaged(at)) }
+                    length = raw.numberAt(at, wide) + 1
+                    at += wide
+                }
+                if length > stop - at || length > limit - used { return Err(unpackDamaged(at)) }
+                var i = 0
+                while i < length {
+                    out.putInt(used + i, raw.intAt(at + i))
+                    i += 8
+                }
+                at += length
+            } else {
+                let wide = [0, 1, 2, 4][tag % 4]
+                if at + wide > stop { return Err(unpackDamaged(at)) }
+                var distance = raw.numberAt(at, wide)
+                at += wide
+                if wide == 1 {
+                    length = tag / 4 % 8 + 4
+                    distance += 256 * (tag / 32)
+                }
+                if distance == 0 || distance > used - start || length > limit - used { return Err(unpackDamaged(at)) }
+                if distance > 7 {
+                    var i = 0
+                    while i < length {
+                        out.putInt(used + i, out.intAt(used + i - distance))
+                        i += 8
+                    }
+                } else { for k in used..used + length { out[k] = out[k - distance] } }
+            }
+            used += length
+        }
+        if used != limit { return Err(unpackDamaged(at)) }
+    }
+    return Ok(out.take(used))
+}

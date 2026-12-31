@@ -63,7 +63,9 @@ const FLOATED = 35
 const TRUNCATED = 36
 const FLOAT_SET = 37
 
-// Memory, calls and the ends of blocks
+// Memory, calls and the ends of blocks. LOAD_EIGHT reads eight bytes of a buffer, which can hold
+// anything, and LOAD a word of an object or of the program.
+const LOAD_EIGHT = 39
 const LOAD = 40
 const LOAD_BYTE = 41
 const STORE = 42
@@ -83,6 +85,8 @@ const OWN_AT = 55
 const HAND_OVER = 56
 const MAKE = 57
 const SECOND = 58
+// The start of a statement with the variables that a debugger shows there, see debug.duo
+const NOTE = 59
 const BRANCH = 60
 const FLOAT_BRANCH = 61
 const RETURN = 62
@@ -246,7 +250,7 @@ fn behind(start: Int) -> Int uses workspace {
     workSet(JUMP, 0)
     var at = start
     var c = byteAt(at)
-    while c == 102 || c == 242 || c == 243 || c == 240 {
+    while c == 102 || c == 242 || c == 243 || c == 240 || c == 62 {
         at += 1
         c = byteAt(at)
     }
@@ -296,6 +300,7 @@ fn behind(start: Int) -> Int uses workspace {
     if c == 104 || c == 169 || c < 64 && c % 8 == 5 || c == 7 || c == 14 || c == 22 { return at + 4 }
     if c == 106 || c == 168 { return at + 1 }
     if c == 6 { return at }
+    if c == 39 { return at + 8 + 12 * wordAt(at + 4) }
     if c == 23 { return at + 1 + 4 * byteAt(at) }
     if c == 30 { return at + 8 + 5 * (byteAt(at + 6) + 256 * byteAt(at + 7)) }
     let end = behindOperand(at)
@@ -954,7 +959,7 @@ fn readInstruction() uses workspace, console {
     let start = workGet(READ)
     var c = nextByte()
     var prefix = 0
-    while c == 102 || c == 242 || c == 243 || c == 240 {
+    while c == 102 || c == 242 || c == 243 || c == 240 || c == 62 {
         prefix = c
         c = nextByte()
     }
@@ -1058,7 +1063,7 @@ fn readInstruction() uses workspace, console {
     }
     if c == 139 {
         readOperands(rex)
-        setVariable(workGet(REGISTER), operandValue())
+        setVariable(workGet(REGISTER), if prefix == 62 { memoryNode(LOAD_EIGHT, 0) } else { operandValue() })
         return
     }
     if c == 141 {
@@ -1091,6 +1096,15 @@ fn readInstruction() uses workspace, console {
         let value = takeWord()
         readOperands(rex)
         setOperand(value)
+        return
+    }
+    if c == 39 {
+        let raw = workGet(READ)
+        let count = wordAt(raw + 4)
+        workSet(READ, raw + 8 + 12 * count)
+        var values = emptyList<Int>()
+        for i in 0..count { values.push(variableNow(frameWord(wordAt(raw + 16 + 12 * i)))) }
+        workSet(make(NOTE, listOf(values), count) + 5, workGet(RAW) + raw)
         return
     }
     if c == 153 {

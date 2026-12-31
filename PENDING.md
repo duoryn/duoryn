@@ -1,6 +1,6 @@
-# Open points after 0.20.0
+# Open points after 0.21.0
 
-Duoryn 0.20.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.21.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 
@@ -15,13 +15,7 @@ Duoryn 0.20.0 is experimental. This page says what is missing before a version c
 | Point | Now | Done when |
 | --- | --- | --- |
 | Linux on ARM64 | The portable edition runs console programs. | The compiler and all its tests run natively on ARM64. |
-| HTTP/2 and gRPC | Server and clients speak HTTP/1.1. A proxy translates for browsers. | `fetch` and `serveHttp` speak HTTP/2, and a service can answer and call gRPC. |
-| More databases and queues | There are clients for PostgreSQL, MySQL, MariaDB and Redis. | Clients for MQTT and Kafka pass the same tests against real and hostile servers. |
-| Signatures of certificates | The TLS client accepts RSA, P-256 and P-384. | It accepts Ed25519 and ML-DSA as well, once public authorities use them. |
-| A debugger with variables | Failures print the file, the line and the callers. `build --symbols` names functions in `perf` and `gdb`. | `gdb` shows lines and local variables. |
-| Packages of others | Imports are files, folders and local packages with a lock. | A package has a version and a checksum, and the lock covers it. |
-| Larger records in lists | Records with up to 16 plain fields and enum values with plain content stand in their list itself. Records with texts or lists are objects of their own. | Small texts and lists inside of a record no longer make it an object of its own. |
-| Many small texts, gzip | Splitting a text into words and compressing take up to twice as long as the best of C++, Rust and Zig in the [comparison](docs/comparison.md). | They take at most 1.2 times as long. |
+| Counting words | Counting 200,000 words in a map takes about 1.5 times as long as in Zig, as long as in Rust and less than in C++. | It takes at most 1.2 times as long as the best of them. |
 
 ## Work beside the language
 

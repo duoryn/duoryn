@@ -5,6 +5,10 @@ record Package {
     path: Text
     // What it may use, as a mask.
     uses: Int
+    // For a package that somebody has published: its version, the digest of its files, and where it came from.
+    version: Text = ""
+    sum: Text = ""
+    source: Text = ""
     from: Int
     to: Int
 }
@@ -38,8 +42,11 @@ fn readPackages(manifest: Bytes) -> Packages {
         } else if inside && line != "" && !line.startsWith("#") {
             let equals = line.asBytes().indexOf("=", 0)
             let value = splitValue(line.slice(max(equals, 0), line.len))
-            let limits = "\"".repeat(value.words.len - 1).chars().join(",")
-            if equals < 0 || value.words[0] == "" || value.form != "=\"" && value.form != "={path=\"}" && value.form != "={path=\",uses=[" + limits + "]}" {
+            // Behind the path a published package has its version, its digest and perhaps its origin.
+            let extra = if value.form.startsWith("={path=\",version=\",sum=\",from=\"") { 3 } else if value.form.startsWith("={path=\",version=\",sum=\"") { 2 } else { 0 }
+            let start = "={path=\"" + ["", "", ",version=\",sum=\"", ",version=\",sum=\",from=\""][extra]
+            let limits = "\"".repeat(max(value.words.len - 1 - extra, 0)).chars().join(",")
+            if equals < 0 || value.words[0] == "" || value.form != "=\"" && value.form != start + "}" && value.form != start + ",uses=[" + limits + "]}" {
                 all.fault = place + "expected a line such as prices = \"../prices\" or prices = { path = \"../prices\", uses = [\"files\"] }, found " + quoted(line)
                 return all
             }
@@ -47,13 +54,21 @@ fn readPackages(manifest: Bytes) -> Packages {
             if packageProblem(name) != "" { all.fault = place + packageProblem(name) return all }
             // Like a function without uses it may print.
             var uses = 1
-            for word in value.words.slice(1, value.words.len) {
+            for word in value.words.slice(1 + extra, value.words.len) {
                 let bit = permissionBit(word)
                 if bit == 0 { all.fault = place + "there is no permission " + quoted(word) + meant(word, permissionWords()) + " The words are " + permissionWords().filter(item => item != "").join(", ") return all }
                 uses = bitOr(uses, bit)
             }
             for item in all.items { if item.name == name { all.fault = place + name + " stands twice in [dependencies]" return all } }
-            all.items.push(Package { name: name, path: value.words[0], uses: uses, from: from, to: next })
+            var found = Package { name: name, path: value.words[0], uses: uses, from: from, to: next }
+            if extra > 0 {
+                found.version = value.words[1]
+                found.sum = value.words[2]
+                if extra > 2 { found.source = value.words[3] }
+                if versionProblem(found.version) != "" { all.fault = place + versionProblem(found.version) return all }
+                if found.sum.len != 64 { all.fault = place + "the sum of a package has 64 digits, found " + quoted(found.sum) return all }
+            }
+            all.items.push(found)
         }
     }
     return all
@@ -97,9 +112,13 @@ fn permissionBit(word: Text) -> Int {
 }
 
 // The line for a package.
-fn packageLine(name: Text, path: Text, uses: List<Text>) -> Text {
-    if uses.len == 0 { return name + " = \"" + path + "\"" }
-    return name + " = { path = \"" + path + "\", uses = [" + uses.map(word => "\"" + word + "\"").join(", ") + "] }"
+fn packageLine(item: Package) -> Text {
+    let words = permissionWords()
+    var uses = emptyList<Text>()
+    for i in 1..words.len { if words[i] != "" && bitAnd(shiftRight(item.uses, i), 1) == 1 { uses.push("\"" + words[i] + "\"") } }
+    if uses.len == 0 && item.sum == "" { return item.name + " = \"" + item.path + "\"" }
+    return item.name + " = { path = \"" + item.path + "\"" + if item.sum == "" { "" } else { ", version = \"" + item.version + "\", sum = \"" + item.sum + "\"" } +
+        if item.source == "" { "" } else { ", from = \"" + item.source + "\"" } + if uses.len == 0 { "" } else { ", uses = [" + uses.join(", ") + "]" } + " }"
 }
 
 // Why a module cannot have this name, or an empty text.
@@ -123,12 +142,38 @@ fn hasModule(path: Text) -> Bool uses files {
     return readText(path, 1048576).isOk()
 }
 
-fn changePackage(remove: Bool) uses files, console, args {
-    if remove && argCount() != 2 || !remove && argCount() < 3 {
-        wrongUse(arg(0))
+fn manifestHere() -> Bytes uses files, console {
+    match readFile("duoryn.toml", 1048576) {
+        Ok(contents) { return contents }
+        Err(reason) { if reason != "no such file or folder: duoryn.toml" { failure(reason) } }
+    }
+    return ""
+}
+
+fn changePackage(remove: Bool) uses files, console, args, connect, clock, random {
+    if remove && argCount() != 2 || !remove && argCount() == 2 { wrongUse(arg(0)) }
+    let manifest = "duoryn.toml"
+    let data = manifestHere()
+    let known = readPackages(data)
+    if known.fault != "" { failure(known.fault) }
+    if argCount() == 1 {
+        addPackages(known.items.filter(item => item.sum != ""), emptyMap<Text, Bytes>())
+        print("all packages of " + manifest + " are there")
+        return
     }
     let name = arg(1)
     if packageProblem(name) != "" { failure(packageProblem(name)) }
+    var start = if known.section < 0 { data.len } else { known.section }
+    var end = start
+    var before = Package { name: "", path: "", uses: 1, from: 0, to: 0 }
+    for item in known.items {
+        if item.name == name {
+            before = item
+            start = item.from
+            end = item.to
+        }
+    }
+    if remove && before.name == "" { failure("there is no " + name + " in " + manifest + meant(name, known.items.map(item => item.name))) }
     var addition = ""
     if !remove {
         let path = arg(2)
@@ -137,36 +182,43 @@ fn changePackage(remove: Bool) uses files, console, args {
         for ch in raw {
             if ch < 32 || ch == 34 || ch == 92 || ch == 127 { failure("this path contains a quote, a backslash or a control character: " + path) }
         }
-        if !hasModule(path + "/src/lib.duo") && !hasModule(path) { failure("there is no module at " + path + ", neither a file of this name nor src/lib.duo in such a folder") }
-        var uses = emptyList<Text>()
+        var uses = 1
         for i in 3..argCount() {
             if permissionBit(arg(i)) == 0 { failure("there is no permission " + quoted(arg(i)) + meant(arg(i), permissionWords()) + " The words are " + permissionWords().filter(word => word != "").join(", ")) }
-            uses.push(arg(i))
+            uses = bitOr(uses, permissionBit(arg(i)))
         }
-        addition = packageLine(name, path, uses) + "\n"
-    }
-    let manifest = "duoryn.toml"
-    var data = bytes(0)
-    match readFile(manifest, 1048576) {
-        Ok(contents) { data = contents }
-        Err(reason) { if reason != "no such file or folder: " + manifest { failure(reason) } }
-    }
-    let known = readPackages(data)
-    if known.fault != "" { failure(known.fault) }
-    var start = if known.section < 0 { data.len } else { known.section }
-    var end = start
-    var found = false
-    for item in known.items {
-        if item.name == name {
-            found = true
-            start = item.from
-            end = item.to
+        var item = Package { name: name, path: path, uses: uses, from: 0, to: 0 }
+        if webPlace(path) || path.endsWith(".duopack") {
+            if before.name != "" && before.sum == "" { failure(name + " stands in " + manifest + " already") }
+            var file = bytes(0)
+            match packageFrom(path) { Ok(found) { file = found } Err(reason) { failure(reason) } }
+            match openPackage(file) {
+                Ok(p) {
+                    if p.name != name { failure("this is the package " + p.name + ", write duoryn add " + p.name + " " + path) }
+                    item.version = p.version
+                }
+                Err(reason) { failure(reason + ": " + path) }
+            }
+            item.path = "packages/" + name
+            item.sum = hexText(sha256(file))
+            if webPlace(path) { item.source = path }
+            // A new version may use what the old one was allowed to.
+            if argCount() == 3 { item.uses = before.uses }
+            if fileInfo(item.path).isOk() && changedPackage(item.path, item) != "" {
+                let fault = if before.sum == "" { item.path + " exists already, delete this folder first" } else { changedPackage(item.path, before) }
+                if fault != "" { failure(fault) }
+            }
+            var given = emptyMap<Text, Bytes>()
+            given[name] = file
+            addPackages([item] + known.items.filter(other => other.sum != "" && other.name != name), given)
+        } else {
+            if before.name != "" { failure(name + " stands in " + manifest + " already") }
+            if !hasModule(path + "/src/lib.duo") && !hasModule(path) { failure("there is no module at " + path + ", neither a file of this name nor src/lib.duo in such a folder") }
         }
+        addition = packageLine(item) + "\n"
+        if known.section < 0 { addition = "[dependencies]\n" + addition }
+        if start > 0 && data[start - 1] != 10 { addition = "\n" + addition }
     }
-    if remove && !found { failure("there is no " + name + " in " + manifest + meant(name, known.items.map(item => item.name))) }
-    if !remove && found { failure(name + " stands in " + manifest + " already") }
-    if !remove && known.section < 0 { addition = "[dependencies]\n" + addition }
-    if !remove && start > 0 && data[start - 1] != 10 { addition = "\n" + addition }
     done(writeFile(manifest, data.take(start) + addition + data.slice(end)))
     print("Updated " + manifest + ", duoryn lock keeps a copy of the sources")
 }

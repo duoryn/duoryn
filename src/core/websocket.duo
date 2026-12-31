@@ -126,7 +126,7 @@ fn __outboxFlush(fd: Int, box: Int) -> Int {
 // Send bytes of a frame, behind those that wait already.
 fn __socketWrite(fd: Int, p: Int, n: Int, flags: Int) -> Bool {
     let box = __outboxAt(__word(__POOL), fd)
-    let k = __word(__TLS)
+    let k = __tlsOf(fd)
     var ok = true
     var done = 0
     while ok && done < n {
@@ -201,7 +201,7 @@ fn __socketControl(fd: Int, opcode: Int, code: Int) -> Bool {
 fn __socketLast(fd: Int, e: Int, code: Int) {
     __store(e + 88, 1)
     if __socketControl(fd, 8, code) && __outboxWaits(__outboxAt(__word(__POOL), fd)) { __store(e + 88, 2) } else {
-        if __word(__TLS) != 0 { __tlsSay(fd, 0) }
+        if __tlsOf(fd) != 0 { __tlsSay(fd, 0) }
         __sys(48, fd, 1, 0, 0, 0, 0)
     }
 }

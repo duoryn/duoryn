@@ -2,8 +2,15 @@
 // calls it: the answers of a server, repeated jobs and parallelMap. They read their
 // arguments themselves.
 
-// What a function for parallelMap may give: any value.
-const ANSWER = -1
+// What a function for parallelMap and togetherMap may give: any value.
+const GIVES = -1
+
+// What a function for parallelMap cannot use: input, executable, net, connect and process. It runs
+// in processes of its own, which have none of that in common with their caller.
+const NOT_PARALLEL = 12456
+
+// A cell with the type of a function here whose permissions are those of the function around.
+const AS_AROUND = 87
 
 // A function with parameters and a result of these types, as two values for the runtime: its
 // variables wait on the stack, 0 when it has none, and the address of its code is in RAX. The
@@ -20,7 +27,7 @@ fn workerAt(id: Int, from: List<Int>, to: Int) -> Int uses workspace, console {
         workSet(2, at)
         return storedWorker(id, from, to)
     }
-    if f != 0 && !template(f) && workGet(f + 48) != 2 && workGet(f + 3) == from.len && (from.len == 0 || workGet(f + 17) == from[0]) && (workGet(f + 4) == to || to == ANSWER && workGet(f + 4) > 0) {
+    if f != 0 && !template(f) && workGet(f + 48) != 2 && workGet(f + 3) == from.len && (from.len == 0 || workGet(f + 17) == from[0]) && (workGet(f + 4) == to || to < 0 && workGet(f + 4) > 0) {
         immediate(0)
         waits(false)
         codeAddress(f)
@@ -34,31 +41,46 @@ fn workerAt(id: Int, from: List<Int>, to: Int) -> Int uses workspace, console {
 
 fn needsWorker(id: Int, from: List<Int>, to: Int, got: Text) uses workspace, console {
     if from.len == 0 { stop("E206 " + spelling(id) + " needs a function without parameters and result, such as cleanUp or () => ..." + got) }
-    let gives = if to == 0 { " without a result" } else if to == ANSWER { " with a result" } else { " to " + describeType(to) }
+    let gives = if to == 0 { " without a result" } else if to < 0 { " with a result" } else { " to " + describeType(to) }
     stop("E206 " + spelling(id) + " needs a function from " + describeType(from[0]) + gives + ", its name or x => ..." + got)
 }
 
 // Any other function: names with =>, or an expression that gives a stored one.
 fn storedWorker(id: Int, from: List<Int>, to: Int) -> Int uses workspace, console {
     let at = cursor()
-    let note = noteIR()
     // The function around needs the permissions of this one as well.
-    let allowed = if to == ANSWER { 0 } else { workGet(active() + 6) }
+    let all = workGet(active() + 6)
+    let parallel = named(id, "parallelMap")
+    let allowed = if parallel { all - bitAnd(all, NOT_PARALLEL) } else { all }
+    let known = workGet(6)
     var t = 0
     if arrowHere(at) || current() >= 1120000 && (givenNamed(active(), current()) != 0 || !holdsFunction(current()) && (token(at + 1) == 44 || token(at + 1) == 41)) {
-        workSet(94, functionTypeOf(from, if to == ANSWER { typeOf(4, 0) } else { to }, allowed))
+        workSet(94, functionTypeOf(from, if to < 0 { typeOf(4, 0) } else { to }, allowed))
         workSet(95, at)
+        workSet(AS_AROUND, workGet(94))
         t = storedFunction()
+        workSet(AS_AROUND, 0)
+        // What stands behind => here, and the functions in it
+        for i in known..workGet(6) {
+            let given = givenOf(func(i))
+            if parallel && given != 0 && workGet(given + 8) == 2 { workSet(given + 8, 3) }
+        }
     } else if current() < 1120000 && current() != 40 { needsWorker(id, from, to, "") } else { t = expression(1) }
-    var fits = kind(t) == 10 && partCount(t) == from.len && (resultOf(t) == to || to == ANSWER && resultOf(t) != 0)
+    var fits = kind(t) == 10 && partCount(t) == from.len && (resultOf(t) == to || to < 0 && resultOf(t) != 0)
     for i in 0..from.len { if fits && partType(t, i) != from[i] { fits = false } }
     if !fits {
         workSet(2, at)
         needsWorker(id, from, to, if t == 0 { "" } else { ", got " + oneOf(t) })
     }
     waits(true)
+    return runtimeCalls(t, at)
+}
+
+// The address of the function with which the runtime calls a stored one of this type.
+fn runtimeCalls(t: Int, at: Int) -> Int uses workspace, console {
+    let note = noteIR()
     if workGet(40) == 1 {
-        let made = addedFunction(at, functionTypeOf(from, resultOf(t), allowedBy(t)), FROM_RUNTIME)
+        let made = addedFunction(at, functionTypeOf(partsOfFunction(t), resultOf(t), allowedBy(t)), FROM_RUNTIME)
         workSet(givenOf(made) + TAKEN_ALONG, t)
         workSet(note, made)
     }
@@ -83,6 +105,7 @@ fn messageWorker(id: Int) uses workspace, console {
 // The call of such an operation with the cursor behind its parenthesis, or -1 for another name.
 fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
     if named(id, "parallelMap") { return parallelWork(id, receiver, at) }
+    if named(id, if receiver == 0 { "together" } else { "togetherMap" }) && (receiver != 0 || called(id) == 0) { return togetherWork(id, receiver, at) }
     if receiver != 0 { return -1 }
     if named(id, "runEvery") { return repeatedJob(id) }
     if named(id, "serveHttp") {
@@ -112,6 +135,15 @@ fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
         runtime("__testServer")
         return 3
     }
+    if named(id, "bodyInParts") && called(id) == 0 {
+        let _ = workerAt(id, [httpType(true)], 2)
+        arrived(1)
+        want(41)
+        pushValue()
+        effect(128)
+        runtime("__bodyInParts")
+        return 0
+    }
     if named(id, "answerHandshakes") && called(id) == 0 {
         let _ = workerAt(id, [typeOf(1, 4)], typeOf(1, 4))
         arrived(1)
@@ -122,6 +154,44 @@ fn workerCall(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
         return 0
     }
     return -1
+}
+
+// The items stand in front of the dot, with their value in RAX, and the work behind it. Or the
+// items are functions themselves.
+fn togetherWork(id: Int, receiver: Int, at: Int) -> Int uses workspace, console {
+    var t = receiver
+    if receiver == 0 {
+        let wanted = functionTypeOf([], typeOf(4, 0), workGet(active() + 6))
+        workSet(AS_AROUND, wanted)
+        expect(typeOf(1, wanted))
+        t = expression(1)
+        workSet(AS_AROUND, 0)
+    }
+    let item = if kind(t) == 1 { workGet(t + 1) } else { 0 }
+    if item == 0 || receiver == 0 && (kind(item) != 10 || partCount(item) != 0 || resultOf(item) == 0) {
+        workSet(2, at)
+        stop("E206 " + spelling(id) + " needs a list" + (if receiver == 0 { " of functions without parameters that give a value, such as [() => user(id), () => orders(id)]" } else { "" }) + ", got " + describeType(t))
+    }
+    waits(true)
+    var answer = 0
+    if receiver == 0 {
+        answer = resultOf(item)
+        immediate(0)
+        waits(false)
+        runtimeCalls(item, at)
+    } else { answer = workGet(workerAt(id, [item], GIVES) + 4) }
+    waits(false)
+    if eat(44) { typed(1, 1) } else { immediate(32) }
+    arrived(3)
+    want(41)
+    pushValue()
+    immediate(if receiver == 0 { -1 } else { rowWords(item) })
+    pushValue()
+    immediate(if rowWords(answer) > 0 { rowWords(answer) } else if managed(answer) { -1 } else { 0 })
+    pushValue()
+    runtime("__together")
+    workSet(16, -1)
+    return typeOf(1, answer)
 }
 
 fn repeatedJob(id: Int) -> Int uses workspace, console {
@@ -157,12 +227,16 @@ fn parallelWork(id: Int, receiver: Int, at: Int) -> Int uses workspace, console 
     }
     waits(true)
     if receiver == 0 { want(44) }
-    let worker = workerAt(id, [workGet(t + 1)], ANSWER)
+    let worker = workerAt(id, [workGet(t + 1)], GIVES)
     let answer = workGet(worker + 4)
-    workSet(if givenOf(worker) != 0 { givenOf(worker) + 8 } else { worker + 49 }, 1)
+    let given = givenOf(worker)
+    if given == 0 { workSet(worker + 49, 1) } else { workSet(given + 8, if workGet(given + 8) == 2 { 3 } else { 1 }) }
     waits(false)
-    if eat(44) { typed(1, 1) } else { immediate(30000) }
-    arrived(3)
+    let limited = eat(44)
+    if limited { typed(1, 1) } else { immediate(30000) }
+    waits(false)
+    if limited && eat(44) { typed(1, 1) } else { immediate(0) }
+    arrived(4)
     want(41)
     pushValue()
     if managed(answer) && answer != 3 && answer != 4 { jsonSchema(typeOf(1, answer), true) } else { immediate(if managed(answer) { 1 } else { 0 }) }

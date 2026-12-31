@@ -1,0 +1,243 @@
+// Packages that somebody has published: one file with the sources of a folder. Its digest stands in duoryn.toml, and
+// the compiler compares it with the files of the package at each use.
+use client
+use crypto
+
+record PackedFile { path: Text, data: Bytes }
+
+// What a file with a package holds. The name, the version and what it needs itself stand in its duoryn.toml.
+record PackedPackage { name: Text, version: Text, files: List<PackedFile>, needs: List<Package> }
+
+const PACKED = "Duoryn package 1\n"
+const PACKED_MOST = 67108864
+
+// One file from many: the path, the size and the contents of each, in the order of their paths
+fn packedBytes(files: List<PackedFile>) -> Bytes {
+    var all = PACKED.asBytes()
+    for file in files { all += file.path + " " + intText(file.data.len) + "\n" + file.data + "\n" }
+    return all
+}
+
+fn packedSum(files: List<PackedFile>) -> Text { return hexText(sha256(packedBytes(files))) }
+
+// Why a file cannot belong to a package, or an empty text. No path leads out of its folder.
+fn packedPathProblem(path: Text) -> Text {
+    if path == "duoryn.toml" || path == "README.md" || path == "LICENSE" { return "" }
+    let parts = path.split("/")
+    let fine = path.len < 500 && parts.len > 1 && parts[0] == "src" && path.endsWith(".duo") && path.slice(0, max(path.len - 4, 0)).split("/").all(part => part != "" && wordOf(part, "-"))
+    return if fine { "" } else { "a package has duoryn.toml, README.md, LICENSE and files such as src/lib.duo, found " + quoted(path) }
+}
+
+// Only letters, digits, underscores and these
+fn wordOf(text: Text, more: Text) -> Bool {
+    for c in text.asBytes() { if !letter(c) && !digit(c) && more.asBytes().indexOf(c) == more.len { return false } }
+    return true
+}
+
+fn versionProblem(version: Text) -> Text {
+    let numbers = version.split("-")[0].split(".")
+    let fine = version.len < 65 && numbers.len == 3 && numbers.all(n => n != "" && n.len < 10 && parseInt(n).isOk() && wordOf(n, "") && digit(n.asBytes()[0])) && wordOf(version, "-.") && !version.contains("_")
+    return if fine { "" } else { "a version has three numbers, such as 1.4.0 or 1.4.0-beta.2, found " + quoted(version) }
+}
+
+// Take a package apart. It comes from somebody else, so only what packedBytes() writes is one.
+fn openPackage(data: Bytes) -> Result<PackedPackage> {
+    let bad = "this is no package of Duoryn, or a damaged one"
+    if data.take(PACKED.len) != PACKED { return Err(bad) }
+    var files = emptyList<PackedFile>()
+    var at = PACKED.len
+    while at < data.len {
+        let line = data.indexOf("\n", at)
+        if line == data.len || line - at > 600 { return Err(bad) }
+        let words = tryText(data.slice(at, line)).getOr("").split(" ")
+        let size = if words.len == 2 { parseInt(words[1]).getOr(-1) } else { -1 }
+        if size < 0 || size > data.len - line - 2 || data[line + 1 + size] != 10 { return Err(bad) }
+        if packedPathProblem(words[0]) != "" { return Err(packedPathProblem(words[0])) }
+        if files.len > 0 && files[files.len - 1].path >= words[0] { return Err(bad) }
+        files.push(PackedFile { path: words[0], data: data.slice(line + 1, line + 1 + size) })
+        at = line + size + 2
+    }
+    if packedBytes(files) != data { return Err(bad) }
+    return described(files)
+}
+
+// The files with what duoryn.toml says about them
+fn described(files: List<PackedFile>) -> Result<PackedPackage> {
+    if !files.any(file => file.path == "src/lib.duo") { return Err("a package needs a file src/lib.duo") }
+    var manifest = bytes(0)
+    for file in files { if file.path == "duoryn.toml" { manifest = file.data } }
+    let name = manifestValue(manifest, "name")
+    let version = manifestValue(manifest, "version")
+    if name == "" || version == "" { return Err("a package needs these lines in duoryn.toml: [package], name = \"prices\" and version = \"1.0.0\"") }
+    if packageProblem(name) != "" { return Err(packageProblem(name)) }
+    if versionProblem(version) != "" { return Err(versionProblem(version)) }
+    let known = readPackages(manifest)
+    if known.fault != "" { return Err(known.fault) }
+    for item in known.items { if item.sum == "" || item.path != "../" + item.name { return Err(name + " uses " + item.name + " from " + quoted(item.path) + ", but others need a published version of it, see duoryn pack") } }
+    return Ok(PackedPackage { name: name, version: version, files: files, needs: known.items })
+}
+
+// A text from the section [package]
+fn manifestValue(manifest: Bytes, name: Text) -> Text {
+    var inside = false
+    for line in tryText(manifest).getOr("").lines() {
+        if line.trim().startsWith("[") { inside = line.split("#")[0].trim() == "[package]" }
+        let equals = line.asBytes().indexOf("=", 0)
+        if inside && equals < line.len && line.slice(0, equals).trim() == name {
+            let value = splitValue(line.slice(equals))
+            return if value.form == "=\"" { value.words[0] } else { "" }
+        }
+    }
+    return ""
+}
+
+// The files of the package in a folder
+fn packageFiles(folder: Text) -> Result<List<PackedFile>> uses files {
+    var paths = ["LICENSE", "README.md", "duoryn.toml"].filter(name => fileInfo(folder + "/" + name).isOk()) + packedBelow(folder, "src")?
+    var files = emptyList<PackedFile>()
+    var size = 0
+    for path in paths.sorted() {
+        if packedPathProblem(path) != "" { return Err(packedPathProblem(path)) }
+        files.push(PackedFile { path: path, data: ordinaryFile(folder + "/" + path, PACKED_MOST)? })
+        size += files[files.len - 1].data.len + path.len + 20
+        if size > PACKED_MOST { return Err("a package has up to 64 MiB: " + folder) }
+    }
+    return Ok(files)
+}
+
+private fn packedBelow(folder: Text, path: Text) -> Result<List<Text>> uses files {
+    var all = emptyList<Text>()
+    for name in listDir(folder + "/" + path)? {
+        let kind = fileInfo(folder + "/" + path + "/" + name)?[2]
+        if kind == 0 && name.endsWith(".duo") { all.push(path + "/" + name) }
+        if kind == 1 && path.len < 500 { all = all + packedBelow(folder, path + "/" + name)? }
+    }
+    return Ok(all)
+}
+
+// Why the files of a published package are not those of its line, or an empty text
+fn changedPackage(folder: Text, item: Package) -> Text uses files {
+    let again = ", duoryn add fetches packages that are missing"
+    if !fileInfo(folder).isOk() { return "there is no folder " + folder + " with " + item.name + " " + item.version + again }
+    match packageFiles(folder) {
+        Ok(files) {
+            if packedSum(files) == item.sum { return "" }
+            let found = match described(files) { Ok(own) { own.version } Err(_reason) { item.version } }
+            if found != item.version { return "this needs " + item.name + " " + item.version + ", but " + folder + " has " + found }
+            return "the files in " + folder + " are not those of " + item.name + " " + item.version + ". Copy your changes, delete the folder and call duoryn add"
+        }
+        Err(reason) { return reason }
+    }
+}
+
+// ---- duoryn pack ----
+fn packPackage(folder: Text) uses files, workspace, console {
+    var files = emptyList<PackedFile>()
+    match packageFiles(folder) { Ok(found) { files = found } Err(reason) { failure(reason) } }
+    // All packages of a program stand side by side, so there a package finds others beside itself.
+    for i in 0..files.len {
+        if files[i].path == "duoryn.toml" {
+            let known = readPackages(files[i].data)
+            var data = files[i].data
+            var at = known.items.len - 1
+            while at >= 0 {
+                var item = known.items[at]
+                if item.sum != "" && item.path == "packages/" + item.name {
+                    item.path = "../" + item.name
+                    data = data.take(item.from) + packageLine(item) + "\n" + data.slice(item.to)
+                }
+                at -= 1
+            }
+            files[i].data = data
+        }
+    }
+    match described(files) {
+        Ok(p) {
+            var file = workGet(1012)
+            while file < workGet(22) {
+                let path = plainPath(folderOf(file) + pathOf(file).slice(directory(pathOf(file)).len))
+                let root = plainPath(workingDirectory() + "/" + folder + "/")
+                let own = path.startsWith(root) && files.any(f => root + f.path == path)
+                if workGet(file + 5) == 0 && !own && !p.needs.any(item => path.startsWith(root + "packages/" + item.name + "/")) { failure(p.name + " uses the file " + path + ", which is no part of the package") }
+                file = nextFile(file)
+            }
+            let dest = p.name + "-" + p.version + ".duopack"
+            let data = packedBytes(files)
+            let old = readFile(dest, PACKED_MOST)
+            if old.isOk() && old.getOr("") != data { failure(dest + " exists with other files. Give the package a new version, or delete that file if nobody has it yet") }
+            if old.isErr() { done(createFile(dest, data)) }
+            print(shown(dest) + " with " + intText(p.files.len) + " files\nsum " + packedSum(files))
+        }
+        Err(reason) { failure(reason) }
+    }
+}
+
+// ---- duoryn add ----
+// A package from an address or from a file
+fn packageFrom(place: Text) -> Result<Bytes> uses files, connect, clock, random {
+    if !webPlace(place) { return readFile(place, PACKED_MOST) }
+    let near = place.startsWith("http://127.0.0.1:") || place.startsWith("http://localhost:")
+    var url = place
+    for _i in 0..6 {
+        if !url.startsWith("https://") && !(near && url.startsWith("http://")) { return Err("a package comes over https, found " + url) }
+        let answer = fetch(FetchRequest { url: url, maxBytes: PACKED_MOST, timeoutMillis: 120000 })?
+        if answer.status == 200 { return Ok(answer.body) }
+        let next = fetchedHeader(answer, "Location")
+        if answer.status < 300 || answer.status > 399 || next == "" { return Err("the server answers with the status " + intText(answer.status) + ": " + url) }
+        url = if next.startsWith("/") && !next.startsWith("//") { url.split("/").slice(0, 3).join("/") + next } else { next }
+    }
+    return Err("the server leads from one address to the next: " + place)
+}
+
+fn webPlace(place: Text) -> Bool { return place.startsWith("https://") || place.startsWith("http://") }
+
+// Get what is missing below the folder packages, with all that these packages need themselves. Nothing is written
+// before everything is there and right.
+fn addPackages(wanted: List<Package>, given: Map<Text, Bytes>) uses files, connect, clock, random, console {
+    var open = wanted
+    var ready = emptyList<PackedPackage>()
+    var sums = emptyMap<Text, Text>()
+    var at = 0
+    while at < open.len {
+        let item = open[at]
+        at += 1
+        let folder = "packages/" + item.name
+        if sums.has(item.name) {
+            if sums[item.name] != item.sum { failure("two packages need different versions of " + item.name + ", one of them " + item.version) }
+            continue
+        }
+        sums[item.name] = item.sum
+        if fileInfo(folder).isOk() && !given.has(item.name) {
+            let fault = changedPackage(folder, item)
+            if fault != "" { failure(fault) }
+            match described(packageFiles(folder).getOr(emptyList<PackedFile>())) { Ok(p) { open = open + p.needs } Err(reason) { failure(reason) } }
+            continue
+        }
+        if !given.has(item.name) && item.source == "" { failure("nobody knows where " + item.name + " " + item.version + " comes from, call duoryn add " + item.name + " with its file") }
+        let data = given.getOr(item.name, bytes(0))
+        var raw = data
+        if data.len == 0 { match packageFrom(item.source) { Ok(found) { raw = found } Err(reason) { failure(reason) } } }
+        if hexText(sha256(raw)) != item.sum { failure("the sum of " + item.name + " " + item.version + " is not the one in duoryn.toml, so this is another file: " + item.source) }
+        match openPackage(raw) {
+            Ok(p) {
+                if p.name != item.name || p.version != item.version { failure(item.source + " has " + p.name + " " + p.version + ", expected " + item.name + " " + item.version) }
+                ready.push(p)
+                open = open + p.needs
+            }
+            Err(reason) { failure(reason) }
+        }
+    }
+    for p in ready {
+        let _ = newFolder("packages")
+        let folder = "packages/" + p.name
+        // Files of the version before
+        for old in packageFiles(folder).getOr([]) { if !p.files.any(file => file.path == old.path) { done(deleteFile(folder + "/" + old.path)) } }
+        let _ = newFolder(folder)
+        for file in p.files {
+            let parts = file.path.split("/")
+            for i in 1..parts.len { let _ = newFolder(folder + "/" + parts.slice(0, i).join("/")) }
+            done(writeFile(folder + "/" + file.path, file.data))
+        }
+        print(folder + " has " + p.name + " " + p.version)
+    }
+}

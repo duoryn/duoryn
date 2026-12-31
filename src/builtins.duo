@@ -77,7 +77,7 @@ fn choiceCall(id: Int, args: Int, count: Int, wanted: Int) -> Int uses workspace
     }
     if t == 3 && named(id, "Err") {
         let result = if kind(wanted) == 2 { wanted } else { resultAsked(active()) }
-        if kind(result) != 2 { stop("E209 use Err<T>(message) outside a Result function") }
+        if kind(result) != 2 { stop(if unnamed(active()) { "E209 the type of Err is open here, write Err<Int>(message) or the type that Ok has behind this =>" } else { "E209 use Err<T>(message) outside a Result function" }) }
         effect(64)
         makeChoice(0, true)
         return result

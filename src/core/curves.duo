@@ -45,7 +45,7 @@ fn __fieldWords(f: Int) -> Int { return __word(f) % 4294967296 }
 // number into the form for products. Start from the highest power of two
 // below the modulus, double it up to 2^(64 w + odd) and square the rest.
 fn __fieldStart(f: Int, words: Int, scale: Int) {
-    __store(f, words + __processor() / 8 * 4294967296)
+    __store(f, words + __processor() / 8 % 2 * 4294967296)
     __store(f + 8, __inverse(__word(f + 16)))
     var top = 64 * words - 1
     while __bit(f + 16, top) == 0 { top -= 1 }

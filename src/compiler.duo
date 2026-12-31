@@ -55,6 +55,7 @@ use commands
 use verify
 use maintenance
 use packages
+use published
 use check
 use answers
 use editor
@@ -72,6 +73,9 @@ use objects
 use lending
 use ways
 use library
+use proto
+use debug
+use arm64
 
 fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, console, executable { compileWith(path, core, executable, "", "") }
 
@@ -79,6 +83,7 @@ fn compile(path: Text, core: Bytes, executable: Bool) uses files, workspace, con
 // that answers calls.
 fn compileLibrary(path: Text) uses files, workspace, console, executable {
     let symbols = workGet(23)
+    let debug = workGet(DEBUG)
     feed(standardCore())
     workSet(4, workGet(1))
     loadProgram(path, "")
@@ -86,6 +91,7 @@ fn compileLibrary(path: Text) uses files, workspace, console, executable {
     let more = answeringSource()
     resetCompiler()
     workSet(23, symbols)
+    workSet(DEBUG, debug)
     compileWith(path, standardCore(), true, more, "")
 }
 
@@ -133,15 +139,26 @@ fn pathToSource(file: Text) -> Text uses files {
     }
 }
 
-fn main() uses args, files, console, workspace, executable, database, input {
+// Whether this compiler itself is a program for ARM64. Then the programs that it makes are, too. The header of
+// a program has the number of the processor in byte 18.
+fn isForArm() -> Bool uses files {
+    let file = openFile("/proc/self/exe", false).getOr(-1)
+    if file < 0 { return false }
+    let kind = readAt(file, 18, 1).getOr(bytes(1))
+    closeFile(file).getOr(false)
+    return kind == bytes(1, 183)
+}
+
+fn main() uses args, files, console, workspace, executable, database, input, connect, clock, random {
     placeTables()
+    workSet(ARM64, if isForArm() { 1 } else { 0 })
     let action = if argCount() == 0 { "--help" } else { arg(0) }
     if action == "--help" || action == "-h" || action == "help" {
         showHelp(if argCount() > 1 { arg(1) } else { "" })
         return
     }
     if action == "--version" || action == "-V" {
-        print("duoryn " + VERSION + " (linux-x86_64)")
+        print("duoryn " + VERSION + if workGet(ARM64) == 1 { " (linux-arm64)" } else { " (linux-x86_64)" })
         return
     }
     if formsOfCommand(action).len == 0 { failure(unknownCommand(action)) }
@@ -162,6 +179,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
     if action == "install" || action == "rollback" { manageInstall(action == "install") return }
     if action == "add" || action == "remove" { changePackage(action == "remove") return }
     if action == "db" { maintainDatabase() return }
+    if action == "proto" { protoCommand() return }
     if action == "verify" {
         let long = argCount() == 2 && arg(1) == "--production"
         if argCount() != 1 && !long { wrongUse(action) }
@@ -184,7 +202,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
     let run = action == "run" || action == "simulate" || action == "profile"
     let testing = action == "test"
     let diff = action == "diff"
-    let inspect = action == "tree" || action == "lock" || action == "lint" || action == "check" || action == "explain" || action == "doc" || diff
+    let inspect = action == "tree" || action == "lock" || action == "lint" || action == "check" || action == "explain" || action == "doc" || action == "pack" || diff
     var allowEmpty = false
     var skip = argCount()
     var first = ""
@@ -217,8 +235,12 @@ fn main() uses args, files, console, workspace, executable, database, input {
             output = arg(i)
         } else if value == "--library" && build {
             library = true
-        } else if value == "--symbols" && build {
+        } else if (value == "--symbols" || value == "--debug") && build {
             workSet(23, 1)
+            if value == "--debug" { workSet(DEBUG, 1) }
+        } else if value == "--target" && build && i + 1 < argCount() && (arg(i + 1) == "arm64" || arg(i + 1) == "x86-64") {
+            workSet(ARM64, if arg(i + 1) == "arm64" { 1 } else { 0 })
+            i += 1
         } else if value == "--all" && action == "check" {
             workSet(83, 1)
         } else if value == "--fix" && action == "check" {
@@ -243,7 +265,8 @@ fn main() uses args, files, console, workspace, executable, database, input {
         formatFiles(first, verify)
         return
     }
-    let path = pathToSource(first)
+    let packed = if first == "" { "." } else { first }
+    let path = if action == "pack" { packed + "/src/lib.duo" } else { pathToSource(first) }
     if action == "lint" { workSet(69, 1) }
     if testing {
         workSet(17, 1)
@@ -274,6 +297,7 @@ fn main() uses args, files, console, workspace, executable, database, input {
         if library { compileLibrary(path) } else { compileWith(path, standardCore(), !inspect, "", if testing { second } else { "" }) }
     }
     if testing && workGet(18) == 0 && !allowEmpty { failure("No tests found in " + path) }
+    if action == "pack" { packPackage(packed) return }
     if action == "tree" { printModules(workGet(21) == 1) return }
     if action == "lock" { dependencyLock(path, verify, false) return }
     if build || run || testing { dependencyLock(path, true, true) }

@@ -6,7 +6,7 @@ use tls
 /// most `connections` are open at once in all workers together, and a command
 /// waits for a free one. The time limit covers one whole call, and `maxBytes`
 /// all answers of that call, where each value of a list counts 32 bytes more.
-/// With `secure` the connection uses TLS 1.3, and `roots` is a PEM file with the
+/// With `secure` the connection uses TLS, and `roots` is a PEM file with the
 /// authorities to trust, or empty for those of the system. `protocol` 2 suits
 /// every server, 3 asks for RESP3.
 record Redis {

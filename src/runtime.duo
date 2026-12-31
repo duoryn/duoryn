@@ -2,8 +2,8 @@
 // The functions of a program follow it, so another order makes other programs.
 const RUNTIME: List<Text> = [
     "globals", "start", "memory", "buffers", "checks", "input", "files", "shared", "launch", "objects", "numbers", "parallel",
-    "store", "jsontext", "listening", "requests", "streams", "clients", "queues", "limits", "server", "supervisor", "burial", "counters", "websocket", "joined", "later",
-    "connections", "system", "tests", "lists", "text", "json", "maps", "sorting", "programs", "digests", "curves", "tls", "tlsserver",
+    "store", "jsontext", "listening", "requests", "bodies", "streams", "clients", "queues", "limits", "server", "supervisor", "burial", "counters", "websocket", "inside", "joined", "later",
+    "together", "connections", "system", "tests", "lists", "text", "json", "maps", "sorting", "programs", "digests", "curves", "tls", "tlsserver", "arm64",
 ]
 
 const FILE_MARK = "// The file "

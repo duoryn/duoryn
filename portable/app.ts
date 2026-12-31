@@ -1,6 +1,7 @@
 import { Worker, isMainThread, workerData } from "node:worker_threads";
 import { readSync, writeSync } from "node:fs";
-import { runWasm } from "./host";
+import { Exit, runWasm } from "./host";
+import { ownSite } from "./nodedisk";
 
 export function report(result: {
 	stdout: string;
@@ -17,18 +18,17 @@ export function report(result: {
 // V8 flags. Pass the already compiled image, never reload user source.
 export function runWorker() {
 	if (isMainThread || workerData?.duoryn !== true) return false;
-	executeImage(workerData.image, workerData.workspace, workerData.args, workerData.terminals);
+	executeImage(workerData.image, workerData.args, workerData.terminals);
 	return true;
 }
 
 export function runApplication(
 	image: Uint8Array<ArrayBuffer>,
-	workspace: boolean,
 	args: string[],
 ) {
 	const worker = new Worker(new URL(import.meta.url), {
 		workerData: {
-			duoryn: true, image, workspace, args,
+			duoryn: true, image, args,
 			terminals: [false, !!process.stdout.isTTY, !!process.stderr.isTTY],
 		},
 		resourceLimits: { stackSizeMb: 32 },
@@ -46,7 +46,6 @@ export function runApplication(
 // Finish each write synchronously, including when redirected to a pipe.
 function executeImage(
 	image: Uint8Array<ArrayBuffer>,
-	workspace: boolean,
 	args: string[],
 	terminals: boolean[],
 ) {
@@ -58,7 +57,7 @@ function executeImage(
 			} catch (error) {
 				if (!(error instanceof Error) || !("code" in error)) throw error;
 				if (error.code === "EINTR") continue;
-				if (error.code === "EPIPE") process.exit(141);
+				if (error.code === "EPIPE") throw new Exit(141);
 				if (error.code !== "EAGAIN") throw error;
 				Atomics.wait(pause, 0, 0, 5);
 			}
@@ -81,7 +80,7 @@ function executeImage(
 			at += n;
 		}
 	};
-	const result = runWasm(image, workspace, input, args, write);
+	const result = runWasm(image, input, args, write, ownSite());
 	for (const [fd, decoder] of terminal)
 		(fd === 1 ? process.stdout : process.stderr).write(decoder.decode());
 	report(result);

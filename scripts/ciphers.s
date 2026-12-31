@@ -1554,3 +1554,111 @@
     jnz 3b
 4:
 # END
+
+# PRIMITIVE __argonMix 11111 0
+# A block of Argon2 from two others. __argonMix(to, a, b, work, keep) writes 1024 bytes, together
+# with what stands there when keep is 1. The 1024 bytes at work are free.
+.macro grow a, b
+    movdqa xmm8, \a
+    pmuludq xmm8, \b
+    paddq \a, \b
+    paddq xmm8, xmm8
+    paddq \a, xmm8
+.endm
+.macro turn reg, n
+    movdqa xmm8, \reg
+    psrlq \reg, \n
+    psllq xmm8, 64 - \n
+    por \reg, xmm8
+.endm
+.macro quarter a, b, c, d
+    grow \a, \b
+    pxor \d, \a
+    pshufd \d, \d, 0xb1
+    grow \c, \d
+    pxor \b, \c
+    turn \b, 24
+    grow \a, \b
+    pxor \d, \a
+    pshuflw \d, \d, 0x39
+    pshufhw \d, \d, 0x39
+    grow \c, \d
+    pxor \b, \c
+    movdqa xmm8, \b
+    psrlq xmm8, 63
+    paddq \b, \b
+    por \b, xmm8
+.endm
+# The second word of a and the first one of b, and the other way round
+.macro cross a, b
+    movdqa xmm8, \a
+    shufpd \a, \b, 1
+    shufpd \b, xmm8, 1
+.endm
+    pop rax
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    neg rax
+    movq xmm9, rax
+    punpcklqdq xmm9, xmm9
+    xor r8d, r8d
+1:  movdqu xmm0, [rsi + r8]
+    movdqu xmm1, [rdx + r8]
+    pxor xmm0, xmm1
+    movdqu xmm1, [rdi + r8]
+    movdqu [rcx + r8], xmm0
+    pand xmm1, xmm9
+    pxor xmm0, xmm1
+    movdqu [rdi + r8], xmm0
+    add r8, 16
+    cmp r8, 1024
+    jne 1b
+    # First the rows, whose words stand together, and then the columns
+    mov r10d, 16
+    mov esi, 128
+2:  mov r9, rcx
+    lea r11, [r10 + 2 * r10]
+    mov r8d, 8
+3:  lea rax, [r9 + 4 * r10]
+    movdqu xmm0, [r9]
+    movdqu xmm1, [r9 + r10]
+    movdqu xmm2, [r9 + 2 * r10]
+    movdqu xmm3, [r9 + r11]
+    movdqu xmm4, [rax]
+    movdqu xmm5, [rax + r10]
+    movdqu xmm6, [rax + 2 * r10]
+    movdqu xmm7, [rax + r11]
+    quarter xmm0, xmm2, xmm4, xmm6
+    quarter xmm1, xmm3, xmm5, xmm7
+    cross xmm2, xmm3
+    cross xmm7, xmm6
+    quarter xmm0, xmm2, xmm5, xmm7
+    quarter xmm1, xmm3, xmm4, xmm6
+    cross xmm3, xmm2
+    cross xmm6, xmm7
+    movdqu [r9], xmm0
+    movdqu [r9 + r10], xmm1
+    # Crossing back has left these pairs in each other's place.
+    movdqu [r9 + 2 * r10], xmm3
+    movdqu [r9 + r11], xmm2
+    movdqu [rax], xmm4
+    movdqu [rax + r10], xmm5
+    movdqu [rax + 2 * r10], xmm7
+    movdqu [rax + r11], xmm6
+    add r9, rsi
+    dec r8d
+    jnz 3b
+    xchg r10, rsi
+    cmp r10d, 128
+    je 2b
+    xor r8d, r8d
+4:  movdqu xmm0, [rcx + r8]
+    movdqu xmm1, [rdi + r8]
+    pxor xmm0, xmm1
+    movdqu [rdi + r8], xmm0
+    add r8, 16
+    cmp r8, 1024
+    jne 4b
+# END

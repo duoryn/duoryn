@@ -292,7 +292,7 @@ fn __infoValues(info: Int) -> Int {
 
 // Lock a file for everybody who asks for the same one. A lock for writing is
 // alone, locks for reading share. The word at __FILE_LOCK holds the descriptor
-// plus one. The end of the process or of a pool worker frees the lock, and so
+// plus one, and less than 0 in a process of parallelMap whose caller has the lock. The end of the process or of a pool worker frees the lock, and so
 // does the end of a request. While this process waited, somebody can have given
 // the name to another file. Then that one is locked.
 fn __lockFile(path: Int, write: Bool) -> Int { return __lockAs(path, write, 0) }
@@ -323,6 +323,7 @@ fn __lockAs(path: Int, write: Bool, now: Int) -> Int {
         __pathAt(name, path)
         if __leadsTo(name, fd) {
             __drop(path)
+            __keepsFile(fd)
             __store(__FILE_LOCK, fd + 1)
             return __success(1, 0)
         }
@@ -341,19 +342,22 @@ fn __leadsTo(name: Int, fd: Int) -> Bool {
 // this place, the new one has to be locked before. Otherwise somebody else could
 // read and change it while the holder still works.
 fn __holdsLock(name: Int) -> Bool {
-    let fd = __word(__FILE_LOCK) - 1
-    return fd >= 0 && __leadsTo(name, fd)
+    let lock = __word(__FILE_LOCK)
+    if lock < 0 && __leadsTo(name, -lock - 1) { __fail("a function in parallelMap cannot replace a file that its caller has locked\n") }
+    return lock > 0 && __leadsTo(name, lock - 1)
 }
 
 fn __passLock(fd: Int) {
     __close(__word(__FILE_LOCK) - 1)
+    __keepsFile(fd)
     __store(__FILE_LOCK, fd + 1)
 }
 
 fn __unlockFile() {
     let fd = __word(__FILE_LOCK) - 1
+    if fd < 0 { return }
     __store(__FILE_LOCK, 0)
-    if fd >= 0 { __close(fd) }
+    __close(fd)
 }
 
 // Files that stay open. The program knows them by a number from 1. The words from
@@ -372,12 +376,17 @@ fn __openDisk(path: Int, write: Bool) -> Int {
         if write { return __createError(path, fd) }
         return __pathError(path, fd)
     }
-    // A folder can be opened for reading, and a pipe has no places.
-    let length = __sys(8, fd, 0, 2, 0, 0, 0)
-    if length < 0 || length == 9223372036854775807 {
+    // A folder can be opened for reading, and a pipe has no places. Files of the system such as
+    // /proc/self/statm have no end, but can be read at a place.
+    var length = __sys(8, fd, 0, 2, 0, 0, 0)
+    if length < 0 && !write { length = __sys(17, fd, __POLL, 1, 0, 0, 0) }
+    let info = __FILE_INFO
+    if length < 0 || __sys(5, fd, info, 0, 0, 0, 0) == 0 && __word(info + 24) / 4096 % 16 == 4 {
         __close(fd)
         return __error(__join("expected a file with places that can be read, not a pipe or a folder: ", path))
     }
+    __keepsFile(fd)
+    __store(__DISKS_ABOVE, __and(__word(__DISKS_ABOVE), -1 - __shiftLeft(1, file)))
     __store(__DISKS + 8 * file, if __word(__WORKER) != 0 { __OWN_DISK + fd + 1 } else { fd + 1 })
     __store(__DISKS_FAILED, __and(__word(__DISKS_FAILED), -1 - __shiftLeft(1, file)))
     if write { return __diskCreated(path, file) }
@@ -396,6 +405,15 @@ fn __diskEnd(file: Int, reason: Int) -> Int {
     __close(__diskOf(file + 1))
     __store(__DISKS + 8 * file, 0)
     return __error(reason)
+}
+
+// In a process of parallelMap the lock stays with the caller, and so does the word about what
+// has reached the disk.
+fn __filesOfCaller() {
+    __store(__FILE_LOCK, -__max(__word(__FILE_LOCK), -__word(__FILE_LOCK)))
+    var open = 0
+    for i in 0..32 { if __word(__DISKS + 8 * i) != 0 { open = __or(open, __shiftLeft(1, i)) } }
+    __store(__DISKS_ABOVE, open)
 }
 
 // The descriptor of an open file, or -1.
@@ -458,6 +476,7 @@ fn __diskWrite(file: Int, start: Int, data: Int) -> Int {
 fn __diskSync(file: Int) -> Int {
     let fd = __diskOf(file)
     if fd < 0 { return __diskError(file, -9) }
+    if __and(__word(__DISKS_ABOVE), __shiftLeft(1, file - 1)) != 0 { return __error("the caller of parallelMap has opened this file, so only it can call syncFile, after parallelMap") }
     var code = __sys(75, fd, 0, 0, 0, 0, 0)
     while code == -4 { code = __sys(75, fd, 0, 0, 0, 0, 0) }
     let bit = __shiftLeft(1, file - 1)
@@ -653,8 +672,13 @@ fn __writeFile(path: Int, data: Int) -> Int {
     let group = __number32(info + 32)
     var end = __word(path)
     while end > 0 && __byte(b + end - 1) != 47 { end -= 1 }
-    let own = __join(__join(".duoryn-", __intText(__sys(39, 0, 0, 0, 0, 0, 0))), __join("-", __intText(__nanos())))
-    let fd = __open(__join(__span(b, end), own), 524481)
+    var fd = -17
+    while fd == -17 {
+        // A file of an earlier process that was killed can have this name. In a browser every page has
+        // the same number and begins its time at zero, so that happens there.
+        let own = __join(__join(".duoryn-", __intText(__sys(39, 0, 0, 0, 0, 0, 0))), __join("-", __intText(__nanos())))
+        fd = __open(__join(__span(b, end), own), 524481)
+    }
     if fd < 0 {
         __drop(data)
         return __createError(path, fd)
@@ -710,6 +734,7 @@ fn __reason(code: Int) -> Int {
     if code == -32 { reason = "nobody reads it any more" }
     if code == -36 { reason = "the name is too long" }
     if code == -37 { reason = "no more locks" }
+    if code == -38 { reason = "the system does not offer this" }
     if code == -39 { reason = "the folder is not empty" }
     if code == -40 { reason = "expected a file, found a link" }
     if code == -122 { reason = "the disk quota is used up" }

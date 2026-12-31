@@ -1,0 +1,150 @@
+// Bodies that a handler reads while they come in, and the last headers of an answer.
+
+// The block at __PARTS belongs to bodyInParts. The rule at +0 is asked as soon as the head of a
+// request with a body is there. If it says yes, the handler begins at once and receiveBody reads
+// from the connection. The state at +8 is 0 for any other request, 1 for a body with a length, 2
+// for one in chunks, 3 when all of it has come and 4 when it is broken. At +16 stands how much of
+// a length is left, +24 and +32 are the bounds of what waits for the handler, +40 and +48 those of
+// what the client has sent behind the body, +56 counts the bytes since the time of the request
+// began anew, from +64 on stands the record of __httpChunks, and +96 is 1 when the connection can
+// stay after the whole body.
+fn __bodyInParts(block: Int, code: Int) {
+    __beforeServer("bodyInParts")
+    if __word(__PARTS) == 0 { __store(__PARTS, __room(104)) } else { __dropPair(__word(__word(__PARTS))) }
+    __fill(__word(__PARTS), 0, 104)
+    __store(__word(__PARTS), __pairOf(block, code))
+}
+
+// Whether the handler wants to read this body itself, of which `used - header` bytes are there.
+fn __partsWanted(fd: Int, header: Int, used: Int, length: Int) -> Bool {
+    let parts = __word(__PARTS)
+    if parts == 0 || length == 0 { return false }
+    __requestBegins(fd)
+    // The rule cannot answer or add a header.
+    __store(__ANSWER_MODE, 9)
+    let wanted = __call(__word(parts), __httpRequest(__bytes(0, 0))) != 0
+    __requestEnds()
+    __requestLeft()
+    if !wanted { return false }
+    __fill(parts + 8, 0, 96)
+    __store(parts + 8, if length == -2 { 2 } else { 1 })
+    __store(parts + 16, __word(__BODY_SIZE))
+    __store(parts + 96, __word(__KEEP_ALIVE))
+    // As long as something is still to come, nobody knows where the next request begins.
+    __store(__KEEP_ALIVE, 0)
+    __partArrives(parts, __word(__INPUT_BUFFER) + header, used - header)
+    return true
+}
+
+// Take in the next n bytes of the client, which stay where they are.
+fn __partArrives(parts: Int, p: Int, n: Int) {
+    var size = n
+    var over = false
+    if __word(parts + 8) == 1 {
+        size = __min(n, __word(parts + 16))
+        __store(parts + 16, __word(parts + 16) - size)
+        over = __word(parts + 16) == 0
+        __store(parts + 40, p + size)
+    } else {
+        // The limits of a body and of the bytes around its chunks are up to the handler.
+        __store(parts + 80, 0)
+        __store(parts + 88, 0)
+        let state = __httpChunks(parts + 64, p, 0, n, p, 1099511627776)
+        size = __word(parts + 80)
+        over = state == 1
+        if state < 0 { __store(parts + 8, 4) }
+        __store(parts + 40, p + __word(__CHUNKS_END))
+    }
+    __store(parts + 24, p)
+    __store(parts + 32, p + size)
+    __store(parts + 48, p + n)
+    if over { __partsOver(parts) }
+}
+
+// All of the body has come. A head that has left already says that the connection ends.
+fn __partsOver(parts: Int) {
+    __store(parts + 8, 3)
+    if __word(__ANSWER_MODE) == 0 { __store(__KEEP_ALIVE, __word(parts + 96)) }
+}
+
+// The next bytes of the body, none at its end. What is there comes at once.
+fn __receiveBody(most: Int, wait: Int) -> Int {
+    let late = __badWait(wait, 0)
+    if late != 0 { return __error(late) }
+    if most < 1 || most > 16777216 { return __error(__found("expected a size of 1 to 16777216 bytes", most)) }
+    let parts = __word(__PARTS)
+    let fd = __word(__CLIENT) - 1
+    if fd < 0 || parts == 0 || __word(parts + 8) == 0 { return __success(__bytes(0, 0), 1) }
+    let e = __httpEntry(fd)
+    let end = __nanos() + wait * 1000000
+    while __word(parts + 24) == __word(parts + 32) {
+        let state = __word(parts + 8)
+        if state == 3 { return __success(__bytes(0, 0), 1) }
+        if state == 4 { return __error("the body of this request is broken") }
+        if __word(__EXPECTS) != 0 {
+            __store(__EXPECTS, 0)
+            if __word(__ANSWER_MODE) == 0 { __httpTell(fd, __httpGoOn(), false) }
+        }
+        let room = if state == 1 { __min(16384, __word(parts + 16)) } else { 16384 }
+        let n = __clientRead(fd, e, __word(__BODY_BUFFER), room)
+        if n > 0 {
+            __partArrives(parts, __word(__BODY_BUFFER), n)
+            __partsGoOn(parts, n)
+        } else if n == -11 {
+            if wait == 0 || !__linkReady(fd, 1, end) { return __error("timed out") }
+        } else if n != -4 { return __error("the client has gone") }
+    }
+    let have = __min(most, __word(parts + 32) - __word(parts + 24))
+    // A full buffer is a sign that there is more, which can come straight to its place.
+    let more = if have == 16384 && __word(parts + 8) == 1 { __min(__min(most, 262144) - have, __word(parts + 16)) } else { 0 }
+    let data = __bytes(have + more, 0)
+    __copy(__addr(data, 0), __word(parts + 24), have)
+    __store(parts + 24, __word(parts + 24) + have)
+    var got = 0
+    var n = 1
+    while got < more && n > 0 {
+        n = __clientRead(fd, e, __addr(data, 0) + have + got, more - got)
+        if n > 0 { got += n }
+    }
+    if got > 0 {
+        __partsGoOn(parts, got)
+        __store(parts + 16, __word(parts + 16) - got)
+        if __word(parts + 16) == 0 { __partsOver(parts) }
+    }
+    return __success(if got == more { data } else { __take(data, have + got) }, 1)
+}
+
+// The time limit of the request counts from the last 4 KiB on. So a large upload can take long,
+// and one that only drips cannot.
+fn __partsGoOn(parts: Int, n: Int) {
+    __store(parts + 56, __word(parts + 56) + n)
+    if __word(parts + 56) < 4096 { return }
+    __store(parts + 56, 0)
+    __timeAnew()
+}
+
+// The handler has ended. What came behind the body is the beginning of the next request.
+fn __partsEnd() {
+    let parts = __word(__PARTS)
+    if parts == 0 || __word(parts + 8) == 0 { return }
+    let whole = __word(parts + 8) == 3
+    __store(parts + 8, 0)
+    __store(__REQUEST_SIZE, 0)
+    let size = __word(parts + 48) - __word(parts + 40)
+    __store(__INPUT_SIZE, if whole { size } else { 0 })
+    if whole { __copy(__word(__INPUT_BUFFER), __word(parts + 40), size) }
+}
+
+// A header behind the last part of an answer. The lines stand where those of the head stood, which
+// has left. False when this client cannot get any.
+fn __sendTrailer(name: Int, value: Int) -> Bool {
+    let mode = __word(__ANSWER_MODE)
+    if __word(__CLIENT) != 0 && mode != 1 && mode != 2 && mode != 3 { __end("sendTrailer needs startStream without a length before it") }
+    if __word(__TRAILERS) == 0 { __store(__EXTRA_HEADERS, 0) }
+    __store(__TRAILERS, 1)
+    __store(__ANSWER_MODE, 0)
+    let problem = __headerProblem(name, value, 0)
+    __store(__ANSWER_MODE, mode)
+    if problem != 0 { __end(problem) }
+    return mode == 1
+}

@@ -4,7 +4,7 @@ type Type =
 	| { name: string; kind: "record"; fields: Field[] }
 	| { name: string; kind: "enum"; tag: string | null; variants: { json: string; fields: Field[] }[] };
 export type Api = {
-	functions: { name: string; signature: string; parameters: { name: string; type: string }[]; result: string | null }[];
+	functions: { name: string; signature: string; parameters: { name: string; type: string }[]; result: string | null; effects: string[] }[];
 	types: Type[];
 };
 
@@ -25,7 +25,7 @@ export function declarations(api: Api) {
 		for (const t of api.types)
 			if (fieldsOf(t).some((f) => f.optional || named(f.type).some((n) => loose.has(n)))) loose.add(t.name);
 	}
-	const taken = new Set(["DuorynError"]);
+	const taken = new Set(["DuorynError", "BrowserFiles"]);
 	const names = new Map<string, string>();
 	const nameOf = (type: string, given: boolean) => {
 		const id = type + (given && loose.has(type) ? " given" : "");
@@ -70,8 +70,20 @@ export function declarations(api: Api) {
 export class DuorynError extends Error {
 	readonly failed: boolean;
 }
-/** The functions of the library, for its .wasm file as a module. */
-export default function load(module: WebAssembly.Module): {
+/** Files of a website under a name, for a dedicated worker. */
+export interface BrowserFiles {
+	/** Closes them, so that another page or worker can have them. Call \`close(library)\` before and wait for the end. */
+	close(): Promise<void>;
+}
+/**
+ * Opens them. Only one worker at a time can have a name, any other one gets an error at once.
+ * A single call of a function can make as many new files as spare says, usually 64.
+ */
+export function browserFiles(name: string, options?: { spare?: number }): Promise<BrowserFiles>;
+/** Closes the files of a library and gives its locks back. Nobody can call it after that. */
+export function close(library: ReturnType<typeof load>): void;
+/** The functions of the library, for its .wasm file as a module. In a browser it needs files when it works with them. */
+export default function load(module: WebAssembly.Module, files?: BrowserFiles): {
 ${functions}};
 `;
 }
