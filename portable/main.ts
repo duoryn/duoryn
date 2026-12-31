@@ -84,10 +84,7 @@ function main([cmd, file, ...rest]: string[]) {
 		'\nif (!runWorker()) runApplication(Buffer.from("' +
 		bytes +
 		'","base64"),process.argv.slice(2))\n';
-	if (existsSync(output!) && !readFileSync(output!, "utf8").startsWith(mark))
-		throw Error("another file has this name, choose a new one with -o: " + output);
-	writeFileSync(output!, script);
-	console.log(output);
+	replace(output!, Buffer.from(script), (earlier) => earlier.toString("utf8", 0, mark.length) === mark);
 }
 
 // The compiler knows paths with / alone. C:\\work stands there as /C:/work.
@@ -110,25 +107,28 @@ const project: Reader = {
 	},
 };
 
-// The same file that Duoryn on Linux makes. Only an earlier build is replaced.
+// The same file that Duoryn on Linux makes
 function writeProgram(output: string, image: Uint8Array) {
 	if (/\.(exe|js|cmd)$/i.test(output)) throw Error("Expected a name ending in .mjs for a program that runs here, or another one for a program for Linux.");
-	// The file stays open from the look at it until its end, so nobody can exchange it in between.
+	replace(output, image, (earlier) => earlier.toString("latin1").endsWith("\nDuoryn ELF v1\n"), 0o755);
+}
+
+// Only an earlier build is replaced. The file stays open from the look at it until its end, so nobody can exchange it in between.
+function replace(output: string, content: Uint8Array, isBuild: (earlier: Buffer) => boolean, mode?: number) {
 	let file: number;
 	let earlier = false;
 	try {
-		file = openSync(output, "wx", 0o755);
+		file = openSync(output, "wx", mode);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		file = openSync(output, "r+");
 		earlier = true;
 	}
 	try {
-		if (earlier && !readFileSync(file).toString("latin1").endsWith("\nDuoryn ELF v1\n"))
-			throw Error("another file has this name, choose a new one with -o: " + output);
+		if (earlier && !isBuild(readFileSync(file))) throw Error("another file has this name, choose a new one with -o: " + output);
 		ftruncateSync(file);
-		for (let at = 0; at < image.length; ) at += writeSync(file, image, at, image.length - at, at);
-		fchmodSync(file, 0o755);
+		for (let at = 0; at < content.length; ) at += writeSync(file, content, at, content.length - at, at);
+		if (mode !== undefined) fchmodSync(file, mode);
 	} finally {
 		closeSync(file);
 	}
