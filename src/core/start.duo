@@ -144,6 +144,36 @@ fn __send(fd: Int, p: Int, n: Int) {
     }
 }
 
+// A number in the table of places, and what follows behind it
+fn __tableNumber(at: Int) -> Int {
+    var value = __byte(at)
+    var p = at
+    var scale = 1
+    while __byte(p) > 127 {
+        p += 1
+        scale *= 128
+        value += scale * (__byte(p) - 1)
+    }
+    return value
+}
+fn __tableNext(at: Int) -> Int {
+    var p = at
+    while __byte(p) > 127 { p += 1 }
+    return p + 1
+}
+fn __notePlace(at: Int, name: Int, line: Int) -> Int {
+    var scale = 1
+    while line / scale > 9 { scale *= 10 }
+    var end = __note(__note(at, __tableNext(name), __tableNumber(name)), ":" + 24, 1)
+    while scale > 0 {
+        let digit = 48 + line / scale % 10
+        __store(__POLL, digit)
+        end = __note(end, __POLL, 1)
+        scale /= 10
+    }
+    return end
+}
+
 // Read the cold call-site map only on a trap. Runtime frames have no source
 // entries. The innermost call of the program stands before the message, and
 // the calls that led to it follow, so a failure inside a library also names
@@ -159,43 +189,53 @@ fn __printFailure(msg: Int, outside: Bool) {
     var frame = __framePointer()
     let base = __word(__IMAGE)
     let end = base + __word(base + 96) - 23
-    let top = __word(__STACK_START)
+    let table = base + __word(end)
+    let own = __word(__FIBER)
+    // The record of a function of runTogether stands above its stack.
+    let top = if own != 0 && __word(own + 80) != 0 { own } else { __word(__STACK_START) }
     var shown = 0
     var last = 0
     var place = 0
     var size = 0
     var file = 0
-    var name = 0
     for depth in 0..4096 {
         if frame <= 0 || frame > top - 16 || shown > 12 { break }
         let address = __word(frame + 8) - base
-        var site = end
-        if address != last {
-            site = base + __word(end)
-            while site < end && __word(site) % 4294967296 != address { site += 8 + __word(site) / 4294967296 }
-        }
-        while site < end && __word(site) % 4294967296 == address {
-            let n = __word(site) / 4294967296
-            if outside && file == 0 {
-                file = site + 8
-                name = __find(file, file + n, 58) - file + 1
+        var site = if address == last { end } else { table }
+        var here = 0
+        var name = 0
+        var line = 0
+        while site < end && here <= address {
+            // See linkLocations of the compiler.
+            let step = __tableNumber(site)
+            site = __tableNext(site)
+            here += step / 2
+            if step % 2 == 1 {
+                let known = __tableNumber(site)
+                site = __tableNext(site)
+                name = if known == 0 { site } else { table + known }
+                if known == 0 { site = __tableNext(site) + __tableNumber(site) }
             }
-            if outside && shown == 0 && n >= name && __differ(file, site + 8, name) == name {
+            let more = __tableNumber(site)
+            site = __tableNext(site)
+            line += if more % 2 == 0 { more / 2 } else { -(more / 2) - 1 }
+            if here != address { continue }
+            if outside && file == 0 { file = name }
+            if outside && shown == 0 && name == file {
                 // A line of the module itself
             } else if shown == 0 {
-                at = __note(at, site + 8, n)
+                at = __note(__notePlace(at, name, line), ": " + 24, 2)
                 first = __note(at, __start(msg), __word(msg))
                 __calm(at, first, true)
                 at = first
                 shown = 1
-            } else if n != size || __differ(place, site + 8, n) < n {
-                at = __note(__note(__note(at, "  called from " + 24, 14), site + 8, n - 2), "\n" + 24, 1)
+            } else if name != place || line != size {
+                at = __note(__notePlace(__note(at, "  called from " + 24, 14), name, line), "\n" + 24, 1)
                 shown += 1
-                place = site + 8
-                size = n
+                place = name
+                size = line
             }
             last = address
-            site += 8 + n
         }
         let caller = __word(frame)
         if caller <= frame { break }

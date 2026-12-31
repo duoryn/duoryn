@@ -1,0 +1,96 @@
+// Files, folders and shared memory. The portable edition has to give the same answers as Linux,
+// see portable/files-check.ts. The argument is an empty folder.
+
+fn said<T>(result: Result<T>, folder: Text) -> Text {
+    return match result { Ok(_) { "ok" } Err(why) { "error: " + why.replace(folder, "HERE") } }
+}
+
+fn folders(f: Text) -> Result<Bool> uses files, console {
+    print(said(createDir(f + "/a/b/c"), f), said(createDir(f + "/a/b"), f), toJson(listDir(f + "/a")?), said(createDir(f + "/a/b/c/../d"), f))
+    print(toJson(listDir(f + "/a/b").getOr([]).sorted()), said(listDir(f + "/none"), f))
+    print(writeFile(f + "/a/one", "first").isOk(), readText(f + "/a/one", 100)?, writeFile(f + "/a/one", "second, longer").isOk(), readText(f + "/a/one", 100)?, toJson(listDir(f + "/a").getOr([]).sorted()))
+    print(said(writeFile(f + "/none/x", "a"), f), said(writeFile(f + "/a/b", "a"), f), said(readText(f + "/a", 9), f), said(readText(f + "/a/one", 5), f))
+    print(appendFile(f + "/a/two", "x\n").isOk(), appendFile(f + "/a/two", "y\n").isOk(), readText(f + "/a/two", 100)?)
+    let info = fileInfo(f + "/a/one")?
+    print(info[0], info[2], info[1] > 1700000000000, fileInfo(f + "/a")?[2], said(fileInfo(f + "/a/three"), f))
+    print(renameFile(f + "/a/one", f + "/a/two").isOk(), readText(f + "/a/two", 100)?, said(renameFile(f + "/a/one", f + "/a/two"), f), said(renameFile(f + "/a/two", f + "/a/b"), f), said(renameFile(f + "/a", f + "/a/b/z"), f))
+    print(said(deleteDir(f + "/a"), f), deleteDir(f + "/a/b/c").isOk(), said(deleteFile(f + "/a/b"), f).len > 5, deleteFile(f + "/a/two").isOk(), said(deleteFile(f + "/a/two"), f))
+    let space = diskSpace(f)?
+    print(space[0] > space[1] && space[1] > 0, said(diskSpace(f + "/none"), f))
+    print(tryLockFile(f + "/lock", true)?, said(tryLockFile(f + "/lock", true), f))
+    unlockFile()
+    print(tryLockFile(f + "/lock", false)?)
+    unlockFile()
+    var names = emptyList<Text>()
+    for i in 0..1500 {
+        names.push("a name with ünicode " + intText(i))
+        writeFile(f + "/a/b/" + names[i], "")?
+    }
+    print(listDir(f + "/a/b")?.sorted() == names.sorted(), readRange(f + "/lock", 0, 5)?.len)
+    return Ok(true)
+}
+
+fn openFiles(f: Text) -> Result<Bool> uses files, console {
+    let a = openFile(f + "/data", true)?
+    print(writeAt(a, 100000, "end").isOk(), openSize(a)?, readAt(a, 99998, 100)?.len, readAt(a, 5, 3)? == bytes(3), readAt(a, 200000, 3)?.len)
+    let b = openFile(f + "/data", false)?
+    print(readAt(b, 100000, 3)?.asText(), said(writeAt(b, 0, "x"), f), said(resizeFile(b, 3), f), writeAt(a, 100001, "ND").isOk(), readAt(b, 100000, 3)?.asText())
+    print(resizeFile(a, 100001).isOk(), openSize(b)?, resizeFile(a, 100010).isOk(), readAt(b, 100000, 100)? == "e".asBytes() + bytes(9), syncFile(a).isOk(), reserveFile(a, 200000).isOk(), openSize(a)?)
+    print(closeFile(a).isOk(), said(readAt(a, 0, 1), f), said(closeFile(a), f), readAt(b, 100000, 1)?.asText(), closeFile(b).isOk(), said(openFile(f, false), f), said(openFile(f + "/none/x", true), f))
+    let many = bytes(3000000, 7)
+    writeFile(f + "/big", many)?
+    print(readFile(f + "/big", 3000000)? == many, fileBytes(f + "/big", 2999990, 100)? == bytes(10, 7))
+    return Ok(true)
+}
+
+fn mapped(f: Text) -> Result<Bool> uses files, console, workspace {
+    let a = openFile(f + "/pages", true)?
+    resizeFile(a, 40960)?
+    writeAt(a, 5000, "in the file")?
+    let far = 1073741824
+    print(mapShared(a, 0, far, 40960).isOk(), mapShared(a, 4096, far * 3, 8192).isOk())
+    print(sharedBytes(far + 5000, 11).asText(), sharedBytes(far * 3 + 904, 11).asText())
+    setSharedBytes(far + 5000, "IN")
+    setSharedInt(far * 3 + 4092, 72623859790382856)
+    print(sharedBytes(far * 3 + 904, 11).asText(), readAt(a, 5000, 11)?.asText(), sharedInt(far + 8188), sharedNumber(far + 8191, 2))
+    writeAt(a, 5003, "THE")?
+    print(sharedBytes(far + 5000, 11).asText(), sharedBytes(far * 3 + 904, 11).asText(), syncFile(a).isOk(), readRange(f + "/pages", 5000, 11)?.asText())
+    let b = openFile(f + "/pages", false)?
+    print(readAt(b, 8188, 8)?.intAt(0), closeFile(a).isOk(), sharedAdd(far, 41), sharedAdd(far * 3, 1), sharedSwap(far, 41, 42), sharedSwap(far, 41, 43), sharedInt(far))
+    print(unmapShared(far, 40960).isOk(), sharedBytes(far + 5000, 11) == bytes(11), sharedBytes(far * 3 + 904, 11).asText(), readAt(b, 0, 8)?.intAt(0))
+    // A file that is open for reading gives a part that can only be read.
+    print(unmapShared(far * 3, 8192).isOk(), mapShared(b, 4096, 0, 4096).isOk(), sharedBytes(904, 11).asText(), closeFile(b).isOk(), said(mapShared(b, 0, 8192, 4096), f))
+    let c = openFile(f + "/pages", true)?
+    print(said(mapShared(c, 36864, 8192, 8192), f), mapShared(c, 0, 1048576, 40960).isOk())
+    for i in 0..10 { setSharedInt(1048576 + 4096 * i, i + 1) }
+    moveShared(1048576 + 4096, 1048576 + 8000, 9000)
+    clearShared(1048576 + 100, 5000)
+    dropShared(1048576 + 36864, 4096)
+    var sums = emptyList<Int>()
+    for i in 0..10 { sums.push(sharedInt(1048576 + 4096 * i)) }
+    print(toJson(sums), sharedInt(1048576 + 8000), compareShared(1048576, 8, bytes(8)), compareShared(1048576, 8, bytes(1, 1) + bytes(7)), compareShared(1048576, 1, bytes(1, 2)))
+    print(writeShared(c, 20001, 1048576, 9000).isOk(), readShared(c, 0, far, 50000)?, sharedInt(far + 20001), sharedInt(1048576 + 20001), sharedInt(far + 24000))
+    print(dot8Shared(1048576, bytes(4096, 1)), closeFile(c).isOk())
+    return Ok(true)
+}
+
+fn main() uses files, args, console, workspace {
+    let f = arg(0)
+    folders(f)?
+    openFiles(f)?
+    mapped(f)?
+    if argCount() > 1 {
+        // Nothing of this may reach the disk of a portable program.
+        let secret = openFile("/dev/shm/duoryn-secret", true)?
+        resizeFile(secret, 8192)?
+        print(mapShared(secret, 0, 2147483648, 8192).isOk())
+        setSharedBytes(2147483648, "this stays in memory")
+        writeAt(secret, 5000, "and so does this")?
+        syncFile(secret)?
+        print(readAt(secret, 0, 20)?.asText(), sharedBytes(2147483648 + 5000, 16).asText(), listDir("/dev/shm")?.contains("duoryn-secret"), said(renameFile("/dev/shm/duoryn-secret", f + "/out"), f), closeFile(secret).isOk())
+        writeFile("/dev/shm/../shm/duoryn-other", "nor this")?
+        print(fileInfo("/dev/shm/duoryn-other")?[0], readRange("/dev/shm/duoryn-secret", 0, 20)?.asText())
+        deleteFile("/dev/shm/duoryn-other")?
+        deleteFile("/dev/shm/duoryn-secret")?
+    }
+}

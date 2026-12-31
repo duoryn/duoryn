@@ -105,7 +105,8 @@ fn becomeProgram(c: Command) -> Result<Int> uses process { return replaceProgram
 /// What a program may still use after `confine`. Files and folders with all that is in
 /// them: `reads` to read, `programs` to read and to start programs from, `writes` to read and
 /// to change. `listens` and `connects` are TCP ports. With `anyConnection` it can connect to
-/// every port. `memory` is the most that each process can have for its data, in bytes, or 0.
+/// every port. `memory` is the most that each process can have for its data, in bytes, or 0. With `keepsRights`
+/// nobody inside can change the rights, owner, times or attributes of a file by its path.
 record Room {
     reads: List<Text> = []
     programs: List<Text> = []
@@ -114,6 +115,7 @@ record Room {
     connects: List<Int> = []
     anyConnection: Bool = false
     memory: Int = 0
+    keepsRights: Bool = false
 }
 
 /// From now on this program and all programs that it starts can use only what the room has,
@@ -123,8 +125,11 @@ record Room {
 /// user and to no file, Multipath TCP and programs with 32 bits do not work inside.
 /// Not limited are UDP, sockets with a file name, and listening at a port that the system chooses. Of
 /// files outside a program can still learn whether they exist, their size and times, and it can change
-/// the rights and times of those that belong to its user. It can also give other programs of this user a
-/// lower priority. Against these, start the program as a user of its own.
+/// the rights, times and attributes of those that belong to its user. `keepsRights: true` refuses these changes by
+/// a path, also for the files inside. So `chmod`, `install`, `cp -a` and whole folders that `tar` unpacks or Node.js
+/// copies give an error there, and copying a file works. A program can still change them for a file that it has
+/// opened, so also for one that it may only read. It can also give other programs of this user a lower priority.
+/// Against that, start the program as a user of its own.
 /// The kernel keeps all this, without a special user. An error on Linux before 6.12.
 /// `endConfined()` ends all that still runs inside, also what has gone to the background.
 fn confine(room: Room) -> Result<Bool> uses process {
@@ -132,5 +137,5 @@ fn confine(room: Room) -> Result<Bool> uses process {
     let paths = room.reads + room.programs + room.writes
     let uses = filledList(room.reads.len, 1) + filledList(room.programs.len, 2) + filledList(room.writes.len, 3)
     let ports = room.listens.map(port => port + 65536) + (if room.anyConnection { emptyList<Int>() } else { room.connects.map(port => port + 131072) })
-    return confineProgram(paths, uses, ports, if room.anyConnection { 1 } else { 3 }, max(0, room.memory))
+    return confineProgram(paths, uses, ports, (if room.anyConnection { 1 } else { 3 }) + (if room.keepsRights { 4 } else { 0 }), max(0, room.memory))
 }

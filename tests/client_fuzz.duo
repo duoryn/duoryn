@@ -10,6 +10,7 @@ record Ask {
     size: Int
     millis: Int
     most: Int
+    http2: Bool = false
 }
 
 record Got {
@@ -17,6 +18,7 @@ record Got {
     headers: Int
     digest: Text
     problem: Text
+    trailers: Int = 0
 }
 
 record Batch {
@@ -41,6 +43,7 @@ fn run(asks: List<Ask>) -> Batch uses connect, files, clock, random {
         r.roots = ask.roots
         r.timeoutMillis = ask.millis
         r.maxBytes = ask.most
+        r.http2 = ask.http2
         requests.push(r)
     }
     let start = monotonicNanos()
@@ -49,7 +52,7 @@ fn run(asks: List<Ask>) -> Batch uses connect, files, clock, random {
     var results = emptyList<Got>()
     for answer in answers {
         match answer {
-            Ok(a) { results.push(Got { status: a.status, headers: a.headers.len, digest: hexText(sha256(a.body)), problem: "" }) }
+            Ok(a) { results.push(Got { status: a.status, headers: a.headers.len, digest: hexText(sha256(a.body)), problem: "", trailers: a.trailers.len }) }
             Err(reason) { results.push(Got { status: 0, headers: 0, digest: "", problem: reason }) }
         }
     }

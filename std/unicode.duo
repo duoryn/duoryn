@@ -1,3 +1,6 @@
+use compress
+use crypto
+
 /// Letters without the marks above and below them, for searches that find `Émile` when
 /// somebody types `emile`. For capitals and small letters of all languages there are
 /// `text.upper()` and `text.lower()`, which need no module.
@@ -29,6 +32,178 @@ fn plainLetters(text: Text) -> Text {
     out += data.slice(from, data.len)
     return out.asText()
 }
+
+/// The same text always as the same characters, for a comparison, a key or a signature: `é`
+/// is one character or an `e` with a mark behind it, and both look alike. This is the form
+/// NFC, with one character where there is one. It is the usual form on the web.
+fn nfc(text: Text) -> Text { return normalized(text, 768, false, true) }
+
+/// The form NFD, with every mark as a character of its own.
+fn nfd(text: Text) -> Text { return normalized(text, 192, false, false) }
+
+/// The form NFKC, which also makes the usual letters from others with the same meaning:
+/// `ﬁ` becomes `fi`, `²` becomes `2` and `Ａ` becomes `A`. It is for names and searches,
+/// not for a text that somebody reads again.
+fn nfkc(text: Text) -> Text { return normalized(text, 160, true, true) }
+
+/// The form NFKD: like NFKC, with every mark as a character of its own.
+fn nfkd(text: Text) -> Text { return normalized(text, 160, true, false) }
+
+// Characters below `first` stay as they are.
+private fn normalized(text: Text, first: Int, compatible: Bool, joined: Bool) -> Text {
+    if text.isAscii() { return text }
+    let codes = codesOf(text)
+    if codes.all(code => code < first) { return text }
+    var apart = emptyList<Int>()
+    for code in codes { apart = withParts(apart, code, compatible) }
+    let ordered = inOrder(apart)
+    var out = bytes(0)
+    for code in if joined { withPairs(ordered) } else { ordered } { out += character(code) }
+    return out.asText()
+}
+
+private fn codesOf(text: Text) -> List<Int> {
+    let data = text.asBytes()
+    var codes = emptyList<Int>()
+    var i = 0
+    while i < data.len {
+        let first = data[i]
+        let size = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        var code = if size == 1 { first } else { first % if size == 2 { 32 } else if size == 3 { 16 } else { 8 } }
+        for k in 1..size { code = code * 64 + data[i + k] % 64 }
+        codes.push(code)
+        i += size
+    }
+    return codes
+}
+
+// The syllables of Korean follow a rule: 19 first letters, 21 vowels and 27 last letters or none.
+private fn withParts(before: List<Int>, code: Int, compatible: Bool) -> List<Int> {
+    var out = before
+    if code >= 44032 && code < 55204 {
+        let place = code - 44032
+        out.push(4352 + place / 588)
+        out.push(4449 + place % 588 / 28)
+        if place % 28 > 0 { out.push(4519 + place % 28) }
+        return out
+    }
+    let known = partsWord(code)
+    let count = known / 1024 % 64
+    if count == 0 || known / 512 % 2 == 1 && !compatible {
+        out.push(code)
+        return out
+    }
+    for i in 0..count { out = withParts(out, PARTS.codes[known / 65536 + i], compatible) }
+    return out
+}
+
+// Marks behind a letter stand in the order of their classes. Those of one class keep theirs.
+private fn inOrder(codes: List<Int>) -> List<Int> {
+    var out = codes
+    var from = 0
+    while from < codes.len {
+        var end = from
+        var sorted = true
+        while end < codes.len && classOf(codes[end]) > 0 {
+            if end > from && classOf(codes[end]) < classOf(codes[end - 1]) { sorted = false }
+            end += 1
+        }
+        if !sorted {
+            let marks = codes.slice(from, end).sortedBy(code => classOf(code))
+            for i in 0..marks.len { out[from + i] = marks[i] }
+        }
+        from = end + 1
+    }
+    return out
+}
+
+// A letter takes in the marks behind it, except one behind another mark of the same class or a higher one.
+private fn withPairs(codes: List<Int>) -> List<Int> {
+    var out = emptyList<Int>()
+    var letter = -1
+    var last = 0
+    for code in codes {
+        let class = classOf(code)
+        let pair = if letter >= 0 && (last == 0 || last < class) { pairOf(out[letter], code) } else { 0 }
+        if pair != 0 { out[letter] = pair } else {
+            if class == 0 { letter = out.len }
+            last = class
+            out.push(code)
+        }
+    }
+    return out
+}
+
+private fn pairOf(first: Int, second: Int) -> Int {
+    if first >= 4352 && first < 4371 && second >= 4449 && second < 4470 { return 44032 + ((first - 4352) * 21 + second - 4449) * 28 }
+    if first >= 44032 && first < 55204 && (first - 44032) % 28 == 0 && second > 4519 && second < 4547 { return first + second - 4519 }
+    return PARTS.pairs.getOr(first * 2097152 + second, 0)
+}
+
+private fn classOf(code: Int) -> Int { return partsWord(code) % 256 }
+
+// What is known about characters. For every 128 of them `pages` has the place in `words`,
+// where all characters without parts share the first page. A word has the class of a mark,
+// then 1 for a pair and 1 for parts of NFKC and NFKD only, the count of the parts from bit 10
+// on, and from bit 16 on their place in `codes`.
+private record Parts { pages: List<Int>, words: List<Int>, codes: List<Int>, pairs: Map<Int, Int> }
+
+private fn partsWord(code: Int) -> Int { return PARTS.words[PARTS.pages[code / 128] + code % 128] }
+
+private const PARTS: Parts = readParts()
+
+private fn readParts() -> Parts {
+    let data = unpackedParts()
+    var pages = filledList(8704, 0)
+    var words = filledList(128, 0)
+    var codes = emptyList<Int>()
+    var pairs = emptyMap<Int, Int>()
+    var at = 0
+    var code = 0
+    var part = 0
+    while at < data.len {
+        var numbers = [0, 0, 0]
+        for i in 0..3 {
+            let next = partsNumber(data, at)
+            numbers[i] = next.value
+            at = next.end
+        }
+        code += numbers[0]
+        if pages[code / 128] == 0 {
+            pages[code / 128] = words.len
+            words += filledList(128, 0)
+        }
+        words[pages[code / 128] + code % 128] = numbers[1] + 256 * numbers[2] + 65536 * codes.len
+        for _ in 0..numbers[2] / 4 {
+            let next = partsNumber(data, at)
+            at = next.end
+            part += if next.value % 2 == 0 { next.value / 2 } else { -(next.value / 2) - 1 }
+            codes.push(part)
+        }
+        if numbers[2] % 2 == 1 { pairs.put(codes[codes.len - 2] * 2097152 + part, code) }
+    }
+    return Parts { pages: pages, words: words, codes: codes, pairs: pairs }
+}
+
+private record PartsNumber { value: Int, end: Int }
+
+private fn partsNumber(data: Bytes, start: Int) -> PartsNumber {
+    var value = 0
+    var scale = 1
+    var at = start
+    while data[at] > 127 {
+        value += scale * (data[at] - 128)
+        scale *= 128
+        at += 1
+    }
+    return PartsNumber { value: value + scale * data[at], end: at + 1 }
+}
+
+// scripts/unicode_tables.py writes it.
+private fn unpackedParts() -> Bytes { return decompress("raw", fromBase64(PARTS_PACKED).getOr(bytes(0)), PARTS_SIZE).getOr(bytes(0)) }
+
+private const PARTS_SIZE: Int = 34425
+private const PARTS_PACKED: Text = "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"
 
 // What a character becomes: another one or itself
 private fn plain(code: Int) -> Int {

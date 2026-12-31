@@ -1,13 +1,14 @@
 """Altered handshakes, records and certificates against the TLS client.
 
-A small TLS 1.3 server lets a test change every message before or after it is
-protected. No change may crash the client, hang it or make it accept what the
+Small servers for TLS 1.3 and 1.2 let a test change every message before or after it
+is protected. No change may crash the client, hang it or make it accept what the
 signature, the Finished message or the keys protect. Needs the Python package
 `cryptography` and the openssl command.
 
     python3 -B tests/tls_fuzz.py --seconds 60 --seed 1
 """
 import argparse
+import calendar
 import collections
 import concurrent.futures
 import datetime
@@ -26,6 +27,7 @@ import threading
 import time
 
 from cryptography import x509
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
@@ -34,6 +36,9 @@ import mlkem
 from opened import opened
 
 DUO = Path(__file__).resolve().parents[1] / "duoryn"
+# The suites of TLS 1.2 for ECDSA, and with 4 more those for RSA, except for the last: there it is 1 less.
+OLD = {0xc02b: ("sha256", 16, AESGCM), 0xc02c: ("sha384", 32, AESGCM), 0xcca9: ("sha256", 32, ChaCha20Poly1305)}
+OLD |= {suite + (4 if suite < 0xcc00 else -1): what for suite, what in OLD.items()}
 SUITES = {0x1301: ("sha256", 16, AESGCM), 0x1302: ("sha384", 32, AESGCM), 0x1303: ("sha256", 32, ChaCha20Poly1305)}
 
 
@@ -49,16 +54,57 @@ def extension(kind, body):
     return struct.pack(">H", kind) + sized(2, body)
 
 
+class Mldsa:
+    """A key for ML-DSA in the hands of the program beneath, because not every openssl knows such keys."""
+    app = None
+
+    def __init__(self, size):
+        self.size, self.secret = size, os.urandom(32)
+        self.name = wrapped(48, wrapped(6, bytes.fromhex("6086480165030403") + bytes([{65: 18, 87: 19}[size]])))
+        self.system = wrapped(48, self.name + wrapped(3, b"\0" + self.ask("open", b"")))
+
+    def ask(self, what, data):
+        return subprocess.run([self.app, "mldsa", str(self.size), what, self.secret.hex()], input=data, capture_output=True, check=True, timeout=30).stdout
+
+    def sign(self, data):
+        return self.ask("sign", data)
+
+
+def signed(key, data):
+    """The signature within a certificate."""
+    if isinstance(key, rsa.RSAPrivateKey):
+        return key.sign(data, padding.PKCS1v15(), hashes.SHA256())
+    return key.sign(data, ec.ECDSA(hashes.SHA256())) if isinstance(key, ec.EllipticCurvePrivateKey) else key.sign(data)
+
+
+def exchanged(der, key, signer):
+    """The certificate with a key or a signature that the package cryptography cannot make."""
+    whole = next(elements(der))[1]
+    body, at = next(elements(der, whole)), 0
+    parts, at = [], whole + body[1]
+    while at < whole + body[1] + body[2]:
+        _, head, size = next(elements(der, at))
+        parts.append(der[at:at + head + size])
+        at += head + size
+    if isinstance(signer, Mldsa):
+        parts[2] = signer.name
+    if isinstance(key, Mldsa):
+        parts[6] = key.system
+    inner = wrapped(48, b"".join(parts))
+    return wrapped(48, inner + parts[2] + wrapped(3, b"\0" + signed(signer, inner)))
+
+
 class Issued:
     """A certificate with its key."""
     def __init__(self, name, by=None, kind="p256", names=("localhost",), authority=False, depth=None, limits=None):
-        self.key = (rsa.generate_private_key(65537, 2048) if kind == "rsa" else ed25519.Ed25519PrivateKey.generate() if kind == "ed25519" else
+        self.key = (Mldsa(int(kind[5:])) if kind.startswith("mldsa") else rsa.generate_private_key(65537, 2048) if kind == "rsa" else ed25519.Ed25519PrivateKey.generate() if kind == "ed25519" else
                     ec.generate_private_key(ec.SECP384R1() if kind == "p384" else ec.SECP256R1()))
         subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+        signer, spare = (by or self).key, ec.generate_private_key(ec.SECP256R1())
         now, day = datetime.datetime.now(datetime.timezone.utc), datetime.timedelta(days=1)
         self.first, self.last = now - day, now + 30 * day
         new = (x509.CertificateBuilder().subject_name(subject).issuer_name(by.issued.subject if by else subject)
-               .public_key(self.key.public_key()).serial_number(x509.random_serial_number())
+               .public_key((spare if isinstance(self.key, Mldsa) else self.key).public_key()).serial_number(x509.random_serial_number())
                .not_valid_before(self.first).not_valid_after(self.last)
                .add_extension(x509.BasicConstraints(authority, depth), True)
                .add_extension(x509.KeyUsage(not authority, False, False, False, False, authority, authority, False, False), True))
@@ -68,8 +114,11 @@ class Issued:
                 x509.IPAddress(ipaddress.ip_address(n)) if n[0].isdigit() else x509.DNSName(n) for n in names]), False)
         if limits:
             new = new.add_extension(limits, True)
-        self.issued = new.sign((by or self).key, hashes.SHA256())
+        self.issued = new.sign(spare if isinstance(signer, Mldsa) else signer, None if isinstance(signer, ed25519.Ed25519PrivateKey) else hashes.SHA256())
         self.der = self.issued.public_bytes(serialization.Encoding.DER)
+        if isinstance(self.key, Mldsa) or isinstance(signer, Mldsa):
+            self.issued = x509.load_der_x509_certificate(exchanged(self.der, self.key, signer))
+            self.der = self.issued.public_bytes(serialization.Encoding.DER)
         self.pem = self.issued.public_bytes(serialization.Encoding.PEM)
 
     def secret(self):
@@ -92,7 +141,7 @@ class Server:
         client.settimeout(wait)
         self.client, self.chain, self.key, self.suite, self.group = client, chain, key, suite, group
         self.ask, self.cookie, self.dummy = ask, cookie, dummy
-        self.name, self.size, self.cipher = SUITES[suite]
+        self.name, self.size, self.cipher = (SUITES | OLD)[suite]
         self.held, self.log, self.sending, self.receiving, self.changes, self.asked = b"", b"", None, None, 0, None
 
     def digest(self, data):
@@ -216,6 +265,8 @@ class Server:
         data = b" " * 64 + b"TLS 1.3, server CertificateVerify\0" + self.digest(self.log)
         if isinstance(self.key, rsa.RSAPrivateKey):
             scheme, seal = 0x0804, self.key.sign(data, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256())
+        elif not isinstance(self.key, ec.EllipticCurvePrivateKey):
+            scheme, seal = {65: 0x0905, 87: 0x0906}[self.key.size] if isinstance(self.key, Mldsa) else 0x0807, self.key.sign(data)
         else:
             scheme, way = (0x0403, hashes.SHA256()) if self.key.curve.key_size == 256 else (0x0503, hashes.SHA384())
             seal = self.key.sign(data, ec.ECDSA(way))
@@ -250,6 +301,111 @@ class Server:
                 raise ValueError((kind, data[:20]))
             self.receiving = self.later(self.receiving)
             self.changes, self.asked = self.changes + 1, data[4]
+
+
+class Older(Server):
+    """The same for TLS 1.2. All up to the wish for the client's part leaves without protection."""
+    marker = b""
+
+    def spread(self, secret, label, seed, size):
+        step = seed = label + seed
+        out = b""
+        while len(out) < size:
+            step = self.mac(secret, step)
+            out += self.mac(secret, step + seed)
+        return out[:size]
+
+    def parts(self, keys, front=b""):
+        """The number of a record, its nonce and what stands in front of the contents."""
+        start, number = keys[1], keys[2].to_bytes(8, "big")
+        keys[2] += 1
+        if len(start) == 12:
+            return number, (int.from_bytes(start, "big") ^ int.from_bytes(number, "big")).to_bytes(12, "big"), b""
+        return number, start + (front or number), front or number
+
+    def seal(self, kind, data, pad=0):
+        number, nonce, front = self.parts(self.sending)
+        body = front + self.sending[0].encrypt(nonce, data, number + bytes([kind]) + b"\3\3" + struct.pack(">H", len(data)))
+        return bytes([kind]) + b"\3\3" + sized(2, body)
+
+    def record(self):
+        head = self.exact(5)
+        kind, data = head[0], self.exact(int.from_bytes(head[3:], "big"))
+        if self.receiving:
+            number, nonce, front = self.parts(self.receiving, data[:8])
+            data = data[len(front):]
+            data = self.receiving[0].decrypt(nonce, data, number + head[:3] + struct.pack(">H", len(data) - 16))
+        if kind == 20 and self.next_keys:
+            self.receiving, self.next_keys = self.next_keys, None
+        if kind == 21:
+            raise Refused(data[1])
+        return kind, data
+
+    def run(self, change=lambda name, data: data, wire=lambda name, data: data):
+        self.next_keys, flight = None, b""
+        self.hello()
+        client = self.log[6:38]
+        value = os.urandom(24) + (self.marker or os.urandom(8))
+        self.session = random.choice([b"", os.urandom(32)])
+        def add(name, data):
+            nonlocal flight
+            data = change(name, data)
+            self.log += data
+            flight += data
+        add("hello", self.answer(value, extension(23, b"") + extension(0xff01, b"\0") + extension(11, b"\1\0") + extension(16, sized(2, sized(1, b"http/1.1")))))
+        add("certificate", message(11, sized(3, b"".join(sized(3, d) for d in self.chain))))
+        form = serialization.PublicFormat
+        if self.group == 29:
+            secret = x25519.X25519PrivateKey.generate()
+            mine = secret.public_key().public_bytes(serialization.Encoding.Raw, form.Raw)
+        else:
+            curve = ec.SECP256R1() if self.group == 23 else ec.SECP384R1()
+            secret = ec.generate_private_key(curve)
+            mine = secret.public_key().public_bytes(serialization.Encoding.X962, form.UncompressedPoint)
+        what = b"\3" + struct.pack(">H", self.group) + sized(1, mine)
+        way, scheme = random.choice([(hashes.SHA256(), 4), (hashes.SHA384(), 5)] + [(hashes.SHA512(), 6)] * isinstance(self.key, rsa.RSAPrivateKey))
+        if isinstance(self.key, ed25519.Ed25519PrivateKey):
+            scheme, seal = 0x0807, self.key.sign(client + value + what)
+        elif not isinstance(self.key, rsa.RSAPrivateKey):
+            scheme, seal = 256 * scheme + 3, self.key.sign(client + value + what, ec.ECDSA(way))
+        elif random.random() < .5:
+            scheme, seal = 256 * scheme + 1, self.key.sign(client + value + what, padding.PKCS1v15(), way)
+        else:
+            scheme, seal = 0x800 + scheme, self.key.sign(client + value + what, padding.PSS(padding.MGF1(way), way.digest_size), way)
+        add("exchange", message(12, what + struct.pack(">H", scheme) + sized(2, seal)))
+        if self.ask:
+            add("request", message(13, b"\1\x40" + sized(2, b"\4\3") + sized(2, b"")))
+        add("done", message(14, b""))
+        size = random.choice([16000, 16000, 1000, 50])
+        self.client.sendall(wire("hello", b"".join(self.plain(22, flight[i:i + size]) for i in range(0, len(flight), size))))
+        got = b""
+        while len(got) < (at := 7 * self.ask) + 5 or len(got) < at + 5 + got[at + 4]:
+            got += self.handshake()
+        if self.ask:
+            assert got[:7] == message(11, bytes(3))
+        theirs = got[7 * self.ask:]
+        assert theirs[0] == 16 and len(theirs) == 5 + theirs[4], theirs[:5]
+        self.log += got
+        if self.group == 29:
+            shared = secret.exchange(x25519.X25519PublicKey.from_public_bytes(theirs[5:]))
+        else:
+            shared = secret.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(curve, theirs[5:]))
+        main = self.spread(shared, b"extended master secret", self.digest(self.log), 48)
+        start = 12 if self.cipher is ChaCha20Poly1305 else 4
+        keys, n = self.spread(main, b"key expansion", value + client, 2 * (self.size + start)), self.size
+        self.next_keys = [self.cipher(keys[:n]), keys[2 * n:2 * n + start], 0]
+        self.sending = [self.cipher(keys[n:2 * n]), keys[2 * n + start:], 0]
+        last = self.handshake()
+        assert self.receiving and last == message(20, self.spread(main, b"client finished", self.digest(self.log), 12))
+        self.log += last
+        last = change("finished", message(20, self.spread(main, b"server finished", self.digest(self.log), 12)))
+        self.client.sendall(wire("flight", self.plain(20, b"\1") + self.seal(22, last)))
+
+    def read(self):
+        kind, data = self.record()
+        if kind != 23:
+            raise ValueError((kind, data[:20]))
+        return data
 
 
 # Records after the handshake. Each case has a program for the server and the
@@ -302,7 +458,7 @@ def any_sizes(s, peer):
     goodbye(s)
 
 
-for number in SUITES:
+for number in [*SUITES, 0xc02b, 0xc02c, 0xcca9]:
     for reads in ((1048576,), (65536, 16384), (16645,), (16644,), (16646, 3), (1, 7, 100000, 16384), (5000,), (16777216, 1)):
         case("end *", *reads, suite=number, wait=3000)(any_sizes)
 
@@ -343,7 +499,7 @@ def tickets_in_pieces(s, peer):
     goodbye(s)
 
 
-@case("end 3")
+@case("end 3", wait=10000)
 def empty_records(s, peer):
     s.client.sendall(b"".join(s.seal(23, b"") for _ in range(900)) + s.seal(23, b"abc"))
     peer.expect(b"abc")
@@ -364,12 +520,13 @@ def silence(s, peer):
     time.sleep(1.2)
 
 
-def sends(name, want, make):
+def sends(name, want, make, suites=(0x1301,), wait=700):
     """A case that sends some records at once."""
     def run(s, peer):
         s.client.sendall(make(s))
     run.__name__ = name
-    case(want)(run)
+    for suite in suites:
+        case(want, suite=suite, wait=wait)(run)
 
 
 def altered(record, at):
@@ -381,8 +538,9 @@ def swapped(s):
     return a + c + b
 
 
+# Some versions of the Python library need more than a second for thousands of records.
 UNEXPECTED, UNREADABLE, DAMAGED = ("TLS: " + t for t in ("unexpected message", "cannot decode message", "damaged record"))
-sends("too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)))
+sends("too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)), wait=10000)
 sends("goodbye and more", "end 3", lambda s: s.seal(23, b"abc") + s.seal(21, b"\1\0") + s.seal(23, b"later"))
 sends("altered text", "send: connection lost", lambda s: s.seal(23, b"abc") + altered(s.seal(23, b"def"), 7))
 sends("altered tag", "after 0: " + DAMAGED, lambda s: altered(s.seal(23, b"def"), -1))
@@ -404,6 +562,29 @@ sends("long alert", "after 0: " + UNREADABLE, lambda s: s.seal(21, b"\1\0\0"))
 sends("alert", "after 0: TLS refused by the server: internal error", lambda s: s.seal(21, b"\2\x50"))
 
 
+# The same with TLS 1.2, with a nonce in front of the contents and without
+BOTH = (0xc02b, 0xcca9)
+sends("old: too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)), BOTH, 10000)
+sends("old: some empty records", "send: connection lost", lambda s: b"".join(s.seal(23, b"") for _ in range(900)) + s.seal(23, b"abc") + s.seal(24, b""), BOTH, 10000)
+sends("old: goodbye and more", "end 3", lambda s: s.seal(23, b"abc") + s.seal(21, b"\1\0") + s.seal(23, b"later"), BOTH)
+sends("old: altered text", "send: connection lost", lambda s: s.seal(23, b"abc") + altered(s.seal(23, b"defghijkl"), 14), BOTH)
+for place in (0, 2, 4, 5, 12, 13, -1):
+    sends(f"old: altered at {place}", "after 0: *", lambda s, place=place: altered(s.seal(23, b"def"), place), BOTH)
+sends("old: repeated", "send: connection lost", lambda s: 2 * s.seal(23, b"abc"), BOTH)
+sends("old: swapped", "send: connection lost", swapped, BOTH)
+sends("old: too short", "after 0: " + DAMAGED, lambda s: b"\x17\x03\x03\0\x0f" + bytes(15), BOTH)
+sends("old: only a nonce and a part of the tag", "after 0: " + DAMAGED, lambda s: b"\x17\x03\x03\0\x17" + bytes(23), BOTH)
+sends("old: too much inside", "after 0: TLS: record is too large", lambda s: s.seal(23, bytes(16385)), BOTH)
+sends("old: not protected", "after 0: " + DAMAGED, lambda s: s.plain(21, b"\1\0"), BOTH)
+sends("old: late change", "after 0: " + DAMAGED, lambda s: s.plain(20, b"\1"), BOTH)
+sends("old: sealed change", "after 0: " + UNEXPECTED, lambda s: s.seal(20, b"\1"), BOTH)
+sends("old: second handshake", "after 0: " + UNEXPECTED, lambda s: s.seal(22, message(0, b"")), BOTH)
+sends("old: ticket", "after 0: " + UNEXPECTED, lambda s: s.seal(22, message(4, bytes(50))), BOTH)
+sends("old: key change of TLS 1.3", "after 0: " + UNEXPECTED, lambda s: s.seal(22, message(24, b"\0")), BOTH)
+sends("old: long alert", "after 0: " + UNREADABLE, lambda s: s.seal(21, b"\1\0\0"), BOTH)
+sends("old: alert", "after 0: TLS refused by the server: internal error", lambda s: s.seal(21, b"\2\x50"), BOTH)
+
+
 def check_records(app, folder, root, leaf):
     def once(entry):
         name, want, sizes, suite, wait, run = entry
@@ -413,7 +594,7 @@ def check_records(app, folder, root, leaf):
                 why = ""
                 client = server.accept()[0]
                 try:
-                    session = Server(client, [leaf.der], leaf.key, suite=suite)
+                    session = (Older if suite in OLD else Server)(client, [leaf.der], leaf.key, suite=suite)
                     session.run()
                     run(session, Peer(session))
                 except Exception as error:
@@ -424,7 +605,7 @@ def check_records(app, folder, root, leaf):
                     proc.kill()
                     got = "no end"
                 client.close()
-        if why or not (got == want or want == "end *" and got.startswith("end ")):
+        if why or not (got == want or want[-1] == "*" and got.startswith(want[:-1])):
             return f"WRONG {name} {sizes}: {got}, expected {want} {why}"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         wrong = [line for line in pool.map(once, CASES) if line]
@@ -458,7 +639,7 @@ def check_flights(app, folder, root, middle, leaves, seconds, rng):
     # The limit of 150 ms keeps the rounds with damaged messages short, but a busy machine can need longer for a good
     # connection. The client then says so with the alert 90. Some rounds have only good ones and a long limit, and there
     # every refusal counts.
-    results, tally, wrong, total, batch, hybrid, good, slow = [], collections.Counter(), 0, 0, 150, [], True, 0
+    results, tally, wrong, total, batch, hybrid, good, slow, older = [], collections.Counter(), 0, 0, 150, [], True, 0, []
     def serve(server):
         while True:
             try:
@@ -466,9 +647,19 @@ def check_flights(app, folder, root, middle, leaves, seconds, rng):
             except OSError:
                 return
             way = 7 if good else rng.randrange(8)
-            name = rng.choice(["hello", "settings", "certificate", "proof", "finished", "request", "retry"])
+            old = rng.random() < .5
+            name = rng.choice(["hello", "certificate", "exchange", "done", "finished", "request"] if old else ["hello", "settings", "certificate", "proof", "finished", "request", "retry"])
             leaf, touched = rng.choice(leaves), []
-            s = Server(client, [leaf.der, middle.der], leaf.key, suite=rng.choice(list(SUITES)), wait=3,
+            # TLS 1.2 has no signatures with ML-DSA.
+            while old and isinstance(leaf.key, Mldsa):
+                leaf = rng.choice(leaves)
+            if old:
+                suite = rng.choice([n for n in OLD if (n in (0xc02b, 0xc02c, 0xcca9)) != isinstance(leaf.key, rsa.RSAPrivateKey)])
+                s = Older(client, [leaf.der, middle.der], leaf.key, suite=suite, wait=3, group=rng.choice([29, 23, 24]), ask=name == "request" or rng.random() < .1)
+                if not good and rng.random() < .05:
+                    s.marker = b"DOWNGRD" + rng.choice([b"\0", b"\1"])
+                    touched.append("marker")
+            else: s = Server(client, [leaf.der, middle.der], leaf.key, suite=rng.choice(list(SUITES)), wait=3,
                        group=23 if name == "retry" or rng.random() < .15 else rng.choice([29, 29, 4588]), ask=name == "request" or rng.random() < .1,
                        cookie=rng.randbytes(rng.choice([1, 40, 2000])) if rng.random() < .1 else b"", dummy=rng.random() < .8)
             def change(at, data):
@@ -513,6 +704,7 @@ def check_flights(app, folder, root, middle, leaves, seconds, rng):
             finally:
                 client.close()
             if accepted and s.group == 4588: hybrid.append(s.suite)
+            if accepted and old: older.append(s.suite)
             results.append((touched, accepted, why))
     with socket.create_server(("127.0.0.1", 0), backlog=16) as server:
         threading.Thread(target=serve, args=(server,), daemon=True).start()
@@ -540,8 +732,59 @@ def check_flights(app, folder, root, middle, leaves, seconds, rng):
                     wrong += 1
                     print("WRONG", "in a round of good ones" if good else "", touched, "accepted" if accepted else "refused", why)
             good = total // batch % 4 == 0
-    print(f"{total} handshakes, {wrong} wrong, {slow} good ones too slow to judge, {len(hybrid)} good ones with ML-KEM:", ", ".join(f"{n} x {line}" for line, n in tally.most_common(6)))
+    print(f"{total} handshakes, {wrong} wrong, {slow} good ones too slow to judge, {len(hybrid)} good ones with ML-KEM and {len(older)} with TLS 1.2:", ", ".join(f"{n} x {line}" for line, n in tally.most_common(6)))
     return wrong
+
+
+def check_every_byte(app, folder, middle, leaf):
+    """Somebody between the two changes one byte of what a server with TLS 1.2 sends, each byte once."""
+    suite = 0xc02f if isinstance(leaf.key, rsa.RSAPrivateKey) else 0xcca9
+    seen, sizes, errors = [], {"hello": 1, "flight": 1}, []
+    def serve(server):
+        for part in sizes:
+            at = 0
+            while at < sizes[part]:
+                client, what = server.accept()[0], []
+                def wire(name, data):
+                    if name != part or at >= len(data):
+                        return data
+                    sizes[part], start = len(data), 0
+                    while start + 5 + int.from_bytes(data[start + 3:start + 5], "big") <= at:
+                        start += 5 + int.from_bytes(data[start + 3:start + 5], "big")
+                    # Only the version in front of a record without protection has no meaning.
+                    what.append(at - start in (1, 2) and (part == "hello" or start == 0))
+                    return data[:at] + bytes([data[at] ^ random.randrange(1, 256)]) + data[at + 1:]
+                accepted = False
+                try:
+                    s = Older(client, [leaf.der, middle.der], leaf.key, suite=suite, wait=3)
+                    s.run(wire=wire)
+                    accepted = s.read() == b"ping"
+                except (Refused, Closed, OSError, ValueError, AssertionError, InvalidTag):
+                    pass
+                finally:
+                    client.close()
+                if accepted and what == [False]:
+                    errors.append((part, at))
+                seen.append((part, at, accepted))
+                at += 1
+        server.close()
+    with socket.create_server(("127.0.0.1", 0), backlog=16) as server:
+        port = str(server.getsockname()[1])
+        thread = threading.Thread(target=serve, args=(server,), daemon=True)
+        thread.start()
+        while thread.is_alive():
+            done = subprocess.run([app, "hands", port, folder / "root.pem", "150", "50"], capture_output=True, text=True, timeout=60)
+            if done.returncode:
+                print("CRASH", done.returncode, done.stderr[:300], seen[-1:])
+                return 1
+    for part, at in errors:
+        print(f"WRONG: accepted with another byte {at} of the {part}")
+    passed = sum(accepted for *_, accepted in seen)
+    if len(seen) < sum(sizes.values()) or min(sizes.values()) < 40:
+        print("WRONG: not every byte was tried", len(seen), sizes)
+        return 1
+    print(f"{len(seen)} single bytes with TLS 1.2, {len(errors)} wrong, {passed} without a meaning")
+    return len(errors)
 
 
 def elements(data, at=0, end=None):
@@ -584,11 +827,15 @@ def resigned(der, key, rng):
                 out += wrapped(body[at], build(at + head, stop)) if at < place < stop else body[at:stop]
             at = stop
         return out
-    body = build(0, len(body))
-    seal = key.sign(body, padding.PKCS1v15(), hashes.SHA256()) if isinstance(key, rsa.RSAPrivateKey) else key.sign(body, ec.ECDSA(hashes.SHA256()))
+    return signed_again(der, build(0, len(body)), key)
+
+
+def signed_again(der, body, key):
+    """The certificate with other contents and a signature that belongs to them."""
     # The method stands outside once more.
-    outer = [p for p in elements(der) if p[0] == start + parts[1][1] + parts[1][2]][0]
-    return wrapped(48, body + der[outer[0]:outer[0] + outer[1] + outer[2]] + wrapped(3, b"\0" + seal))
+    start, head, size = list(elements(der))[1]
+    outer = [p for p in elements(der) if p[0] == start + head + size][0]
+    return wrapped(48, body + der[outer[0]:outer[0] + outer[1] + outer[2]] + wrapped(3, b"\0" + signed(key, body)))
 
 
 def odd_extensions(leaf, middle):
@@ -620,7 +867,8 @@ def check_chains(app, folder, seconds, rng):
     sets, hosts = [], ["www.example.com", "x.example.org", "10.1.2.3"]
     limits = x509.NameConstraints([x509.DNSName("example.com"), x509.DNSName("example.org"),
                                    x509.IPAddress(ipaddress.ip_network("10.0.0.0/8"))], None)
-    for kind in ("p256", "rsa", "p384"):
+    knows = "ML-DSA" in subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True).stdout
+    for kind in ("p256", "rsa", "p384", "ed25519", "mldsa65", "mldsa87"):
         root = Issued("Root", kind=kind, authority=True, limits=limits)
         middle = Issued("Middle", root, kind, authority=True, depth=0)
         leaf = Issued("www", middle, kind, [hosts[0], "*.example.org", hosts[2]])
@@ -629,8 +877,23 @@ def check_chains(app, folder, seconds, rng):
     originals = {path: (leaf.der, middle.der) for path, _, middle, leaf in sets}
     end, tally, wrong, compared = time.time() + seconds, collections.Counter(), 0, 0
     now = struct.pack(">I", int(time.time()))
+    # Without a change every kind passes, also with an authority of another kind.
+    planned = [(True, True, hosts[0], path, leaf.der, middle.der) for path, _, middle, leaf in sets]
+    for path, root, *_ in sets:
+        for kind in ("p256", "ed25519", "mldsa65"):
+            middle = Issued("Middle", root, kind, authority=True, depth=0)
+            planned.append((True, True, hosts[0], path, Issued("www", middle, "rsa" if kind == "p256" else "p256", hosts[:1]).der, middle.der))
     path, root, middle, leaf = sets[0]
-    planned = [(True, False, hosts[0], path, one, middle.der) for one in odd_extensions(leaf, middle)]
+    planned += [(True, False, hosts[0], path, one, middle.der) for one in odd_extensions(leaf, middle)]
+    # Every day of the calendar and none beside it
+    start, head, size = list(elements(leaf.der))[1]
+    body, first = leaf.der[start:start + head + size], leaf.first.strftime("%y%m%d%H%M%SZ").encode()
+    for year in (0, 24, 25):
+        for month in range(14):
+            for day in (0, 1, 28, 29, 30, 31, 32):
+                real = 1 <= month <= 12 and 1 <= day <= calendar.monthrange(2000 + year, month)[1]
+                one = signed_again(leaf.der, body.replace(first, b"%02d%02d%02d120000Z" % (year, month, day), 1), middle.key)
+                planned.append((real, real, hosts[0], path, one, middle.der))
     while planned or time.time() < end:
         cases, planned = planned[:2000], planned[2000:]
         while len(cases) < 2000:
@@ -665,7 +928,7 @@ def check_chains(app, folder, seconds, rng):
             if line == "ok" and not may or line != "ok" and must:
                 wrong += 1
                 print("WRONG", line, host, one.hex(), two.hex())
-            elif line == "ok" and not must and rng.random() < .1:
+            elif line == "ok" and not must and rng.random() < .1 and (knows or "mldsa" not in path.name):
                 # What passes with a change has to pass in openssl as well.
                 compared += 1
                 (folder / "one.der").write_bytes(one)
@@ -696,12 +959,14 @@ def main():
         program = folder / "tls_fuzz.duo"
         program.write_bytes(Path(__file__).with_suffix(".duo").read_bytes())
         subprocess.run([DUO, "build", program, "-o", app], check=True, stdout=subprocess.DEVNULL)
+        Mldsa.app = app
         root = Issued("Root", authority=True)
         middle = Issued("Middle", root, authority=True)
-        leaves = [Issued("leaf", middle, kind) for kind in ("p256", "rsa", "p384")]
+        leaves = [Issued("leaf", middle, kind) for kind in ("p256", "rsa", "p384", "ed25519", "mldsa65", "mldsa87")]
         (folder / "root.pem").write_bytes(root.pem)
         wrong = check_records(app, folder, root, Issued("leaf", root))
         wrong += check_flights(app, folder, root, middle, leaves, options.seconds / 2, rng)
+        wrong += sum(check_every_byte(app, folder, middle, leaf) for leaf in leaves[:2])
         wrong += check_chains(app, folder, options.seconds / 2, rng)
     sys.exit(bool(wrong))
 

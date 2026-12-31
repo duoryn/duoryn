@@ -1,4 +1,7 @@
+use compress
 use crypto
+use hpack
+use http2line
 use tls
 
 /// One outgoing HTTP request. Only the URL is needed. The time limit covers
@@ -6,9 +9,15 @@ use tls
 /// header is one "Name: value" line. Host and User-Agent have a usual value that
 /// a line of yours replaces. Content-Length, Transfer-Encoding and Connection
 /// are written by fetch() alone. For an https URL the server needs
-/// TLS 1.3 and a certificate of an authority that the system trusts, or of one
+/// TLS 1.3 or 1.2 and a certificate of an authority that the system trusts, or of one
 /// in the PEM file `roots`. A `gateway` is the address of a local proxy that
 /// adds TLS instead, such as "127.0.0.1:8443" or "unix:/run/egress.sock".
+/// `onlyPublic` is for a URL that a visitor chooses: the request then never
+/// reaches this machine or its network, whatever address the name has.
+/// With `onlyTls13` a server that only knows TLS 1.2 gets no request.
+/// With `http2` an https server that knows HTTP/2 is asked with that, and the
+/// requests of one fetchAll() to it share a connection. A server with an http
+/// URL has to know it then, because there is no way to ask before.
 record FetchRequest {
     method: Text = "GET"
     url: Text
@@ -18,14 +27,19 @@ record FetchRequest {
     maxBytes: Int = 8388608
     gateway: Text = ""
     roots: Text = ""
+    onlyPublic: Bool = false
+    onlyTls13: Bool = false
+    http2: Bool = false
 }
 
 /// The answer of a server. fetchedHeader(response, name) finds one of the
 /// headers, which stand here as they came, such as "Content-Type: text/plain".
+/// `trailers` are headers behind the body, which only HTTP/2 passes on here.
 record FetchResponse {
     status: Int = 200
     headers: List<Text> = []
     body: Bytes = bytes(0)
+    trailers: List<Text> = []
 }
 
 private record ClientUrl {
@@ -47,6 +61,7 @@ fn fetchRequest(method: Text, url: Text, body: Bytes) -> FetchRequest {
 /// says at which step the request failed and ends with the name of the server,
 /// such as "connection refused: 127.0.0.1:8080".
 fn fetch(r: FetchRequest) -> Result<FetchResponse> uses connect, files, clock, random {
+    if r.http2 { return fetchAllWith([r], 1)[0] }
     var e = errandBegins(r, 0)
     while e.stage != Stage.Over {
         var receiving = emptyList<Int>()
@@ -57,6 +72,38 @@ fn fetch(r: FetchRequest) -> Result<FetchResponse> uses connect, files, clock, r
         e = errandTurns(e, ready.len > 0)
     }
     return e.result
+}
+
+/// The same as fetch(), but it asks for a compressed answer, which takes less
+/// time on its way, and unpacks it. `maxBytes` holds for the unpacked body too.
+fn fetchPacked(r: FetchRequest) -> Result<FetchResponse> uses connect, files, clock, random {
+    var asked = r
+    asked.headers.push("Accept-Encoding: br, gzip")
+    return unpackedResponse(fetch(asked)?, r.maxBytes)
+}
+
+/// An answer with its body unpacked, up to `most` bytes, and without the headers
+/// Content-Encoding and Content-Length, which are about the packed one. An
+/// answer that is not compressed stays as it is.
+fn unpackedResponse(response: FetchResponse, most: Int) -> Result<FetchResponse> {
+    var packings = emptyList<Text>()
+    var headers = emptyList<Text>()
+    for line in response.headers {
+        match line.slice(0, line.indexOf(":")).asciiLower() {
+            "content-encoding" { for word in line.slice(line.indexOf(":") + 1).split(",") { packings.push(word.trim().asciiLower()) } }
+            "content-length" {}
+            else { headers.push(line) }
+        }
+    }
+    if packings.all(word => word == "" || word == "identity") || response.body.len == 0 { return Ok(response) }
+    if packings.len > 4 { return Err("this answer is packed " + intText(packings.len) + " times, at most 4 are possible") }
+    var out = response
+    out.headers = headers
+    // The last one was done last.
+    for word in packings.reversed() {
+        if word != "" && word != "identity" { out.body = decompress(if word == "x-gzip" { "gzip" } else { word }, out.body, most)? }
+    }
+    return Ok(out)
 }
 
 /// Send several requests at the same time and read all responses. The results
@@ -74,38 +121,81 @@ fn fetchAllWith(requests: List<FetchRequest>, atOnce: Int) -> List<Result<FetchR
     var open = emptyList<Errand>()
     var next = 0
     var most = max(atOnce, 1)
+    // How many are under way, those that have to go out once more, and servers without HTTP/2
+    var count = 0
+    var back = emptyList<Rider>()
+    var plain = emptyMap<Text, Bool>()
     while true {
-        while next < requests.len && open.len < most {
-            let e = errandBegins(requests[next], next)
-            // When the system allows no more, the rest waits until one is done.
-            if e.stage == Stage.Over && open.len > 0 && errandCrowded(e.result) { most = open.len } else {
-                if e.stage == Stage.Over { results[next] = e.result } else { open.push(e) }
-                next += 1
+        while (next < requests.len || back.len > 0) && count < most {
+            let returns = back.len > 0
+            let rider = if returns { back[0] } else { Rider { place: next, r: requests[next], end: 0 } }
+            var goes = false
+            match errandFor(rider.r, rider.place, rider.end) {
+                Err(reason) { results[rider.place] = Err(reason) }
+                Ok(new) {
+                    var with = if rider.r.http2 && !plain.has(new.way.name) { 0 } else { open.len }
+                    while with < open.len && !(open[with].way.name == new.way.name && ridersTake(open[with], new.riders[0])) { with += 1 }
+                    if with < open.len {
+                        let e = open[with]
+                        open[with] = NO_ERRAND
+                        var more = new.riders[0]
+                        more.again = rider.again
+                        open[with] = ridersJoin(e, more)
+                        goes = true
+                    } else {
+                        var first = new
+                        if rider.again > 0 { first.riders[0].again = rider.again }
+                        let e = errandStarts(first, rider.again > 0)
+                        // When the system allows no more, the rest waits until one is done.
+                        if e.stage == Stage.Over && open.len > 0 && errandCrowded(e.result) {
+                            most = count
+                            continue
+                        }
+                        open.push(e)
+                        goes = true
+                    }
+                }
             }
+            if goes { count += 1 }
+            if returns { back.remove(0) } else { next += 1 }
         }
-        if open.len == 0 { return results }
         var receiving = emptyList<Int>()
         var sending = emptyList<Int>()
-        var until = open[0].until
-        for e in open {
-            if errandSends(e) { sending.push(e.id) }
-            if errandReceives(e) { receiving.push(e.id) }
-            until = min(until, e.until)
-        }
-        let ready = waitConnections(receiving, sending, clientTime(until))
+        var until = 0
         var i = 0
         while i < open.len {
-            let can = ready.contains(open[i].id)
-            if can || monotonicNanos() >= open[i].until {
-                // Whoever holds an errand alone can change it in place.
-                let e = open[i]
-                open[i] = NO_ERRAND
-                open[i] = errandTurns(e, can)
+            for landed in open[i].over { results[landed.place] = landed.result }
+            for rider in open[i].back { back.push(rider) }
+            count -= open[i].over.len + open[i].back.len
+            if open[i].over.len > 0 { open[i].over = [] }
+            if open[i].back.len > 0 {
+                if !open[i].r.http2 { plain[open[i].way.name] = true }
+                open[i].back = []
             }
             if open[i].stage == Stage.Over {
-                results[open[i].place] = open[i].result
+                if !open[i].r.http2 {
+                    results[open[i].place] = open[i].result
+                    count -= 1
+                }
                 open.remove(i)
-            } else { i += 1 }
+                continue
+            }
+            if errandSends(open[i]) { sending.push(open[i].id) }
+            if errandReceives(open[i]) { receiving.push(open[i].id) }
+            until = if until == 0 { open[i].until } else { min(until, open[i].until) }
+            i += 1
+        }
+        if open.len == 0 && next == requests.len && back.len == 0 { return results }
+        if open.len == 0 || back.len > 0 && count < most { continue }
+        let ready = waitConnections(receiving, sending, clientTime(until))
+        for place in 0..open.len {
+            let can = ready.contains(open[place].id)
+            if can || monotonicNanos() >= open[place].until {
+                // Whoever holds an errand alone can change it in place.
+                let e = open[place]
+                open[place] = NO_ERRAND
+                open[place] = errandTurns(e, can)
+            }
         }
     }
 }
@@ -131,7 +221,19 @@ private record Errand {
     sent: Int
     answer: Answer
     result: Result<FetchResponse>
+    // With HTTP/2 it carries many requests. `line` is the connection for all, `over` has the results, and
+    // `back` are requests with which the server has done nothing, so they can go out again.
+    speaks: Bool = false
+    riders: List<Rider> = []
+    line: Http2Line = NO_LINE
+    over: List<Landed> = []
+    back: List<Rider> = []
 }
+
+// A request over HTTP/2. Its `number` on the connection is 0 until it has left. `again` counts how often it went back.
+private record Rider { place: Int, r: FetchRequest, end: Int, fields: List<HpackField> = [], number: Int = 0, again: Int = 0, parts: Bool = false }
+private record Landed { place: Int, result: Result<FetchResponse> }
+private const NO_LINE: Http2Line = Http2Line {}
 
 // The way to the server, and how far a new connection is. `place` is how
 // messages call the server.
@@ -161,15 +263,15 @@ private fn errandReceives(e: Errand) -> Bool {
 private fn errandCrowded(result: Result<FetchResponse>) -> Bool { return match result { Ok(_) { false } Err(reason) { reason.contains("too many open connections") } } }
 
 private fn errandBegins(r: FetchRequest, place: Int) -> Errand uses connect, files, clock, random {
-    match errandFor(r, place) {
+    match errandFor(r, place, 0) {
         Ok(e) { return errandStarts(e, false) }
         Err(reason) { return errandFails(NO_ERRAND, reason) }
     }
 }
 
-private fn errandFor(r: FetchRequest, place: Int) -> Result<Errand> uses clock {
+private fn errandFor(r: FetchRequest, place: Int, until: Int) -> Result<Errand> uses clock {
     let url = clientUrl(r.url)?
-    let end = clientEnd(r.timeoutMillis)?
+    let end = if until > 0 { until } else { clientEnd(r.timeoutMillis)? }
     if !clientToken(r.method) { return Err("expected a method in capital letters such as GET, found " + quoted(r.method)) }
     var own = ""
     var named = false
@@ -179,13 +281,16 @@ private fn errandFor(r: FetchRequest, place: Int) -> Result<Errand> uses clock {
         let fault = clientFault(line)
         if fault != "" { return Err(fault) }
         let name = line.slice(0, line.indexOf(":"))
-        match clientLower(name) {
+        match name.asciiLower() {
             "host" {
                 if named { return Err("a request has only one header Host") }
                 own = line + "\r\n"
                 named = true
             }
-            "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer" { return Err("fetch() takes care of the header " + name + ", leave it out") }
+            "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer" {
+                if !r.http2 || line.asciiLower() != "te: trailers" { return Err("fetch() takes care of the header " + name + ", leave it out") }
+                lines += line + "\r\n"
+            }
             "user-agent" {
                 agent = ""
                 lines += line + "\r\n"
@@ -194,16 +299,17 @@ private fn errandFor(r: FetchRequest, place: Int) -> Result<Errand> uses clock {
         }
     }
     // The host comes first, since servers choose by it.
-    var head = r.method + " " + url.target + " HTTP/1.1\r\n" + if named { own } else { "Host: " + url.authority + "\r\n" } + agent + lines
+    var head = if named { own } else { "Host: " + url.authority + "\r\n" } + agent + lines
     if r.body.len > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
         head = head + "Content-Length: " + intText(r.body.len) + "\r\n"
     }
-    var message = (head + "\r\n").asBytes()
+    var message = (r.method + " " + url.target + " HTTP/1.1\r\n" + head + "\r\n").asBytes()
     if r.body.len > 0 { message = message + r.body }
     var host = url.host
     var port = url.port
     var shown = url.authority
     if r.gateway != "" {
+        if r.onlyPublic { return Err("onlyPublic goes without a gateway, because the gateway opens the connection") }
         let gate = hostAndPort(r.gateway, 80)?
         host = gate.host
         port = gate.port
@@ -212,9 +318,24 @@ private fn errandFor(r: FetchRequest, place: Int) -> Result<Errand> uses clock {
     let secure = url.secure && r.gateway == ""
     var name = "http " + host + " " + intText(port)
     if secure { name = "https " + certHost(host).asText() + " " + intText(port) + " " + r.roots }
+    // A connection that another request has opened to an address in the own network is no way for this one.
+    if r.onlyPublic { name = "public " + name }
+    if r.http2 { name = "h2 " + name }
     if name.len > 112 { name = "http " + hexText(sha256(name)) }
     let way = Way { place: shown, host: host, port: port, secure: secure, name: name, lookup: NO_LOOKUP, hosts: [], tls: TLS_NOTHING }
-    return Ok(Errand { place: place, r: r, way: way, message: message, end: end, stage: Stage.Looking, reused: false, id: 0, until: end, out: message, sent: 0, answer: NO_ANSWER, result: Err("timed out") })
+    let riders = if r.http2 { [Rider { place: place, r: r, end: end, fields: riderFields(r.method, url, head) }] } else { [] }
+    return Ok(Errand { place: place, r: r, way: way, message: message, end: end, stage: Stage.Looking, reused: false, id: 0, until: end, out: message, sent: 0, answer: NO_ANSWER, result: Err("timed out"), riders: riders })
+}
+
+// The lines of a head as HTTP/2 writes them
+private fn riderFields(method: Text, url: ClientUrl, head: Text) -> List<HpackField> {
+    var fields = [HpackField { name: ":method", value: method }, HpackField { name: ":scheme", value: if url.secure { "https" } else { "http" } }, HpackField { name: ":path", value: url.target }]
+    for line in head.split("\r\n") {
+        let colon = line.indexOf(":")
+        let name = line.slice(0, colon).asciiLower()
+        if name != "" { fields.push(HpackField { name: if name == "host" { ":authority" } else { name }, value: line.slice(colon + 1).trim() }) }
+    }
+    return fields
 }
 
 // Take a kept connection, or look for the way to a new one.
@@ -227,7 +348,9 @@ private fn errandStarts(errand: Errand, fresh: Bool) -> Errand uses connect, fil
                     e.id = id
                     e.reused = true
                     e.stage = Stage.Talking
-                    return errandSays(e)
+                    let next = connectionMark(id, 0)
+                    if next == 0 { return errandSays(errandAlone(e)) }
+                    return ridersBegin(e, Http2Line { next: next, window: connectionMark(id, 1), first: connectionMark(id, 2), frame: connectionMark(id, 3), most: connectionMark(id, 4), settled: true })
                 }
             }
             Err(reason) { return errandFails(e, reason) }
@@ -253,6 +376,10 @@ private fn errandLooks(errand: Errand) -> Errand uses connect, files, clock, ran
     }
     e.way.hosts = e.way.lookup.found
     if e.way.hosts.len == 0 { return errandFails(e, e.way.lookup.problem) }
+    if e.r.onlyPublic {
+        e.way.hosts = e.way.hosts.filter(address => address[0] != 1 && publicNumber(address.slice(if address[0] == 2 { 4 } else { 8 }, if address[0] == 2 { 8 } else { 24 })))
+        if e.way.hosts.len == 0 { return errandFails(e, "this host has no public address") }
+    }
     return errandOpens(e, "no address for this host")
 }
 
@@ -272,8 +399,14 @@ private fn errandOpens(errand: Errand, reason: Text) -> Errand uses connect, fil
                 e.id = id
                 e.out = e.message
                 e.sent = 0
+                if e.r.http2 && !e.way.secure {
+                    e.speaks = true
+                    e.line = lineStarts()
+                    e.out = e.line.out
+                    e.line.out = bytes(0)
+                }
                 if e.way.secure {
-                    match tlsOpen(id, e.way.host, "http/1.1", e.r.roots, true) {
+                    match tlsOpen(id, e.way.host, if e.r.http2 { "h2,http/1.1" } else { "http/1.1" }, e.r.roots, true, e.r.onlyTls13) {
                         Ok(task) {
                             e.out = task.reply
                             e.way.tls = task
@@ -316,15 +449,27 @@ private fn errandSays(errand: Errand) -> Errand uses connect, files, clock, rand
         e.until = e.end
         e.stage = Stage.Talking
         if e.way.secure { e.stage = Stage.Greeting }
+        if e.speaks { return ridersSend(ridersAsk(e)) }
     }
     if e.stage != Stage.Greeting || e.way.tls.stage != 8 || e.sent < e.out.len { return e }
     // The handshake is over.
     if !tlsSettled(e.id, e.way.tls) { return errandFails(e, "connection lost") }
+    let speaks = e.way.tls.protocol == "h2"
     e.way.tls = TLS_NOTHING
     e.stage = Stage.Talking
+    if speaks { return ridersBegin(e, lineStarts()) }
     e.out = e.message
     e.sent = 0
-    return errandSays(e)
+    return errandSays(errandAlone(e))
+}
+
+// This server speaks HTTP/1.1, so others that hoped for HTTP/2 need connections of their own.
+private fn errandAlone(errand: Errand) -> Errand {
+    var e = errand
+    if e.riders.len > 1 { e.back = e.riders.slice(1) }
+    e.riders = []
+    e.r.http2 = false
+    return e
 }
 
 // The connection is ready, or the time for this step may be over.
@@ -344,10 +489,11 @@ private fn errandGoesOn(errand: Errand) -> Errand uses connect, files, clock, ra
         }
         return errandLooks(e)
     }
-    if errandSends(e) { e = errandSays(e) }
+    if errandSends(e) { e = if e.speaks && e.stage == Stage.Talking { ridersSend(e) } else { errandSays(e) } }
     if !errandReceives(e) { return e }
     match receiveData(e.id, 1048576, 0) {
         Ok(data) {
+            if e.speaks { return ridersRead(e, data) }
             if e.stage == Stage.Talking { return errandReads(e, data) }
             match tlsTake(e.id, e.way.tls, data) {
                 Ok(task) {
@@ -362,6 +508,7 @@ private fn errandGoesOn(errand: Errand) -> Errand uses connect, files, clock, ra
         Err(reason) {
             if reason == "timed out" { return e }
             if e.stage == Stage.Greeting { return errandFails(e, tlsFailure(e.id, e.way.tls, reason)) }
+            if e.speaks { return ridersLose(e, if reason == "connection lost" { "connection closed before the response" } else { reason }) }
             if reason == "connection lost" && e.answer.status == 0 && e.answer.raw.len == 0 { return errandLoses(e, "connection closed before the response") }
             return errandFails(e, reason)
         }
@@ -387,13 +534,14 @@ private fn errandReads(errand: Errand, data: Bytes) -> Errand uses connect, file
     return e
 }
 
+private fn riderSafe(method: Text) -> Bool { return method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" || method == "OPTIONS" }
+
 // A server may close an idle connection just as it is used again. Only repeat
 // what is safe to repeat.
 private fn errandLoses(errand: Errand, reason: Text) -> Errand uses connect, files, clock, random {
     var e = errand
     let method = e.r.method
-    let safe = method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" || method == "OPTIONS"
-    if !e.reused || !safe || reason != "connection closed before the response" { return errandFails(e, reason) }
+    if !e.reused || !riderSafe(method) || reason != "connection closed before the response" { return errandFails(e, reason) }
     closeConnection(e.id)
     e.id = 0
     e.reused = false
@@ -403,6 +551,7 @@ private fn errandLoses(errand: Errand, reason: Text) -> Errand uses connect, fil
 
 private fn errandIsLate(errand: Errand) -> Errand uses connect, files, clock, random {
     var e = errand
+    if e.speaks && e.stage == Stage.Talking { return ridersLate(e) }
     if e.stage == Stage.Looking { return errandGoesOn(e) }
     if e.stage == Stage.Opening {
         if e.id != 0 { closeConnection(e.id) }
@@ -423,8 +572,294 @@ private fn errandFails(errand: Errand, reason: Text) -> Errand uses connect {
     if e.id != 0 { closeConnection(e.id) }
     e.id = 0
     e.stage = Stage.Over
-    e.result = Err(if e.way.place == "" { reason } else { reason + ": " + e.way.place })
+    e.result = Err(errandReason(e, reason))
+    // The others that wait for this connection may have more time.
+    if e.riders.len > 1 { e.back = e.riders.slice(1) }
+    if e.riders.len > 0 { e.over = [Landed { place: e.riders[0].place, result: e.result }] }
     return e
+}
+
+private fn errandReason(e: Errand, reason: Text) -> Text { return if e.way.place == "" { reason } else { reason + ": " + e.way.place } }
+
+// ---- many requests over a connection with HTTP/2 ----
+private fn ridersBegin(errand: Errand, line: Http2Line) -> Errand uses connect, clock {
+    var e = errand
+    e.speaks = true
+    e.line = line
+    e.out = bytes(0)
+    e.sent = 0
+    return ridersSend(ridersAsk(e))
+}
+
+// Whether one more can go along.
+private fn ridersTake(e: Errand, rider: Rider) -> Bool {
+    if e.stage == Stage.Over || e.riders.len == 0 { return false }
+    if e.stage == Stage.Talking { return !e.line.leaves && e.line.next < 1073741824 && e.riders.len < if e.line.settled { e.line.most } else { 100 } }
+    return rider.end >= e.end && e.riders.len < 100
+}
+
+private fn ridersJoin(errand: Errand, rider: Rider) -> Errand uses connect, clock {
+    var e = errand
+    e.riders.push(rider)
+    return if e.stage == Stage.Talking { ridersSend(ridersAsk(e)) } else { e }
+}
+
+private fn ridersAsk(errand: Errand) -> Errand {
+    var e = errand
+    var line = e.line
+    e.line = NO_LINE
+    for i in 0..e.riders.len {
+        if e.riders[i].number == 0 && !line.leaves && line.calls.len < line.most {
+            e.riders[i].number = line.next
+            line = if e.riders[i].parts { lineAsks(line, e.riders[i].fields, e.riders[i].r.body, false, false, 9223372036854775807) } else { lineAsks(line, e.riders[i].fields, e.riders[i].r.body, true, true, e.riders[i].r.maxBytes) }
+        }
+    }
+    e.line = line
+    return e
+}
+
+// Send what the connection takes. Without a request left it is free for later ones.
+private fn ridersSend(errand: Errand) -> Errand uses connect, clock {
+    var e = errand
+    while e.sent >= 0 {
+        if e.sent == e.out.len {
+            var line = e.line
+            e.line = NO_LINE
+            line = lineFills(line)
+            e.out = line.out
+            line.out = bytes(0)
+            e.line = line
+            e.sent = 0
+        }
+        if e.out.len == 0 { break }
+        match sendSome(e.id, e.out, e.sent) { Ok(at) { e.sent = at } Err(_reason) { e.sent = -1 } }
+        if e.sent < e.out.len { break }
+    }
+    if e.riders.len > 0 {
+        e.until = e.riders[0].end
+        for rider in e.riders { e.until = min(e.until, rider.end) }
+        return e
+    }
+    let line = e.line
+    if e.sent == e.out.len && line.settled && !line.leaves && line.problem == "" && line.data.len == 0 && line.blockOf == 0 && line.next < 1073741824 {
+        let marks = [line.next, line.window, line.first, line.frame, line.most]
+        for i in 0..marks.len { markConnection(e.id, i, marks[i]) }
+        keepConnection(e.id, true)
+    } else { closeConnection(e.id) }
+    e.id = 0
+    e.stage = Stage.Over
+    return e
+}
+
+private fn ridersRead(errand: Errand, data: Bytes) -> Errand uses connect, clock {
+    var e = errand
+    if data.len == 0 { return ridersLose(e, "connection closed before the response") }
+    var line = e.line
+    e.line = NO_LINE
+    line = lineReads(line, data)
+    var riders = emptyList<Rider>()
+    var calmer = false
+    for rider in e.riders {
+        let number = rider.number
+        if number != 0 && line.calls[number].stage < 2 { riders.push(rider) } else if number == 0 { if line.leaves { e.back.push(rider) } else { riders.push(rider) } } else {
+            let call = line.calls[number]
+            line = lineDrops(line, number)
+            var next = rider
+            next.number = 0
+            next.again += 1
+            if call.fault == H2_CALM && !call.wrong && riderSafe(rider.r.method) && (calmer || line.most > 1 || line.calls.len > 0) {
+                // Too many at once for this server, so it gets half as many.
+                if !calmer { line.most = max(1, min(line.most, line.calls.len) / 2) }
+                calmer = true
+                next.again = rider.again
+                riders.push(next)
+            } else if call.fault == H2_REFUSED && rider.again < 5 { e.back.push(next) } else {
+                let result = riderResult(call, rider.r)
+                e.over.push(Landed { place: rider.place, result: match result { Ok(answer) { Ok(answer) } Err(reason) { Err(errandReason(e, reason)) } } })
+            }
+        }
+    }
+    let problem = line.problem
+    e.riders = riders
+    e.line = line
+    return if problem == "" { ridersSend(ridersAsk(e)) } else { ridersLose(e, problem) }
+}
+
+private fn riderResult(call: Http2Call, r: FetchRequest) -> Result<FetchResponse> {
+    if call.long { return Err(if call.size > r.maxBytes { clientLarge(r) } else { "the headers of the response are larger than 64 KiB" }) }
+    if call.wrong { return Err("invalid response: it breaks the rules of HTTP/2") }
+    if call.fault >= 0 { return Err("the server ended the request, " + http2Reason(call.fault)) }
+    return Ok(FetchResponse { status: http2Count(call.fields[0].value), headers: call.fields.slice(1).map(field => riderLine(field)), body: call.body, trailers: call.trailers.map(field => riderLine(field)) })
+}
+
+private fn riderLine(field: HpackField) -> Text { return field.name.asText() + ": " + clientLatin(field.value) }
+
+// The connection is gone. A server may close an idle one just as it is used again, so what is safe to repeat goes out
+// again, and so does what has not left yet.
+private fn ridersLose(errand: Errand, reason: Text) -> Errand uses connect {
+    var e = errand
+    closeConnection(e.id)
+    e.id = 0
+    e.stage = Stage.Over
+    for rider in e.riders {
+        let begun = rider.number != 0 && e.line.calls[rider.number].stage > 0
+        // It has not left yet, or a repetition does no harm.
+        let free = rider.number == 0 && rider.again < 5
+        if free || rider.again == 0 && e.reused && !begun && riderSafe(rider.r.method) && reason == "connection closed before the response" {
+            var next = rider
+            next.number = 0
+            next.again += 1
+            e.back.push(next)
+        } else { e.over.push(Landed { place: rider.place, result: Err(errandReason(e, if begun && reason == "connection closed before the response" { "connection closed within the response" } else { reason })) }) }
+    }
+    e.riders = []
+    return e
+}
+
+private fn ridersLate(errand: Errand) -> Errand uses connect, clock {
+    var e = errand
+    let now = monotonicNanos()
+    let riders = e.riders
+    e.riders = []
+    var line = e.line
+    e.line = NO_LINE
+    for rider in riders {
+        if rider.end > now { e.riders.push(rider) } else {
+            var step = "without a response"
+            if rider.number == 0 || !line.calls[rider.number].sent { step = "while sending the request" }
+            if rider.number != 0 && line.calls[rider.number].stage > 0 { step = "within the response" }
+            line = lineDrops(line, rider.number)
+            e.over.push(Landed { place: rider.place, result: Err(errandReason(e, "timed out after " + intText(rider.r.timeoutMillis) + " ms " + step)) })
+        }
+    }
+    e.line = line
+    return ridersSend(ridersAsk(e))
+}
+
+// ---- a request in parts ----
+/// A request over HTTP/2 whose body goes out in parts while its answer comes in. `status` and `headers` are there after
+/// the first nextFetch() that found them, `part` has what came since the last one, and `over` tells the end, with
+/// the `trailers`.
+record OpenFetch {
+    status: Int = 0
+    headers: List<Text> = []
+    part: Bytes = bytes(0)
+    over: Bool = false
+    trailers: List<Text> = []
+    errand: Errand
+}
+
+/// Open a request with `http2: true`, and send its headers and the `body` that it has already. `timeoutMillis` holds for this
+/// step alone, and `maxBytes` for nothing, since the answer comes in parts of up to 1 MiB.
+fn openFetch(r: FetchRequest) -> Result<OpenFetch> uses connect, files, clock, random {
+    if !r.http2 { return Err("a request in parts needs http2: true") }
+    let ready = errandFor(r, 0, 0)?
+    var e = errandStarts(errandParted(ready), false)
+    while e.stage != Stage.Over && e.r.http2 && (e.stage != Stage.Talking || e.riders[0].number == 0 || errandSends(e)) {
+        waitConnections(if errandReceives(e) { [e.id] } else { [] }, if errandSends(e) { [e.id] } else { [] }, clientTime(e.until))
+        e = errandTurns(e, true)
+        // An idle connection has closed just now, and nothing of this request has arrived.
+        if e.stage == Stage.Over && e.back.len > 0 { e = errandStarts(errandParted(errandFor(r, 0, e.end)?), true) }
+    }
+    if e.stage == Stage.Over { return match e.result { Ok(_) { Err("connection lost") } Err(reason) { Err(if e.over.len > 0 { match e.over[0].result { Ok(_) { reason } Err(why) { why } } } else { reason }) } } }
+    if !e.r.http2 {
+        closeConnection(e.id)
+        return Err(errandReason(e, "this server does not speak HTTP/2"))
+    }
+    return Ok(OpenFetch { errand: e })
+}
+
+private fn errandParted(errand: Errand) -> Errand {
+    var e = errand
+    e.riders[0].parts = true
+    // Nobody knows yet how long the body will be.
+    e.riders[0].fields = e.riders[0].fields.filter(field => field.name != "content-length")
+    // Every try has the whole time for itself, and nobody else can come along.
+    e.riders[0].again = 5
+    return e
+}
+
+/// Send another part of the body, and with `ends` nothing follows. It waits until all of it has left, at most so
+/// long. After an error the request is over.
+fn sendFetch(open: OpenFetch, data: Bytes, ends: Bool, timeoutMillis: Int) -> Result<OpenFetch> uses connect, clock {
+    let end = clientEnd(timeoutMillis)?
+    var s = open
+    if s.over || s.errand.id == 0 { return Err("the request is over") }
+    let number = s.errand.riders[0].number
+    s.errand.line = lineAdds(s.errand.line, number, data, ends)
+    while true {
+        s.errand = ridersSend(s.errand)
+        if s.errand.sent >= 0 && !errandSends(s.errand) && lineHolds(s.errand.line, number) == 0 { return Ok(s) }
+        // A server that has answered wants no more. nextFetch() tells what it says.
+        if s.errand.line.calls[number].stage == 2 { return Ok(s) }
+        let came = openTurns(s, end)?
+        s = came
+        if monotonicNanos() >= end { return Err(openFails(s, "timed out after " + intText(timeoutMillis) + " ms while sending the request")) }
+    }
+}
+
+/// Wait up to this many milliseconds for the next part of the answer. When the time is over, `part` is empty and the
+/// request goes on. After an error it is over.
+fn nextFetch(open: OpenFetch, timeoutMillis: Int) -> Result<OpenFetch> uses connect, clock {
+    let end = monotonicNanos() + timeoutMillis * 1000000
+    var s = open
+    s.part = bytes(0)
+    if s.over || s.errand.id == 0 { return Err("the request is over") }
+    let number = s.errand.riders[0].number
+    while true {
+        let stage = s.errand.line.calls[number].stage
+        let fault = s.errand.line.calls[number].fault
+        if stage > 0 && s.status == 0 && s.errand.line.calls[number].fields.len > 0 {
+            let fields = s.errand.line.calls[number].fields
+            s.status = http2Count(fields[0].value)
+            s.headers = fields.slice(1).map(field => riderLine(field))
+        }
+        if s.errand.line.calls[number].body.len > 0 {
+            s.part = s.errand.line.calls[number].body
+            s.errand.line.calls[number].body = bytes(0)
+            s.errand.line = lineTakes(s.errand.line, number, s.part.len)
+        } else if fault >= 0 { return Err(openFails(s, if s.errand.line.calls[number].wrong { "invalid response: it breaks the rules of HTTP/2" } else { "the server ended the request, " + http2Reason(fault) })) }
+        if stage == 2 && fault < 0 {
+            s.over = true
+            s.trailers = s.errand.line.calls[number].trailers.map(field => riderLine(field))
+            s.errand.line = lineDrops(s.errand.line, number)
+            s.errand.riders = []
+        }
+        s.errand = ridersSend(s.errand)
+        if s.over || s.part.len > 0 || monotonicNanos() >= end { return Ok(s) }
+        let came = openTurns(s, end)?
+        s = came
+    }
+}
+
+/// Give up a request that is not over. The connection stays for others.
+fn endFetch(open: OpenFetch) uses connect, clock {
+    if open.over || open.errand.id == 0 { return }
+    var e = open.errand
+    e.line = lineDrops(e.line, e.riders[0].number)
+    e.riders = []
+    let _ = ridersSend(e)
+}
+
+private fn openFails(open: OpenFetch, reason: Text) -> Text uses connect {
+    closeConnection(open.errand.id)
+    return errandReason(open.errand, reason)
+}
+
+// Wait until something can go on, and take in what has come.
+private fn openTurns(open: OpenFetch, end: Int) -> Result<OpenFetch> uses connect, clock {
+    var s = open
+    let id = s.errand.id
+    waitConnections([id], if errandSends(s.errand) { [id] } else { [] }, clientTime(end))
+    match receiveData(id, 1048576, 0) {
+        Ok(data) {
+            if data.len == 0 { return Err(openFails(s, "connection closed within the request")) }
+            s.errand.line = lineReads(s.errand.line, data)
+            if s.errand.line.problem != "" { return Err(openFails(s, s.errand.line.problem)) }
+        }
+        Err(reason) { if reason != "timed out" { return Err(openFails(s, reason)) } }
+    }
+    return Ok(s)
 }
 
 /// The first response header with this name, or an empty text.
@@ -593,14 +1028,14 @@ private fn answerHead(before: Answer, stop: Int, r: FetchRequest, reused: Bool) 
         } else if size == 17 {
             match clientField(line, "transfer-encoding") {
                 Some(value) {
-                    if clientLower(value) != "chunked" { return answerFails(a, "invalid response: only chunked is supported in Transfer-Encoding, found " + quoted(value)) }
+                    if value.asciiLower() != "chunked" { return answerFails(a, "invalid response: only chunked is supported in Transfer-Encoding, found " + quoted(value)) }
                     chunked = true
                 }
                 None {}
             }
         } else if size == 10 {
             match clientField(line, "connection") {
-                Some(value) { if clientLower(value) != "keep-alive" { a.keep = false } }
+                Some(value) { if value.asciiLower() != "keep-alive" { a.keep = false } }
                 None {}
             }
         }
@@ -732,19 +1167,11 @@ fn clientDecoded(data: Bytes, kind: Text) -> Result<Text> {
     }
 }
 
-private fn clientLower(value: Text) -> Text {
-    var out = value.asBytes()
-    for i in 0..out.len { if out[i] >= 65 && out[i] <= 90 { out[i] = out[i] + 32 } }
-    return out.asText()
-}
-
 // The value of a header line when it has this lower-case or mixed-case name.
 private fn clientField(line: Text, name: Text) -> Option<Text> {
     let n = name.len
-    let data = line.asBytes()
-    if data.len <= n || data[n] != 58 { return None<Text>() }
-    if clientLower(data.take(n).asText()) != clientLower(name) { return None<Text>() }
-    return Some(trim(data.slice(n + 1, data.len).asText()))
+    if line.len <= n || line.indexOf(":") != n || line.slice(0, n).asciiLower() != name.asciiLower() { return None<Text>() }
+    return Some(line.slice(n + 1).trim())
 }
 
 private fn clientToken(value: Text) -> Bool {
@@ -815,8 +1242,8 @@ private fn clientUrl(url: Text) -> Result<ClientUrl> {
     let data = url.asBytes()
     for i in 0..data.len { if data[i] < 33 || data[i] > 126 { return Err("a URL has only ASCII characters and no blanks, write the one at position " + intText(i) + " with urlEncode() of the module web") } }
     var from = 0
-    if data.take(7) == "http://" { from = 7 }
-    if data.take(8) == "https://" { from = 8 }
+    if url.startsWith("http://") { from = 7 }
+    if url.startsWith("https://") { from = 8 }
     if from == 0 { return Err("expected a URL that starts with http:// or https://, found " + urlStart(url)) }
     var to = from
     while to < data.len && data[to] != 47 && data[to] != 63 && data[to] != 35 { to += 1 }
@@ -837,7 +1264,7 @@ fn hostAndPort(value: Text, usual: Int) -> Result<ClientUrl> {
     let data = value.asBytes()
     var stop = data.len
     var port = usual
-    if data.take(5) != "unix:" {
+    if !value.startsWith("unix:") {
         var i = 0
         if data.len > 0 && data[0] == 91 { i = data.indexOf(93, 0) }
         let colon = data.indexOf(58, i)
@@ -901,6 +1328,31 @@ private fn lookupEnds(host: Text, port: Int, end: Int) -> Result<List<Bytes>> us
     return Ok(lookup.found)
 }
 
+/// Whether an address such as "192.0.2.7" or "2001:db8::7" belongs to the public
+/// internet. This machine, private networks, documentation, multicast and every
+/// other special range do not, and neither does a text that is no address.
+fn isPublicAddress(address: Text) -> Bool {
+    let place = numericAddress(address, 1)
+    return place.len == 16 && publicNumber(place.slice(4, 8)) || place.len == 28 && publicNumber(place.slice(8, 24))
+}
+
+// The special ranges of RFC 6890 and the lists of IANA, for the 4 or 16 bytes of an address.
+private fn publicNumber(ip: Bytes) -> Bool {
+    let a = ip[0]
+    let b = ip[1]
+    if ip.len == 4 {
+        let block = ip[2]
+        if a == 0 || a == 10 || a == 127 || a >= 224 || a == 100 && b / 64 == 1 || a == 169 && b == 254 || a == 172 && b / 16 == 1 { return false }
+        if a == 192 { return b != 168 && !(b == 0 && (block == 0 || block == 2)) && !(b == 88 && block == 99) }
+        return !(a == 198 && (b / 2 == 9 || b == 51 && block == 100)) && !(a == 203 && b == 0 && block == 113)
+    }
+    // An address with one of IPv4 inside: ::ffff:a.b.c.d, and 64:ff9b::a.b.c.d behind a translator.
+    let start = hexText(ip.take(12))
+    if start == "00000000000000000000ffff" || start == "0064ff9b0000000000000000" { return publicNumber(ip.slice(12, 16)) }
+    if a / 32 != 1 || a == 32 && b == 2 || a == 63 && b == 255 && ip[2] < 16 { return false }
+    return !(a == 32 && b == 1 && (ip[2] < 2 || ip[2] == 13 && ip[3] == 184))
+}
+
 private fn clientAddress(ip: Bytes, port: Int) -> Bytes {
     var out = bytes(16)
     var at = 4
@@ -954,11 +1406,11 @@ private fn dnsLines(path: Text) -> List<Text> uses files {
 private fn dnsHosts(host: Text, port: Int) -> List<Bytes> uses files {
     var four = emptyList<Bytes>()
     var six = emptyList<Bytes>()
-    let wanted = clientLower(host)
+    let wanted = host.asciiLower()
     for line in dnsLines("/etc/hosts") {
         let words = clientWords(line)
         for i in 1..words.len {
-            if clientLower(words[i]) == wanted {
+            if words[i].asciiLower() == wanted {
                 let address = numericAddress(words[0], port)
                 if address.len == 16 { four = four.push(address) }
                 if address.len == 28 { six = six.push(address) }

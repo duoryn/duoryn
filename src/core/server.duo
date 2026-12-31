@@ -10,7 +10,7 @@ fn __httpAccept(callback: Int) {
     if __stopping() { return }
     while true {
         __httpMark()
-        let fd = __sys(288, listener, 0, 0, 526336, 0, 0)
+        let fd = __nextClient(listener)
         var e = 0
         if fd >= __word(pool + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 { e = __httpAdmit(fd) }
         __httpMark()
@@ -26,7 +26,7 @@ fn __httpAccept(callback: Int) {
         } else if fd == -23 || fd == -24 || fd == -12 || fd == -105 {
             if !__httpEvictOne(false) {
                 // Only the other clients of this worker can make room. The listener comes up again.
-                if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
+                if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback, false) }
                 __pause(1000000)
                 __store(__EVENT, 2147483649)
                 __store(__EVENT_DATA, listener)
@@ -34,10 +34,21 @@ fn __httpAccept(callback: Int) {
                 return
             }
         } else if fd == -11 || fd == -9 || fd == -22 || fd == -88 || fd == -95 {
-            if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback) }
+            if held != 0 { __httpServe(held - 1, __httpEntry(held - 1), callback, false) }
             return
         }
     }
+}
+
+// The next client that has connected, and its address goes into the table.
+fn __nextClient(listener: Int) -> Int {
+    let pool = __word(__POOL)
+    let from = __SCRATCH
+    __store(from, 0)
+    __store(from + 32, 28)
+    let fd = __sys(288, listener, from, from + 32, 526336, 0, 0)
+    if fd >= 0 && fd < __word(pool + 40) { __copy(pool + __visitorAddress(fd, __word(pool + 40)), from, 32) }
+    return fd
 }
 
 // What a process of the pool does first.
@@ -257,6 +268,8 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
     // Another queue after the bell, until nothing waits in any of them.
     var at = own
     var isCalled = false
+    // Whether it looks at the line of the requests that wait, see __holdRequests.
+    var looks = false
     let event = __WORKER_EVENT
     let extra = index >= __word(__word(__POOL) + 80) + __word(__JOB_COUNT)
     // A predecessor may have died between two clients.
@@ -276,9 +289,17 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
         if __canTrim() { wait = if extra || __word(__MAPPED_BYTES) > 1048576 { 100 } else { 1000 } }
         if __word(__SOCKET_BUFFER_USED) != 0 || __word(__TLS_USED) != 0 || __word(__HEADER_USED) != 0 { wait = 100 }
         if isCalled { wait = 0 }
+        let stands = __lineStands()
+        if stands || looks {
+            __store(__lineLook(index), if stands { 1 } else { 0 })
+            looks = stands
+        }
+        if stands {
+            wait = 0
+            if !isCalled && __requestsHeld() { __lineWaits(__queueAt(at)) }
+        }
         let n = __sys(232, __queueAt(at), event, 1, wait, 0, 0)
-        if n == 0 {
-            if isCalled { continue }
+        if n == 0 && !isCalled && !stands {
             if extra && __httpLeaves() {
                 __store(__httpSlot(index) + 40, -1)
                 __quit(0)
@@ -293,15 +314,19 @@ fn __httpWorker(callback: Int, parent: Int, index: Int) {
             __store(__HEADER_USED, 0)
         } else if n == 1 {
             let data = __word(event + 4)
-            let fd = data % 4294967296
-            if data == listener { __httpAccept(callback) } else if data == __word(__word(__POOL) + 1384) { isCalled = true } else {
-                let e = __httpEntry(fd)
-                if !__joinedNews(e, data / 4294967296) && __httpClaim(e) {
-                    // A late event can name an earlier client of this descriptor.
-                    if __word(e + 8) == data / 4294967296 { __httpServe(fd, e, callback) } else { __httpBack(fd, e) }
-                }
-            }
-        } else if n != -4 { __fail("cannot wait for connections\n") }
+            if data == listener { __httpAccept(callback) } else if data == __word(__word(__POOL) + 1384) { isCalled = true } else if !__lineTakes(data) { __httpEvent(data, callback, false) }
+        } else if n != 0 && n != -4 { __fail("cannot wait for connections\n") }
+        let first = __lineNext()
+        if first != 0 { __httpEvent(first, callback, true) }
+    }
+}
+
+fn __httpEvent(data: Int, callback: Int, isFirst: Bool) {
+    let fd = data % 4294967296
+    let e = __httpEntry(fd)
+    if !__joinedNews(e, data / 4294967296) && __httpClaim(e) {
+        // A late event can name an earlier client of this descriptor.
+        if __word(e + 8) == data / 4294967296 { __httpServe(fd, e, callback, isFirst) } else { __httpBack(fd, e) }
     }
 }
 

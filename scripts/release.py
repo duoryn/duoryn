@@ -18,7 +18,6 @@ NODE = "v24.24.0"
 RUNTIMES = {
     "macos-arm64": ("darwin-arm64.tar.gz", "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"),
     "macos-x86_64": ("darwin-x64.tar.gz", "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272"),
-    "linux-arm64": ("linux-arm64.tar.gz", "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"),
     "windows-arm64": ("win-arm64.zip", "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f"),
     "windows-x86_64": ("win-x64.zip", "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"),
 }
@@ -113,8 +112,8 @@ def build(tag, output, preview=False):
         # Nobody can read the compiler. What an older release makes of the same sources tells whether it belongs to them.
         reproduce(source)
         run(sys.executable, "scripts/package.py", work / "native", cwd=source)
-        archive = output / (source.name + ".tar.gz")
-        shutil.copyfile(work / "native" / archive.name, archive)
+        for archive in (work / "native").glob("*.tar.gz"):
+            shutil.copyfile(archive, output / archive.name)
         subprocess.run([compiler, "verify", "--production"], cwd=source, check=True)
         run("bun", "portable/build.ts", source, version, work)
         shutil.copyfile(work / "duoryn.mjs", output / (stem + "-portable.mjs"))
@@ -128,10 +127,10 @@ def build(tag, output, preview=False):
             for file in (source / name).glob("*.md" if name == "docs" else "*.duo"):
                 (web / name).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(file, web / name / file.name)
-        for name in ("host.ts", "translate.ts", "ciphers.ts"):
+        for name in ("execute.ts", "host.ts", "layout.ts", "translate.ts", "seals.ts", "files.ts", "disk.ts", "shared.ts"):
             shutil.copyfile(ROOT / "portable" / name, web / name)
         # A browser must be able to load the host with nothing but these files.
-        run("bun", "build", web / "host.ts", "--target=browser", "--outfile", work / "browser.js")
+        run("bun", "build", web / "execute.ts", "--target=browser", "--outfile", work / "browser.js")
         shutil.copyfile(work / "compiler.wasm", web / "compiler.wasm")
         (web / "compiler.sha256").write_text(digest(compiler) + "\n")
         (web / "compiler.size").write_text(str(compiler.stat().st_size) + "\n")

@@ -154,7 +154,7 @@ fn __tlsSeal(fd: Int, from: Int, n: Int, file: Int, out: Int) -> Int {
 // result is how many wait there now, -1 when the client is gone and -2 when there is
 // no room. What is cut off here ends the connection.
 fn __clientPut(fd: Int, e: Int, p: Int, n: Int, flags: Int, at: Int) -> Int {
-    let k = __word(__TLS)
+    let k = __tlsOf(fd)
     var end = at
     var done = 0
     while done < n && end >= 0 {
@@ -180,7 +180,7 @@ fn __clientPut(fd: Int, e: Int, p: Int, n: Int, flags: Int, at: Int) -> Int {
 
 // The same for a stream, which waits for its client instead.
 fn __clientPush(fd: Int, p: Int, n: Int, flags: Int, stream: Bool) -> Bool {
-    let k = __word(__TLS)
+    let k = __tlsOf(fd)
     var done = 0
     var ok = true
     while ok && done < n {
@@ -206,7 +206,7 @@ fn __clientPush(fd: Int, p: Int, n: Int, flags: Int, stream: Bool) -> Bool {
 // nobody writes again go back.
 fn __httpFile(fd: Int, e: Int) -> Int {
     let file = __word(e + 64) - 1
-    let k = __word(__TLS)
+    let k = __tlsOf(fd)
     if k == 0 { return __sendFile(fd, file, e + 88, __word(e + 48)) }
     let turn = __word(e + 88) + 2097152
     while __word(e + 88) < __word(e + 48) {
@@ -235,13 +235,13 @@ fn __httpFile(fd: Int, e: Int) -> Int {
 }
 
 fn __clientRead(fd: Int, e: Int, to: Int, room: Int) -> Int {
-    if __word(__TLS) == 0 { return __sys(0, fd, to, room, 0, 0, 0) }
+    if __tlsOf(fd) == 0 { return __sys(0, fd, to, room, 0, 0, 0) }
     return __tlsRead(fd, e, to, room)
 }
 
 // Whether a client has broken the rules, so that it has to read why. Input that nobody
 // has read would turn the end into a reset, which can destroy the answer.
-fn __tlsBroken(fd: Int, n: Int) -> Bool { return __word(__TLS) != 0 && n == -104 && __word(__tlsBox(fd) + 40) < 0 }
+fn __tlsBroken(fd: Int, n: Int) -> Bool { return __tlsOf(fd) != 0 && n == -104 && __word(__tlsBox(fd) + 40) < 0 }
 
 // Hand out what is left of the last record.
 fn __tlsRest(to: Int, room: Int) -> Int {
@@ -476,6 +476,10 @@ fn __tlsShake(fd: Int, e: Int) -> Bool {
                 // that this message has arrived.
                 __store(input, 1)
                 __sys(54, fd, 6, 12, input, 4, 0)
+                if __word(e + 96) != 0 {
+                    __visitorPasses(fd, e)
+                    return false
+                }
                 __httpFresh(e)
                 return true
             }
@@ -507,8 +511,9 @@ fn __tlsOpenRecord(v: Int, kind: Int, data: Int, fill: Int) -> Int {
 // these: the first message, those that follow under the key of the handshake, the
 // secrets for them and for the last message of the client, those of both sides for
 // data, and this last message. Then there are the suite, whether an old device on the
-// way expects one more record, and how many early bytes to skip. The last item is a
-// text for the operator. The result is the code of an error or 0.
+// way expects one more record, how many early bytes to skip, and behind 2 also whether
+// both have chosen HTTP/2. The last item is a text for the operator. The result is the
+// code of an error or 0.
 fn __tlsGreet(fd: Int, e: Int, input: Int, size: Int) -> Int {
     let v = __vault(fd)
     let k = __word(__TLS)
@@ -550,6 +555,7 @@ fn __tlsGreet(fd: Int, e: Int, input: Int, size: Int) -> Int {
             __store(v + 16, 1)
         } else {
             let flight = __word(answer + 48)
+            __store(e + 96, __byte(__addr(more, 3)))
             __store(v, suite)
             __store(v + 8, 0)
             __store(v + 16, 0)

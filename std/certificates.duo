@@ -1,0 +1,215 @@
+use crypto
+use time
+use tls
+
+/// Certificates that a program makes itself: for tests, for a service in the own
+/// network with an authority of its own, and the request with which a public
+/// authority makes one.
+///
+/// A certificate and its private key, both as the PEM text of a file. `writeFile`
+/// makes files that only their owner can read, as the key needs it.
+record NewCertificate {
+    chain: Text
+    key: Text
+}
+
+/// A new private key for P-256 as PEM text.
+fn newPrivateKey() -> Result<Text> uses random {
+    let secret = randomBytes(32)?
+    let open = p256Key(secret)?
+    let inner = part(48, partHex("020101") + part(4, secret) + part(161, part(3, bytes(1) + open)))
+    return Ok(pemText("PRIVATE KEY", part(48, partHex("020100301306072a8648ce3d020106082a8648ce3d030107") + part(4, inner))))
+}
+
+/// A certificate that signs itself, for the names and addresses of a server, such
+/// as ["localhost", "127.0.0.1"] or ["*.shop.internal"]. Only a client that has it
+/// in its own list accepts it.
+fn selfSignedCertificate(names: List<Text>, days: Int) -> Result<NewCertificate> uses random, clock {
+    let key = newPrivateKey()?
+    let other = certNamesPart(names)?
+    let who = keyOwner(key, plainName(certTitle(names)))?
+    return Ok(NewCertificate { chain: certMade(who, who, days, other, false)?, key: key })
+}
+
+/// An authority of your own. Give its certificate to every client, and keep its key
+/// away from the servers.
+fn newAuthority(name: Text, days: Int) -> Result<NewCertificate> uses random, clock {
+    if name == "" || name.len > 64 { return Err("the name of an authority has 1 to 64 bytes, found " + intText(name.len)) }
+    let key = newPrivateKey()?
+    let who = keyOwner(key, plainName(name))?
+    return Ok(NewCertificate { chain: certMade(who, who, days, bytes(0), true)?, key: key })
+}
+
+/// A certificate for these names and addresses, signed by an authority. It holds for
+/// a server and for a client that shows it.
+fn signedCertificate(authority: NewCertificate, names: List<Text>, days: Int) -> Result<NewCertificate> uses random, clock {
+    var above = emptyList<TlsCertificate>()
+    for raw in pemBlocks(authority.chain.asBytes(), "CERTIFICATE") { above.push(certRead(raw)?) }
+    if above.len == 0 { return Err("the authority has no certificate that starts with -----BEGIN CERTIFICATE-----") }
+    let top = above[0]
+    if top.authority != 1 { return Err("this certificate belongs to no authority, so nobody accepts what it signs") }
+    var by = keyOwner(authority.key, part(48, top.subject))?
+    if by.open != top.key { return Err("the private key of the authority does not belong to its certificate") }
+    by.id = certKeyId(top.raw, by.id)
+    let now = unixMillis() / 1000
+    if top.until < now + 86400 * days { return Err("the certificate of the authority ends at " + isoTime(1000 * top.until) + ", before this one") }
+    let key = newPrivateKey()?
+    let other = certNamesPart(names)?
+    let who = keyOwner(key, plainName(certTitle(names)))?
+    // Whoever checks the chain has the last one already.
+    let more = if top.issuer == top.subject { "" } else { authority.chain }
+    return Ok(NewCertificate { chain: certMade(who, by, days, other, false)? + more, key: key })
+}
+
+/// The request for a certificate that a public authority signs, as bytes. ACME takes
+/// them as `base64Url(request)`, and other authorities as
+/// `pemText("CERTIFICATE REQUEST", request)`. The key is PEM text of any kind that
+/// `privateKey` reads.
+fn certificateRequest(names: List<Text>, key: Text) -> Result<Bytes> {
+    let who = keyOwner(key, plainName(certTitle(names)))?
+    let wish = part(48, partHex("06092a864886f70d01090e") + part(49, part(48, certNamesPart(names)?)))
+    let body = part(48, partHex("020100") + who.name + who.system + part(160, wish))
+    return Ok(part(48, body + who.method + part(3, bytes(1) + certSeal(who, body)?)))
+}
+
+/// Bytes as PEM text, with a first and a last line that name what they are.
+fn pemText(kind: Text, data: Bytes) -> Text {
+    let all = base64(data)
+    var text = "-----BEGIN " + kind + "-----\n"
+    var at = 0
+    while at < all.len {
+        text += all.slice(at, min(at + 64, all.len)) + "\n"
+        at += 64
+    }
+    return text + "-----END " + kind + "-----\n"
+}
+
+// Who signs or is signed: the name, the open key alone and as a certificate has it, its
+// number, and the way of signing.
+private record KeyOwner {
+    key: PrivateKey
+    name: Bytes
+    open: Bytes
+    system: Bytes
+    id: Bytes
+    method: Bytes
+}
+
+private fn keyOwner(pem: Text, name: Bytes) -> Result<KeyOwner> {
+    let key = privateKey(pem)?
+    var open = key.modulus
+    var system = bytes(0)
+    var method = partHex("300a06082a8648ce3d040302")
+    if key.algorithm == "RS256" {
+        method = partHex("300d06092a864886f70d01010b0500")
+        system = part(48, partHex("300d06092a864886f70d0101010500") + part(3, bytes(1) + part(48, partNumber(key.modulus) + partNumber(key.exponent))))
+    } else if key.algorithm == "ES256" {
+        open = p256Key(key.secret)?
+        system = part(48, partHex("301306072a8648ce3d020106082a8648ce3d030107") + part(3, bytes(1) + open))
+    } else {
+        open = ed25519Key(key.secret)?
+        method = partHex("300506032b6570")
+        system = part(48, method + part(3, bytes(1) + open))
+    }
+    return Ok(KeyOwner { key: key, name: name, open: open, system: system, id: sha256(open).take(20), method: method })
+}
+
+private fn certMade(who: KeyOwner, by: KeyOwner, days: Int, names: Bytes, authority: Bool) -> Result<Text> uses random, clock {
+    if days < 1 || days > 36500 { return Err("a certificate holds for 1 to 36,500 days, found " + intText(days)) }
+    let now = unixMillis()
+    var number = randomBytes(16)?
+    // A positive number with all its bytes.
+    number[0] = number[0] % 64 + 64
+    // The clock of a client can be a little behind.
+    let times = part(48, certDate(now - 3600000) + certDate(now + 86400000 * days))
+    var more = names + certExtra("0603551d0e", false, part(4, who.id)) + certExtra("0603551d23", false, part(48, part(128, by.id)))
+    if authority { more += certExtra("0603551d13", true, partHex("30030101ff")) + certExtra("0603551d0f", true, partHex("03020106")) } else {
+        more += certExtra("0603551d13", true, partHex("3000")) + certExtra("0603551d0f", true, partHex("03020780")) + certExtra("0603551d25", false, partHex("301406082b0601050507030106082b06010505070302"))
+    }
+    let body = part(48, partHex("a003020102") + part(2, number) + by.method + by.name + times + who.name + who.system + part(163, part(48, more)))
+    return Ok(pemText("CERTIFICATE", part(48, body + by.method + part(3, bytes(1) + certSeal(by, body)?))))
+}
+
+// ECDSA has two numbers in its signature, which a certificate holds as such.
+private fn certSeal(by: KeyOwner, body: Bytes) -> Result<Bytes> {
+    let seal = signWith(by.key, body)?
+    return Ok(if by.key.algorithm == "ES256" { part(48, partNumber(seal.take(32)) + partNumber(seal.slice(32, 64))) } else { seal })
+}
+
+private fn certExtra(kind: Text, critical: Bool, value: Bytes) -> Bytes {
+    return part(48, partHex(kind) + if critical { partHex("0101ff") } else { bytes(0) } + part(4, value))
+}
+
+// The number of the key in the certificate of an authority, or the usual one.
+private fn certKeyId(raw: Bytes, usual: Bytes) -> Bytes {
+    let mark = partHex("0603551d0e04")
+    for at in 0..raw.len - 28 {
+        if raw[at] == 6 && raw.slice(at, at + 6) == mark && raw[at + 7] == 4 && raw[at + 6] == raw[at + 8] + 2 && at + 9 + raw[at + 8] <= raw.len { return raw.slice(at + 9, at + 9 + raw[at + 8]) }
+    }
+    return usual
+}
+
+// The first name as the title, as far as it fits there.
+private fn certTitle(names: List<Text>) -> Text { return if names.len > 0 && names[0].len <= 64 { names[0] } else { "" } }
+
+private fn plainName(title: Text) -> Bytes { return part(48, if title == "" { bytes(0) } else { part(49, part(48, partHex("0603550403") + part(12, title.asBytes()))) }) }
+
+private fn certNamesPart(names: List<Text>) -> Result<Bytes> {
+    if names.len == 0 || names.len > 1000 { return Err("a certificate needs 1 to 1,000 names or addresses, found " + intText(names.len)) }
+    var all = bytes(0)
+    for name in names {
+        let place = numericAddress(name, 1)
+        if place.len == 16 { all += part(135, place.slice(4, 8)) } else if place.len == 28 { all += part(135, place.slice(8, 24)) } else {
+            if !certNameFits(name.asBytes()) { return Err("expected a name such as shop.example.org or *.example.org, or an address, found " + toJson(name)) }
+            all += part(130, name.asciiLower().asBytes())
+        }
+    }
+    // Without a title these names are all that tells whom it is for.
+    return Ok(certExtra("0603551d11", certTitle(names) == "", part(48, all)))
+}
+
+private fn certNameFits(name: Bytes) -> Bool {
+    let first = if name.len > 2 && name[0] == 42 && name[1] == 46 { 2 } else { 0 }
+    var label = 0
+    for i in first..name.len {
+        let c = name[i]
+        if c == 46 {
+            if label == 0 { return false }
+            label = 0
+        } else {
+            if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95) { return false }
+            label += 1
+            if label > 63 { return false }
+        }
+    }
+    return label > 0 && name.len < 254
+}
+
+// Up to 2049 a certificate writes the year with two digits.
+private fn certDate(millis: Int) -> Bytes {
+    let digits = isoTime(millis).slice(0, 19).replace("-", "").replace("T", "").replace(":", "") + "Z"
+    return if moment(millis).year < 2050 { part(23, digits.slice(2).asBytes()) } else { part(24, digits.asBytes()) }
+}
+
+// A part of a certificate: its kind, its size and its content.
+private fn part(tag: Int, content: Bytes) -> Bytes {
+    let n = content.len
+    let size = if n < 128 { bytes(1, n) } else if n < 256 { bytes(1, 129) + bytes(1, n) } else if n < 65536 { bytes(1, 130) + tlsNumberBytes(n, 2) } else { bytes(1, 131) + tlsNumberBytes(n, 3) }
+    return bytes(1, tag) + size + content
+}
+
+private fn tlsNumberBytes(value: Int, size: Int) -> Bytes {
+    var out = bytes(size)
+    for i in 0..size { out[size - 1 - i] = shiftRight(value, 8 * i) % 256 }
+    return out
+}
+
+// A positive number without needless zeros in front.
+private fn partNumber(value: Bytes) -> Bytes {
+    var from = 0
+    while from + 1 < value.len && value[from] == 0 { from += 1 }
+    let digits = value.slice(from, value.len)
+    return part(2, if digits[0] > 127 { bytes(1) + digits } else { digits })
+}
+
+private fn partHex(digits: Text) -> Bytes { return fromHex(digits).getOr(bytes(0)) }

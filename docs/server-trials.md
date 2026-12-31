@@ -96,19 +96,19 @@ prices.duo:12: list index 7 outside range, the list has 3 items
 To see where a busy service spends its time, build it with `--symbols`. The
 option adds function names to the file, about 3 to 40 KiB, and changes nothing
 else. Then `perf record --call-graph fp -p PID` and `perf report` show the
-functions and their callers, and `gdb` names them in a backtrace.
+functions and their callers. `--debug` also adds lines and variables for
+[`gdb`](language.md#a-debugger).
 
 Every line of `print`, `eprint` and every failure is one write, so lines of
 several workers do not mix as long as they are shorter than 4,096 bytes.
 
 ## Outgoing requests
 
-`fetch` and `fetchAll` from `client` speak HTTP/1.1, and TLS 1.3 for `https`. The module
+`fetch` and `fetchAll` from `client` speak HTTP/1.1, or HTTP/2 with `http2: true`, and TLS 1.3 or 1.2 for `https`. The module
 `postgres` encrypts with `?sslmode=verify-full`. See
 [encrypted connections](language.md#encrypted-connections).
 
-A gateway beside the service helps when a server only knows TLS 1.2, when it
-wants a client certificate, or when the service may reach nothing but a fixed
+A gateway beside the service helps when a server wants a client certificate, or when the service may reach nothing but a fixed
 list of hosts.
 
 ```sh
@@ -186,14 +186,30 @@ the gateway without TLS.
 - `python3 -B tests/cron_fuzz.py --seconds 60` compares random cron
   expressions in all time zones with a model, many of them when the clocks
   change.
+- `python3 -B tests/http2_fuzz.py --seconds 60` asks a server over HTTP/2 with
+  many requests at once and checks every answer, while other clients send random
+  and broken frames. With `--kill` it also kills processes of the server.
+  `tests/hpack_fuzz.py` compares the compressed headers with a model.
+- `python3 -B tests/fetch2_fuzz.py --seconds 60` lets a program ask servers that
+  answer over HTTP/2 in every form, refuse requests, leave or break the rules.
 - `python3 -B tests/token_fuzz.py --seconds 60` asks `verifyToken` about random
   and damaged tokens and compares each answer with a model and OpenSSL. It
   needs the Python package `cryptography`, as do the next two.
 - `python3 -B tests/redis_fuzz.py --seconds 60` sends random commands to a real
   Redis server and compares the answers with a client of its own, and talks to
   a server that answers wrongly, late or without end.
-- `python3 -B tests/websocket_fuzz.py --seconds 60` does the same for the
-  WebSocket client, `tests/mail_fuzz.py` for mail and `tests/s3_fuzz.py` for
+- `python3 -B tests/mqtt_fuzz.py --seconds 60` lets a program listen and publish
+  at servers that cut, damage and mix up their messages, and compares what it
+  gives out with a second reader. With `mosquitto` installed it also sends
+  random messages through this real server.
+- `python3 -B tests/kafka_fuzz.py --seconds 60` plays two servers of Kafka that
+  move partitions, share out groups anew, take transactions back and damage
+  their answers, and checks every record on its way in both directions.
+- `python3 -B tests/unpack_fuzz.py --seconds 60` compares the module `unpack`
+  with the reference for Zstandard, and with packers of its own for LZ4 and
+  Snappy, and feeds it damaged data. With Python before 3.14 it needs `zstd`.
+- `python3 -B tests/websocket_fuzz.py --seconds 60` tries the WebSocket
+  client the same way, `tests/mail_fuzz.py` for mail and `tests/s3_fuzz.py` for
   object stores. They need the Python packages in `tests/requirements.txt`.
   `tests/s3_fuzz.py --store http://127.0.0.1:9000` works on a real store
   instead, with the key in `S3_KEY_ID` and `S3_SECRET`. MinIO and versitygw

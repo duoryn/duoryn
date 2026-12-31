@@ -1,7 +1,8 @@
 // Vary the relative jump displacement across the former false SETcc match.
 import { createHash, createHmac, pbkdf2Sync } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { compile, execute, program, runWasm } from "./host";
+import { readFileSync, readdirSync } from "node:fs";
+import { execute } from "./execute";
+import { compile, runWasm } from "./host";
 import { translate } from "./translate";
 
 const compiler = new WebAssembly.Module(translate(readFileSync("duoryn")));
@@ -140,7 +141,45 @@ const waits = compile(compiler, {}, `fn main() uses clock, random, args, console
 	print(intText(argCount()) + " " + intText(sum))
 }`, "run");
 if (waits.exitCode) throw Error(waits.stderr);
-const { wasm, workspace } = program(waits.image);
-const waited = runWasm(wasm, workspace, "", Array.from({ length: 2000 }, (_, i) => String(i)));
+const waited = runWasm(translate(waits.image), "", Array.from({ length: 2000 }, (_, i) => String(i)));
 if (waited.exitCode || waited.stdout !== "2000 1999000\n") throw Error("clock or arguments: " + waited.stdout + waited.stderr);
 console.log("the clock, random numbers and 2,000 arguments passed");
+
+// What only Linux has is an error that the program can handle.
+const std = Object.fromEntries(readdirSync("std").map((name) => ["/std/" + name, readFileSync("std/" + name, "utf8")]));
+const alone = execute(compiler, std, {
+	source: `use process
+	use client
+	fn double(n: Int) -> Int { return 2 * n }
+	fn main() uses connect, process, console, files, clock, random {
+		match fetch(FetchRequest { url: "http://127.0.0.1/" }) { Ok(_) { print("connected") } Err(why) { print(why) } }
+		match runCommand(command("/bin/true", [])) { Ok(_) { print("ran") } Err(why) { print(why) } }
+		match [1, 2].parallelMap(double, 1000) { Ok(all) { print(all.len) } Err(why) { print(why) } }
+	}`,
+	input: "",
+	mode: "run",
+});
+if (alone.stdout !== "cannot connect: 127.0.0.1\ncannot start /bin/true: the system does not offer this\nparallelMap cannot start another process\n" || alone.stderr)
+	throw Error("what is missing: " + alone.stdout + alone.stderr);
+console.log("errors for what only Linux has passed");
+
+// The tail of a dot product keeps the upper half of a register that nobody has set. That is no
+// argument, so a function around it can still be called by its address.
+const products = execute(compiler, std, {
+	source: `fn weigh(n: Int) -> Int {
+		var data = bytes(4 * n)
+		for i in 0..n { data[4 * i + 2] = 128  data[4 * i + 3] = 63 }
+		return dot32(data, data).toInt() + dot8(data, data)
+	}
+	fn main() uses console, process {
+		var sum = 0
+		for n in 0..40 { sum += weigh(n) }
+		print(sum)
+		match [1, 2].parallelMap(weigh, 1000) { Ok(all) { print(all.len) } Err(why) { print(why) } }
+	}`,
+	input: "",
+	mode: "run",
+});
+if (products.stdout !== 780 + 780 * (128 * 128 + 63 * 63) + "\nparallelMap cannot start another process\n" || products.stderr)
+	throw Error("dot products behind an address: " + products.stdout + products.stderr);
+console.log("dot products behind an address passed");

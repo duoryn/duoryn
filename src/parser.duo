@@ -680,6 +680,7 @@ fn loopRange() uses workspace, console {
 fn statement(floor: Int) -> Bool uses workspace, console {
     let before = cursor()
     workSet(STATEMENT, before)
+    noteStatement(before)
     if named(current(), "break") || named(current(), "continue") {
         let how = if named(current(), "break") { BY_BREAK } else { BY_CONTINUE }
         leaveLoop()
@@ -708,7 +709,8 @@ fn statement(floor: Int) -> Bool uses workspace, console {
     } else if current() >= 1120000 && (assignment(token(cursor() + 1)) || plainByte(before)) {
         let p = lookup(current())
         let whole = assign()
-        changed(p, if whole { NEW_VALUE } else { CHANGED }, 0, 0, 0, whole)
+        // A variable of the process is none of this function.
+        if p != 0 { changed(p, if whole { NEW_VALUE } else { CHANGED }, 0, 0, 0, whole) }
     } else { valueAlone(before) }
     return false
 }

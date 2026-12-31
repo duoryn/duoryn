@@ -1,11 +1,14 @@
 use ./tls
 use client
+use crypto
+use quantum
 
 // The program beneath tests/tls_fuzz.py, which puts an opened copy of the module
 // tls beside it. The first argument selects its part:
 //   hands PORT ROOTS WAIT COUNT      handshakes one after the other
 //   echo PORT ROOTS WAIT SIZES...    one connection that sends everything back
 //   chains                           certificate chains from standard input
+//   mldsa 65|87 open|sign SECRET     the open key, or a signature over standard input
 fn number(b: Bytes) -> Int {
     var n = 0
     for i in 0..b.len { n = n * 256 + b[i] }
@@ -87,6 +90,11 @@ fn chains(data: Bytes) uses console, files {
 
 fn main() uses args, input, console, connect, files, clock, random {
     if arg(0) == "chains" { match readUpTo(16777216) { Ok(data) { chains(data) } Err(reason) { print(reason) } } }
+    if arg(0) == "mldsa" {
+        let secret = fromHex(arg(3))?
+        let data = readUpTo(16777216)?
+        writeBytes(if arg(2) == "open" { if arg(1) == "65" { mldsaKey(secret)? } else { mldsa87Key(secret)? } } else { if arg(1) == "65" { mldsaSign(secret, data)? } else { mldsa87Sign(secret, data)? } })
+    }
     if arg(0) == "echo" { match connected(5000) { Ok(id) { echo(id) } Err(reason) { print("start: " + reason) } } }
     if arg(0) == "hands" { for i in 0..parseInt(arg(4))? { match hand() { Ok(n) { print("ok") } Err(reason) { print(reason) } } } }
 }

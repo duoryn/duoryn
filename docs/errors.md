@@ -4,7 +4,7 @@ Every error has the form `FILE:LINE:COLUMN  CODE  MESSAGE`. The message says wha
 
 `duoryn check FILE --all` shows all errors of a program at once and leaves out what only follows from another error. With `--json` every error is one line with `code`, `file`, `line`, `column` and `message`.
 
-The codes from E100 to E113 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E307 about permissions and memory, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
+The codes from E100 to E115 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E307 about permissions and memory, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
 
 ## E100 A sign or a word is missing
 
@@ -56,7 +56,7 @@ A sign or a word of the language stands where a name or a value has to be.
 
 ## E105 The head of a function or a test is not complete
 
-Behind the parameters stand `-> TYPE` for a result, then `uses` with the permissions and the promises `noalloc`, `retains 2B` and `peak 8MiB`, then the body in braces. A function has at most 16 parameters. The variables that stand behind the `=>` of an argument count as well.
+Behind the parameters stand `-> TYPE` for a result, then `uses` with the permissions and the promises `noalloc`, `retains 2B` and `peak 8MiB`, then the body in braces. A function has at most 16 parameters. The variables behind the `=>` of an argument count as well when the function changes one of them.
 
 ```duoryn
 fn size(path: Text) -> Result<Int> uses files {
@@ -93,6 +93,14 @@ The message has the reason of the system, such as a missing file or a missing ri
 ## E113 The start of the program is missing
 
 `fn main() { }` starts the program, without parameters and without a result. `arg(i)` reads an argument, and `exitProgram(code)` ends with another code than 0. A file for `build --library` is the opposite: it has no `main`, and at least one function without `private`.
+
+## E114 Something in a .proto file
+
+`duoryn proto` cannot read this place of the file. It takes `syntax = "proto3"` with messages, enums, services, maps and `oneof`. When a type is unknown, the message also names imported files that were not found in the folder of the first file or in one around it.
+
+## E115 A published package has other files
+
+A line in `duoryn.toml` with `version` and `sum` stands for exactly these files. Somebody has changed one, the folder has another version, or it is missing. `duoryn add` without more words fetches packages that are missing. To change a package, copy it out of `packages` and name your folder as its path, without `version` and `sum`.
 
 ## E204 The end of a function without its result, or lines that nothing reaches
 
@@ -220,9 +228,9 @@ A parameter such as `body: fn(Text) uses files` names what its function may use,
 
 `retains packet <= 2B` in a function wants to give back all but two bytes of a variable, and later lines may still need the rest. See the [memory guide](memory.md).
 
-## E305 parallelMap needs a function without permissions
+## E305 A permission that parallelMap does not allow
 
-The items run in several processes at the same time, so their function cannot print, read files or use the network. Return a value and do the rest with the results.
+The items run in several processes, which have no sockets, no standard input and no started programs in common with their caller. So their function cannot use `input`, `net`, `connect`, `process` or `executable`. Return a value and do the rest with the results. For several requests at the same time there is [together](language.md#waiting-for-several-things).
 
 ## E306 More memory than promised
 
@@ -251,6 +259,10 @@ More than 128 blocks and brackets stand inside each other, an update such as `pa
 
 `duoryn fmt` compares its result with the file and never writes one that means something else. Please report the line.
 
+## E415 The translation for ARM64 has a mistake
+
+The compiler makes a program for ARM64 out of its own machine code for x86-64, and here it found an instruction that it does not know. Please report the message with the program, if you can.
+
 ## E501 Nothing uses this
 
 A variable is never read, even if other lines change it, or nobody calls a private function. Often a wrong name stands somewhere else. Remove it, or call it `_name` when it has to stay.
@@ -277,7 +289,7 @@ This prints 2, 1 and 0.
 
 ## E505 A line does something else than it seems to
 
-Only `duoryn lint` reports this, in three cases. `total = total` gives a variable the value that it has already, so mostly another name was meant. An `else if` with a condition that an earlier part of the same `if` has never runs. And `/` between two Ints drops the fraction, so `toFloat(sum / count)` is a whole number:
+Only `duoryn lint` reports this, in four cases. `total = total` gives a variable the value that it has already, so mostly another name was meant. An `else if` with a condition that an earlier part of the same `if` has never runs. And `/` between two Ints drops the fraction, so `toFloat(sum / count)` is a whole number:
 
 ```duoryn
 fn mean(sum: Int, count: Int) -> Float { return toFloat(sum) / toFloat(count) }
@@ -286,6 +298,8 @@ fn main() { print(mean(7, 2)) }
 ```
 
 When the fraction may go, give the quotient a name: `let whole = sum / count`.
+
+The fourth case is a file of yours with the name of a module of the library, such as `kafka.duo`. `use kafka` loads the module of the library, and `use ./kafka` your own file.
 
 ## E601 A command has a word too many
 

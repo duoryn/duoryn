@@ -3,14 +3,15 @@ use crypto
 use quantum
 use time
 
-// A client for TLS 1.3 (RFC 8446). This module does the handshake and checks
-// certificates. The runtime encrypts what sendData() and receiveData() move
+// A client for TLS 1.3 (RFC 8446), and for TLS 1.2 (RFC 5246) with servers that know nothing better.
+// There it takes only fresh keys on a curve, AES-GCM or ChaCha20-Poly1305, no SHA-1, and the
+// extended master secret of RFC 7627. This module does the handshake and checks certificates. The runtime encrypts what sendData() and receiveData() move
 // afterwards.
 
 /// Secure an open connection to a host, before any other data. The server has
 /// to prove its name with a certificate that leads to an authority in the file
 /// `roots`, or in the list of the system for an empty name. `protocol` is a
-/// name for ALPN such as "http/1.1", or empty. Return the digest of the
+/// name for ALPN such as "http/1.1", several with commas between them, or empty. Return the digest of the
 /// certificate, which some protocols bind their login to. After an error only
 /// closeConnection() is of use.
 fn tlsStart(id: Int, host: Text, protocol: Text, roots: Text, end: Int) -> Result<Bytes> uses connect, files, clock, random {
@@ -29,7 +30,7 @@ fn tlsStartUnnamed(id: Int, host: Text, protocol: Text, roots: Text, end: Int) -
 
 private fn tlsBegin(id: Int, host: Text, protocol: Text, roots: Text, named: Bool, end: Int) -> Result<Bytes> uses connect, files, clock, random {
     var task = TLS_NOTHING
-    match tlsOpen(id, host, protocol, roots, named) { Ok(opened) { task = opened } Err(reason) { return Err(tlsFailure(id, task, reason)) } }
+    match tlsOpen(id, host, protocol, roots, named, false) { Ok(opened) { task = opened } Err(reason) { return Err(tlsFailure(id, task, reason)) } }
     while true {
         if task.reply.len > 0 { match sendData(id, task.reply, clientTime(end)) { Ok(_sent) {} Err(reason) { return Err(tlsFailure(id, task, reason)) } } }
         if task.stage == 8 {
@@ -50,7 +51,7 @@ private fn tlsBegin(id: Int, host: Text, protocol: Text, roots: Text, named: Boo
 fn tlsFailure(id: Int, task: TlsTask, problem: Text) -> Text uses connect {
     var reason = problem
     // Old servers find nothing in common, and few say why.
-    if task.stage == 1 && (reason == "TLS refused by the server: protocol version" || reason == "TLS refused by the server: handshake failure") { reason = "TLS refused by the server: it may not support TLS 1.3, which this client needs" }
+    if task.stage == 1 && (reason == "TLS refused by the server: protocol version" || reason == "TLS refused by the server: handshake failure") { reason = "TLS refused by the server: it may not support " + tlsNeeded(task.modern) }
     alertConnection(id, tlsCode(reason))
     if reason == "timed out" || reason == "connection lost" || reason.asBytes().take(3) == "TLS" { return reason }
     return "TLS: " + reason
@@ -63,7 +64,7 @@ private fn tlsCode(reason: Text) -> Int {
     if reason == "unexpected message" { return 10 }
     if reason == "malformed message" { return 50 }
     if reason == "unsupported extension" { return 110 }
-    if reason == tlsOld() { return 70 }
+    if reason.startsWith("the server does not support TLS") { return 70 }
     if reason == "invalid signature of the server" || reason == "the handshake was altered" { return 51 }
     if reason.startsWith("certificate has expired") || reason.startsWith("certificate is not valid yet") { return 45 }
     if reason.startsWith("unknown certificate authority") || reason.startsWith("certificate has signed itself") || reason.startsWith("no trusted authorities") { return 48 }
@@ -72,7 +73,7 @@ private fn tlsCode(reason: Text) -> Int {
     return 47
 }
 
-private fn tlsOld() -> Text { return "the server does not support TLS 1.3, which this client needs" }
+private fn tlsNeeded(modern: Bool) -> Text { return if modern { "TLS 1.3, which this client needs" } else { "TLS 1.3 or a safe kind of TLS 1.2, which this client needs" } }
 
 /// For the module https: one extension of a message.
 record TlsExtension {
@@ -81,11 +82,13 @@ record TlsExtension {
 }
 
 private record TlsAnswer {
+    old: Bool = false
     retry: Bool
     suite: Int
     group: Int
     key: Bytes
     cookie: Bytes
+    protocol: Text = ""
 }
 
 /// For the module client: a handshake that is under way. tlsOpen() starts it and
@@ -93,7 +96,8 @@ private record TlsAnswer {
 /// each of them and never has to wait inside. The stage tells what comes next: 1 the answer
 /// of the server, 2 the one to a second greeting, 3 its settings, 4 its
 /// certificate or first a wish for one of this client, 5 its certificate, 6 the
-/// signature, 7 the end, and 8 nothing more. When the last reply has left,
+/// signature, 7 the end, and 8 nothing more. With TLS 1.2 it is 10 the certificate, 11 the
+/// key of the server, 12 its wish for a certificate or the end of its part, and 13 the end. When the last reply has left,
 /// tlsSettled() turns to the keys for data.
 record TlsTask {
     host: Text
@@ -112,14 +116,17 @@ record TlsTask {
     asked: Bool
     leaf: List<TlsCertificate>
     binding: Bytes
+    // Whether only TLS 1.3 will do, and what the server has sent as random bytes in TLS 1.2
+    modern: Bool = false
+    other: Bytes = bytes(0)
 }
 
 /// For the module client: no handshake at all.
 const TLS_NOTHING: TlsTask = TlsTask { host: "", protocol: "", roots: "", named: true, stage: 0, random: bytes(0), group: 4588, secret: bytes(0), suite: 0, log: bytes(0), data: bytes(0), reply: bytes(0), keys: TlsKeys { mine: bytes(0), theirs: bytes(0), main: bytes(0) }, asked: false, leaf: [], binding: bytes(0) }
 
 /// For the module client: begin a handshake on an open connection. The caller
-/// sends the reply in the task.
-fn tlsOpen(id: Int, host: Text, protocol: Text, roots: Text, named: Bool) -> Result<TlsTask> uses connect, random {
+/// sends the reply in the task. With `modern` only TLS 1.3 will do.
+fn tlsOpen(id: Int, host: Text, protocol: Text, roots: Text, named: Bool, modern: Bool) -> Result<TlsTask> uses connect, random {
     if !secureConnection(id, 0, 0, bytes(0), bytes(0)) { return Err("connection is not open") }
     let noise = randomBytes(160)?
     var t = TLS_NOTHING
@@ -127,10 +134,11 @@ fn tlsOpen(id: Int, host: Text, protocol: Text, roots: Text, named: Bool) -> Res
     t.protocol = protocol
     t.roots = roots
     t.named = named
+    t.modern = modern
     t.stage = 1
     t.random = noise.slice(0, 64)
     t.secret = noise.slice(64, 160)
-    t.reply = tlsHello(t.random, cipherSuites(), host, protocol, tlsShares(t)?, bytes(0))
+    t.reply = tlsHello(t, tlsShares(t)?, bytes(0))
     t.log = t.reply
     return Ok(t)
 }
@@ -144,12 +152,15 @@ fn tlsTake(id: Int, task: TlsTask, data: Bytes) -> Result<TlsTask> uses connect,
     t.reply = bytes(0)
     while t.data.len >= 4 {
         let size = 4 + tlsNumber(t.data, 1, 3)
-        if size > 131072 || size > 65536 && t.stage != 4 && t.stage != 5 { return Err("message of the server is too large") }
+        if size > 131072 || size > 65536 && t.stage != 4 && t.stage != 5 && t.stage != 10 { return Err("message of the server is too large") }
         if t.data.len < size { return Ok(t) }
         let message = t.data.slice(0, size)
         t.data = t.data.slice(size, t.data.len)
         if t.stage < 3 {
             let next = tlsAnswered(id, t, message)?
+            t = next
+        } else if t.stage > 9 {
+            let next = tlsOlder(id, t, message)?
             t = next
         } else {
             let next = tlsProceed(t, message)?
@@ -163,18 +174,25 @@ fn tlsTake(id: Int, task: TlsTask, data: Bytes) -> Result<TlsTask> uses connect,
 // in a new record.
 private fn tlsAnswered(id: Int, task: TlsTask, message: Bytes) -> Result<TlsTask> uses connect, random {
     var t = task
-    let answer = tlsAnswer(message, t.random.slice(32, 64), cipherSuites())?
+    let answer = tlsAnswer(message, t)?
+    if answer.old {
+        t.suite = answer.suite
+        t.other = answer.key
+        t.protocol = answer.protocol
+        t.log = t.log + message
+        t.stage = 10
+        return Ok(t)
+    }
     let bits = tlsBits(answer.suite)
     if answer.retry {
         // The server asks for a key on the other curve or for its cookie.
         if t.stage == 2 || t.data.len > 0 { return Err("unexpected message") }
-        if answer.group != 0 && answer.group != 23 || answer.group == 0 && answer.cookie.len == 0 { return Err("invalid answer of the server") }
-        if answer.group == 23 {
-            t.group = 23
-            let more = randomBytes(32)?
-            t.secret = more
+        if answer.group != 0 && answer.group != 23 && answer.group != 24 || answer.group == 0 && answer.cookie.len == 0 { return Err("invalid answer of the server") }
+        if answer.group != 0 {
+            t.group = answer.group
+            t.secret = randomBytes(tlsCurve(t.group) / 8)?
         }
-        t.reply = tlsHello(t.random, cipherSuites(), t.host, t.protocol, tlsShares(t)?, answer.cookie)
+        t.reply = tlsHello(t, tlsShares(t)?, answer.cookie)
         t.log = tlsMessage(254, digest(bits, t.log)) + message + t.reply
         t.suite = answer.suite
         t.stage = 2
@@ -194,15 +212,17 @@ private fn tlsAnswered(id: Int, task: TlsTask, message: Bytes) -> Result<TlsTask
 // The keys that go to the server. The first is ML-KEM-768 together with X25519,
 // so that somebody who records the connection now cannot read it with a quantum
 // computer later. The second is X25519 alone, for servers without the first.
-// Group 23 is P-256, and only for servers that ask for it.
+// The groups 23 and 24 are P-256 and P-384, and only for servers that ask for them.
 private fn tlsShares(t: TlsTask) -> Result<Bytes> {
-    if t.group == 23 { return Ok(tlsHex("0017") + tlsSized(2, curveKey(256, t.secret)?)) }
+    if t.group < 25 { return Ok(bytes(1) + bytes(1, t.group) + tlsSized(2, curveKey(tlsCurve(t.group), t.secret)?)) }
     let short = curveKey(25519, t.secret.take(32))?
     return Ok(tlsHex("11ec") + tlsSized(2, mlkemKey(t.secret.slice(32, 96))? + short) + tlsHex("001d") + tlsSized(2, short))
 }
 
+private fn tlsCurve(group: Int) -> Int { return if group == 29 { 25519 } else if group == 24 { 384 } else { 256 } }
+
 private fn tlsShared(secret: Bytes, group: Int, key: Bytes) -> Result<Bytes> {
-    if group == 23 { return curveShared(256, secret, key) }
+    if group < 25 { return curveShared(tlsCurve(group), secret, key) }
     if group == 29 { return curveShared(25519, secret.take(32), key) }
     if key.len != 1120 { return Err("invalid key") }
     return Ok(mlkemOpen(secret.slice(32, 96), key.take(1088))? + curveShared(25519, secret.take(32), key.slice(1088, 1120))?)
@@ -213,7 +233,7 @@ private fn tlsProceed(task: TlsTask, message: Bytes) -> Result<TlsTask> uses fil
     var t = task
     let bits = tlsBits(t.suite)
     if t.stage == 3 {
-        let _settled = tlsSettings(message, t.protocol)?
+        t.protocol = tlsSettings(message, t.protocol)?
         t.stage = 4
     } else if t.stage == 4 && message[0] == 13 {
         // This client has no certificate of its own to show.
@@ -239,13 +259,16 @@ private fn tlsProceed(task: TlsTask, message: Bytes) -> Result<TlsTask> uses fil
     if t.asked { t.reply = tlsMessage(11, bytes(4)) }
     t.reply = t.reply + tlsFinished(bits, t.keys.mine, t.log + t.reply)
     t.keys = TlsKeys { mine: tlsExpand(bits, t.keys.main, "c ap traffic", whole), theirs: tlsExpand(bits, t.keys.main, "s ap traffic", whole), main: bytes(0) }
-    // RFC 5929 names the digest of the signature, and at least SHA-256.
-    t.binding = digest(max(256, t.leaf[0].method % 1000), t.leaf[0].raw)
+    t.binding = tlsBinding(t.leaf[0])
     return Ok(t)
 }
 
+// RFC 5929 names the digest of the signature, and at least SHA-256.
+private fn tlsBinding(leaf: TlsCertificate) -> Bytes { return digest(max(256, leaf.method % 1000), leaf.raw) }
+
 /// For the module client: use the keys for data from now on.
 fn tlsSettled(id: Int, task: TlsTask) -> Bool uses connect {
+    if task.other.len > 0 { return secureConnection(id, tlsOldCipher(task.suite), 4, bytes(0), bytes(0)) }
     return secureConnection(id, task.suite, 2, task.keys.mine, task.keys.theirs)
 }
 
@@ -318,19 +341,34 @@ fn tlsExpand(bits: Int, secret: Bytes, label: Text, context: Bytes) -> Bytes {
     return keyedDigest(bits, secret, size + tlsSized(1, "tls13 " + label) + tlsSized(1, context) + bytes(1, 1))
 }
 
-private fn tlsHello(random: Bytes, suites: Bytes, host: Text, protocol: Text, shares: Bytes, cookie: Bytes) -> Bytes {
+private fn tlsHello(t: TlsTask, shares: Bytes, cookie: Bytes) -> Bytes {
     var more = bytes(0)
-    let name = certHost(host)
-    if certAddress(host).len == 0 { more = bytes(2) + tlsSized(2, tlsSized(2, bytes(1) + tlsSized(2, name))) }
-    // Groups X25519MLKEM768, x25519 and secp256r1, then the signatures, the last
-    // three of them only within certificates.
-    more = more + tlsHex("000a0008000611ec001d0017") + tlsHex("000d0012001004030503080408050806040105010601")
-    if protocol != "" { more = more + tlsHex("0010") + tlsSized(2, tlsSized(2, tlsSized(1, protocol))) }
-    more = more + tlsHex("002b0003020304")
+    let name = certHost(t.host)
+    if certAddress(t.host).len == 0 { more = bytes(2) + tlsSized(2, tlsSized(2, bytes(1) + tlsSized(2, name))) }
+    // Groups X25519MLKEM768, x25519, secp256r1 and secp384r1, then the signatures: ECDSA, Ed25519,
+    // ML-DSA-65 and ML-DSA-87, RSA, and the last three only within certificates and for TLS 1.2.
+    more = more + tlsHex("000a000a000811ec001d00170018") + tlsHex("000d00180016040305030807090509060804080508060401") + tlsHex("05010601")
+    if t.protocol != "" {
+        var offers = bytes(0)
+        for one in t.protocol.split(",") { offers += tlsSized(1, one) }
+        more = more + tlsHex("0010") + tlsSized(2, tlsSized(2, offers))
+    }
+    var suites = cipherSuites()
+    if t.modern { more = more + tlsHex("002b0003020304") } else {
+        suites = suites + tlsOldSuites()
+        // Both versions, points as they are, the extended master secret, and no second handshake
+        more = more + tlsHex("002b00050403040303") + tlsHex("000b00020100") + tlsHex("00170000") + tlsHex("ff01000100")
+    }
     if cookie.len > 0 { more = more + tlsHex("002c") + tlsSized(2, cookie) }
     more = more + tlsHex("0033") + tlsSized(2, tlsSized(2, shares))
-    let body = tlsHex("0303") + random.slice(0, 32) + tlsSized(1, random.slice(32, 64)) + tlsSized(2, suites) + tlsHex("0100") + tlsSized(2, more)
+    let body = tlsHex("0303") + t.random.slice(0, 32) + tlsSized(1, t.random.slice(32, 64)) + tlsSized(2, suites) + tlsHex("0100") + tlsSized(2, more)
     return tlsMessage(1, body)
+}
+
+// The suites for TLS 1.2 with the ciphers that this processor has, first those for ECDSA.
+private fn tlsOldSuites() -> Bytes {
+    if cipherSuites().len == 2 { return tlsHex("cca9cca8") }
+    return tlsHex("c02bc02fc02cc030cca9cca8")
 }
 
 /// For the module https: a list of extensions, each kind at most once.
@@ -350,7 +388,7 @@ fn tlsExtensions(data: Bytes) -> Result<List<TlsExtension>> {
 }
 
 // Read ServerHello, or a request to try again that looks like one.
-private fn tlsAnswer(message: Bytes, session: Bytes, suites: Bytes) -> Result<TlsAnswer> {
+private fn tlsAnswer(message: Bytes, t: TlsTask) -> Result<TlsAnswer> {
     if message[0] != 2 { return Err("unexpected message") }
     let d = message.slice(4, message.len)
     if d.len < 38 || d[34] > 32 || d.len < 38 + d[34] { return Err("malformed message") }
@@ -366,9 +404,11 @@ private fn tlsAnswer(message: Bytes, session: Bytes, suites: Bytes) -> Result<Tl
     if version != 772 || tlsNumber(d, 0, 2) != 771 {
         // A server that could do better says so within its random bytes.
         if d.slice(26, 33) == "DOWNGRD" { return Err("somebody on the way prevents TLS 1.3") }
-        return Err(tlsOld())
+        if version != 771 || t.modern || t.stage == 2 { return Err("the server does not support " + tlsNeeded(t.modern)) }
+        return tlsOldAnswer(d, at, list, t)
     }
-    if d.slice(35, at) != session || d[at + 2] != 0 { return Err("invalid answer of the server") }
+    let suites = cipherSuites()
+    if d.slice(35, at) != t.random.slice(32, 64) || d[at + 2] != 0 { return Err("invalid answer of the server") }
     var suite = 0
     for i in 0..suites.len / 2 { if suites.slice(2 * i, 2 * i + 2) == d.slice(at, at + 2) { suite = d[at + 1] } }
     if suite == 0 { return Err("invalid answer of the server") }
@@ -390,17 +430,129 @@ private fn tlsAnswer(message: Bytes, session: Bytes, suites: Bytes) -> Result<Tl
     return Ok(TlsAnswer { retry: retry, suite: suite, group: group, key: key, cookie: cookie })
 }
 
+// The same with TLS 1.2. The key of the answer holds the random bytes of the server.
+private fn tlsOldAnswer(d: Bytes, at: Int, list: List<TlsExtension>, t: TlsTask) -> Result<TlsAnswer> {
+    // This client never goes on with an earlier session, so nobody can agree to that.
+    if d.slice(35, at) == t.random.slice(32, 64) || d[at + 2] != 0 { return Err("invalid answer of the server") }
+    let known = tlsOldSuites()
+    let suite = tlsNumber(d, at, 2)
+    var found = false
+    for i in 0..known.len / 2 { if tlsNumber(known, 2 * i, 2) == suite { found = true } }
+    if !found { return Err("invalid answer of the server") }
+    var bound = false
+    var single = false
+    var chosen = ""
+    for e in list {
+        if e.kind == 23 && e.value.len == 0 { bound = true } else if e.kind == 65281 && e.value == bytes(1) { single = true } else if e.kind == 16 && t.protocol != "" {
+            chosen = tlsChoice(e.value, t.protocol)?
+        } else if (e.kind != 0 || e.value.len > 0) && e.kind != 11 { return Err("unsupported extension") }
+    }
+    // Without them somebody in the middle could join two connections.
+    if !bound { return Err("the server uses TLS 1.2 without the extended master secret, which this client needs") }
+    if !single { return Err("the server uses TLS 1.2 without protection for a second handshake, which this client needs") }
+    return Ok(TlsAnswer { old: true, retry: false, suite: suite, group: 0, key: d.slice(2, 34), cookie: bytes(0), protocol: chosen })
+}
+
+// The messages of TLS 1.2 behind the first answer.
+private fn tlsOlder(id: Int, task: TlsTask, message: Bytes) -> Result<TlsTask> uses connect, files, clock, random {
+    var t = task
+    let cipher = tlsOldCipher(t.suite)
+    let bits = tlsBits(cipher)
+    let body = message.slice(4, message.len)
+    if t.stage == 10 {
+        let chain = tlsOldChain(message)?
+        let leaf = certTrusted(chain, t.host, t.named, t.roots, unixMillis() / 1000)?
+        // The first of each pair of suites is for ECDSA, the second for RSA.
+        let elliptic = t.suite == 49195 || t.suite == 49196 || t.suite == 52393
+        if elliptic != (leaf.kind > 1) { return Err("invalid answer of the server") }
+        t.leaf = [leaf]
+        t.stage = 11
+    } else if t.stage == 11 {
+        // The curve, the key of the server and its signature
+        if message[0] != 12 { return Err("unexpected message") }
+        if body.len < 4 || body[0] != 3 || body.len < 8 + body[3] { return Err("malformed message") }
+        let group = tlsNumber(body, 1, 2)
+        let end = 4 + body[3]
+        if group != 29 && group != 23 && group != 24 { return Err("invalid answer of the server") }
+        if tlsNumber(body, end + 2, 2) != body.len - end - 4 { return Err("malformed message") }
+        let scheme = tlsNumber(body, end, 2)
+        let known = [1027, 1283, 2055, 2052, 2053, 2054, 1025, 1281, 1537]
+        let methods = [3256, 3384, 4255, 2256, 2384, 2512, 1256, 1384, 1512]
+        var method = 0
+        for i in 0..known.len { if known[i] == scheme { method = methods[i] } }
+        if !certVerify(method, t.leaf[0], t.random.slice(0, 32) + t.other + body.take(end), body.slice(end + 4, body.len)) { return Err("invalid signature of the server") }
+        let secret = randomBytes(if group == 24 { 48 } else { 32 })?
+        let theirs = body.slice(4, end)
+        t.group = group
+        t.secret = curveShared(tlsCurve(group), secret, theirs)?
+        // It leaves when the server has said everything.
+        t.keys.mine = tlsMessage(16, tlsSized(1, curveKey(tlsCurve(group), secret)?))
+        t.stage = 12
+    } else if t.stage == 12 && message[0] == 13 {
+        if t.asked { return Err("unexpected message") }
+        t.asked = true
+    } else if t.stage == 12 {
+        if message[0] != 14 || t.data.len > 0 { return Err("unexpected message") }
+        if body.len != 0 { return Err("malformed message") }
+        // This client has no certificate of its own to show.
+        t.reply = if t.asked { tlsMessage(11, bytes(3)) + t.keys.mine } else { t.keys.mine }
+        t.log = t.log + message + t.reply
+        let main = tlsSpread(bits, t.secret, "extended master secret", digest(bits, t.log), 48)
+        let key = if cipher == 1 { 16 } else { 32 }
+        let start = if cipher == 3 { 12 } else { 4 }
+        let keys = tlsSpread(bits, main, "key expansion", t.other + t.random.slice(0, 32), 2 * key + 2 * start)
+        let mine = keys.take(key) + keys.slice(2 * key, 2 * key + start)
+        let last = tlsMessage(20, tlsSpread(bits, main, "client finished", digest(bits, t.log), 12))
+        if !secureConnection(id, cipher, 3, mine, keys.slice(key, 2 * key) + keys.slice(2 * key + start, keys.len)) { return Err("connection is not open") }
+        t.reply = t.reply + last
+        t.log = t.log + last
+        t.keys.main = main
+        t.secret = bytes(0)
+        t.stage = 13
+        return Ok(t)
+    } else {
+        if message[0] != 20 || t.data.len > 0 { return Err("unexpected message") }
+        if !sameSecret(message, tlsMessage(20, tlsSpread(bits, t.keys.main, "server finished", digest(bits, t.log), 12))) { return Err("the handshake was altered") }
+        t.keys.main = bytes(0)
+        t.binding = tlsBinding(t.leaf[0])
+        t.stage = 8
+    }
+    t.log = t.log + message
+    return Ok(t)
+}
+
+// The number of the cipher in TLS 1.3, which has the same ones.
+private fn tlsOldCipher(suite: Int) -> Int {
+    if suite == 52392 || suite == 52393 { return 3 }
+    return if suite == 49196 || suite == 49200 { 2 } else { 1 }
+}
+
+// The function of TLS 1.2 that makes `size` bytes from a secret.
+private fn tlsSpread(bits: Int, secret: Bytes, label: Text, seed: Bytes, size: Int) -> Bytes {
+    let all = label.asBytes() + seed
+    var step = all
+    var out = bytes(0)
+    while out.len < size {
+        step = keyedDigest(bits, secret, step)
+        out = out + keyedDigest(bits, secret, step + all)
+    }
+    return out.take(size)
+}
+
 // Encrypted extensions. Only answers to what the client has offered.
-private fn tlsSettings(message: Bytes, protocol: Text) -> Result<Bool> {
+// The result is the protocol that the server has chosen, or empty.
+private fn tlsSettings(message: Bytes, offered: Text) -> Result<Text> {
     if message[0] != 8 { return Err("unexpected message") }
     if message.len < 6 || tlsNumber(message, 4, 2) != message.len - 6 { return Err("malformed message") }
     let list = tlsExtensions(message.slice(6, message.len))?
-    for e in list {
-        if e.kind == 16 && protocol != "" {
-            if e.value != tlsSized(2, tlsSized(1, protocol)) { return Err("the server chose another protocol") }
-        } else if e.kind != 0 && e.kind != 10 { return Err("unsupported extension") }
-    }
-    return Ok(true)
+    var chosen = ""
+    for e in list { if e.kind == 16 && offered != "" { chosen = tlsChoice(e.value, offered)? } else if e.kind != 0 && e.kind != 10 { return Err("unsupported extension") } }
+    return Ok(chosen)
+}
+
+private fn tlsChoice(value: Bytes, offered: Text) -> Result<Text> {
+    for name in offered.split(",") { if value == tlsSized(2, tlsSized(1, name)) { return Ok(name) } }
+    return Err("the server chose another protocol")
 }
 
 // The certificates of the server, its own first.
@@ -421,6 +573,23 @@ private fn tlsChain(message: Bytes) -> Result<List<Bytes>> {
     return Ok(chain)
 }
 
+// The same in TLS 1.2, where nothing stands beside a certificate.
+private fn tlsOldChain(message: Bytes) -> Result<List<Bytes>> {
+    if message[0] != 11 { return Err("unexpected message") }
+    if message.len < 7 || tlsNumber(message, 4, 3) != message.len - 7 { return Err("malformed message") }
+    var chain = emptyList<Bytes>()
+    var at = 7
+    while at < message.len {
+        if at + 3 > message.len { return Err("malformed message") }
+        let to = at + 3 + tlsNumber(message, at, 3)
+        if to > message.len || to == at + 3 || chain.len == 16 { return Err("malformed message") }
+        chain.push(message.slice(at + 3, to))
+        at = to
+    }
+    if chain.len == 0 { return Err("no certificate") }
+    return Ok(chain)
+}
+
 // Whether the server holds the key of its certificate.
 private fn tlsProven(message: Bytes, leaf: TlsCertificate, log: Bytes) -> Bool {
     if message[0] != 15 || message.len < 8 || tlsNumber(message, 6, 2) != message.len - 8 { return false }
@@ -428,6 +597,9 @@ private fn tlsProven(message: Bytes, leaf: TlsCertificate, log: Bytes) -> Bool {
     var method = 0
     if scheme == 1027 && leaf.kind == 256 { method = 3256 }
     if scheme == 1283 && leaf.kind == 384 { method = 3384 }
+    if scheme == 2055 { method = 4255 }
+    if scheme == 2309 { method = 5065 }
+    if scheme == 2310 { method = 5087 }
     if scheme == 2052 { method = 2256 }
     if scheme == 2053 { method = 2384 }
     if scheme == 2054 { method = 2512 }
@@ -526,8 +698,8 @@ private fn asnSound(d: Bytes, start: Int, end: Int, level: Int) -> Bool {
 
 /// For the module https: what a certificate says.
 // The method of a signature is its digest in bits plus 1000 for RSA with the
-// old padding, 2000 for PSS and 3000 for ECDSA. The kind of a key is 1 for RSA
-// or the size of its curve. The authority is 1 for one, 0 for others and 2
+// old padding, 2000 for PSS and 3000 for ECDSA. Ed25519 is 4255, ML-DSA-65 is 5065 and
+// ML-DSA-87 is 5087. The kind of a key is 1 for RSA, the size of its curve, or 65 and 87. The authority is 1 for one, 0 for others and 2
 // for an old certificate that cannot tell. The purpose is 1 for a server, 2
 // for any or 0 for others. Usage, purpose and depth are -1 without a limit.
 record TlsCertificate {
@@ -621,7 +793,12 @@ fn certRead(raw: Bytes) -> Result<TlsCertificate> {
         c.key = raw.slice(value.from + 1, value.to)
         if curve == "2a8648ce3d030107" && c.key.len == 65 && c.key[0] == 4 { c.kind = 256 }
         if curve == "2b81040022" && c.key.len == 97 && c.key[0] == 4 { c.kind = 384 }
-    } else if kind == "2b6570" { c.key = raw.slice(value.from + 1, value.to) }
+    } else if certKinds(kind) != 0 {
+        c.key = raw.slice(value.from + 1, value.to)
+        if name.to != system.to { return Err(bad) }
+        c.kind = certKinds(kind) % 1000
+        if c.key.len != (if c.kind == 255 { 32 } else if c.kind == 65 { 1952 } else { 2592 }) { return Err(bad) }
+    }
     if c.kind == 0 { c.problem = "certificate has a weak or unsupported key" }
     if version == 3 { c.authority = 0 }
     // Two old kinds of numbers may stand before the extensions.
@@ -778,7 +955,10 @@ private fn certTime(d: Bytes, part: AsnPart) -> Int {
         y -= 1
         m += 12
     }
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 719469
+    let before = (153 * m + 2) / 5
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if day > (if m < 11 { (153 * m + 155) / 5 - before } else if leap { 29 } else { 28 }) { return -1 }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + before + day - 719469
     return 86400 * days + 3600 * hour + 60 * minute + second
 }
 
@@ -792,6 +972,7 @@ private fn certMethod(d: Bytes, part: AsnPart) -> Int {
     if id == "2a8648ce3d040302" { return 3256 }
     if id == "2a8648ce3d040303" { return 3384 }
     if id == "2a8648ce3d040304" { return 3512 }
+    if certKinds(id) != 0 { return if name.to == part.to { certKinds(id) } else { 0 } }
     if id != "2a864886f70d01010a" { return 0 }
     // PSS names its digest twice and the size of the salt.
     let list = asnPart(d, name.to, part.to)
@@ -807,6 +988,9 @@ private fn certMethod(d: Bytes, part: AsnPart) -> Int {
     return 2000 + bits
 }
 
+// The methods whose keys and signatures have the same name: Ed25519 and ML-DSA
+private fn certKinds(id: Text) -> Int { return if id == "2b6570" { 4255 } else if id == "608648016503040312" { 5065 } else if id == "608648016503040313" { 5087 } else { 0 } }
+
 private fn certDigest(d: Bytes, part: AsnPart) -> Int {
     let id = hexText(asnBytes(d, asnFirst(d, part)))
     if part.tag != 48 { return 0 }
@@ -820,7 +1004,11 @@ private fn certDigest(d: Bytes, part: AsnPart) -> Int {
 private fn certVerify(method: Int, signer: TlsCertificate, data: Bytes, seal: Bytes) -> Bool {
     let bits = method % 1000
     let family = method / 1000
-    if family == 3 && signer.kind > 1 {
+    if family > 3 {
+        if signer.kind != bits { return false }
+        return if bits == 255 { ed25519Signed(signer.key, data, seal) } else if bits == 65 { mldsaSigned(signer.key, data, seal) } else { mldsa87Signed(signer.key, data, seal) }
+    }
+    if family == 3 && (signer.kind == 256 || signer.kind == 384) {
         // Two numbers in DER.
         let size = signer.kind / 8
         let pair = asnPart(seal, 0, seal.len)

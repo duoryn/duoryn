@@ -6,16 +6,16 @@ The [release workflow](https://github.com/duoryn/duoryn/actions/workflows/releas
 
 | File | Content |
 | --- | --- |
-| `duoryn-VERSION-linux-x86_64.tar.gz` | The native compiler with sources, standard library, documents, tests and examples |
-| `duoryn-VERSION-PLATFORM.tar.gz` or `.zip` | The portable edition for Linux on ARM64, macOS and Windows, with its own Node.js |
+| `duoryn-VERSION-linux-x86_64.tar.gz` and `-linux-arm64.tar.gz` | The native compiler for each processor with sources, standard library, documents, tests and examples |
+| `duoryn-VERSION-PLATFORM.tar.gz` or `.zip` | The portable edition for macOS and Windows, with its own Node.js |
 | `duoryn-VERSION-portable.mjs` | The portable edition as one module for Node.js 24 |
 | `duoryn-VERSION.vsix` | The extension for VS Code |
 | `duoryn-VERSION-playground.tar.gz` | The files with which the website runs the compiler in a browser |
 | `SHA256SUMS`, and a file `.sha256` beside each package | The checksums |
 
-The tag names the source of the compiler. Workflow and packaging come from the revision of `main` on which the workflow runs, and a public release needs the same revision for both. The packages contain no scripts that run during an installation. The five Node.js runtimes come from nodejs.org and must match the checksums in `scripts/release.py`. Bun, which makes the portable edition, must match the checksum in the workflow.
+The tag names the source of the compiler. Workflow and packaging come from the revision of `main` on which the workflow runs, and a public release needs the same revision for both. The packages contain no scripts that run during an installation. The four Node.js runtimes come from nodejs.org and must match the checksums in `scripts/release.py`. Bun, which makes the portable edition, must match the checksum in the workflow.
 
-The workflow then loads the finished packages on Windows x64 and ARM64, macOS on Intel and Apple silicon, and Linux on x86-64 and ARM64. There it runs every example, asks for input before it is there, writes binary data, passes arguments with blanks, builds and starts programs and checks errors. On Linux x86-64 the compiler from the package also verifies itself.
+The workflow then loads the finished packages on Windows x64 and ARM64, macOS on Intel and Apple silicon, and Linux on x86-64 and ARM64. There it runs every example, asks for input before it is there, writes binary data, passes arguments with blanks, builds and starts programs and checks errors. On Linux the compiler from the package also verifies itself.
 
 ## Rehearsal
 
@@ -35,10 +35,10 @@ Every push to `main` that changes the compiler, the portable edition or the pack
 
 Every file of a release has a [GitHub attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations). It proves which workflow built the file from which revision. The job that signs cannot write releases. It checks its own signatures before another job may create the draft. Both only accept the packages that the first job has built.
 
-A checksum shows that a download is complete. To check who built it, use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) in version 2.68 or newer. Some distributions have an older one without these options. `EXPECTED_COMMIT` is the commit of the tag, which `git ls-remote https://github.com/duoryn/duoryn 'refs/tags/v0.20.0*'` prints, in the line with `^{}` if there is one:
+A checksum shows that a download is complete. To check who built it, use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) in version 2.68 or newer. Some distributions have an older one without these options. `EXPECTED_COMMIT` is the commit of the tag, which `git ls-remote https://github.com/duoryn/duoryn 'refs/tags/v0.21.0*'` prints, in the line with `^{}` if there is one:
 
 ```sh
-gh attestation verify duoryn-0.20.0-linux-x86_64.tar.gz --repo duoryn/duoryn \
+gh attestation verify duoryn-0.21.0-linux-x86_64.tar.gz --repo duoryn/duoryn \
   --signer-workflow duoryn/duoryn/.github/workflows/release.yml \
   --source-ref refs/heads/main --source-digest "$EXPECTED_COMMIT" \
   --deny-self-hosted-runners
@@ -53,9 +53,9 @@ The same revision gives the same packages, byte for byte. You need Linux x86-64,
 ```sh
 git clone https://github.com/duoryn/duoryn.git
 cd duoryn
-git checkout v0.20.0
-python3 -B scripts/release.py v0.20.0 ../packages
-curl -fsSL https://github.com/duoryn/duoryn/releases/download/v0.20.0/SHA256SUMS | diff - ../packages/SHA256SUMS
+git checkout v0.21.0
+python3 -B scripts/release.py v0.21.0 ../packages
+curl -fsSL https://github.com/duoryn/duoryn/releases/download/v0.21.0/SHA256SUMS | diff - ../packages/SHA256SUMS
 ```
 
 `diff` prints nothing when all of them are the same. Another version of zlib or gzip can pack the same files into other bytes. Then compare the contents.

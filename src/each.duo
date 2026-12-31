@@ -137,6 +137,37 @@ fn eachCall(id: Int, t: Int, what: Int) -> Int uses workspace, console {
     return t
 }
 
+// option.map(value => ...) and result.map(value => ...) with the receiver in RAX: a round for the
+// value inside. None and an error stay as they are.
+fn insideCall(id: Int, t: Int) -> Int uses workspace, console {
+    let item = workGet(t + 1)
+    let floor = locals()
+    let whole = holdValue(t)
+    let stored = if storedRound() { storedForEach(id, MAP, item, whole) } else { 0 }
+    emit("48 83 78 20 00 0f 85")
+    let found = reserve()
+    keepValue()
+    let end = jump()
+    bind(found)
+    fieldLoad(fieldPlace(1))
+    if rowWords(item) > 0 { keepValue() }
+    openBlock(MAYBE_BLOCK, 0, false)
+    let round = if stored != 0 { roundOfStored(MAP, item, stored) } else { readRound(id, MAP, item) }
+    closeBlock()
+    pushValue()
+    if rowWords(item) > 0 { dropLocal(round.element) }
+    effect(64)
+    makeChoice(1, managed(round.got))
+    bind(end)
+    pushValue()
+    dropLocal(whole)
+    if stored != 0 { dropLocal(stored) }
+    emit("58")
+    workSet(13, floor)
+    workSet(16, -1)
+    return typeOf(kind(t), round.got)
+}
+
 // The variable for the result, with its first value: an empty list or 0. any, all and find
 // have none. The first pass has found out what the expression gives.
 fn startResult(what: Int, t: Int, got: Int, made: Int) -> Int uses workspace, console {

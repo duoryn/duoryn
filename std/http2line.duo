@@ -1,0 +1,406 @@
+use hpack
+
+// The frames of HTTP/2 (RFC 9113) and the side of a client. The modules http2, client and grpc load this.
+
+const H2_START = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+const H2_DATA = 0
+const H2_HEADERS = 1
+const H2_RESET = 3
+const H2_SETTINGS = 4
+const H2_PING = 6
+const H2_GOAWAY = 7
+const H2_WINDOW = 8
+const H2_MORE = 9
+
+const H2_FINE = 0
+const H2_PROTOCOL = 1
+const H2_FAILED = 2
+const H2_FLOW = 3
+const H2_CLOSED = 5
+const H2_SIZE = 6
+const H2_REFUSED = 7
+const H2_CANCEL = 8
+const H2_HEADER = 9
+const H2_CALM = 11
+
+/// What a client lets a server send for one request before it has taken it
+const H2_GIVES = 1048576
+// The same for all of them together, which is no limit of its own
+private const H2_GIVES_ALL = 2147483647
+
+/// Frames and their parts
+fn http2Word(value: Int) -> Bytes {
+    var out = bytes(4)
+    for i in 0..4 { out[i] = shiftRight(value, 24 - 8 * i) % 256 }
+    return out
+}
+fn http2Setting(name: Int, value: Int) -> Bytes { return bytes(1) + bytes(1, name) + http2Word(value) }
+fn http2Number(data: Bytes, at: Int, size: Int) -> Int {
+    var value = 0
+    for i in at..at + size { value = 256 * value + data[i] }
+    return value
+}
+
+fn http2Frame(kind: Int, flags: Int, number: Int, data: Bytes) -> Bytes {
+    var head = bytes(9)
+    head[0] = data.len / 65536
+    head[1] = data.len / 256 % 256
+    head[2] = data.len % 256
+    head[3] = kind
+    head[4] = flags
+    for i in 0..4 { head[5 + i] = shiftRight(number, 24 - 8 * i) % 256 }
+    return head + data
+}
+
+// Headers, in several frames when they are long
+fn http2Block(number: Int, block: Bytes, ends: Bool, most: Int) -> Bytes {
+    var out = bytes(0)
+    var at = 0
+    while at == 0 || at < block.len {
+        let to = min(block.len, at + most)
+        out += http2Frame(if at == 0 { H2_HEADERS } else { H2_MORE }, (if to == block.len { 4 } else { 0 }) + if ends && at == 0 { 1 } else { 0 }, number, block.slice(at, to))
+        at = max(to, 1)
+    }
+    return out
+}
+
+/// Whether a header can have this name, which has only small letters in HTTP/2
+fn http2Token(name: Bytes) -> Bool {
+    for c in name { if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 33 || c >= 35 && c <= 39 || c == 42 || c == 43 || c == 46 || c == 94 || c == 96 || c == 124 || c == 126) { return false } }
+    return name.len > 0
+}
+
+/// A request on a connection with HTTP/2. `out` from `at` on waits until the server gives more room in `window`. `stage`
+/// is 0 before the headers of the answer, 1 in its body and 2 at the end. A `fault` is the code with which the
+/// request has ended too early, or -1. A `bare` answer has no body.
+/// What the server may still send is `room`. It gets more when `taken` counts
+/// bytes that somebody has used, which an `eager` one does by itself. `most` is the limit of the body,
+/// `long` says that the answer goes beyond it, and `wrong` that it breaks the rules.
+record Http2Call {
+    out: Bytes = "", at: Int = 0, ends: Bool = true, sent: Bool = false, window: Int, bare: Bool = false
+    stage: Int = 0, fault: Int = -1, fields: List<HpackField> = [], trailers: List<HpackField> = []
+    body: Bytes = "", size: Int = 0, length: Int = -1, room: Int = H2_GIVES, taken: Int = 0
+    eager: Bool = true, most: Int, long: Bool = false, wrong: Bool = false
+}
+
+/// A connection to a server with HTTP/2. Nothing here sends or receives: `out` has to go out, and what comes in goes to
+/// lineReads(). `next` is the number of the next request, and at most `most` can be open. That is one until the server has told its settings. After a `problem` the
+/// connection is of no use. When the server `leaves`, only the open requests go on.
+record Http2Line {
+    data: Bytes = "", out: Bytes = "", next: Int = 1, calls: Map<Int, Http2Call> = emptyMap(), turns: List<Int> = []
+    window: Int = 65535, first: Int = 65535, frame: Int = 16384, most: Int = 1, room: Int = H2_GIVES_ALL, taken: Int = 0
+    settled: Bool = false, leaves: Bool = false, problem: Text = ""
+    block: Bytes = "", blockOf: Int = 0, blockEnds: Bool = false
+}
+
+/// The beginning of a connection: no table for headers, so that nothing has to be remembered between requests, and no
+/// answers that nobody has asked for.
+fn lineStarts() -> Http2Line {
+    let settings = http2Setting(1, 0) + http2Setting(2, 0) + http2Setting(4, H2_GIVES) + http2Setting(6, 65536)
+    return Http2Line { out: H2_START + http2Frame(H2_SETTINGS, 0, 0, settings) + http2Frame(H2_WINDOW, 0, 0, http2Word(H2_GIVES_ALL - 65535)) }
+}
+
+/// A new request, whose number is `next` before. With `ends` nothing follows behind this part of the body.
+fn lineAsks(given: Http2Line, fields: List<HpackField>, body: Bytes, ends: Bool, eager: Bool, most: Int) -> Http2Line {
+    var line = given
+    let number = line.next
+    line.next += 2
+    var block = bytes(0)
+    for field in fields { block += hpackWrite(field.name.asText(), field.value) }
+    let whole = ends && body.len == 0
+    line.out += http2Block(number, block, whole, line.frame)
+    line.calls[number] = Http2Call { window: line.first, eager: eager, most: most, ends: ends, sent: whole, bare: fields[0].value == "HEAD" }
+    return if whole { line } else { lineAdds(line, number, body, ends) }
+}
+
+/// More of the body of a request
+fn lineAdds(given: Http2Line, number: Int, data: Bytes, ends: Bool) -> Http2Line {
+    var line = given
+    if !line.calls.has(number) || line.calls[number].sent || line.calls[number].stage == 2 { return line }
+    line.calls[number].out = if line.calls[number].out.len == line.calls[number].at { data } else { line.calls[number].out.slice(line.calls[number].at) + data }
+    line.calls[number].at = 0
+    line.calls[number].ends = ends
+    if !line.turns.contains(number) { line.turns.push(number) }
+    return lineFills(line)
+}
+
+/// How many bytes of the body still wait here
+fn lineHolds(line: Http2Line, number: Int) -> Int { return if line.calls.has(number) { line.calls[number].out.len - line.calls[number].at } else { 0 } }
+
+/// Write bodies as far as the server gives room and about 64 KiB of them wait, one frame of each request in turn.
+fn lineFills(given: Http2Line) -> Http2Line {
+    var line = given
+    var tries = line.turns.len
+    while tries > 0 && line.turns.len > 0 && line.out.len < 65536 {
+        let number = line.turns[0]
+        line.turns.remove(0)
+        tries -= 1
+        if !line.calls.has(number) || line.calls[number].stage == 2 { continue }
+        let at = line.calls[number].at
+        let left = line.calls[number].out.len - at
+        let some = max(0, min(min(left, min(line.frame, 65536)), min(line.window, line.calls[number].window)))
+        let last = line.calls[number].ends && some == left
+        if some > 0 || last {
+            line.out += http2Frame(H2_DATA, if last { 1 } else { 0 }, number, line.calls[number].out.slice(at, at + some))
+            line.window -= some
+            line.calls[number].window -= some
+            line.calls[number].at = at + some
+            line.calls[number].sent = last
+            tries = line.turns.len + 1
+        }
+        if some < left { line.turns.push(number) }
+        if some == left {
+            line.calls[number].out = ""
+            line.calls[number].at = 0
+        }
+    }
+    return line
+}
+
+/// Forget a request. When it has not ended, the server hears that nobody waits for it any more.
+fn lineDrops(given: Http2Line, number: Int) -> Http2Line {
+    var line = given
+    if !line.calls.has(number) { return line }
+    if line.calls[number].fault < 0 && (line.calls[number].stage < 2 || !line.calls[number].sent) { line.out += http2Frame(H2_RESET, 0, number, http2Word(H2_CANCEL)) }
+    line.calls.remove(number)
+    return line
+}
+
+/// Somebody has used so many bytes of an answer, so the server may send more.
+fn lineTakes(given: Http2Line, number: Int, size: Int) -> Http2Line {
+    var line = given
+    if !line.calls.has(number) || line.calls[number].stage == 2 { return line }
+    line.calls[number].taken += size
+    let taken = line.calls[number].taken
+    if taken < H2_GIVES / 4 { return line }
+    line.calls[number].taken = 0
+    line.calls[number].room += taken
+    line.out += http2Frame(H2_WINDOW, 0, number, http2Word(taken))
+    return line
+}
+
+private fn lineFails(given: Http2Line, reason: Text) -> Http2Line {
+    var line = given
+    if line.problem == "" { line.problem = "invalid response: " + reason }
+    return line
+}
+
+// One request ends, and the others go on.
+private fn lineBreaks(given: Http2Line, number: Int, code: Int) -> Http2Line {
+    var line = given
+    if !line.calls.has(number) || line.calls[number].stage == 2 { return line }
+    line.calls[number].stage = 2
+    line.calls[number].fault = code
+    line.calls[number].wrong = !line.calls[number].long
+    line.out += http2Frame(H2_RESET, 0, number, http2Word(code))
+    return line
+}
+
+/// Go on with what the server has sent.
+fn lineReads(given: Http2Line, more: Bytes) -> Http2Line {
+    var line = given
+    let data = if line.data.len == 0 { more } else { line.data + more }
+    var at = 0
+    while data.len - at >= 9 && line.problem == "" {
+        let size = http2Number(data, at, 3)
+        let kind = data[at + 3]
+        if size > 16384 { return lineFails(line, "a frame of " + intText(size) + " bytes, which nobody has allowed") }
+        if !line.settled && kind != H2_SETTINGS { return lineFails(line, "it does not begin as HTTP/2 does") }
+        if data.len - at < 9 + size { break }
+        let number = http2Number(data, at + 5, 4) % 2147483648
+        if line.blockOf != 0 && (kind != H2_MORE || number != line.blockOf) { return lineFails(line, "headers without an end") }
+        line = lineFrame(line, kind, data[at + 4], number, data.slice(at + 9, at + 9 + size))
+        // Whoever makes this side answer all the time and reads nothing gets no more memory.
+        if line.out.len > 4194304 { return lineFails(line, "too many frames that need an answer") }
+        at += 9 + size
+    }
+    line.data = if at == data.len { "" } else { data.slice(at) }
+    return lineFills(line)
+}
+
+private fn lineFrame(given: Http2Line, kind: Int, flags: Int, number: Int, data: Bytes) -> Http2Line {
+    var line = given
+    // One that this side has never asked for. What still comes for an older one that is over counts for nothing.
+    let unknown = number % 2 == 0 || number >= line.next
+    match kind {
+        0, 1 {
+            if unknown { return lineFails(line, "an answer to nothing") }
+            let from = (if bitAnd(flags, 8) != 0 { 1 } else { 0 }) + if kind == H2_HEADERS && bitAnd(flags, 32) != 0 { 5 } else { 0 }
+            let to = data.len - if bitAnd(flags, 8) != 0 && data.len > 0 { data[0] } else { 0 }
+            if from > to { return lineFails(line, "a frame with too little in it") }
+            if kind == H2_DATA { return lineBody(line, number, data.slice(from, to), data.len, flags % 2 == 1) }
+            line.blockOf = number
+            line.blockEnds = flags % 2 == 1
+            line.block = data.slice(from, to)
+            return if bitAnd(flags, 4) != 0 { lineHead(line) } else { line }
+        }
+        3 {
+            if data.len != 4 || unknown { return lineFails(line, "a wrong end of a request") }
+            if line.calls.has(number) && line.calls[number].stage < 2 {
+                line.calls[number].stage = 2
+                line.calls[number].fault = http2Number(data, 0, 4)
+            } else if line.calls.has(number) { line.calls[number].sent = true }
+            return line
+        }
+        4 { return lineSettings(line, flags, number, data) }
+        6 {
+            if data.len != 8 || number != 0 { return lineFails(line, "a wrong ping") }
+            if flags % 2 == 0 { line.out += http2Frame(H2_PING, 1, 0, data) }
+            return line
+        }
+        7 {
+            if data.len < 8 || number != 0 { return lineFails(line, "a wrong goodbye") }
+            line.leaves = true
+            let last = http2Number(data, 0, 4) % 2147483648
+            let code = http2Number(data, 4, 4)
+            // The server has done nothing for later ones.
+            for other in line.calls.keys() {
+                if other > last && line.calls[other].stage < 2 {
+                    line.calls[other].stage = 2
+                    line.calls[other].fault = if code == H2_FINE { H2_REFUSED } else { code }
+                }
+            }
+            return line
+        }
+        8 {
+            if data.len != 4 || number != 0 && unknown { return lineFails(line, "a wrong frame about room") }
+            let more = http2Number(data, 0, 4) % 2147483648
+            if number == 0 {
+                line.window += more
+                return if more == 0 || line.window > 2147483647 { lineFails(line, "a wrong frame about room") } else { line }
+            }
+            if !line.calls.has(number) { return line }
+            line.calls[number].window += more
+            return if more == 0 || line.calls[number].window > 2147483647 { lineBreaks(line, number, H2_FLOW) } else { line }
+        }
+        9 {
+            if line.blockOf == 0 { return lineFails(line, "a rest of no headers") }
+            line.block += data
+            if line.block.len > 131072 { return lineFails(line, "the headers are larger than 64 KiB") }
+            return if bitAnd(flags, 4) != 0 { lineHead(line) } else { line }
+        }
+        5 { return lineFails(line, "an answer that nobody has asked for") }
+        else { return line }
+    }
+}
+
+private fn lineSettings(given: Http2Line, flags: Int, number: Int, data: Bytes) -> Http2Line {
+    var line = given
+    if number != 0 || data.len % 6 != 0 || flags % 2 == 1 && (data.len > 0 || !line.settled) { return lineFails(line, "wrong settings") }
+    if flags % 2 == 1 { return line }
+    if !line.settled { line.most = 100 }
+    line.settled = true
+    for i in 0..data.len / 6 {
+        let name = http2Number(data, 6 * i, 2)
+        let value = http2Number(data, 6 * i + 2, 4)
+        if name == 2 && value > 0 || name == 4 && value > 2147483647 || name == 5 && (value < 16384 || value > 16777215) { return lineFails(line, "wrong settings") }
+        if name == 3 { line.most = value }
+        if name == 5 { line.frame = value }
+        if name == 4 {
+            // It also holds for requests that have begun, whose room can become less than nothing.
+            for other in line.calls.keys() {
+                line.calls[other].window += value - line.first
+                if line.calls[other].window > 2147483647 { return lineFails(line, "wrong settings") }
+            }
+            line.first = value
+        }
+    }
+    line.out += http2Frame(H2_SETTINGS, 1, 0, "")
+    return line
+}
+
+private fn lineBody(given: Http2Line, number: Int, data: Bytes, size: Int, ends: Bool) -> Http2Line {
+    var line = given
+    line.room -= size
+    line.taken += size
+    if line.room < 0 { return lineFails(line, "more than there is room for") }
+    if line.taken >= 268435456 {
+        line.out += http2Frame(H2_WINDOW, 0, 0, http2Word(line.taken))
+        line.room += line.taken
+        line.taken = 0
+    }
+    if !line.calls.has(number) || line.calls[number].stage == 2 { return line }
+    if line.calls[number].stage == 0 || line.calls[number].bare && data.len > 0 { return lineBreaks(line, number, H2_PROTOCOL) }
+    line.calls[number].room -= size
+    line.calls[number].size += data.len
+    if line.calls[number].room < 0 { return lineBreaks(line, number, H2_FLOW) }
+    if line.calls[number].size > line.calls[number].most {
+        line.calls[number].long = true
+        return lineBreaks(line, number, H2_CANCEL)
+    }
+    line.calls[number].body += data
+    if ends { return lineEnds(line, number) }
+    return lineTakes(line, number, if line.calls[number].eager { size } else { size - data.len })
+}
+
+private fn lineEnds(given: Http2Line, number: Int) -> Http2Line {
+    var line = given
+    let length = line.calls[number].length
+    if length >= 0 && length != line.calls[number].size && !line.calls[number].bare { return lineBreaks(line, number, H2_PROTOCOL) }
+    line.calls[number].stage = 2
+    return line
+}
+
+// The headers are complete. They come before the body, and once more behind it when there is something to add.
+private fn lineHead(given: Http2Line) -> Http2Line {
+    var line = given
+    let number = line.blockOf
+    let ends = line.blockEnds
+    let block = line.block
+    line.blockOf = 0
+    line.block = ""
+    match hpackRead(HpackTable { limit: 0 }, block, 65536) {
+        Err(reason) { return lineFails(line, reason) }
+        Ok(head) {
+            if head.table.limit != 0 { return lineFails(line, "a table for headers, which nobody has allowed") }
+            if !line.calls.has(number) || line.calls[number].stage == 2 { return line }
+            if head.size > 65536 {
+                line.calls[number].long = true
+                return lineBreaks(line, number, H2_CANCEL)
+            }
+            let behind = line.calls[number].stage == 1
+            var length = -1
+            for i in 0..head.fields.len {
+                let name = head.fields[i].name
+                let value = head.fields[i].value
+                for c in value { if c < 32 && c != 9 || c == 127 { return lineBreaks(line, number, H2_PROTOCOL) } }
+                if name == ":status" && i == 0 && !behind && http2Count(value) >= 100 && value.len == 3 { continue }
+                if i == 0 && !behind || !http2Token(name) || name == "connection" || name == "transfer-encoding" { return lineBreaks(line, number, H2_PROTOCOL) }
+                if name == "content-length" && !behind {
+                    let size = http2Count(value)
+                    if size < 0 || length >= 0 && length != size { return lineBreaks(line, number, H2_PROTOCOL) }
+                    length = size
+                }
+            }
+            if behind {
+                if !ends { return lineBreaks(line, number, H2_PROTOCOL) }
+                line.calls[number].trailers = head.fields
+                return lineEnds(line, number)
+            }
+            if head.fields.len == 0 { return lineBreaks(line, number, H2_PROTOCOL) }
+            // The real headers still follow after one of these.
+            if head.fields[0].value[0] == 49 { return if ends || head.fields[0].value == "101" { lineBreaks(line, number, H2_PROTOCOL) } else { line } }
+            line.calls[number].fields = head.fields
+            line.calls[number].stage = 1
+            line.calls[number].length = length
+            if head.fields[0].value == "204" || head.fields[0].value == "304" { line.calls[number].bare = true }
+            return if ends { lineEnds(line, number) } else { line }
+        }
+    }
+}
+
+/// A number of up to 15 digits, or -1 for anything else
+fn http2Count(value: Bytes) -> Int {
+    var n = 0
+    for c in value {
+        if c < 48 || c > 57 || value.len > 15 { return -1 }
+        n = 10 * n + c - 48
+    }
+    return if value.len == 0 { -1 } else { n }
+}
+
+/// What the code means with which a server ends a request, for a message
+fn http2Reason(code: Int) -> Text {
+    let names = ["it has nothing against it", "it says that the rules were broken", "it has failed", "it had no room", "it waited for the settings", "the request was over", "a frame was too large", "it has done nothing for it", "it gave up", "it cannot read the headers", "the connection to another server failed", "it wants fewer requests", "it wants a safer connection", "it wants HTTP/1.1"]
+    return if code >= 0 && code < names.len { names[code] } else { "it gives the code " + intText(code) }
+}

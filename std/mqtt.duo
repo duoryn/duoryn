@@ -1,0 +1,749 @@
+use client
+use crypto
+use tls
+use web
+
+// A client for MQTT 5 and 3.1.1, for messages of devices and between programs.
+
+/// Where a server for MQTT is and how to speak to it. The URL is "mqtt://user:password@host:1883" or "mqtts://" for TLS, and
+/// the user, the password and the port can be left out. Write other characters than letters and digits in a password as
+/// `%2F`. Each program needs a `name` of its own, since a server ends the older one of two connections with the same
+/// name. Without one it is random. With `keepsSeconds` the server keeps the topics and the messages of this name for so
+/// long while it is away. `alive` is after how many quiet seconds both sides look whether the other one is still there.
+/// The time limit covers each step such as opening or publishing, and a message may have `maxBytes`. The server
+/// publishes `farewell` when this program goes without mqttClose(). `version` 4 stands for MQTT 3.1.1. Of the
+/// messages with the quality 1 or 2, `inFlight` are on their way at once. With 0 these are as many as the server
+/// allows, or 20 with version 4, where a server cannot say it and may drop the others without a word.
+record MqttServer {
+    url: Text
+    name: Text = ""
+    keepsSeconds: Int = 0
+    alive: Int = 60
+    timeoutMillis: Int = 10000
+    maxBytes: Int = 1048576
+    farewell: Option<MqttMessage> = None
+    roots: Text = ""
+    version: Int = 5
+    connections: Int = 4
+    inFlight: Int = 0
+}
+
+/// A message. With `quality` 0 it can get lost, with 1 it arrives at least once, and with 2 exactly once as
+/// long as the connection stands. After a new connection the last ones may come a second time. The server keeps a `retained` one for those who come later. `again` tells that it may have come before. `answerTo` and
+/// `about` name the topic for an answer and what it belongs to, only with version 5.
+record MqttMessage {
+    topic: Text
+    data: Bytes
+    quality: Int = 0
+    retained: Bool = false
+    again: Bool = false
+    answerTo: Text = ""
+    about: Bytes = bytes(0)
+}
+
+/// An open connection. `message` is what the last mqttNext() has found, and `known` tells that the server still had the
+/// topics and messages of this name. The other fields belong to this module.
+record MqttClient {
+    id: Int
+    message: Option<MqttMessage> = None
+    known: Bool = false
+    place: Text
+    version: Int
+    timeoutMillis: Int
+    maxBytes: Int
+    alive: Int
+    // How often a function has returned it, see mqttStands
+    turn: Int = 1
+    // What has to leave, from the position `sent` on, and what has come and is no whole packet yet
+    out: Bytes = bytes(0)
+    sent: Int = 0
+    // Confirmations that wait since `out` was last empty
+    confirms: Int = 0
+    // Why nothing leaves any more. What the server has said before is read first.
+    lost: Text = ""
+    // Why the connection has ended. What has come before is given out first.
+    fault: Text = ""
+    raw: Bytes = bytes(0)
+    // When something has last left, and since when a ping waits for its answer, or 0
+    spokeAt: Int
+    askedAt: Int = 0
+    // What has come and nobody has asked for yet, from the position `from` on, and its size
+    waiting: List<MqttHeld> = []
+    from: Int = 0
+    held: Int = 0
+    // The packet of the message that the program works on, or 0, and its quality
+    owed: Int = 0
+    owedQuality: Int = 0
+    // Messages with quality 2 that have come and are not finished
+    open: Map<Int, Bool> = emptyMap()
+    // The own messages on their way: 1 waits for PUBACK, 2 for PUBREC and 3 for PUBCOMP
+    flight: Map<Int, Int> = emptyMap()
+    next: Int = 1
+    // The answer to the last question about topics
+    asked: Int = 0
+    answer: Bytes = bytes(0)
+    // What the server takes: messages on their way, bytes of a packet, the quality, and whether it keeps messages
+    most: Int = 65535
+    largest: Int = 268435455
+    quality: Int = 2
+    retains: Bool = true
+}
+
+private record MqttHeld { message: MqttMessage, number: Int }
+
+// A URL taken apart
+private record MqttPlace { host: Text, port: Int, user: Text = "", password: Bytes = bytes(0), hasUser: Bool = false, hasPassword: Bool = false, secure: Bool }
+
+// Numbers and data from the properties of version 5
+private record MqttField { name: Int, value: Int, data: Bytes }
+
+private const MQTT_CONNECT = 16
+private const MQTT_CONNACK = 32
+private const MQTT_PUBLISH = 48
+private const MQTT_PUBACK = 64
+private const MQTT_PUBREC = 80
+private const MQTT_PUBREL = 98
+private const MQTT_PUBCOMP = 112
+private const MQTT_SUBSCRIBE = 130
+private const MQTT_SUBACK = 144
+private const MQTT_LEAVE = 162
+private const MQTT_LEFT = 176
+private const MQTT_PING = 192
+private const MQTT_PONG = 208
+private const MQTT_END = 224
+// So many messages with a quality the server may send before the program has worked on the first one.
+private const MQTT_ROOM = 100
+private const MQTT_WRONG = "the server breaks the rules of MQTT"
+
+// ---- opening ----
+/// Open a connection. In a server it ends with the request that opened it, so listen in a function of runEvery().
+fn mqttOpen(server: MqttServer) -> Result<MqttClient> uses connect, files, clock, random {
+    let end = clientEnd(server.timeoutMillis)?
+    let place = mqttPlace(server)?
+    return mqttOpens(server, place, "", end)
+}
+
+private fn mqttOpens(server: MqttServer, place: MqttPlace, name: Text, end: Int) -> Result<MqttClient> uses connect, files, clock, random {
+    let where = placeText(place.host, place.port)
+    let id = dial(place.host, place.port, name, end)?
+    var fault = ""
+    if place.secure { match tlsStart(id, place.host, "", server.roots, end) { Ok(_binding) {} Err(reason) { fault = if reason == "timed out" { "timed out after " + intText(server.timeoutMillis) + " ms in the TLS handshake" } else { reason } } } }
+    if fault == "" {
+        match mqttGreets(id, server, place, where, end) {
+            Ok(c) {
+                markConnection(id, 0, c.turn)
+                return Ok(c)
+            }
+            Err(reason) { fault = if reason == "timed out" { "timed out after " + intText(server.timeoutMillis) + " ms without an answer of the server" } else { reason } }
+        }
+    }
+    closeConnection(id)
+    return Err(fault + ": " + where)
+}
+
+private fn mqttPlace(server: MqttServer) -> Result<MqttPlace> {
+    let url = server.url
+    let secure = url.startsWith("mqtts://")
+    if !secure && !url.startsWith("mqtt://") { return Err("expected a URL that starts with mqtt:// or mqtts://, found " + urlStart(url)) }
+    if server.roots != "" && !secure { return Err("roots needs TLS, start the URL with mqtts://") }
+    let data = url.asBytes().slice(if secure { 8 } else { 7 })
+    // Whatever stands in the wrong place may be a password, so no message repeats it.
+    let to = data.indexOf(47)
+    if to < data.len - 1 || data.indexOf(63) < data.len || data.indexOf(35) < data.len { return Err("the URL for MQTT ends with the host and the port, write / ? and # in a password as %2F %3F and %23") }
+    var at = -1
+    for i in 0..to { if data[i] == 64 { at = i } }
+    var place = MqttPlace { host: "", port: 0, secure: secure }
+    if at >= 0 {
+        let colon = data.take(at).indexOf(58)
+        place.hasUser = true
+        place.user = clientDecoded(data.take(colon), "MQTT")?
+        place.hasPassword = colon < at
+        if colon < at { place.password = clientDecoded(data.slice(colon + 1, at), "MQTT")? }
+    }
+    match hostAndPort(data.slice(at + 1, to).asText(), if secure { 8883 } else { 1883 }) {
+        Ok(found) {
+            place.host = found.host
+            place.port = found.port
+        }
+        Err(_reason) { return Err("expected a host, or a host with a port from 1 to 65535 in the URL, such as mqtt://127.0.0.1:1883") }
+    }
+    if server.version != 4 && server.version != 5 { return Err("expected the version 4 for MQTT 3.1.1 or 5, found " + intText(server.version)) }
+    if server.maxBytes < 1 || server.maxBytes > 268000000 { return Err("expected maxBytes from 1 to 268000000, found " + intText(server.maxBytes)) }
+    if server.inFlight < 0 || server.inFlight > 65535 { return Err("expected inFlight from 0 to 65535, found " + intText(server.inFlight)) }
+    if server.alive < 1 || server.alive > 65535 { return Err("expected alive from 1 to 65535 seconds, found " + intText(server.alive)) }
+    if server.keepsSeconds < 0 || server.keepsSeconds > 4294967295 { return Err("expected keepsSeconds from 0 to 4294967295, found " + intText(server.keepsSeconds)) }
+    if server.keepsSeconds > 0 && server.name == "" { return Err("a server keeps messages only for a client with a name, set the field name") }
+    for text in [server.name, place.user] { if text.len > 65535 || text.contains("\u0000") { return Err("a name for MQTT has at most 65535 bytes and no zero byte") } }
+    match server.farewell {
+        Some(m) {
+            mqttAllowed([m], server.version)?
+            if m.data.len > 65535 { return Err("the farewell has at most 65535 bytes, found " + intText(m.data.len)) }
+        }
+        None {}
+    }
+    if place.password.len > 65535 { return Err("a password for MQTT has at most 65535 bytes") }
+    return Ok(place)
+}
+
+private fn mqttGreets(id: Int, server: MqttServer, place: MqttPlace, where: Text, end: Int) -> Result<MqttClient> uses connect, clock, random {
+    let name = if server.name == "" { "duoryn" + hexText(randomBytes(8)?) } else { server.name }
+    let isNew = server.version == 5
+    var flags = (if server.keepsSeconds == 0 { 2 } else { 0 }) + (if place.hasUser { 128 } else { 0 }) + if place.hasPassword { 64 } else { 0 }
+    var body = mqttSized(name)
+    match server.farewell {
+        Some(m) {
+            flags += 4 + 8 * m.quality + if m.retained { 32 } else { 0 }
+            body += (if isNew { mqttAbout(m) } else { bytes(0) }) + mqttSized(m.topic) + mqttSized(m.data)
+        }
+        None {}
+    }
+    if place.hasUser { body += mqttSized(place.user) }
+    if place.hasPassword { body += mqttSized(place.password) }
+    var head = mqttSized("MQTT") + bytes(1, server.version) + bytes(1, flags) + mqttShort(server.alive)
+    if isNew {
+        var fields = bytes(1, 33) + mqttShort(MQTT_ROOM) + bytes(1, 39) + mqttLong(server.maxBytes + 131072)
+        if server.keepsSeconds > 0 { fields += bytes(1, 17) + mqttLong(server.keepsSeconds) }
+        head += mqttNumber(fields.len) + fields
+    }
+    sendData(id, mqttPacket(MQTT_CONNECT, head + body), clientTime(end))?
+    var raw = bytes(0)
+    while true {
+        if monotonicNanos() >= end { return Err("timed out") }
+        let part = receiveData(id, 65536, clientTime(end))?
+        if part.len == 0 { return Err("connection closed before the server has greeted") }
+        raw += part
+        if raw[0] != MQTT_CONNACK { return Err("expected the greeting of a server for MQTT, found other bytes") }
+        let size = mqttSize(raw)?
+        if size.value > 65536 { return Err("the greeting of the server is larger than 64 KiB") }
+        if size.value < 0 || raw.len < size.name + size.value { continue }
+        let answer = raw.slice(size.name, size.name + size.value)
+        if answer.len < 2 || answer[0] > 1 { return Err("the greeting of the server breaks the rules of MQTT") }
+        var c = MqttClient { id: id, place: where, known: answer[0] == 1, version: server.version, timeoutMillis: server.timeoutMillis, maxBytes: server.maxBytes, alive: server.alive * 1000000000, spokeAt: monotonicNanos(), raw: raw.slice(size.name + size.value), most: if isNew { 65535 } else { 20 } }
+        var words = ""
+        if isNew && answer.len > 2 {
+            for field in mqttFields(answer, 2)?.fields {
+                match field.name {
+                    33 { c.most = max(1, field.value) }
+                    36 { c.quality = field.value }
+                    37 { c.retains = field.value != 0 }
+                    39 { c.largest = max(1, field.value) }
+                    19 { if field.value > 0 { c.alive = min(c.alive, field.value * 1000000000) } }
+                    31 { words = lossyText(field.data) }
+                    else {}
+                }
+            }
+        }
+        if answer[1] != 0 { return Err("the server refused the connection, " + if isNew { mqttReason(answer[1], words) } else { mqttOldReason(answer[1]) }) }
+        if server.inFlight > 0 { c.most = if isNew { min(c.most, server.inFlight) } else { server.inFlight } }
+        // The first messages may have come together with the greeting.
+        return Ok(mqttReads(c))
+    }
+}
+
+// ---- messages ----
+/// Ask for the messages of some topics up to a quality. `+` stands for one part of a topic and `#` at its end for the rest, as in
+/// "house/+/heat" and "house/#". Then mqttNext() finds them. The server first sends the retained ones.
+fn mqttListen(client: MqttClient, topics: List<Text>, quality: Int) -> Result<MqttClient> uses connect, clock {
+    if quality < 0 || quality > 2 { return Err("expected a quality from 0 to 2, found " + intText(quality)) }
+    return mqttAsks(client, topics, MQTT_SUBSCRIBE, quality)
+}
+
+/// Ask for no more messages of these topics, written as in mqttListen().
+fn mqttLeave(client: MqttClient, topics: List<Text>) -> Result<MqttClient> uses connect, clock { return mqttAsks(client, topics, MQTT_LEAVE, 0) }
+
+private fn mqttAsks(client: MqttClient, topics: List<Text>, kind: Int, quality: Int) -> Result<MqttClient> uses connect, clock {
+    if topics.len == 0 { return Ok(client) }
+    var body = bytes(0)
+    for topic in topics {
+        if !mqttPattern(topic) { return Err("expected a topic such as \"house/+/heat\" or \"house/#\", where + and # stand alone between two /, found " + quoted(topic)) }
+        body += mqttSized(topic)
+        if kind == MQTT_SUBSCRIBE { body += bytes(1, quality) }
+    }
+    let end = clientEnd(client.timeoutMillis)?
+    var c = mqttBegins(client)?
+    let number = c.next
+    c = mqttCounts(c)
+    c.asked = number
+    let packet = mqttPacket(kind, mqttShort(number) + (if c.version == 5 { bytes(1) } else { bytes(0) }) + body)
+    if packet.len > c.largest { return Err("the server takes at most " + intText(c.largest) + " bytes in a packet, name fewer topics at once") }
+    c.out += packet
+    while c.asked != 0 {
+        if monotonicNanos() >= end { return mqttFails(c, "timed out after " + intText(c.timeoutMillis) + " ms without an answer about the topics") }
+        c = mqttTurns(c, end)?
+    }
+    let at = if c.version == 5 { mqttFields(c.answer, 2).map(found => found.at).getOr(c.answer.len) } else { 2 }
+    // MQTT 3.1.1 has no codes when it leaves topics.
+    if c.version == 5 || kind == MQTT_SUBSCRIBE {
+        if c.answer.len - at != topics.len { return mqttFails(c, MQTT_WRONG) }
+        for i in 0..topics.len { if c.answer[at + i] > 127 { return mqttFails(c, "the server refused the topic " + quoted(topics[i]) + ", " + mqttReason(c.answer[at + i], "")) } }
+    }
+    c.answer = bytes(0)
+    return Ok(mqttReturns(c))
+}
+
+/// Publish messages in their order. It comes back when the system has taken those with the quality 0 and the server has
+/// confirmed all others. After an error nobody knows which of them have arrived, and the connection is closed.
+fn mqttPublish(client: MqttClient, messages: List<MqttMessage>) -> Result<MqttClient> uses connect, clock {
+    mqttAllowed(messages, client.version)?
+    for m in messages {
+        if m.quality > client.quality { return Err("this server takes messages up to the quality " + intText(client.quality) + ", found " + intText(m.quality)) }
+        if m.retained && !client.retains { return Err("this server keeps no messages, leave out retained") }
+    }
+    var end = clientEnd(client.timeoutMillis)?
+    var c = mqttBegins(client)?
+    var at = 0
+    while at < messages.len || c.out.len > 0 || c.flight.len > 0 {
+        while at < messages.len && c.out.len < 262144 && (messages[at].quality == 0 || c.flight.len < c.most) {
+            let m = messages[at]
+            var body = mqttSized(m.topic)
+            if m.quality > 0 {
+                // A number is free again when its message has arrived.
+                while c.flight.has(c.next) { c = mqttCounts(c) }
+                body += mqttShort(c.next)
+                c.flight[c.next] = m.quality
+                c = mqttCounts(c)
+            }
+            if c.version == 5 { body += mqttAbout(m) }
+            let packet = mqttPacket(MQTT_PUBLISH + 2 * m.quality + if m.retained { 1 } else { 0 }, body + m.data)
+            if packet.len > c.largest { return mqttFails(c, "the server takes at most " + intText(c.largest) + " bytes in a packet, found a message to " + quoted(m.topic) + " with " + intText(packet.len)) }
+            c.out += packet
+            at += 1
+        }
+        let before = c.flight.len + c.out.len - c.sent
+        c = mqttSends(c)
+        // Go on at once when there is nothing to wait for.
+        if c.out.len == 0 && (c.flight.len == 0 || at < messages.len && c.flight.len < c.most) {
+            end = clientEnd(c.timeoutMillis)?
+            continue
+        }
+        c = mqttTurns(c, end)?
+        // The time limit counts from the last step forward, so a long list may take longer.
+        if c.flight.len + c.out.len - c.sent != before { end = clientEnd(c.timeoutMillis)? } else if monotonicNanos() >= end { return mqttFails(c, "timed out after " + intText(c.timeoutMillis) + " ms while publishing") }
+    }
+    return Ok(mqttReturns(c))
+}
+
+/// Wait up to this many milliseconds for the next message, which stands in `message` then, or None when the time is over. Go
+/// on with the client that comes back, as in `c = mqttNext(c, 1000)?`. A message with the quality 1 or 2 counts as
+/// received when you ask for the next one or close. When the program ends before that, the server sends it again to
+/// the same name, as long as it keeps its messages. Call this again before the time in `alive` is over, since it also
+/// tells the server that the program is there. After an error the connection is closed.
+fn mqttNext(client: MqttClient, millis: Int) -> Result<MqttClient> uses connect, clock {
+    if millis < 0 || millis > 3600000 { return Err("expected a time limit from 0 to 3600000 ms, found " + intText(millis)) }
+    var c = mqttReceived(mqttBegins(client)?)
+    let end = monotonicNanos() + millis * 1000000
+    c.message = None
+    var looked = false
+    while true {
+        if c.from < c.waiting.len {
+            let next = c.waiting[c.from]
+            c.from += 1
+            c.held -= next.message.data.len + 100
+            if c.from == c.waiting.len {
+                c.waiting = []
+                c.from = 0
+            }
+            c.message = Some(next.message)
+            c.owed = next.number
+            c.owedQuality = next.message.quality
+            return Ok(mqttReturns(c))
+        }
+        if looked && monotonicNanos() >= end { return Ok(mqttReturns(c)) }
+        looked = true
+        c = mqttTurns(c, end)?
+    }
+}
+
+/// Close a connection. The last message counts as received, and the server does not publish the farewell.
+fn mqttClose(client: MqttClient) -> Result<Bool> uses connect, clock {
+    let end = clientEnd(client.timeoutMillis)?
+    var c = mqttReceived(mqttBegins(client)?)
+    c.out += mqttPacket(MQTT_END, bytes(0))
+    c = mqttSends(c)
+    while c.out.len > 0 && c.lost == "" {
+        if monotonicNanos() >= end { return mqttFails(c, "timed out after " + intText(c.timeoutMillis) + " ms while closing").map(_other => false) }
+        waitConnections([], [c.id], clientTime(end))
+        c = mqttSends(c)
+    }
+    if c.lost != "" { return mqttFails(c, c.lost).map(_other => false) }
+    markConnection(c.id, 0, 0)
+    closeConnection(c.id)
+    return Ok(true)
+}
+
+/// Publish messages without a connection of your own, for the handlers of a server. The connections stay open for the next
+/// call, at most `connections` in all workers together. `name`, `keepsSeconds` and `farewell` have no meaning here.
+fn mqttSend(server: MqttServer, messages: List<MqttMessage>) -> Result<Bool> uses connect, files, clock, random {
+    let end = clientEnd(server.timeoutMillis)?
+    if server.connections < 1 { return Err("expected at least 1 in connections, found " + intText(server.connections)) }
+    var plain = server
+    plain.name = ""
+    plain.keepsSeconds = 0
+    plain.farewell = None
+    let place = mqttPlace(plain)?
+    mqttAllowed(messages, plain.version)?
+    let where = placeText(place.host, place.port)
+    let name = "mqtt " + hexText(sha256(toJson([where, place.user, hexText(sha256(place.password)), server.roots, intText(server.version), if place.secure { "tls" } else { "" }])))
+    while true {
+        let id = match keptConnection(name, server.connections, clientTime(end)) { Ok(found) { found } Err(_none) { return Err("no free connection within " + intText(server.timeoutMillis) + " ms, " + intText(server.connections) + " in use: " + where) } }
+        var c = MqttClient { id: 0, place: where, version: 5, timeoutMillis: 0, maxBytes: 0, alive: 0, spokeAt: 0 }
+        if id == 0 {
+            c = mqttOpens(plain, place, name, end)?
+        } else {
+            // The server closes a connection that says nothing for long.
+            if monotonicNanos() - connectionMark(id, 1) > connectionMark(id, 7) / 2 {
+                closeConnection(id)
+                continue
+            }
+            c = MqttClient { id: id, place: where, version: server.version, timeoutMillis: server.timeoutMillis, maxBytes: server.maxBytes, alive: connectionMark(id, 7), spokeAt: connectionMark(id, 1), turn: connectionMark(id, 0), next: connectionMark(id, 2), most: connectionMark(id, 3), largest: connectionMark(id, 4), quality: connectionMark(id, 5), retains: connectionMark(id, 6) == 1 }
+        }
+        match mqttPublish(c, messages) {
+            Ok(done) {
+                if done.raw.len > 0 || done.waiting.len > 0 || done.askedAt != 0 { closeConnection(done.id) } else {
+                    let marks = [done.turn, done.spokeAt, done.next, done.most, done.largest, done.quality, if done.retains { 1 } else { 0 }, done.alive]
+                    for i in 0..marks.len { markConnection(done.id, i, marks[i]) }
+                    keepConnection(done.id)
+                }
+                return Ok(true)
+            }
+            Err(reason) {
+                closeConnection(c.id)
+                return Err(reason)
+            }
+        }
+    }
+}
+
+// ---- the connection ----
+// The number of the connection moves on with every call, so an older copy does not go on in the middle.
+private fn mqttBegins(client: MqttClient) -> Result<MqttClient> uses connect {
+    if connectionMark(client.id, 0) != client.turn { return Err("this connection for MQTT is closed, or this is an older copy of it, go on with the one that the last call has returned") }
+    return Ok(client)
+}
+
+private fn mqttReturns(client: MqttClient) -> MqttClient uses connect, clock {
+    var c = mqttSends(client)
+    c.turn += 1
+    markConnection(c.id, 0, c.turn)
+    return c
+}
+
+private fn mqttFails(client: MqttClient, reason: Text) -> Result<MqttClient> uses connect {
+    markConnection(client.id, 0, 0)
+    closeConnection(client.id)
+    return Err(reason + ": " + client.place)
+}
+
+private fn mqttCounts(client: MqttClient) -> MqttClient {
+    var c = client
+    c.next = c.next % 65535 + 1
+    return c
+}
+
+// The message before is done.
+private fn mqttReceived(client: MqttClient) -> MqttClient {
+    var c = client
+    if c.owed != 0 { c.out += mqttPacket(if c.owedQuality == 2 { MQTT_PUBREC } else { MQTT_PUBACK }, mqttShort(c.owed)) }
+    c.owed = 0
+    return c
+}
+
+// Send as much as leaves at once.
+private fn mqttSends(client: MqttClient) -> MqttClient uses connect, clock {
+    var c = client
+    if c.out.len == 0 || c.lost != "" { return c }
+    match sendSome(c.id, c.out, c.sent) {
+        Ok(at) {
+            if at > c.sent { c.spokeAt = monotonicNanos() }
+            c.sent = at
+        }
+        Err(reason) { c.lost = reason }
+    }
+    if c.sent == c.out.len {
+        c.out = bytes(0)
+        c.sent = 0
+        c.confirms = 0
+    }
+    return c
+}
+
+// One step: send, wait for something until the end or the next ping, and take in what has come.
+private fn mqttTurns(client: MqttClient, end: Int) -> Result<MqttClient> uses connect, clock {
+    var c = client
+    if c.fault != "" { return mqttFails(c, c.fault) }
+    let limit = c.timeoutMillis * 1000000
+    if c.askedAt == 0 && monotonicNanos() - c.spokeAt >= c.alive / 4 * 3 {
+        c.out += mqttPacket(MQTT_PING, bytes(0))
+        c.askedAt = monotonicNanos()
+    }
+    c = mqttSends(c)
+    let until = min(end, if c.askedAt == 0 { c.spokeAt + c.alive / 4 * 3 } else { c.askedAt + limit })
+    if c.lost == "" { waitConnections([c.id], if c.out.len > 0 { [c.id] } else { [] }, if monotonicNanos() < until { clientTime(until) } else { 0 }) }
+    match receiveData(c.id, 1048576, 0) {
+        Ok(part) {
+            if part.len == 0 { return mqttFails(c, if c.lost == "" { "the server has closed the connection" } else { c.lost }) }
+            if c.raw.len == 0 { c.raw = part } else { c.raw += part }
+            return Ok(mqttReads(c))
+        }
+        Err(reason) {
+            if reason != "timed out" { return mqttFails(c, reason) }
+            if c.lost != "" { return mqttFails(c, c.lost) }
+            if c.askedAt != 0 && monotonicNanos() - c.askedAt >= limit { return mqttFails(c, "the server has not answered a ping within " + intText(c.timeoutMillis) + " ms") }
+        }
+    }
+    return Ok(c)
+}
+
+// Go through the packets that are complete.
+private fn mqttReads(client: MqttClient) -> MqttClient {
+    var c = client
+    var at = 0
+    while c.fault == "" && c.raw.len - at > 1 {
+        let size = match mqttSize(c.raw.slice(at, min(c.raw.len, at + 5))) { Ok(found) { found } Err(reason) { return mqttEnds(c, reason) } }
+        if size.value < 0 { break }
+        if size.value > c.maxBytes + 131072 { return mqttEnds(c, "a message of the server is larger than " + intText(c.maxBytes) + " bytes, which maxBytes allows") }
+        if c.raw.len - at < size.name + size.value { break }
+        let first = c.raw[at]
+        let body = c.raw.slice(at + size.name, at + size.name + size.value)
+        at += size.name + size.value
+        if first / 16 == 3 {
+            match mqttMessage(c, first % 16, body) { Ok(taken) { c = taken } Err(reason) { return mqttEnds(c, reason) } }
+            continue
+        }
+        // A server that asks and asks without reading the answers must not fill the memory.
+        c.confirms += 1
+        if c.confirms > 1000000 { return mqttEnds(c, "the server does not read the confirmations") }
+        let number = if body.len > 1 { 256 * body[0] + body[1] } else { 0 }
+        // The short form of version 5 has no code when all is well.
+        let code = if c.version == 5 && body.len > 2 { body[2] } else { 0 }
+        match first {
+            64, 80, 112 {
+                if number == 0 { return mqttEnds(c, MQTT_WRONG) }
+                let stage = c.flight.getOr(number, 0)
+                if first == MQTT_PUBREC && code < 128 && stage != 1 {
+                    // Also for a message of an earlier connection, so that the server can forget it
+                    c.out += mqttPacket(MQTT_PUBREL, mqttShort(number))
+                    if stage != 0 { c.flight[number] = 3 }
+                } else if stage == (if first == MQTT_PUBACK { 1 } else if first == MQTT_PUBREC { 2 } else { 3 }) {
+                    // A code for "nobody listens" is no error. A refused message stays on its way, so that nobody takes it for a confirmed one.
+                    if code > 127 { return mqttEnds(c, "the server refused a message, " + mqttReason(code, mqttWords(body, 3))) }
+                    c.flight.remove(number)
+                } else if stage != 0 { return mqttEnds(c, MQTT_WRONG) }
+            }
+            98 {
+                if number == 0 { return mqttEnds(c, MQTT_WRONG) }
+                c.open.remove(number)
+                c.out += mqttPacket(MQTT_PUBCOMP, mqttShort(number))
+            }
+            144, 176 {
+                if number == 0 || number != c.asked { return mqttEnds(c, MQTT_WRONG) }
+                c.answer = body
+                c.asked = 0
+            }
+            208 { c.askedAt = 0 }
+            224 {
+                if c.version != 5 { return mqttEnds(c, MQTT_WRONG) }
+                return mqttEnds(c, "the server has ended the connection, " + if body.len == 0 { "without a reason" } else { mqttReason(body[0], mqttWords(body, 1)) })
+            }
+            else { return mqttEnds(c, MQTT_WRONG) }
+        }
+    }
+    if at > 0 { c.raw = c.raw.slice(at) }
+    return c
+}
+
+private fn mqttEnds(client: MqttClient, reason: Text) -> MqttClient {
+    var c = client
+    c.fault = reason
+    return c
+}
+
+// A message has come.
+private fn mqttMessage(client: MqttClient, flags: Int, body: Bytes) -> Result<MqttClient> {
+    var c = client
+    let quality = flags / 2 % 4
+    if quality == 3 || body.len < 2 { return Err(MQTT_WRONG) }
+    var at = 2 + 256 * body[0] + body[1]
+    if at == 2 || at > body.len { return Err(MQTT_WRONG) }
+    let topic = match tryText(body.slice(2, at)) { Ok(text) { text } Err(_reason) { return Err(MQTT_WRONG) } }
+    var number = 0
+    if quality > 0 {
+        if body.len < at + 2 { return Err(MQTT_WRONG) }
+        number = 256 * body[at] + body[at + 1]
+        at += 2
+        if number == 0 { return Err(MQTT_WRONG) }
+    }
+    var m = MqttMessage { topic: topic, data: bytes(0), quality: quality, retained: flags % 2 == 1, again: flags > 7 }
+    if c.version == 5 {
+        let found = match mqttFields(body, at) { Ok(fields) { fields } Err(_reason) { return Err(MQTT_WRONG) } }
+        at = found.at
+        for field in found.fields {
+            match field.name {
+                8 { m.answerTo = lossyText(field.data) }
+                9 { m.about = field.data }
+                // A short number for a topic, which this client has not allowed
+                35 { return Err(MQTT_WRONG) }
+                else {}
+            }
+        }
+    }
+    m.data = body.slice(at)
+    if m.data.len > c.maxBytes { return Err("a message to " + quoted(topic) + " is larger than " + intText(c.maxBytes) + " bytes, which maxBytes allows") }
+    if quality == 2 {
+        // It is here already, and only its receipt got lost.
+        if c.open.has(number) { return Ok(c) }
+        c.open[number] = true
+    }
+    c.held += m.data.len + 100
+    if c.held > 64 * c.maxBytes + 1048576 { return Err("too many messages have come while the program was busy, ask for them with a quality of 1 or call mqttNext() more often") }
+    c.waiting.push(MqttHeld { message: m, number: number })
+    return Ok(c)
+}
+
+// ---- the form of the packets ----
+private record MqttFields { fields: List<MqttField>, at: Int }
+
+private fn mqttShort(value: Int) -> Bytes { return bytes(1, value / 256) + bytes(1, value % 256) }
+
+private fn mqttLong(value: Int) -> Bytes { return mqttShort(value / 65536) + mqttShort(value % 65536) }
+
+private fn mqttSized(data: Bytes) -> Bytes { return mqttShort(data.len) + data }
+
+private fn mqttNumber(value: Int) -> Bytes {
+    var out = bytes(0)
+    var rest = value
+    while rest > 127 {
+        out += bytes(1, 128 + rest % 128)
+        rest /= 128
+    }
+    return out + bytes(1, rest)
+}
+
+private fn mqttPacket(kind: Int, body: Bytes) -> Bytes { return bytes(1, kind) + mqttNumber(body.len) + body }
+
+// The size behind the first byte of a packet in `value`, or -1 as long as it is not whole, and in `name` where the body starts
+private fn mqttSize(raw: Bytes) -> Result<MqttField> {
+    var value = 0
+    for i in 1..5 {
+        if i >= raw.len { return Ok(MqttField { name: 0, value: -1, data: bytes(0) }) }
+        value += shiftLeft(raw[i] % 128, 7 * (i - 1))
+        if raw[i] < 128 { return Ok(MqttField { name: i + 1, value: value, data: bytes(0) }) }
+    }
+    return Err(MQTT_WRONG)
+}
+
+// The properties at a position, and where they end
+private fn mqttFields(data: Bytes, from: Int) -> Result<MqttFields> {
+    var fields = emptyList<MqttField>()
+    if from == data.len { return Ok(MqttFields { fields: fields, at: from }) }
+    let size = mqttSize(bytes(1) + data.slice(from, min(data.len, from + 4)))?
+    var at = from + size.name - 1
+    let end = at + size.value
+    if size.value < 0 || end > data.len { return Err(MQTT_WRONG) }
+    while at < end {
+        let name = data[at]
+        at += 1
+        var wide = 0
+        match name {
+            1, 23, 25, 36, 37, 40, 41, 42 { wide = 1 }
+            19, 33, 34, 35 { wide = 2 }
+            2, 17, 24, 39 { wide = 4 }
+            11 {
+                wide = 1
+                while wide < 4 && at + wide <= end && data[at + wide - 1] > 127 { wide += 1 }
+            }
+            // A name and a value
+            3, 8, 9, 18, 21, 22, 26, 28, 31, 38 {
+                for _part in 0..if name == 38 { 2 } else { 1 } {
+                    if at + 2 > end { return Err(MQTT_WRONG) }
+                    let to = at + 2 + 256 * data[at] + data[at + 1]
+                    if to > end { return Err(MQTT_WRONG) }
+                    fields.push(MqttField { name: name, value: 0, data: data.slice(at + 2, to) })
+                    at = to
+                }
+                continue
+            }
+            else { return Err(MQTT_WRONG) }
+        }
+        if at + wide > end { return Err(MQTT_WRONG) }
+        var value = 0
+        for i in 0..wide { value = 256 * value + data[at + i] }
+        fields.push(MqttField { name: name, value: value, data: bytes(0) })
+        at += wide
+    }
+    return Ok(MqttFields { fields: fields, at: at })
+}
+
+// The properties of an own message
+private fn mqttAbout(m: MqttMessage) -> Bytes {
+    var fields = bytes(0)
+    if m.answerTo != "" { fields += bytes(1, 8) + mqttSized(m.answerTo) }
+    if m.about.len > 0 { fields += bytes(1, 9) + mqttSized(m.about) }
+    return mqttNumber(fields.len) + fields
+}
+
+// What is wrong with an own message
+private fn mqttFault(m: MqttMessage, version: Int) -> Text {
+    for topic in if m.answerTo == "" { [m.topic] } else { [m.topic, m.answerTo] } { if topic == "" || topic.len > 65535 || topic.contains("+") || topic.contains("#") || topic.contains("\u0000") { return "expected the topic of a message without + and #, up to 65535 bytes, found " + quoted(topic.slice(0, min(topic.len, 100))) } }
+    if m.quality < 0 || m.quality > 2 { return "expected a quality from 0 to 2, found " + intText(m.quality) }
+    if m.data.len > 268000000 { return "a message has at most 268000000 bytes, found " + intText(m.data.len) }
+    if m.about.len > 65535 { return "expected up to 65535 bytes in about, found " + intText(m.about.len) }
+    if version == 4 && (m.answerTo != "" || m.about.len > 0) { return "answerTo and about need the version 5 of MQTT" }
+    return ""
+}
+
+private fn mqttAllowed(messages: List<MqttMessage>, version: Int) -> Result<Bool> {
+    for m in messages {
+        let fault = mqttFault(m, version)
+        if fault != "" { return Err(fault) }
+    }
+    return Ok(true)
+}
+
+private fn mqttPattern(topic: Text) -> Bool {
+    if topic == "" || topic.len > 65535 || topic.contains("\u0000") { return false }
+    let parts = topic.split("/")
+    for i in 0..parts.len { if parts[i].len > 1 && (parts[i].contains("+") || parts[i].contains("#")) || parts[i] == "#" && i < parts.len - 1 { return false } }
+    return true
+}
+
+// The words that a server has added to a code
+private fn mqttWords(body: Bytes, at: Int) -> Text {
+    if at >= body.len { return "" }
+    match mqttFields(body, at) {
+        Ok(found) { for field in found.fields { if field.name == 31 { return lossyText(field.data) } } }
+        Err(_reason) {}
+    }
+    return ""
+}
+
+private fn mqttReason(code: Int, words: Text) -> Text {
+    let name = match code {
+        0 { "as it was asked to" }
+        129, 130 { "it says that the rules of MQTT were broken" }
+        132 { "it does not speak this version of MQTT" }
+        133 { "it does not take this name of a client" }
+        134 { "the user or the password is wrong" }
+        135 { "this user is not allowed to do that" }
+        136, 137 { "it is not ready or has too much to do" }
+        138 { "it has locked this client out" }
+        139 { "it is about to stop" }
+        141 { "it has heard nothing for too long" }
+        142 { "another client has come with the same name" }
+        143, 144 { "it does not take this topic" }
+        147 { "too many messages were on their way" }
+        149 { "the packet is too large" }
+        150, 151 { "there were too many messages" }
+        154 { "it keeps no messages" }
+        155 { "it does not take this quality" }
+        156, 157 { "another server is responsible" }
+        158 { "it has no shared topics" }
+        162 { "it takes no + and # in topics" }
+        else { "it gives the code " + intText(code) }
+    }
+    return name + if words == "" { "" } else { ", " + quoted(words) }
+}
+
+private fn mqttOldReason(code: Int) -> Text {
+    return match code { 1 { mqttReason(132, "") } 2 { mqttReason(133, "") } 3 { mqttReason(136, "") } 4 { mqttReason(134, "") } 5 { mqttReason(135, "") } else { mqttReason(code, "") } }
+}

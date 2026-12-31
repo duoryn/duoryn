@@ -7,14 +7,16 @@ file `duoryn`, so every change of it has to pass here.
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-# The compiler to begin with. A newer release takes its place when the sources need more than it knows.
-SEED = "0.5.1"
-SEED_SHA256 = "495bf76878ab4ac86ec7c33d66bc7a356fe4351d4f5b34ea91947b3eaa677a08"
+# The compiler to begin with. A newer release takes its place when the sources need more than it knows. The one of 0.20.0
+# comes from 0.5.1 in the same way: this file in its sources says so.
+SEED = "0.20.0"
+SEED_SHA256 = "2e27023e7da2b1ff20de9342920a289bae004c7e1b926e16d349de70452cac87"
 ARCHIVE = f"duoryn-{SEED}-linux-x86_64.tar.gz"
 ADDRESS = f"https://github.com/duoryn/duoryn/releases/download/v{SEED}/{ARCHIVE}"
 
@@ -32,8 +34,11 @@ def reproduce(sources=ROOT, archive=None):
         if digest(archive.read_bytes()) != SEED_SHA256:
             raise SystemExit(f"{archive} is not the released {ARCHIVE}")
         with tarfile.open(archive, "r:gz") as package:
-            for name in ("duoryn", "src/core.duo"):
-                (work / Path(name).name).write_bytes(package.extractfile(f"{ARCHIVE.removesuffix('.tar.gz')}/{name}").read())
+            for file in package:
+                name = file.name.split("/", 1)[1]
+                if name == "duoryn" or re.fullmatch(r"src/core/\w+\.duo", name):
+                    (work / name).parent.mkdir(parents=True, exist_ok=True)
+                    (work / name).write_bytes(package.extractfile(file).read())
         seed = work / "duoryn"
         seed.chmod(0o755)
 
@@ -42,7 +47,7 @@ def reproduce(sources=ROOT, archive=None):
             return work / name
 
         # The old compiler only knows the machine operations of its own runtime, so that one comes first.
-        first = build(seed, work / "core.duo", "first")
+        first = build(seed, work / "src/core", "first")
         second = build(first, "src/core", "second")
         made, given = digest(second.read_bytes()), digest((sources / "duoryn").read_bytes())
     if made != given:

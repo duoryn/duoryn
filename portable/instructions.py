@@ -20,9 +20,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CELLS = 0x10000000
-SCRATCH = CELLS + 0x100
-VALUES = CELLS + 0x200
-RESULTS = CELLS + 0x400
+# Far enough from the start that an address without its offset also lies behind it. No program of
+# Duoryn has one that does not, see address in translate.ts.
+SCRATCH = CELLS + 0x2100
+VALUES = CELLS + 0x2200
+RESULTS = CELLS + 0x2400
 SIZE = 256
 TESTS = 240
 REGS = "rax rcx rdx rbx rsi rdi r8 r9 r10 r11 r12 r13 r14 r15".split()
@@ -420,10 +422,10 @@ def main():
         script = os.path.join(folder, "run.ts")
         with open(script, "w") as f:
             f.write('import { readFileSync, writeFileSync } from "node:fs";\n'
-                    f'import {{ program, runWasm }} from "{HERE}/host.ts";\n'
-                    "const { wasm, workspace } = program(readFileSync(process.argv[2]!));\n"
+                    f'import {{ runWasm }} from "{HERE}/host.ts";\n'
+                    f'import {{ translate }} from "{HERE}/translate.ts";\n'
                     "const out: Uint8Array[] = [];\n"
-                    'const r = runWasm(wasm, workspace, "", [], (_, chunk) => void out.push(chunk.slice()));\n'
+                    'const r = runWasm(translate(readFileSync(process.argv[2]!)), "", [], (_, chunk) => void out.push(chunk.slice()));\n'
                     "writeFileSync(process.argv[3]!, Buffer.concat(out));\n"
                     "if (r.stderr) console.error(r.stderr);\n")
         while time.monotonic() < until:

@@ -155,6 +155,12 @@ fn __unixMillis() -> Int {
 fn __sleepMillis(delay: Int) {
     if delay < 0 || delay > 86400000 { __tooSmallOrLarge("expected a pause of 0 to 86400000 ms", delay) }
     let t = __PAUSE_TIME
+    if __word(__FIBER) != 0 {
+        let end = __nanos() + 1000000 * delay
+        // In a job the end of the server ends this pause as well.
+        while __nanos() < end && !(__word(__WAKE_NAMES) != 0 && __stopping()) { __awaits(0, 0, __min(100, (end - __nanos() + 999999) / 1000000)) }
+        return
+    }
     if __word(__WAKE_NAMES) != 0 && !__stopping() {
         // In a job the end of the server ends this pause as well. One that begins later
         // is a whole one, or a loop that never asks whether to stop would run hot.
@@ -200,7 +206,7 @@ fn __profileStart(table: Int) {
     if __sys(131, action, 0, 0, 0, 0, 0) != 0 { return }
     __needSignal(27)
     __store(action, __word(__IMAGE) + __word(table))
-    __store(action + 8, 469762048)
+    __store(action + 8, 469762052)
     __store(action + 16, __word(__IMAGE) + __word(table + 8))
     __store(action + 24, 0)
     if __sys(13, 27, action, 0, 8, 0, 0) != 0 { return }

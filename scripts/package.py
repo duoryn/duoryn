@@ -1,4 +1,4 @@
-"""Build one deterministic Linux distribution from the files of the repository."""
+"""Build the deterministic Linux distributions for x86-64 and ARM64 from the files of the repository."""
 import argparse
 import gzip
 import hashlib
@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,13 +34,21 @@ def package(destination):
     version = subprocess.check_output([CLI, "--version"], text=True).split()[1]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?", version):
         raise ValueError("Unexpected version")
-    stem = f"duoryn-{version}-linux-x86_64"
     destination.mkdir(parents=True, exist_ok=False)
+    # The compiler makes the one for ARM64 of its own source, like any other program.
+    with tempfile.TemporaryDirectory() as tmp:
+        other = Path(tmp) / "duoryn"
+        subprocess.run([CLI, "bootstrap", "src/compiler.duo", "src/core", "-o", other, "--target", "arm64"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        lines = [archived(destination, f"duoryn-{version}-linux-{name}", compiler) for name, compiler in (("arm64", other), ("x86_64", CLI))]
+    (destination / "SHA256SUMS").write_text("".join(lines))
+
+
+def archived(destination, stem, compiler):
     archive = destination / f"{stem}.tar.gz"
     with archive.open("xb") as out, gzip.GzipFile(filename="", fileobj=out, mode="wb", mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for name in contents():
-                path = ROOT / name
+                path = compiler if name == "duoryn" else ROOT / name
                 if path.is_symlink() or not path.is_file():
                     raise ValueError(f"Expected a regular file at {path}")
                 content = path.read_bytes()
@@ -48,8 +57,8 @@ def package(destination):
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (destination / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
     print(digest, archive)
+    return f"{digest}  {archive.name}\n"
 
 
 if __name__ == "__main__":

@@ -38,7 +38,8 @@ fn declaredAt(id: Int) -> Int uses workspace {
 // nothing and can stand as often as one likes.
 fn declare(word: Int, t: Int, writable: Bool) -> Int uses workspace, console {
     var id = word
-    if named(word, "_") { id = 0 }
+    // A function that the compiler makes at such a sign uses its own hidden one.
+    if named(word, "_") && !isHidden(word) { id = 0 }
     if t == 0 {
         // The value starts behind the sign =, if it is on the same line.
         var at = declaredAt(word)

@@ -262,7 +262,7 @@ fn backLess(to: Int) uses workspace, console {
 }
 
 // Code for rare cases stands behind the function: the place where it goes on
-// and its source token, then the jumps that lead there. READS a byte, STORES
+// and its source token, then the jumps that lead there. READS a byte or READS_EIGHT, STORES
 // one in a variable, PUSHES the value in RAX onto the list in RCX and stores the new
 // list in a variable, or PUSHES_AT the address in the variable. For a list of rows, the
 // fields of a row times 8 come on top, see rows.duo. WRITES writes a shared number.
@@ -271,6 +271,7 @@ const STORES = 1
 const PUSHES = 2
 const PUSHES_AT = 3
 const WRITES = 4
+const READS_EIGHT = 5
 
 fn later(sites: List<Int>, p: Int, what: Int) uses workspace, console {
     let rare = irSpace(6 + sites.len)
@@ -296,9 +297,9 @@ fn rareCases() uses workspace, console {
         let what = workGet(rare + 4) % 8
         let fields = workGet(rare + 4) / 8
         let p = workGet(rare + 5)
-        if what == READS {
+        if what == READS || what == READS_EIGHT {
             emit("51 50")
-            runtime("__peek")
+            runtime(if what == READS { "__peek" } else { "__peekEight" })
         } else if what == STORES {
             emit("52 51 50")
             runtime("__put")
@@ -619,10 +620,11 @@ fn elfStart() uses workspace, console {
         if compiles() { runtime("__openTables") } else { runtime("__openWorkspace") }
     }
     if workGet(24) == 2 {
-        // The linker writes the distance to the table of functions here.
-        emit("48 8d 05")
+        // LEA RAX, ADD RAX and a jump over the eight bytes in which the linker writes the distance from
+        // there to the table of functions
+        emit("48 8d 05 05 00 00 00 48 03 00 eb 08")
         workSet(PROFILE, pc())
-        bits(0, 4)
+        bits(0, 8)
         enterWith("__profileStart")
     }
     if workGet(17) == 1 {
@@ -668,10 +670,14 @@ fn elfStart() uses workspace, console {
         workSet(PROFILE + 1, pc())
         // The handler of the timer: the place of the processor counts from the start of
         // the program, and every other one is the last counter.
-        emit("48 8b 82 a8 00 00 00 48 2b 04 25 28 00 00 10 b9 00 00 00 04 48 39 c8 48 0f 43 c1")
-        emit("48 b9 00 00 00 00 ff 0f 00 00 f0 ff 04 81 c3")
+        emit("48 8b 82")
+        bits(if workGet(ARM64) == 1 { 440 } else { 168 }, 4)
+        emit("48 2b 04 25 28 00 00 10 b9 00 00 00 04 48 39 c8 48 0f 43 c1")
+        emit("48 b9 00 00 00 00 ff 0f 00 00 f0 ff 04 81")
+        // On ARM64 the way back is in a register and not on the stack.
+        if workGet(ARM64) == 0 { emit("c3") }
         workSet(PROFILE + 2, pc())
-        emit("b8 0f 00 00 00 0f 05")
+        emit("b8 0f 00 00 00 0f 05 0f 0b")
     }
     workSet(12, pc())
 }

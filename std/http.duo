@@ -60,6 +60,8 @@ record ServerState {
     busy: Int
     /// Requests that wait or compute for long, see waitLimit().
     waiting: Int
+    /// Requests that wait because of holdRequests().
+    held: Int = 0
     /// The most processes, with those of runEvery().
     mostProcesses: Int
     /// Open connections, to clients and to other servers.
@@ -95,7 +97,7 @@ fn serverState() -> ServerState uses net {
     let places = [4, 5, 6, 16, 7, 8, 9]
     for i in 0..7 { answered[[400, 408, 413, 431, 500, 503, 504][i]] = n[places[i]] }
     return ServerState {
-        workers: n[0], busy: n[1], waiting: n[15], mostProcesses: n[17],
+        workers: n[0], busy: n[1], waiting: n[15], held: heldRequests(), mostProcesses: n[17],
         connections: n[2], connectionPlaces: n[18], webSockets: n[20], joined: n[21], socketPlaces: n[19],
         died: n[3], answered: answered, cutSlow: n[10], cutMemory: n[11], cutSilent: n[12],
         handshakes: n[13], handshakesFailed: n[14],

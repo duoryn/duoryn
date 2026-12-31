@@ -1,0 +1,92 @@
+// The system on ARM64. It is the same Linux with other numbers for its functions, without those that
+// newer ones have replaced, and with another form of a few records. Everything else in the runtime
+// speaks as on x86-64.
+
+// Only what needs more than another number comes here, see systemRoutine in arm64.duo of the compiler.
+fn __armSys(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
+    if n == 232 { return __armEvents(a, b, c, d) }
+    if n == 233 && d != 0 {
+        // An event has 16 bytes there, with 4 free ones behind its kind.
+        __store(__SYSTEM_EVENT, __number32(d))
+        __store(__SYSTEM_EVENT + 8, __word(d + 4))
+        return __kernel(21, a, b, c, __SYSTEM_EVENT, 0, 0)
+    }
+    if n == 4 || n == 5 || n == 6 { return __armStat(n, a, b) }
+    if n == 257 { return __kernel(56, a, b, __armFlags(c), d, 0, 0) }
+    // -100 is the folder in which the program works.
+    if n == 2 { return __kernel(56, -100, a, __armFlags(b), c, 0, 0) }
+    if n == 7 {
+        __store(__SYSTEM_EVENT, c / 1000)
+        __store(__SYSTEM_EVENT + 8, c % 1000 * 1000000)
+        return __kernel(73, a, b, if c < 0 { 0 } else { __SYSTEM_EVENT }, 0, 8, 0)
+    }
+    if n == 21 { return __kernel(48, -100, a, b, 0, 0, 0) }
+    if n == 33 { return if a == b { __kernel(25, a, 1, 0, 0, 0, 0) } else { __kernel(24, a, b, 0, 0, 0, 0) } }
+    if n == 37 { return __armAlarm(a) }
+    if n == 57 { return __kernel(220, 17, 0, 0, 0, 0, 0) }
+    if n == 82 { return __kernel(276, -100, a, -100, b, 0, 0) }
+    if n == 83 { return __kernel(34, -100, a, b, 0, 0, 0) }
+    if n == 84 { return __kernel(35, -100, a, 512, 0, 0, 0) }
+    if n == 86 { return __kernel(37, -100, a, -100, b, 0, 0) }
+    if n == 87 { return __kernel(35, -100, a, 0, 0, 0, 0) }
+    if n == 88 { return __kernel(36, a, -100, b, 0, 0, 0) }
+    if n == 89 { return __kernel(78, -100, a, b, c, 0, 0) }
+    if n == 90 { return __kernel(53, -100, a, b, 0, 0, 0) }
+    return -38
+}
+
+// A number with 65536 more goes to the system as it is.
+fn __kernel(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int { return __sys(65536 + n, a, b, c, d, e, f) }
+
+// Four choices for opening a file have other bits: directly to the disk, for large files, only a folder, and no link.
+fn __armFlags(flags: Int) -> Int {
+    var out = flags - __and(flags, 245760)
+    if __and(flags, 16384) != 0 { out += 65536 }
+    if __and(flags, 32768) != 0 { out += 131072 }
+    if __and(flags, 65536) != 0 { out += 16384 }
+    if __and(flags, 131072) != 0 { out += 32768 }
+    return out
+}
+
+// What the system says about a file, in the order of x86-64: the kind and the number of names have changed places,
+// and the owners come earlier.
+fn __armStat(n: Int, a: Int, place: Int) -> Int {
+    let code = if n == 5 { __kernel(80, a, place, 0, 0, 0, 0) } else { __kernel(79, -100, a, place, if n == 6 { 256 } else { 0 }, 0, 0) }
+    if code != 0 { return code }
+    let kind = __number32(place + 16)
+    let names = __number32(place + 20)
+    let owner = __number32(place + 24)
+    let group = __number32(place + 28)
+    let device = __word(place + 32)
+    __store(place + 16, names)
+    __store(place + 24, kind + 4294967296 * owner)
+    __store(place + 32, group)
+    __store(place + 40, device)
+    __store(place + 56, __number32(place + 56))
+    return 0
+}
+
+// Events of 16 bytes come into the room for those of 12 and move together.
+fn __armEvents(queue: Int, out: Int, most: Int, millis: Int) -> Int {
+    let room = most * 3 / 4
+    let place = if room == 0 { __SYSTEM_EVENT } else { out }
+    let n = __kernel(22, queue, place, __max(room, 1), millis, 0, 8)
+    for i in 0..n {
+        let kind = __word(place + 16 * i)
+        let data = __word(place + 16 * i + 8)
+        __store(out + 12 * i, __and(kind, 4294967295) + __shiftLeft(data, 32))
+        __writeByte(out + 12 * i + 8, __and(__shiftRight(data, 32), 255))
+        __writeByte(out + 12 * i + 9, __and(__shiftRight(data, 40), 255))
+        __writeByte(out + 12 * i + 10, __and(__shiftRight(data, 48), 255))
+        __writeByte(out + 12 * i + 11, __shiftRight(data, 56))
+    }
+    return n
+}
+
+// The seconds that were left, as alarm gives them back
+fn __armAlarm(seconds: Int) -> Int {
+    for i in 0..8 { __store(__SYSTEM_EVENT + 8 * i, if i == 2 { seconds } else { 0 }) }
+    let code = __kernel(103, 0, __SYSTEM_EVENT, __SYSTEM_EVENT + 32, 0, 0, 0)
+    if code != 0 { return code }
+    return __word(__SYSTEM_EVENT + 48) + if __word(__SYSTEM_EVENT + 56) > 0 { 1 } else { 0 }
+}

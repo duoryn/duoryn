@@ -4,15 +4,15 @@ Errors while you type, completion, documentation, signature help, definitions, r
 
 ## Install
 
-Download `duoryn-0.20.0.vsix` from the [releases](https://github.com/duoryn/duoryn/releases), or make it with `python3 editors/vscode/package.py build`.
+Download `duoryn-0.21.0.vsix` from the [releases](https://github.com/duoryn/duoryn/releases), or make it with `python3 editors/vscode/package.py build`.
 
 ```sh
-code --install-extension duoryn-0.20.0.vsix
+code --install-extension duoryn-0.21.0.vsix
 ```
 
 The compiler must be on the `PATH`, or set `duoryn.path` in the user settings to its full path. A workspace cannot change this setting, and entries of the `PATH` that are no full paths, such as `.`, are left out. So opening a foreign folder never starts a program from it.
 
-The compiler runs on Linux x86-64. On Windows and macOS open the folder in WSL, in a container or over SSH. VS Code then runs the extension over there.
+The compiler runs on Linux. On Windows and macOS open the folder in WSL, in a container or over SSH. VS Code then runs the extension over there.
 
 ## Commands
 

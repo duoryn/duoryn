@@ -59,7 +59,7 @@ fn atPlace(place: Int) uses workspace { if place >= 0 && place < 32 { atRegister
 fn atData(cell: Int) uses workspace { atAddress(-2, -1, 1, cell) }
 
 // Note a place that moves when the jumps get shorter: 1 a jump, 2 the distance
-// to some data, 3 a call, 4 room in front of a loop. The goal is a cell that will
+// to some data, 3 a call, 4 room in front of a loop, 5 a cell that wants the final place. The goal is a cell that will
 // hold a place.
 fn noteFix(kind: Int, what: Int, goal: Int) uses workspace, console {
     let entry = irSpace(5)
@@ -1012,12 +1012,12 @@ fn writeNode(n: Int) uses workspace, console {
         atVector(workGet(n + 1))
         instruct(242, 8, 256 + 44, r)
         deliver(n, r)
-    } else if op == LOAD || op == LOAD_BYTE {
+    } else if readsMemory(op) {
         let r = resultRegister(n)
         atMemory(n)
         if op == LOAD_BYTE { instruct(0, 4, 256 + 182, r) } else if r >= 16 { instruct(242, 4, 256 + 16, r) } else { instruct(0, 8, 139, r) }
         deliver(n, r)
-    } else if op == STORE || op == STORE_BYTE { writeStore(n) } else if op == CALL { writeCall(n) } else if op == CALL_VALUE { writeIndirect(n) } else if op == CLOSED || op == CIPHER || op == SYSTEM { writeClosed(n) } else if op == SWAP { writeSwap(n) } else if op == EXPOSE { writeExposed(n) } else if op == CHECK {
+    } else if op == NOTE { writeNote(n) } else if op == STORE || op == STORE_BYTE { writeStore(n) } else if op == CALL { writeCall(n) } else if op == CALL_VALUE { writeIndirect(n) } else if op == CLOSED || op == CIPHER || op == SYSTEM { writeClosed(n) } else if op == SWAP { writeSwap(n) } else if op == EXPOSE { writeExposed(n) } else if op == CHECK {
         compare(n)
         jumpTo(workGet(n + 5), failureCell(workGet(n + 6), workGet(n + 3), workGet(n + 4)))
     } else if op == RETURN { writeReturn(n) } else { assert(op == SECOND && workGet(workGet(n + 8)) == CALL) }
@@ -1152,11 +1152,12 @@ fn writeStart() uses workspace, console {
 
 // The most words that the function has to expose at the same time, and whether
 // it needs a frame at all.
-fn planFrame() uses workspace {
+fn planFrame() uses workspace, console {
     var most = 0
     var framed = workGet(LEAF) == 0 || workGet(FRAME_SIZE) > 0 || workGet(KEPT) != 0
     let f = workGet(SUBJECT)
     for i in 0..workGet(f + 3) { if arrival(f, i) < 0 && workGet(workGet(workGet(PARAMETERS) + i) + 12) != 0 { framed = true } }
+    if workGet(DEBUG) == 1 && planNotes() { framed = true }
     for i in 0..workGet(LAID_OUT) {
         var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
         while n != 0 {
@@ -1275,7 +1276,7 @@ fn tighten() uses workspace, console {
         let entry = fixes + 5 * i
         workSet(entry + 4, 0)
         if workGet(entry + 1) == 1 { workSet(entry + 4, if workGet(entry + 2) < 0 { 3 } else { 4 }) }
-        if workGet(entry + 1) != 3 {
+        if workGet(entry + 1) != 3 && workGet(entry + 1) != 5 {
             let goal = workGet(workGet(entry + 3))
             workSet(entry + 3, goal)
             // The goal's own note, packed behind it
@@ -1330,7 +1331,7 @@ fn tighten() uses workspace, console {
         } else if kind == 4 {
             writeRoom(LINE - 1 - workGet(entry + 4))
             from += LINE - 1
-        } else {
+        } else if kind == 5 { workSet(workGet(entry + 2), pc()) } else {
             let goal = workGet(entry + 3) - workGet(less + workGet(entry + 1) / 8)
             if kind == 2 {
                 bits(goal - pc() - 4, 4)
@@ -1386,6 +1387,7 @@ fn writeFunction() uses workspace, console {
         if workGet(b + 12) == 0 {
             if workGet(b + 13) != 0 { placeLoop(-workGet(b + 13)) }
             workSet(b + 13, pc())
+            if workGet(DEBUG) == 1 { noteBlock(b) }
             var n = workGet(b + 2)
             while n != 0 {
                 if workGet(n) != PHI && workGet(n + 13) == 0 && workGet(n) != BRANCH && workGet(n) != FLOAT_BRANCH { writeNode(n) }
@@ -1399,6 +1401,7 @@ fn writeFunction() uses workspace, console {
     }
     writeFailures()
     writeData()
+    if workGet(DEBUG) == 1 { finishNotes() }
     tighten()
     workSet(f + 5, start)
     workSet(f + 13, pc())

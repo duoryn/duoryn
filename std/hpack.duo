@@ -1,0 +1,207 @@
+// Headers in HTTP/2 (HPACK, RFC 7541). Each side has a table of headers that came before, so that
+// a repeated one takes a byte or two. The modules http2line and http2 load this.
+
+record HpackField { name: Bytes, value: Bytes }
+
+/// The headers that came before, the newest last. Those in front of `first` have left the table.
+record HpackTable { fields: List<HpackField> = [], first: Int = 0, size: Int = 0, limit: Int = 4096 }
+
+/// The headers of a block and the table behind it. `size` counts 32 bytes more for each header. It can
+/// be above the limit, and then the fields are not complete.
+record HpackHead { table: HpackTable, fields: List<HpackField> = [], size: Int = 0 }
+
+// Everybody knows these. The numbers begin with 1.
+private const HPACK_STATIC: List<Text> = [
+    ":authority: ", ":method: GET", ":method: POST", ":path: /", ":path: /index.html", ":scheme: http", ":scheme: https", ":status: 200", ":status: 204",
+    ":status: 206", ":status: 304", ":status: 400", ":status: 404", ":status: 500", "accept-charset: ", "accept-encoding: gzip, deflate",
+    "accept-language: ", "accept-ranges: ", "accept: ", "access-control-allow-origin: ", "age: ", "allow: ", "authorization: ", "cache-control: ",
+    "content-disposition: ", "content-encoding: ", "content-language: ", "content-length: ", "content-location: ", "content-range: ", "content-type: ",
+    "cookie: ", "date: ", "etag: ", "expect: ", "expires: ", "from: ", "host: ", "if-match: ", "if-modified-since: ", "if-none-match: ", "if-range: ",
+    "if-unmodified-since: ", "last-modified: ", "link: ", "location: ", "max-forwards: ", "proxy-authenticate: ", "proxy-authorization: ", "range: ",
+    "referer: ", "refresh: ", "retry-after: ", "server: ", "set-cookie: ", "strict-transport-security: ", "transfer-encoding: ", "user-agent: ",
+    "vary: ", "via: ", "www-authenticate: "
+]
+private const HPACK_KNOWN: List<HpackField> = HPACK_STATIC.map(line => hpackKnown(line))
+private const HPACK_NAMES: Map<Text, Int> = hpackNames()
+
+// The bits of the code for each byte and for the end. Codes of the same length follow each other in the
+// order of the bytes, and the first of a length follows the last one that is shorter.
+private const HPACK_LENGTHS = "ISXXXXXXXTZXXZXXXXXXXXZXXXXXXXXXBFFHIBDGFFDGDBBBAAABBBBBBBCDKBHFIBCCCCCCCCCCCCCCCCCCCCCCDCDIOIJBKABABABBBACCBBBABCBAABCCCCCKGJIXPRPPRRRSRSSSSSTSTTRSTSSSSQRSRSSTRQPRRSSQSRRTQRSSQQRQSRSSPRRRSRRSVVPORSRUVVVWWVTUOQVWWVWTQQVVXWWWPTPQRQQSRRUUTTVSVWVVWWWWWXWWWWWVZ"
+private const HPACK_CODES: HpackCodes = hpackCodes()
+
+// `start` is the first code of a length, `behind` the one behind its last, `place` where its bytes begin
+// among all `letters`. `short` has for each value of 8 bits the byte whose code they begin with, times 16,
+// and its length, or 0 when the code is longer.
+private record HpackCodes { start: List<Int>, behind: List<Int>, place: List<Int>, letters: List<Int>, short: List<Int> }
+
+private fn hpackKnown(line: Text) -> HpackField {
+    let end = line.indexOf(": ", 1)
+    return HpackField { name: line.slice(0, end).asBytes(), value: line.slice(end + 2).asBytes() }
+}
+
+private fn hpackNames() -> Map<Text, Int> {
+    var out = emptyMap<Text, Int>()
+    for i in 0..HPACK_KNOWN.len {
+        let name = HPACK_KNOWN[i].name.asText()
+        if !out.has(name) { out[name] = i + 1 }
+    }
+    return out
+}
+
+private fn hpackCodes() -> HpackCodes {
+    var out = HpackCodes { start: filledList(31, 0), behind: filledList(31, 0), place: filledList(31, 0), letters: [], short: filledList(256, 0) }
+    var code = 0
+    for size in 1..31 {
+        code *= 2
+        out.start[size] = code
+        out.place[size] = out.letters.len
+        for letter in 0..257 {
+            if HPACK_LENGTHS.asBytes()[letter] == 60 + size {
+                if size <= 8 { for rest in 0..shiftLeft(1, 8 - size) { out.short[shiftLeft(code, 8 - size) + rest] = 16 * letter + size } }
+                out.letters.push(letter)
+                code += 1
+            }
+        }
+        out.behind[size] = code
+    }
+    return out
+}
+
+private fn hpackPlain(data: Bytes) -> Result<Bytes> {
+    // No code has less than 5 bits.
+    var out = bytes(8 * data.len / 5)
+    var n = 0
+    var held = 0
+    var bits = 0
+    var at = 0
+    while true {
+        while bits < 30 && at < data.len {
+            held = 256 * held + data[at]
+            bits += 8
+            at += 1
+        }
+        let quick = if bits < 8 { 0 } else { HPACK_CODES.short[shiftRight(held, bits - 8)] }
+        var size = quick % 16
+        var letter = quick / 16
+        if quick == 0 {
+            size = 5
+            while size <= bits && size <= 30 && shiftRight(held, bits - size) >= HPACK_CODES.behind[size] { size += 1 }
+            // What is left are fewer than 8 bits, all of them 1.
+            if size > bits { return if bits < 8 && held == shiftLeft(1, bits) - 1 { Ok(out.take(n)) } else { Err("a broken code in a header") } }
+            letter = HPACK_CODES.letters[HPACK_CODES.place[size] + shiftRight(held, bits - size) - HPACK_CODES.start[size]]
+            if letter == 256 { return Err("a broken code in a header") }
+        }
+        out[n] = letter
+        n += 1
+        bits -= size
+        held = bitAnd(held, shiftLeft(1, bits) - 1)
+    }
+}
+
+// A number that begins in the last bits of a byte, with the place behind it: 4294967296 * number + place.
+private fn hpackNumber(block: Bytes, from: Int, bits: Int) -> Result<Int> {
+    if from >= block.len { return Err("a header ends too early") }
+    let most = shiftLeft(1, bits) - 1
+    var value = bitAnd(block[from], most)
+    var at = from + 1
+    if value == most {
+        var shift = 0
+        while true {
+            if at >= block.len { return Err("a header ends too early") }
+            if shift > 21 { return Err("a number in a header is too large") }
+            value += shiftLeft(block[at] % 128, shift)
+            shift += 7
+            at += 1
+            if block[at - 1] < 128 { break }
+        }
+    }
+    return Ok(4294967296 * value + at)
+}
+
+private fn hpackFind(table: HpackTable, number: Int) -> Result<HpackField> {
+    if number >= 1 && number <= HPACK_KNOWN.len { return Ok(HPACK_KNOWN[number - 1]) }
+    let i = table.fields.len + HPACK_KNOWN.len - number
+    return if number < 1 || i < table.first { Err("a header that nobody has sent") } else { Ok(table.fields[i]) }
+}
+
+private fn hpackShrink(from: HpackTable, most: Int) -> HpackTable {
+    var table = from
+    while table.size > most {
+        table.size -= 32 + table.fields[table.first].name.len + table.fields[table.first].value.len
+        table.first += 1
+    }
+    if table.first > 64 && 2 * table.first > table.fields.len || table.first == table.fields.len {
+        table.fields = table.fields.slice(table.first)
+        table.first = 0
+    }
+    return table
+}
+
+/// Reads the headers of a whole block. Their names and values can still be anything. An error ends the
+/// connection, because the tables of both sides differ behind it.
+fn hpackRead(before: HpackTable, block: Bytes, most: Int) -> Result<HpackHead> {
+    var head = HpackHead { table: before }
+    var at = 0
+    while at < block.len {
+        let first = block[at]
+        if first >= 32 && first < 64 {
+            // The other side makes its table smaller, in front of all headers.
+            let number = hpackNumber(block, at, 5)?
+            if head.size > 0 || number / 4294967296 > 4096 { return Err("a wrong size of the table for headers") }
+            head.table.limit = number / 4294967296
+            head.table = hpackShrink(head.table, head.table.limit)
+            at = number % 4294967296
+            continue
+        }
+        let number = hpackNumber(block, at, if first >= 128 { 7 } else if first >= 64 { 6 } else { 4 })?
+        at = number % 4294967296
+        var field = HpackField { name: "", value: "" }
+        if first >= 128 { field = hpackFind(head.table, number / 4294967296)? } else {
+            if number >= 4294967296 { field.name = hpackFind(head.table, number / 4294967296)?.name }
+            for part in (if number >= 4294967296 { 1 } else { 0 })..2 {
+                let size = hpackNumber(block, at, 7)?
+                let start = size % 4294967296
+                let end = start + size / 4294967296
+                if end > block.len { return Err("a header ends too early") }
+                let raw = block.slice(start, end)
+                let text = if block[at] >= 128 { hpackPlain(raw)? } else { raw }
+                if part == 0 { field.name = text } else { field.value = text }
+                at = end
+            }
+        }
+        let size = 32 + field.name.len + field.value.len
+        head.size += size
+        if first >= 64 && first < 128 {
+            head.table = hpackShrink(head.table, max(0, head.table.limit - size))
+            if size <= head.table.limit {
+                head.table.fields.push(field)
+                head.table.size += size
+            }
+        }
+        if head.size <= most { head.fields.push(field) }
+    }
+    return Ok(head)
+}
+
+private fn hpackPut(first: Int, bits: Int, value: Int) -> Bytes {
+    let most = shiftLeft(1, bits) - 1
+    if value < most { return bytes(1, first + value) }
+    var out = bytes(1, first + most)
+    var rest = value - most
+    while rest >= 128 {
+        out += bytes(1, 128 + rest % 128)
+        rest /= 128
+    }
+    return out + bytes(1, rest)
+}
+
+/// A header for a block, with its name in small letters. Nothing of it goes into the table of the other side.
+fn hpackWrite(name: Text, value: Bytes) -> Bytes {
+    let known = HPACK_NAMES.getOr(name, 0)
+    if known > 0 {
+        // Some names stand there with their usual values.
+        for i in known - 1..min(known + 6, HPACK_KNOWN.len) { if value.len > 0 && HPACK_KNOWN[i].value == value && HPACK_KNOWN[i].name == name { return bytes(1, 129 + i) } }
+    }
+    let front = hpackPut(0, 4, known)
+    return (if known > 0 { front } else { front + hpackPut(0, 7, name.len) + name }) + hpackPut(0, 7, value.len) + value
+}

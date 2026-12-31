@@ -205,6 +205,75 @@ fn __sponge(rate: Int, ending: Int, v: Int, size: Int) -> Int {
     return out
 }
 
+// The memory of Argon2id. It has `lanes` rows of 4 * `part` blocks, and `v` has the first two of
+// each row. The last blocks of all rows come back as one.
+fn __argonFill(v: Int, part: Int, rounds: Int, lanes: Int) -> Int {
+    if part < 2 || part > 1048576 || rounds < 1 || lanes < 1 || lanes > 255 || __word(v) != 2048 * lanes { __fail("expected two blocks for each lane\n") }
+    let width = 4 * part
+    let size = 1024 * lanes * width
+    // Behind the blocks: the counter for places that do not depend on the password, those places,
+    // a block of zeros and one to work in
+    let m = __room(size + 4096)
+    let counter = m + size
+    let places = counter + 1024
+    let work = places + 2048
+    __flatten(m, v)
+    __drop(v)
+    for lane in 1..lanes {
+        let from = lanes - lane
+        __copy(m + 1024 * from * width, m + 2048 * from, 2048)
+    }
+    __fill(places + 1024, 0, 1024)
+    for round in 0..rounds {
+        for slice in 0..4 {
+            let fixed = round == 0 && slice < 2
+            for lane in 0..lanes {
+                __fill(counter, 0, 1024)
+                __store(counter, round)
+                __store(counter + 8, lane)
+                __store(counter + 16, slice)
+                __store(counter + 24, lanes * width)
+                __store(counter + 32, rounds)
+                __store(counter + 40, 2)
+                let first = if round == 0 && slice == 0 { 2 } else { 0 }
+                for i in first..part {
+                    let column = slice * part + i
+                    let before = m + 1024 * (lane * width + (column + width - 1) % width)
+                    if fixed && (i % 128 == 0 || i == first) {
+                        __store(counter + 48, i / 128 + 1)
+                        __argonMix(places, counter, places + 1024, work, 0)
+                        __argonMix(places, places, places + 1024, work, 0)
+                    }
+                    let chance = __word(if fixed { places + 8 * (i % 128) } else { before })
+                    let low = __and(chance, 4294967295)
+                    let from = if round == 0 && slice == 0 { lane } else { __shiftRight(chance, 32) % lanes }
+                    // How many blocks are ready, without the one in front of this
+                    var ready = if round == 0 { slice * part } else { width - part }
+                    if from == lane { ready += i - 1 } else if i == 0 { ready -= 1 }
+                    // The high half of the square of low, whose 64 bits have no room in an Int
+                    let high = low / 65536
+                    let rest = low % 65536
+                    let square = high * high + (2 * high * rest * 65536 + rest * rest) / 4294967296
+                    let far = ready - 1 - ready * square / 4294967296
+                    let begin = if round == 0 { 0 } else { (slice + 1) % 4 * part }
+                    let other = m + 1024 * (from * width + (begin + far) % width)
+                    __argonMix(m + 1024 * (lane * width + column), before, other, work, if round == 0 { 0 } else { 1 })
+                }
+            }
+        }
+    }
+    let out = __blank(1024, 1024)
+    let to = __word(out + 16)
+    __copy(to, m + 1024 * (width - 1), 1024)
+    for lane in 1..lanes {
+        let last = m + 1024 * (lane * width + width - 1)
+        for k in 0..128 { __store(to + 8 * k, __xor(__word(to + 8 * k), __word(last + 8 * k))) }
+    }
+    __fill(counter, 0, 4096)
+    __free(m, size + 4096)
+    return out
+}
+
 // An HMAC adds to that the states after both halves of the key at +224 and
 // +288, a digest at +352 and a block at +416. HKDF works at +544.
 fn __macKey(m: Int, bits: Int, key: Int, n: Int) {

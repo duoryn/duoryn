@@ -65,7 +65,7 @@ fn onlyAsks(b: Int) -> Bool uses workspace {
     while n != last {
         let op = workGet(n)
         if op != PHI {
-            if op != LOAD && op != LOAD_BYTE && !isPure(n) { return false }
+            if !readsMemory(op) && !isPure(n) { return false }
             steps += 1
         }
         values += 1

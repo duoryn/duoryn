@@ -165,11 +165,7 @@ fn __sendPart(part: Int) -> Bool {
         if !ok { __store(__ANSWER_MODE, 3) }
         // The end of an answer with a known length is certain, so its time starts anew
         // with each part. Otherwise a slow client could never load a large file.
-        let slot = __word(__WORKER)
-        if ok && mode == 5 && slot != 0 {
-            let since = __word(slot + 8)
-            if since > 0 { __cas(slot + 8, since, __word(__word(__POOL) + 16)) }
-        }
+        if ok && mode == 5 { __timeAnew() }
     }
     __drop(part)
     return ok
@@ -180,7 +176,7 @@ fn __clientGone() -> Bool { return __visitorGone(__word(__CLIENT) - 1) }
 
 fn __visitorGone(fd: Int) -> Bool {
     if fd < 0 { return true }
-    if __word(__TLS) != 0 {
+    if __tlsOf(fd) != 0 {
         // Its goodbye stands in front of the end.
         __store(__POLL, 35184372088832 + fd)
         return __sys(7, __POLL, 1, 0, 0, 0, 0) > 0
@@ -200,5 +196,10 @@ fn __endStream(response: Int) -> Bool {
         if __word(__ANSWER_LEFT) > 0 { __end(__join(__join("this answer lacks ", __intText(__word(__ANSWER_LEFT))), " of the bytes that startStream has announced")) }
         return true
     }
-    return __streamWrite("0\r\n\r\n" + 24, 5, 0)
+    if __word(__TRAILERS) == 0 { return __streamWrite("0\r\n\r\n" + 24, 5, 0) }
+    let out = __word(__OUTPUT_BUFFER)
+    let size = __word(__EXTRA_HEADERS)
+    __copy(__httpPut(out, "0\r\n"), __word(__HEADER_LINES), size)
+    __httpPut(out + 3 + size, "\r\n")
+    return __streamWrite(out, size + 5, 0)
 }

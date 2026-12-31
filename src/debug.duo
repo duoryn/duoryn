@@ -1,0 +1,503 @@
+// What a debugger reads: DWARF 4 with the lines, the variables and their types.
+//
+// With --debug the simple code has a note at the start of each statement of the program: the byte 39, the
+// token of the statement, the number of its variables, and for each one the name, the type and its place
+// in the frame. The optimizer keeps these variables up to there, and the finished code stores each of them
+// in a word of the frame of its own. So a debugger finds it at the same place in the whole statement, also
+// from a function that the statement calls.
+
+// 1 for a program with notes
+const DEBUG = 990
+// How many cells the notes of all functions take. They stand where the explanations have their place, each
+// with its size, its function, its place, its token, and four cells for each variable: the name, the type,
+// the distance from RBP, and 1 for a parameter.
+const NOTED = 991
+// The words of the frame for the variables of this function: how many, the first one, and the list of pairs
+const NOTE_WORDS = 992
+const NOTE_FIRST = 993
+const NOTE_LIST = 994
+// What stands in each of these words in this block
+const NOTE_NOW = 995
+
+const DEBUG_TABLES: List<Text> = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_loc", ".debug_frame"]
+
+// A note in the simple code
+fn noteStatement(at: Int) uses workspace, console {
+    if workGet(DEBUG) == 0 || internal() || inStandard(begin(at)) { return }
+    out(39)
+    bits(at, 4)
+    let place = pc()
+    bits(0, 4)
+    var count = 0
+    for i in 0..locals() {
+        let p = local(i)
+        if workGet(p) != 0 && !isHidden(workGet(p)) && workGet(p + 3) == 1 {
+            bits(workGet(p), 4)
+            bits(workGet(p + 1), 4)
+            bits(displacement(p), 4)
+            count += 1
+        }
+    }
+    patch(place, count)
+}
+
+fn rawWord(at: Int) -> Int uses workspace {
+    var value = 0
+    for i in 0..4 { value += shiftLeft(workGet(at + i), 8 * i) }
+    return if value < 2147483648 { value } else { value - 4294967296 }
+}
+
+// Give each name and type of a function a word of the frame. False without any note.
+fn planNotes() -> Bool uses workspace, console {
+    var found = false
+    var pairs = emptyList<Int>()
+    for i in 0..workGet(LAID_OUT) {
+        var n = workGet(workGet(workGet(LAYOUT) + i) + 2)
+        while n != 0 {
+            if workGet(n) == NOTE {
+                found = true
+                for j in 0..workGet(n + 2) {
+                    let raw = workGet(n + 5) + 8 + 12 * j
+                    if noteWord(pairs, rawWord(raw), rawWord(raw + 4)) * 2 == pairs.len { pairs = pairs + [rawWord(raw), rawWord(raw + 4)] }
+                }
+            }
+            n = workGet(n + 7)
+        }
+    }
+    workSet(NOTE_WORDS, pairs.len / 2)
+    workSet(NOTE_LIST, listOf(pairs))
+    workSet(NOTE_NOW, irSpace(pairs.len / 2))
+    workSet(NOTE_FIRST, 64 + workGet(FRAME_SIZE))
+    workSet(FRAME_SIZE, workGet(FRAME_SIZE) + pairs.len / 2)
+    return found
+}
+
+fn noteWord(pairs: List<Int>, name: Int, type: Int) -> Int {
+    for i in 0..pairs.len / 2 { if pairs[2 * i] == name && pairs[2 * i + 1] == type { return i } }
+    return pairs.len / 2
+}
+
+fn wordOfNote(name: Int, type: Int) -> Int uses workspace {
+    var i = 0
+    while workGet(workGet(NOTE_LIST) + 2 * i) != name || workGet(workGet(NOTE_LIST) + 2 * i + 1) != type { i += 1 }
+    return i
+}
+
+// The code of a note: the variables that have another value than at the last note of this block
+fn writeNote(n: Int) uses workspace, console {
+    for i in 0..workGet(n + 2) {
+        let raw = workGet(n + 5) + 8 + 12 * i
+        let word = wordOfNote(rawWord(raw), rawWord(raw + 4))
+        let value = workGet(workGet(n + 1) + i)
+        if workGet(workGet(NOTE_NOW) + word) != value { copyTo(workGet(NOTE_FIRST) + word, placeOf(value)) }
+        workSet(workGet(NOTE_NOW) + word, value)
+    }
+    workSet(n + 17, noteHere(n))
+}
+
+// Keep a note for the linker. What it returns is its place among all of them.
+fn noteHere(n: Int) -> Int uses workspace, console {
+    let f = workGet(SUBJECT)
+    let count = if workGet(n) == NOTE { workGet(n + 2) } else { 0 }
+    let at = workGet(1022) + workGet(NOTED)
+    let size = 5 + 4 * count
+    if at + size >= workGet(1023) { tooLarge("E406", "places for a debugger", 1022, 1) }
+    workSet(NOTED, workGet(NOTED) + size)
+    workSet(at, size)
+    workSet(at + 1, f)
+    workSet(at + 3, if workGet(n) == NOTE { rawWord(workGet(n + 5)) } else { 0 })
+    // For the start of a block the note that every way to it passes
+    workSet(at + 4, if workGet(n) == NOTE { 0 } else { n })
+    for i in 0..count {
+        let raw = workGet(n + 5) + 8 + 12 * i
+        workSet(at + 5 + 4 * i, rawWord(raw))
+        workSet(at + 6 + 4 * i, rawWord(raw + 4))
+        workSet(at + 7 + 4 * i, fromFrame(workGet(NOTE_FIRST) + wordOfNote(rawWord(raw), rawWord(raw + 4))))
+        workSet(at + 8 + 4 * i, if rawWord(raw + 8) > 0 { 1 } else { 0 })
+    }
+    noteFix(5, at + 2, 0)
+    return at
+}
+
+fn noteBlock(b: Int) uses workspace, console {
+    for i in 0..workGet(NOTE_WORDS) { workSet(workGet(NOTE_NOW) + i, 0) }
+    if workGet(workGet(workGet(LAYOUT)) + 2) != workGet(b + 2) { let _ = noteHere(b) }
+}
+
+// Every block that starts without a note goes on with the last one of a block above it.
+fn finishNotes() uses workspace {
+    var at = workGet(1022)
+    while at < workGet(1022) + workGet(NOTED) {
+        if workGet(at + 4) != 0 && workGet(at + 1) == workGet(SUBJECT) {
+            var b = workGet(at + 4)
+            var found = 0
+            while found == 0 && b != 0 && workGet(b + 8) != b {
+                b = workGet(b + 8)
+                var n = if b == 0 { 0 } else { workGet(b + 3) }
+                while n != 0 && workGet(n) != NOTE { n = workGet(n + 8) }
+                if n != 0 { found = workGet(n + 17) }
+            }
+            workSet(at + 4, found)
+        }
+        at += workGet(at)
+    }
+}
+
+// ---- the tables ----
+record DebugRow { at: Int, token: Int, note: Int, stops: Bool }
+
+// Numbers with 7 bits in each byte, the second kind with a sign
+fn shortBytes(value: Int) -> Bytes {
+    var left = value
+    var data = bytes(0)
+    while left > 127 {
+        data += bytes(1, 128 + left % 128)
+        left /= 128
+    }
+    return data + bytes(1, left)
+}
+
+fn signedBytes(value: Int) -> Bytes {
+    var left = value
+    var data = bytes(0)
+    while left < -64 || left > 63 {
+        data += bytes(1, 128 + bitAnd(left, 127))
+        left = shiftRight(left - bitAnd(left, 127), 7)
+        if value < 0 { left = bitOr(left, -144115188075855872) }
+    }
+    return data + bytes(1, bitAnd(left, 127))
+}
+
+fn wordBytes(value: Int, size: Int) -> Bytes { return bytes(8).putInt(0, value).take(size) }
+
+fn someBytes(items: List<Int>) -> Bytes {
+    var data = bytes(items.len)
+    for i in 0..items.len { data[i] = items[i] }
+    return data
+}
+
+fn nameBytes(name: Text) -> Bytes { return name.asBytes() + bytes(1) }
+
+// Lines and notes in the order of their places, for each function
+fn debugRows() -> Map<Int, List<DebugRow>> uses workspace {
+    var all = emptyMap<Int, List<DebugRow>>()
+    var at = workGet(1022)
+    while at < workGet(1022) + workGet(NOTED) {
+        let f = workGet(at + 1)
+        let real = if workGet(at + 4) == 0 && workGet(at + 3) != 0 { at } else { workGet(at + 4) }
+        if workGet(f + 12) == 1 && real != 0 {
+            var rows = all.getOr(f, emptyList<DebugRow>())
+            rows.push(DebugRow { at: workGet(at + 2) - workGet(f + 5) + workGet(f + 14), token: workGet(real + 3), note: real, stops: real == at })
+            all[f] = rows
+        }
+        at += workGet(at)
+    }
+    // A call knows its own line, also one behind the rest of the code.
+    for i in workGet(35)..workGet(10) {
+        let f = workGet(callCells(i))
+        let end = if f != 0 && all.has(f) { behindCall(i) } else { 0 }
+        if end != 0 { all[f] = all[f] + [DebugRow { at: end - if workGet(ARM64) == 1 { 4 } else { 5 }, token: workGet(callCells(i) + 3), note: 0, stops: false }] }
+    }
+    for f in all.keys() { all[f] = all[f].sortedBy(row => row.at) }
+    return all
+}
+
+fn emitTable(tables: List<Int>, data: Bytes) -> List<Int> uses workspace, console {
+    let start = pc()
+    for i in 0..data.len { out(data[i]) }
+    return tables + [start, data.len]
+}
+
+fn debugTables() -> List<Int> uses workspace, console {
+    let rows = debugRows()
+    var types = DebugTypes {}
+    var places = bytes(0)
+    let low = IMAGE + FIRST_CODE
+    var body = shortBytes(1) + nameBytes("Duoryn " + VERSION) + wordBytes(12, 2) + nameBytes(pathOf(workGet(1012))) + nameBytes(".") + wordBytes(low, 8) + wordBytes(pc() - FIRST_CODE, 8) + wordBytes(0, 4)
+    var files = emptyList<Text>()
+    for f in rows.keys() { let path = filePath(begin(workGet(f + 15))) if !files.contains(path) { files.push(path) } }
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if !rows.has(f) { continue }
+        let start = IMAGE + workGet(f + 14)
+        let size = workGet(f + 13) - workGet(f + 5)
+        body += shortBytes(2) + nameBytes(functionName(f)) + shortBytes(files.indexOf(filePath(begin(workGet(f + 15)))) + 1) + wordBytes(line(workGet(f + 15)), 4) + wordBytes(start, 8) + wordBytes(size, 8) + someBytes([1, if workGet(ARM64) == 1 { 101 } else { 86 }])
+        // From one note to the next one its variables stand at their places.
+        var names = emptyList<Text>()
+        var heads = emptyList<Bytes>()
+        var kinds = emptyList<Int>()
+        var ranges = emptyList<Bytes>()
+        let mine = rows[f].filter(row => row.note != 0)
+        for j in 0..mine.len {
+            let from = IMAGE + mine[j].at
+            let to = if j + 1 < mine.len { IMAGE + mine[j + 1].at } else { start + size }
+            if from == to { continue }
+            let note = mine[j].note
+            for k in 0..(workGet(note) - 5) / 4 {
+                let v = note + 5 + 4 * k
+                let key = intText(workGet(v)) + " " + intText(workGet(v + 1))
+                if !names.contains(key) {
+                    names.push(key)
+                    types = wanted(types, workGet(v + 1))
+                    heads.push(shortBytes(if workGet(v + 3) == 1 { 3 } else { 4 }) + nameBytes(spelling(workGet(v))))
+                    kinds.push(workGet(v + 1))
+                    ranges.push(bytes(0))
+                }
+                let where = bytes(1, 145) + signedBytes(workGet(v + 2)) + bytes(if managed(workGet(v + 1)) { 1 } else { 0 }, 6)
+                let entry = names.indexOf(key)
+                // A range goes on when the variable has stood at the same place right before.
+                var range = ranges[entry]
+                let last = range.len - 18 - where.len
+                if last >= 0 && range.intAt(last + 8) == from - low && range.numberAt(last + 16, 2) == where.len && range.slice(last + 18) == where {
+                    range.putInt(last + 8, to - low)
+                } else { range += wordBytes(from - low, 8) + wordBytes(to - low, 8) + wordBytes(where.len, 2) + where }
+                ranges[entry] = range
+            }
+        }
+        for parameter in [true, false] {
+            for j in 0..names.len {
+                if (heads[j][0] == 3) == parameter {
+                    body += heads[j]
+                    types.wants = types.wants + [body.len, kinds[j]]
+                    body += bytes(4) + wordBytes(places.len, 4)
+                    places += ranges[j] + bytes(16)
+                }
+            }
+        }
+        body += bytes(1)
+    }
+    // The types come last, and each place that names one learns where it stands. 11 bytes stand in front.
+    types.data = body
+    types = writeTypes(types)
+    var info = types.data + bytes(1)
+    for i in 0..types.wants.len / 2 { info.putNumber(types.wants[2 * i], 4, 11 + types.places[types.wants[2 * i + 1]]) }
+    var tables = emitTable([], debugForms())
+    tables = emitTable(tables, wordBytes(info.len + 7, 4) + wordBytes(4, 2) + wordBytes(0, 4) + bytes(1, 8) + info)
+    tables = emitTable(tables, debugLines(rows, files))
+    tables = emitTable(tables, places)
+    return emitTable(tables, debugFrames())
+}
+
+// Types are written once, when something needs them. Beside a type itself there is a reference to it with a
+// minus sign, its row in a list, and a list of it.
+record DebugTypes { data: Bytes = bytes(0), order: List<Int> = [], wants: List<Int> = [], places: Map<Int, Int> = emptyMap() }
+
+const ROW_OF = 1099511627776
+const LIST_OF = 2199023255552
+const ONE_LETTER = 1000001
+const ONE_BYTE = 1000002
+
+fn wanted(types: DebugTypes, t: Int) -> DebugTypes {
+    var all = types
+    if !all.order.contains(t) { all.order.push(t) }
+    return all
+}
+
+// The type of a field: an object stands somewhere else.
+fn inField(t: Int) -> Int { return if managed(t) { -t } else { t } }
+
+fn named4(types: DebugTypes, t: Int) -> DebugTypes {
+    var all = wanted(types, t)
+    all.wants = all.wants + [all.data.len, t]
+    all.data += bytes(4)
+    return all
+}
+
+fn member(types: DebugTypes, name: Text, t: Int, at: Int) -> DebugTypes {
+    var all = types
+    all.data += shortBytes(8) + nameBytes(name)
+    all = named4(all, t)
+    all.data += shortBytes(at)
+    return all
+}
+
+// An enum, an Option or a Result: the number of the variant and behind it the values of this variant
+fn variants(types: DebugTypes, name: Text, names: List<Text>, values: List<List<Int>>, at: Int, size: Int) -> DebugTypes {
+    var all = types
+    all.data += shortBytes(7) + nameBytes(name) + shortBytes(size) + shortBytes(13)
+    let part = all.data.len
+    all.data += bytes(4)
+    let number = all.data.len
+    all = member(all, "variant", 1, at)
+    all.data.putNumber(part, 4, 11 + number)
+    for v in 0..names.len {
+        all.data += shortBytes(14) + shortBytes(v)
+        // A variant without values shows its name with a 0 behind it.
+        if values[v].len == 0 { all = member(all, names[v], 1, at) }
+        for i in 0..values[v].len { all = member(all, if values[v].len == 1 { names[v] } else { names[v] + "_" + intText(i + 1) }, inField(values[v][i]), at + 8 + 8 * i) }
+        all.data += bytes(1)
+    }
+    all.data += bytes(2)
+    return all
+}
+
+fn arrayOf(types: DebugTypes, name: Text, item: Int, start: Bytes, count: Bytes) -> DebugTypes {
+    var all = types
+    all.data += shortBytes(9) + nameBytes(name)
+    all = named4(all, item)
+    all.data += shortBytes(start.len) + start + shortBytes(10) + shortBytes(count.len) + count + bytes(1)
+    return all
+}
+
+fn baseType(name: Text, encoding: Int, size: Int) -> Bytes { return shortBytes(5) + nameBytes(name) + someBytes([encoding, size]) }
+
+fn writeType(types: DebugTypes, t: Int) -> DebugTypes uses workspace {
+    var all = types
+    // The object itself, and the numbers in it: 151 is its address, 6 reads a word, 35 adds.
+    let items = someBytes([151, 35, 32])
+    let first = someBytes([151, 6])
+    if t < 0 {
+        all.data += shortBytes(6)
+        return named4(all, -t)
+    }
+    if t >= LIST_OF {
+        let item = t - LIST_OF
+        return arrayOf(all, "List<" + describeType(item) + ">", if rowWords(item) > 0 { item + ROW_OF } else { inField(item) }, items, first)
+    }
+    let row = t >= ROW_OF
+    let own = if row { t - ROW_OF } else { t }
+    let from = if row { 0 } else { 32 }
+    let name = describeType(own)
+    if t == 1 { all.data += baseType(name, 5, 8) }
+    if t == 2 { all.data += baseType(name, 2, 8) }
+    if t == 5 { all.data += baseType(name, 4, 8) }
+    if t == ONE_LETTER { all.data += baseType("char", 6, 1) }
+    if t == ONE_BYTE { all.data += baseType("byte", 8, 1) }
+    if t == 3 || t == 4 {
+        // The bytes stand at the address in the third word, or behind it when this is 0. A text of many
+        // pieces, whose third word is negative, shows as an empty one.
+        return arrayOf(all, name, if t == 3 { ONE_LETTER } else { ONE_BYTE }, someBytes([151, 35, 16, 6, 18, 48, 43, 40, 4, 0, 19, 151, 35, 24]), someBytes([151, 6, 151, 35, 16, 6, 48, 42, 30]))
+    }
+    if kind(own) == 1 { return wantedAs(all, own) }
+    if kind(own) == 2 { return variants(all, name, ["Err", "Ok"], [[3], [workGet(own + 1)]], from, 48) }
+    if kind(own) == 5 { return variants(all, name, ["None", "Some"], [emptyList<Int>(), [workGet(own + 1)]], from, 48) }
+    if kind(own) == 6 || kind(own) == 7 || kind(own) == 11 {
+        let key = if kind(own) == 6 { 3 } else if kind(own) == 7 { 1 } else { 4 }
+        all.data += shortBytes(7) + nameBytes(name) + shortBytes(64)
+        all = member(all, "keys", -(LIST_OF + key), 32)
+        all = member(all, "values", -(LIST_OF + workGet(own + 1)), 40)
+        all.data += bytes(1)
+        return all
+    }
+    if kind(own) == 3 {
+        let count = workGet(own + 2)
+        all.data += shortBytes(7) + nameBytes(name) + shortBytes(from + 8 * count)
+        // In front of each group of 64 fields stands a word.
+        for i in 0..count { all = member(all, spelling(workGet(workGet(own + 3) + 2 * i)), inField(workGet(workGet(own + 3) + 2 * i + 1)), from + 8 * i + 8 * (i / 64)) }
+        all.data += bytes(1)
+        return all
+    }
+    if enumOf(own) != 0 {
+        let e = enumOf(own)
+        if kind(own) != 8 {
+            all.data += shortBytes(11) + nameBytes(name) + shortBytes(8)
+            for v in 0..workGet(e + 2) { all.data += shortBytes(12) + nameBytes(spelling(variantName(e, v))) + shortBytes(v) }
+            all.data += bytes(1)
+            return all
+        }
+        var names = emptyList<Text>()
+        var values = emptyList<List<Int>>()
+        for v in 0..workGet(e + 2) {
+            names.push(spelling(variantName(e, v)))
+            var parts = emptyList<Int>()
+            for i in 0..workGet(variantValues(e, v)) { parts.push(valueType(e, v, i)) }
+            values.push(parts)
+        }
+        return variants(all, name, names, values, from, if row { 8 * rowWords(own) } else { 48 })
+    }
+    if all.data.len == types.data.len { all.data += baseType(name, 7, 8) }
+    return all
+}
+
+// A list has its own name and the form of all lists.
+fn wantedAs(types: DebugTypes, t: Int) -> DebugTypes uses workspace { return writeType(types, LIST_OF + workGet(t + 1)) }
+
+fn writeTypes(types: DebugTypes) -> DebugTypes uses workspace {
+    var all = types
+    var i = 0
+    while i < all.order.len {
+        all.places[all.order[i]] = all.data.len
+        all = writeType(all, all.order[i])
+        i += 1
+    }
+    return all
+}
+
+// The forms of the entries: the number, what it is, whether others stand in it, and pairs of a word and its form
+fn debugForms() -> Bytes {
+    var data = bytes(0)
+    let forms = [[17, 1, 37, 8, 19, 5, 3, 8, 27, 8, 17, 1, 18, 7, 16, 23], [46, 1, 3, 8, 58, 15, 59, 6, 17, 1, 18, 7, 64, 24], [5, 0, 3, 8, 73, 19, 2, 23], [52, 0, 3, 8, 73, 19, 2, 23],
+        [36, 0, 3, 8, 62, 11, 11, 11], [16, 0, 73, 19], [19, 1, 3, 8, 11, 15], [13, 0, 3, 8, 73, 19, 56, 15], [1, 1, 3, 8, 73, 19, 80, 24], [33, 0, 55, 24],
+        [4, 1, 3, 8, 11, 15], [40, 0, 3, 8, 28, 15], [51, 1, 21, 19], [25, 1, 22, 15]]
+    for i in 0..forms.len { data += shortBytes(i + 1) + someBytes(forms[i]) + bytes(2) }
+    return data + bytes(1)
+}
+
+fn debugLines(rows: Map<Int, List<DebugRow>>, files: List<Text>) -> Bytes uses workspace {
+    var head = someBytes([1, 1, 1, 0, 1, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])
+    for file in files { head += nameBytes(file) + bytes(3) }
+    head += bytes(1)
+    var code = bytes(0)
+    for f in rows.keys() {
+        // The line of the function itself comes first, and a debugger stops at the next one.
+        var at = workGet(f + 14)
+        code += someBytes([0, 9, 2]) + wordBytes(IMAGE + at, 8) + shortBytes(4) + shortBytes(files.indexOf(filePath(begin(workGet(f + 15)))) + 1)
+        var now = 1
+        var stops = true
+        var begun = false
+        for row in [DebugRow { at: at, token: workGet(f + 15), note: 0, stops: true }] + rows[f] {
+            if row.stops != stops { code += bytes(1, 6) }
+            stops = row.stops
+            // Here the frame stands and the parameters have their places.
+            if row.note != 0 && stops && !begun {
+                code += bytes(1, 10)
+                begun = true
+            }
+            code += shortBytes(2) + shortBytes(row.at - at) + shortBytes(3) + signedBytes(line(row.token) - now) + bytes(1, 1)
+            at = row.at
+            now = line(row.token)
+        }
+        code += shortBytes(2) + shortBytes(workGet(f + 14) + workGet(f + 13) - workGet(f + 5) - at) + someBytes([0, 1, 1])
+    }
+    return wordBytes(head.len + code.len + 6, 4) + wordBytes(4, 2) + wordBytes(head.len, 4) + head + code
+}
+
+// How to find the caller: over RBP once the start of a function has set it
+fn debugFrames() -> Bytes uses workspace {
+    if workGet(ARM64) == 1 { return armFrames() }
+    var data = wordBytes(20, 4) + wordBytes(4294967295, 4) + someBytes([1, 0, 1, 120, 16, 12, 7, 8, 144, 1, 0, 0, 0, 0, 0, 0])
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if workGet(f + 12) != 1 { continue }
+        let code = workGet(1016) + workGet(f + 14)
+        let size = workGet(f + 13) - workGet(f + 5)
+        var push = 0
+        while push < min(size - 4, 40) && !(workGet(code + push) == 85 && workGet(code + push + 1) == 72 && workGet(code + push + 2) == 137 && workGet(code + push + 3) == 229) { push += 1 }
+        let framed = push < min(size - 4, 40)
+        data += wordBytes(28, 4) + bytes(4) + wordBytes(IMAGE + workGet(f + 14), 8) + wordBytes(size, 8) + if framed { someBytes([65 + push, 14, 16, 134, 2, 67, 13, 6]) } else { bytes(8) }
+    }
+    return data
+}
+
+// The same for ARM64. The stack is in X20 and the frame in X21. The first instruction of a function puts the
+// way back from X30 on the stack.
+fn armFrames() -> Bytes uses workspace {
+    var data = wordBytes(20, 4) + wordBytes(4294967295, 4) + someBytes([1, 0, 1, 120, 30, 12, 20, 0, 20, 20, 0, 0, 0, 0, 0, 0])
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if workGet(f + 12) != 1 { continue }
+        let size = workGet(f + 13) - workGet(f + 5)
+        var push = 0
+        while push < min(size - 8, 240) && !(armWord(workGet(f + 14) + push) == 0xf81f8e95 && armWord(workGet(f + 14) + push + 4) == 0xaa1403f5) { push += 4 }
+        let start = [68, 14, 8, 158, 1]
+        let framed = push < min(size - 8, 240)
+        data += wordBytes(36, 4) + bytes(4) + wordBytes(IMAGE + workGet(f + 14), 8) + wordBytes(size, 8) + if framed { someBytes(start + [2, push, 14, 16, 149, 2, 68, 13, 21, 0, 0]) } else { someBytes(start) + bytes(11) }
+    }
+    return data
+}
+
+fn armWord(at: Int) -> Int uses workspace {
+    var word = 0
+    for i in 0..4 { word = 256 * word + workGet(workGet(1016) + at + 3 - i) }
+    return word
+}

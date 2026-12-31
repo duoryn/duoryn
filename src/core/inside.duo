@@ -1,0 +1,248 @@
+// Connections that change hands, and a watch for many of them.
+
+// The module http2 has processes of its own, which speak for visitors with HTTP/2. A worker hands
+// such a visitor over: from then on the connection is one of phase 7 like those to other servers, a
+// kept one without a name, and its number goes through the door, a pair of sockets for datagrams at
+// +1424 (in) and +1432 (out) of the pool. The first process that takes the number has the visitor.
+//
+// For each request it opens a connection inside of the server. One end is a connection of its own,
+// and the other one a client of the pool like any other, so nothing is special about its requests.
+// This client has no TLS. The stage of its keys is 9, and behind that, at +32, stands the visitor,
+// whose address and TLS are those of the request, and at +40 the time at which it came in. Word +80 of the first end has the number of the
+// other one.
+
+// Before serveHttp: hand over visitors with HTTP/2 instead of refusing them.
+fn __passVisitors() {
+    __beforeServer("passVisitors")
+    __store(__VISITORS_PASS, 1)
+}
+
+fn __visitorsPass() -> Bool { return __word(__VISITORS_PASS) != 0 }
+
+// What the module has to know of the server: the bytes of a head, the connections that can be open,
+// the milliseconds of idleLimit and slowLimit, and the bytes that may wait for slow clients.
+fn __visitorRules() -> Int {
+    let out = __packed(5)
+    __store(out, 5)
+    __store(out + 32, __headerMost())
+    __store(out + 40, __word(__linkTable() + 40))
+    __store(out + 48, 500 * __idleTicks())
+    __store(out + 56, 500 * __slowTicks())
+    __store(out + 64, __httpMost())
+    return out
+}
+
+fn __doorOpens() {
+    let pool = __word(__POOL)
+    // Local datagrams that never wait and stay with this program
+    if __sys(53, 1, 526338, 0, __POLL, 0, 0) != 0 { __fail("cannot allocate server state\n") }
+    for i in 0..2 {
+        let fd = __number32(__POLL + 4 * i)
+        __store(pool + 1424 + 8 * i, fd)
+        // Who looks for connections that a dead process has left must not take these for some.
+        __store(__fileUse(fd), __OPEN_BEFORE)
+    }
+}
+
+fn __doorCloses() {
+    if __word(__VISITORS_PASS) == 0 { return }
+    __sys(3, __word(__word(__POOL) + 1424), 0, 0, 0, 0, 0)
+    __sys(3, __word(__word(__POOL) + 1432), 0, 0, 0, 0, 0)
+}
+
+// Whether a new client begins with the words of HTTP/2, which no request of HTTP/1.1 can have:
+// 1 when it does, and 2 when it has to say more first. Nothing of it may be read before that.
+fn __speaksHttp2(fd: Int, e: Int) -> Int {
+    if __word(__VISITORS_PASS) == 0 || __word(e + 120) > 1 || __word(__TLS) != 0 || __isInside(fd) { return 0 }
+    while true {
+        let n = __sys(45, fd, __CHUNK_HEAD, 3, 66, 0, 0)
+        if n == -11 { return 2 }
+        if n < 1 || __byte(__CHUNK_HEAD) != 80 || n > 1 && __byte(__CHUNK_HEAD + 1) != 82 || n > 2 && __byte(__CHUNK_HEAD + 2) != 73 {
+            __wakesFrom(fd, 1)
+            return 0
+        }
+        if n == 3 { return 1 }
+        // The next event comes with the third byte, or at the end.
+        __wakesFrom(fd, 3)
+        if !__httpReady(fd, 0) { return 2 }
+        if __sys(45, fd, __CHUNK_HEAD, 3, 66, 0, 0) == n { return 0 }
+    }
+}
+
+fn __wakesFrom(fd: Int, bytes: Int) {
+    __store(__POLL, bytes)
+    __sys(54, fd, 1, 18, __POLL, 4, 0)
+}
+
+// Hand over a visitor of whom nothing has been read since its handshake.
+fn __visitorPasses(fd: Int, e: Int) {
+    let pool = __word(__POOL)
+    let id = fd + __word(e + 8) * 4294967296
+    __httpDue(fd, false)
+    __httpDiscard(e)
+    let known = __word(e + 120)
+    for i in 3..16 { __store(e + 8 * i, 0) }
+    __store(e + 120, known)
+    if __word(__TLS) != 0 { __store(e + 40, __word(__vault(fd)) + 1) }
+    __store(e + 72, 1)
+    __store(e + 16, __word(pool + 16) + __slowTicks())
+    __store(__nameAt(pool, fd) + 8, 0)
+    __store(e + 24, 7)
+    __linkMark(pool, fd, true)
+    __cas(e, __word(__OWNER), 1)
+    __store(__POLL, id)
+    // When nobody takes them any more, this one is closed after slowLimit.
+    __sys(44, __word(pool + 1424), __POLL, 8, 16448, 0, 0)
+}
+
+// The other end of the door as a connection of this process, which waitConnections and
+// watchConnection know.
+fn __visitorDoor() -> Int {
+    let table = __word(__POOL)
+    if table == 0 || __word(__VISITORS_PASS) == 0 { return 0 }
+    __httpMark()
+    let fd = __sys(32, __word(table + 1432), 0, 0, 0, 0, 0)
+    var id = 0
+    if fd >= __word(table + 40) { __sys(3, fd, 0, 0, 0, 0, 0) } else if fd >= 0 { id = __linkEnter(table, fd, __SCRATCH, 0) }
+    __httpMark()
+    return id
+}
+
+// The next visitor that was handed over, or 0 when nobody waits.
+fn __nextVisitor(door: Int) -> Int {
+    if __linkEntry(door) == 0 { return 0 }
+    let table = __word(__POOL)
+    while true {
+        let n = __sys(45, door % 4294967296, __POLL, 8, 64, 0, 0)
+        if n < 0 && n != -4 { return 0 }
+        if n == 8 {
+            let id = __word(__POLL)
+            let e = __recordAt(table, id % 4294967296)
+            if __cas(e, 1, __word(__OWNER)) {
+                if __word(e + 24) == 7 && __word(e + 8) == id / 4294967296 {
+                    __store(__LINKS_OPEN, __word(__LINKS_OPEN) + 1)
+                    return id
+                }
+                // It has gone in the meantime, and its place belongs to somebody else.
+                __httpBack(id % 4294967296, e)
+            }
+        }
+    }
+}
+
+fn __isInside(fd: Int) -> Bool { return __word(__VISITORS_PASS) != 0 && __word(__vault(fd) + 24) == 9 }
+
+// The memory for TLS, or 0 when this client speaks without it.
+fn __tlsOf(fd: Int) -> Int {
+    let k = __word(__TLS)
+    return if k == 0 || __isInside(fd) { 0 } else { k }
+}
+
+// The descriptor of the visitor behind a client, or -1 when it has gone.
+fn __outsideOf(fd: Int) -> Int {
+    if !__isInside(fd) { return fd }
+    let visitor = __word(__vault(fd) + 32)
+    let e = __httpEntry(visitor % 4294967296)
+    return if __word(e + 8) == visitor / 4294967296 && __word(e + 24) == 7 { visitor % 4294967296 } else { -1 }
+}
+
+// A new connection to the workers of this server, for requests of this visitor.
+fn __openInside(visitor: Int) -> Int {
+    let table = __word(__POOL)
+    if table == 0 || __word(__VISITORS_PASS) == 0 || __linkEntry(visitor) == 0 { return __error("connection is not open") }
+    __httpMark()
+    let code = __sys(53, 1, 526337, 0, __POLL, 0, 0)
+    let own = __number32(__POLL)
+    let fd = __number32(__POLL + 4)
+    if code != 0 || own >= __word(table + 40) || fd >= __word(table + 40) {
+        if code == 0 {
+            __sys(3, own, 0, 0, 0, 0, 0)
+            __sys(3, fd, 0, 0, 0, 0, 0)
+        }
+        __httpMark()
+        return __linkProblem(-24)
+    }
+    let id = __linkEnter(table, own, __SCRATCH, 0)
+    let e = __httpEnters(fd)
+    __fill(__vault(fd), 0, 256)
+    __store(__vault(fd) + 24, 9)
+    __store(__vault(fd) + 32, visitor)
+    __store(__vault(fd) + 40, __nanos())
+    __store(__recordAt(table, own) + 80, fd + __word(e + 8) * 4294967296)
+    __httpMark()
+    __httpWait(fd, e, __word(table + 16) + __slowTicks())
+    return __success(id, 0)
+}
+
+// The next request on such a connection belongs to this visitor and has just come in.
+fn __moveInside(id: Int, visitor: Int) -> Bool {
+    let e = __linkEntry(id)
+    if e == 0 || __word(e + 80) == 0 || !__insideOpen(__word(e + 80)) { return false }
+    let place = __vault(__word(e + 80) % 4294967296)
+    __store(place + 32, visitor)
+    __store(place + 40, __nanos())
+    return true
+}
+
+// The number of the other end, which is open until its worker has finished with it.
+fn __insideNumber(id: Int) -> Int {
+    let e = __linkEntry(id)
+    return if e == 0 { 0 } else { __word(e + 80) }
+}
+
+fn __insideOpen(number: Int) -> Bool {
+    if number <= 0 || __word(__POOL) == 0 { return false }
+    let e = __httpEntry(number % 4294967296)
+    return __word(e) != 0 && __word(e + 8) == number / 4294967296
+}
+
+// A queue of this process for connections that it wants to hear about, see epoll. The event of a
+// connection has its whole number, so a late one is not taken for somebody else. Word +88 of its
+// record has the events that the queue looks for.
+fn __watchConnection(id: Int, receiving: Bool, sending: Bool) -> Bool {
+    let table = __linkTable()
+    let e = __linkEntry(id)
+    if e == 0 { return false }
+    if __linkEntry(__word(__WATCH)) == 0 {
+        __httpMark()
+        let queue = __sys(291, 524288, 0, 0, 0, 0, 0)
+        var own = 0
+        if queue >= __word(table + 40) { __sys(3, queue, 0, 0, 0, 0, 0) } else if queue >= 0 { own = __linkEnter(table, queue, __SCRATCH, 0) }
+        __httpMark()
+        __store(__WATCH, own)
+        if own == 0 { return false }
+    }
+    let events = (if receiving { 1 } else { 0 }) + if sending { 4 } else { 0 }
+    let before = __word(e + 88)
+    if events == before { return true }
+    __store(__EVENT, events)
+    __store(__EVENT + 4, id)
+    if __sys(233, __word(__WATCH) % 4294967296, if before == 0 { 1 } else if events == 0 { 2 } else { 3 }, id % 4294967296, __EVENT, 0, 0) != 0 { return false }
+    __store(e + 88, events)
+    return true
+}
+
+// Up to 128 watched connections that can go on, or none when the time is over.
+fn __watchedConnections(wait: Int) -> Int {
+    var found = __packed(0)
+    let queue = __word(__WATCH)
+    let end = __nanos() + __min(__max(wait, 0), 3600000) * 1000000
+    if __linkEntry(queue) == 0 { return found }
+    let events = __room(1536)
+    var count = 0
+    while count == 0 || count == -4 {
+        count = __sys(232, queue % 4294967296, events, 128, 0, 0, 0)
+        if count == 0 {
+            let left = end - __nanos()
+            if left <= 0 { break }
+            __store(__POLL, 4294967296 + queue % 4294967296)
+            __awaits(__POLL, 1, left / 1000000 + 1)
+        }
+    }
+    for i in 0..count {
+        let id = __word(events + 12 * i + 4)
+        if __linkEntry(id) != 0 { found = __listPush(found, id) }
+    }
+    __free(events, 1536)
+    return found
+}

@@ -72,19 +72,19 @@ fn releasedBy(n: Int) -> Int uses workspace {
 fn looksAt(n: Int, j: Int) -> Bool uses workspace {
     let op = workGet(n)
     if op == CALL { return j < MOST_LENT && hasTrait(calledBy(n), shiftLeft(LENT + LOOKS_AT, j)) }
-    if op == LOAD || op == LOAD_BYTE { return j == 0 && (workGet(n + 2) != 0 || workGet(n + 5) != 8) }
+    if readsMemory(op) { return j == 0 && (workGet(n + 2) != 0 || workGet(n + 5) != 8) }
     if op == ADD {
         let other = standsFor(workGet(n + 2 - j))
         return !isConstant(other) || workGet(other + 5) != 8
     }
-    return op == RETAIN || op == SET || op == CHECK || op == BRANCH || op == CHOOSE && j < 2
+    return op == RETAIN || op == NOTE || op == SET || op == CHECK || op == BRANCH || op == CHOOSE && j < 2
 }
 
 // Whether a node can change what the object in its operand j holds, or gives it to others
 // who can. A function outside of the runtime changes nothing that it does not own.
 fn changes(n: Int, j: Int) -> Bool uses workspace {
     let op = workGet(n)
-    if op == LOAD || op == LOAD_BYTE { return j > 0 }
+    if readsMemory(op) { return j > 0 }
     if op == ADD { return workGet(n + 19) != 0 }
     return !looksAt(n, j) || op == CALL && isOfRuntime(calledBy(n)) && !hasTrait(calledBy(n), QUIET + STEADY)
 }
@@ -279,7 +279,7 @@ fn needs(n: Int, value: Int) -> Bool uses workspace {
     let op = workGet(n)
     for j in 0..operandsOf(n) {
         if isOperand(n, j, value) {
-            if releasedBy(n) == value || op >= LOAD && op <= STORE_BYTE && j == 0 || op == RETAIN || op == OWN || op == HAND_OVER { return true }
+            if releasedBy(n) == value || op >= LOAD_EIGHT && op <= STORE_BYTE && j == 0 || op == RETAIN || op == NOTE || op == OWN || op == HAND_OVER { return true }
             if !isOfRuntime(workGet(SUBJECT)) && (op == CALL || op == MAKE || op == STORE && j == 2 || op == RETURN) { return true }
         }
     }

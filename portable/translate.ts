@@ -14,6 +14,9 @@
 //
 // Every instruction is read twice: first to find the ways, the registers and the
 // flags that somebody needs, and then to write what is left of it.
+import { FILLS, LOOK, MOVES, SPLIT, argumentBytes, firstCode, fixedBytes, globalsAt, loaded, sharedAt, spread, topOf, usual, workspaceAt } from "./layout";
+import { seals } from "./seals";
+
 type Code = number[];
 const u = (n: number) => {
 	const bytes = [];
@@ -40,29 +43,36 @@ const i32 = (n: number) => [0x41, ...signed(BigInt(n))];
 const i64 = (n: bigint | number) => [0x42, ...signed(BigInt.asIntN(64, BigInt(n)))];
 const f64 = (n: number) => [0x44, ...new Uint8Array(new Float64Array([n]).buffer)];
 
-// The 256 MiB from 0x10000000 start at 0. The fixed cells of Duoryn and those of
-// the constants stand there, and the workspace at 0x21000000 comes to 16 MiB.
-// Between them lie the image, at the same place as on Linux, and the stack. The
-// flags of the file tell whether there is a workspace.
-export const mask = 0x0fffffff;
-export const workspaceAt = 0x21000000;
-// What a compiler gets. Other programs have half of it.
-export const workspaceBytes = 0x8000000;
-export const usesWorkspace = (image: DataView) => image.getUint32(48, true) === 1;
-export const imageLimit = 4 * 1024 * 1024;
-const loaded = 0x400000;
-// The code begins behind three headers.
-const firstCode = 176;
-export const stackTop = loaded + 2 * imageLimit;
-export const stackBytes = 3 * 1024 * 1024;
-
 const RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, XMM = 16;
 // More locals: the operands and the result of the last operation that sets the
 // flags, its carry, a rest and two Floats
 const FA = 32, FB = 33, FR = 34, FC = 35, T = 36, FX = 37, FY = 38;
+// An address and the value for it, which can be a vector
+const PLACE = 39, VALUE = 40, WIDE = 41;
+// Where the call of this function stands in the program. See enter.
+const BACK = 42;
 const bit = (r: number) => 1 << r;
 const setOf = (...registers: number[]) => registers.reduce((all, r) => all | bit(r), 0);
-const registers = (set: number) => Array.from({ length: 32 }, (_, r) => r).filter((r) => set & bit(r));
+const listed = new Map<number, readonly number[]>();
+const registers = (set: number) => {
+	let all = listed.get(set);
+	if (!all) listed.set(set, (all = Array.from({ length: 32 }, (_, r) => r).filter((r) => set & bit(r))));
+	return all;
+};
+// The parts of a module, each as bytes of its own, because all in one list would take too long
+const joined = (parts: Uint8Array[]) => {
+	const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let at = 0;
+	for (const p of parts) {
+		all.set(p, at);
+		at += p.length;
+	}
+	return all;
+};
+const large = (id: number, parts: Code[]) => {
+	const count = u(parts.length), size = parts.reduce((n, p) => n + p.length, count.length);
+	return [[id, ...u(size), ...count], ...parts].map((p) => Uint8Array.from(p));
+};
 // The registers in which values pass to a function and back
 const PASSED = setOf(RSP, RBP, RCX, RDX, RSI, RDI, 8, 9) | (255 << XMM);
 const RESULTS = setOf(RAX, RDX, XMM);
@@ -81,6 +91,8 @@ type Step = {
 	before: Flags;
 	after: Flags;
 	reads: number;
+	// Those of them that it reads only to keep their upper half
+	upper: number;
 	writes: number;
 	// It changes nothing but registers and flags.
 	pure: boolean;
@@ -96,6 +108,15 @@ type Step = {
 	// Nothing follows, because the function returns here or cannot go on.
 	end?: boolean;
 	returns?: boolean;
+	// For the look after shared addresses: the registers whose content it uses, other than for an
+	// address, whether it makes such an address, and whether it reads or writes the frame (1) or
+	// other memory (2)
+	uses: number;
+	born: boolean;
+	loads: number;
+	saves: number;
+	// The registers that can hold such an address in front of it
+	far: number;
 };
 // The instructions from a goal of jumps to the next one or to an end
 class Run {
@@ -111,6 +132,12 @@ class Run {
 	live = 0;
 	given = 0;
 	flags = false;
+	// Those of which it needs the lower half
+	low = 0;
+	// The registers that can hold an address of shared memory
+	far = 0;
+	// The same for the places in the frame, with the bits of Fn.slots
+	held = 0;
 }
 class Fn {
 	steps = new Map<number, Step>();
@@ -135,6 +162,12 @@ class Fn {
 	// The registers that it gives back as they were, and the stores that keep them
 	kept = 0;
 	keeps = new Set<number>();
+	// The registers that can hold an address of shared memory at its start and at its end, the
+	// places in its frame that can have one, and whether one can wait on the stack
+	enters = 0;
+	exits = 0;
+	slots = new Map<number, number>();
+	waits = false;
 	constructor(readonly at: number, readonly index: number) {
 		this.goals = new Set([at]);
 	}
@@ -152,21 +185,39 @@ const extend = (w: number) => (w === 8 ? [] : [w === 4 ? 0xc4 : w === 2 ? 0xc3 :
 const constant = (n: bigint, w: number) => i64(BigInt.asUintN(8 * w, n));
 const loads: Record<number, number> = { 8: 0x29, 4: 0x35, 2: 0x33, 1: 0x31 };
 const stores: Record<number, number> = { 8: 0x37, 4: 0x3e, 2: 0x3d, 1: 0x3c };
+// How __moveCode of src/machine.s begins behind its parameters, and its size. The module has a
+// function in its place.
+const copies = [0x48, 0x83, 0xf9, 16, 0x77, 0x5a, 0x83, 0xf9, 8, 0x72, 0x15, 0x48, 0x8b, 0x06, 0x48, 0x8b, 0x54, 0x0e, 0xf8];
+const copySize = 0x0314 - 8;
 // Functions of the module itself, behind the import
-const SYS = 0, HIGH = 1, SWAP = 2, FILL = 3, MISFIT = 4, FIRST = 5;
+const SYS = 0, HIGH = 1, SWAP = 2, FILL = 3, MISFIT = 4, SEEN = 5, CHANGED = 6, PUT = 7, PUT_WIDE = 8, COPY = 9, MOVE = 10, LIMBS = 11, INVERSE = 12, SWAP_IF = 13, PICK = 14, SEALS = 15;
+// The routines of scripts/ciphers.s that stand in the module and not in the host
+const inModule = new Map([[14, LIMBS], [15, INVERSE], [16, SWAP_IF], [17, PICK]]), sealed = Object.values(seals), FIRST = SEALS + sealed.length;
+Object.keys(seals).forEach((id, i) => inModule.set(Number(id), SEALS + i));
 
 class Image {
 	view: DataView;
 	functions = new Map<number, Fn>();
 	pointers: Fn[] = [];
+	// The routines of the module that the program needs
+	private used = new Set<number>();
 	ways: [Fn, number, Flags][] = [];
 	types = new Map<string, number>();
 	typeCode: Code = [];
-	constructor(private bytes: Uint8Array) {
+	readonly top: number;
+	readonly mask: number;
+	constructor(private bytes: Uint8Array, private readonly memory: number) {
+		this.top = topOf(bytes.length);
+		this.mask = memory > usual ? -1 : 0x0fffffff;
 		this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-		if (bytes.length < 300 || bytes.length > imageLimit || this.view.getUint32(0, true) !== 0x464c457f ||
+		if (bytes.length < 300 || this.view.getUint32(0, true) !== 0x464c457f ||
 			this.view.getUint32(24, true) !== loaded + firstCode || this.view.getUint32(96, true) !== bytes.length)
 			throw Error("Unexpected Duoryn executable format.");
+		const end = this.mask === -1 ? globalsAt : this.workspace ? workspaceAt & this.mask : memory;
+		if (this.top + fixedBytes > end) throw Error("This program is too large for " + memory / 1024 / 1024 + " MiB of memory, allow it more with --max-memory.");
+	}
+	get workspace() {
+		return this.view.getUint32(48, true) === 1;
 	}
 	unsupported(at: number): never {
 		const bytes = Array.from(this.bytes.slice(at, at + 12), (x) => x.toString(16).padStart(2, "0"));
@@ -180,6 +231,7 @@ class Image {
 	// The registers that the instruction reads before it writes them, and whether
 	// it changes nothing else
 	reads = 0;
+	upper = 0;
 	writes = 0;
 	pure = true;
 	// The place behind the distance to some data, where the instruction has to end
@@ -205,7 +257,7 @@ class Image {
 	local(r: number) {
 		const known = this.places[r];
 		if (known !== undefined) return known;
-		this.kinds.push(r >= XMM && r < FA && this.f.packed ? 0x7b : (r >= XMM && r < FA) || r >= FX ? 0x7c : 0x7e);
+		this.kinds.push(r === WIDE || (r >= XMM && r < FA && this.f.packed) ? 0x7b : (r >= XMM && r < FA) || r === FX || r === FY ? 0x7c : 0x7e);
 		return (this.places[r] = this.parameters + this.kinds.length - 1);
 	}
 	get(r: number) {
@@ -223,6 +275,7 @@ class Image {
 	}
 	from(r: number) {
 		if (!(this.writes & bit(r))) this.reads |= bit(r);
+		if (!this.addressing) this.uses |= bit(r);
 		return this.get(r);
 	}
 	into(r: number) {
@@ -231,7 +284,7 @@ class Image {
 	}
 	step(code: Code, more: Partial<Step> = {}): Step {
 		if (this.behind && this.behind !== this.pc) this.unsupported(this.at);
-		return { at: this.at, next: this.pc, code, before: this.before, after: this.before, reads: this.reads, writes: this.writes, pure: this.pure, frame: this.frame, ...more };
+		return { at: this.at, next: this.pc, code, before: this.before, after: this.before, reads: this.reads, upper: this.upper, writes: this.writes, pure: this.pure, frame: this.frame, uses: this.uses, born: this.born, loads: this.loads, saves: this.saves, far: -1, ...more };
 	}
 	sets(code: Code, after: Flags, more: Partial<Step> = {}) {
 		return this.step(code, { after, sets: true, ...more });
@@ -270,19 +323,79 @@ class Image {
 		if (mod === 2) o.disp = this.word();
 		return { reg, rm: o };
 	}
-	// The place in linear memory
-	address(o: Memory): Code {
+	// Whether the program has shared memory, and an operand can be a part of it
+	shared = false;
+	far(o: Memory) {
+		if (!this.shared || o.fixed || o.base === RSP || o.base === RBP) return false;
+		return ((o.base >= 0 ? bit(o.base) : 0) | (o.index >= 0 ? bit(o.index) : 0)) & this.now;
+	}
+	// What the instruction uses for the look after shared addresses, see findFar
+	uses = 0;
+	born = false;
+	loads = 0;
+	saves = 0;
+	now = -1;
+	addressing = false;
+	offset = 0;
+	kind(o: Memory) {
+		return o.base === RSP || o.base === RBP ? 1 : 2;
+	}
+	// The whole address, and whether it is an ordinary one
+	whole(o: Memory): Code {
 		const out: Code = [];
+		this.addressing = true;
+		if (o.base >= 0) out.push(...this.from(o.base));
+		if (o.index >= 0) {
+			out.push(...this.from(o.index));
+			if (o.scale) out.push(...i64(o.scale), shl);
+			if (o.base >= 0) out.push(add);
+		}
+		if (o.disp) out.push(...i64(o.disp), add);
+		this.addressing = false;
+		return out;
+	}
+	near(): Code {
+		return [...this.get(PLACE), ...i64(44), shr, zero];
+	}
+	inside(): Code {
+		return [...this.get(PLACE), ...inside(this.mask)];
+	}
+	// Write a value of w bytes, 16 for a vector and 0 for a Float.
+	store(o: Memory, w: number, value: Code): Code {
+		this.saves = this.kind(o);
+		const code = w === 16 ? simd(11) : [w ? stores[w]! : 0x39], op = [...code, 0, 0];
+		if (!this.far(o)) return [...this.address(o), ...value, ...code, 0, ...u(this.offset)];
+		const held = w === 16 ? WIDE : VALUE, back = w ? [] : [0xbf];
+		return [
+			...this.whole(o), ...value, ...(w ? [] : [0xbd]), ...this.set(held), ...this.set(PLACE), ...this.near(),
+			0x04, empty, ...this.inside(), ...this.get(held), ...back, ...op,
+			0x05, ...this.get(PLACE), ...this.get(held), ...(w === 16 ? [0x10, PUT_WIDE] : [...i32(w || 8), 0x10, PUT]), 0x0b,
+		];
+	}
+	// The place in linear memory, for reading w bytes when it can be in shared memory. The
+	// instruction that reads or writes there adds the offset. Then the part without it must lie in
+	// the same area of the program, which holds for all that Duoryn makes. Otherwise the module
+	// ends with an access outside of its memory.
+	address(o: Memory, w = 0): Code {
+		if (w) this.loads = this.kind(o);
+		this.offset = 0;
+		if (w && this.far(o))
+			return [...this.whole(o), ...this.set(PLACE), ...this.near(), 0x04, 0x7f, ...this.inside(), 0x05, ...this.get(PLACE), ...i32(w), 0x10, SEEN, 0x0b];
+		const out: Code = [];
+		this.addressing = true;
 		if (o.base >= 0) out.push(...this.from(o.base), wrap);
 		if (o.index >= 0) {
 			out.push(...this.from(o.index), wrap);
 			if (o.scale) out.push(...i32(o.scale), 0x74);
 			if (o.base >= 0) out.push(0x6a);
 		}
+		this.addressing = false;
 		if (o.base === RBP && o.index < 0) this.frame = o.disp;
-		if (!out.length) return i32(o.disp & mask);
-		if (o.disp) out.push(...i32(o.disp), 0x6a);
-		if (o.base !== RSP && o.base !== RBP) out.push(...i32(mask), 0x71);
+		if (!out.length) return i32(o.disp & this.mask);
+		if (o.disp > 0 && o.disp < 65536) this.offset = o.disp;
+		else if (o.disp) out.push(...i32(o.disp), 0x6a);
+		if (o.base !== RSP && o.base !== RBP) out.push(...inside(this.mask).slice(1));
+		if (strict.on && this.shared) return [...this.whole(o), ...this.set(PLACE), ...this.near(), 0x45, 0x04, empty, stop, 0x0b, ...out];
 		return out;
 	}
 	low(r: number, rex: number) {
@@ -294,13 +407,13 @@ class Image {
 	read(o: Operand, w: number, rex = 1): Code {
 		if (typeof o === "number") return [...this.from(w === 1 ? this.low(o, rex) : o), ...trim(w)];
 		if (o.fixed && w === 8) return i64(this.view.getBigInt64(o.disp - loaded, true));
-		return [...this.address(o), loads[w]!, 0, 0];
+		return [...this.address(o, w), loads[w]!, 0, ...u(this.offset)];
 	}
 	// The code must leave a value whose upper bytes are zero.
 	write(o: Operand, w: number, value: Code, rex = 1): Code {
 		if (typeof o !== "number") {
 			this.pure = false;
-			return [...this.address(o), ...value, stores[w]!, 0, 0];
+			return this.store(o, w, value);
 		}
 		const r = w === 1 ? this.low(o, rex) : o;
 		if (w >= 4) return [...value, ...this.into(r)];
@@ -308,11 +421,13 @@ class Image {
 	}
 	push(value: Code): Code {
 		this.pure = false;
+		this.saves = 1;
 		const top = [...this.from(RSP), ...i64(8), sub, ...this.tee(RSP), wrap];
 		this.writes |= bit(RSP);
 		return [...top, ...value, 0x37, 0, 0];
 	}
 	pop(): Code {
+		this.loads = 1;
 		return [...this.from(RSP), wrap, 0x29, 0, 0, ...this.set(T), ...this.drop(1), ...this.get(T)];
 	}
 	drop(words: number): Code {
@@ -322,17 +437,18 @@ class Image {
 	float(o: Operand): Code {
 		if (typeof o === "number") return [...this.from(XMM + o), ...(this.f.packed ? simd(0x21, 0) : [])];
 		if (o.fixed) return [0x44, ...this.bytes.subarray(o.disp - loaded, o.disp - loaded + 8)];
-		return [...this.address(o), 0x2b, 0, 0];
+		return [...this.address(o, 8), 0x2b, 0, ...u(this.offset)];
 	}
 	// Put a Float into the low half of a vector register.
 	setFloat(r: number, value: Code): Code {
 		if (!this.f.packed) return [...value, ...this.into(XMM + r)];
+		this.upper = bit(XMM + r) & ~this.reads;
 		return [...this.from(XMM + r), ...value, ...simd(0x22, 0), ...this.into(XMM + r)];
 	}
 	// All 16 bytes of a vector register, or bytes from memory with zeros behind them
 	vector(o: Operand, bytes = 16): Code {
 		if (typeof o === "number") return this.from(XMM + o);
-		return [...this.address(o), ...simd(bytes === 16 ? 0 : bytes === 8 ? 0x5d : 0x5c, 0, 0)];
+		return [...this.address(o, bytes), ...simd(bytes === 16 ? 0 : bytes === 8 ? 0x5d : 0x5c, 0, ...u(this.offset))];
 	}
 
 	// ---- flags ----
@@ -432,15 +548,13 @@ class Image {
 	pass(set: number): Code {
 		return registers(set).flatMap((r) => [...this.get(r), ...(r >= XMM && this.f.packed ? simd(0x21, 0) : [])]);
 	}
-	// The arguments of a call. The return address stands on the stack for the list of
-	// callers, and only the called function sees the stack pointer behind it.
+	// The arguments of a call. A function with a stack also gets the return address and puts it
+	// there itself, for the list of callers. So each call takes less code.
 	enter(set: number, back: number): Code {
-		if (!(set & bit(RSP))) return this.pass(set);
-		const below = registers(set & (bit(RSP) - 1)), top = [...this.get(RSP), ...i64(8), sub, ...this.tee(T), wrap, ...i64(loaded + back), 0x37, 0, 0];
-		return [...top, ...below.flatMap((r) => this.get(r)), ...this.get(T), ...this.pass(set & ~(2 * bit(RSP) - 1))];
+		return [...this.pass(set), ...(set & bit(RSP) ? i64(loaded + back) : [])];
 	}
 	take(set: number): Code {
-		return registers(set).reverse().flatMap((r) => [...(r >= XMM && this.f.packed ? simd(0x14) : []), ...this.set(r)]);
+		return registers(set).slice().reverse().flatMap((r) => [...(r >= XMM && this.f.packed ? simd(0x14) : []), ...this.set(r)]);
 	}
 	fn(at: number) {
 		let f = this.functions.get(at);
@@ -463,7 +577,7 @@ class Image {
 	}
 	type(needs: number, gives: number) {
 		const kinds = (set: number) => registers(set).map((r) => (r >= XMM ? 0x7c : 0x7e));
-		return this.shape(kinds(needs), kinds(gives));
+		return this.shape([...kinds(needs), ...(needs & bit(RSP) ? [0x7e] : [])], kinds(gives));
 	}
 	shape(from: number[], to: number[]) {
 		const code = [0x60, ...vec(from), ...vec(to)], key = code.join();
@@ -478,15 +592,23 @@ class Image {
 	instruction(at: number, before: Flags): Step {
 		this.pc = this.at = at;
 		this.before = before;
-		this.reads = this.writes = this.behind = 0;
+		this.reads = this.upper = this.writes = this.behind = this.uses = this.loads = this.saves = 0;
+		this.born = false;
 		this.pure = true;
 		this.frame = undefined;
+		if (this.bytes[at] === 0x48 && this.bytes[at + 1] === 0x83 && copies.every((b, i) => this.bytes[at + i] === b)) {
+			this.pc = at + copySize;
+			this.pure = false;
+			const all = [RDI, RSI, RCX].map((r) => this.from(r));
+			if (this.shared && this.now & setOf(RDI, RSI)) return this.sets([...all.flat(), 0x10, MOVE], unknown);
+			return this.sets([...all.flatMap((code, i) => [...code, ...(i < 2 ? inside(this.mask) : [wrap])]), 0x10, COPY], unknown);
+		}
 		let wide = false, repeat = 0, marked = false, b = this.byte();
 		for (; ; b = this.byte()) {
 			if (b === 0x66) wide = true;
 			else if (b === 0xf2 || b === 0xf3) repeat = b;
 			else if (b === 0x2e) marked = true;
-			else if (b !== 0xf0) break;
+			else if (b !== 0xf0 && b !== 0x36 && b !== 0x3e) break;
 		}
 		let rex = 0;
 		if ((b & 0xf0) === 0x40) {
@@ -558,9 +680,13 @@ class Image {
 		if ((b === 0xaa || b === 0xab) && repeat === 0xf3 && (b === 0xaa || w === 8)) {
 			this.pure = false;
 			const place = this.address({ base: RDI, index: -1, scale: 0, disp: 0, fixed: false });
-			const fill = b === 0xaa
+			const near = b === 0xaa
 				? [...place, ...this.read(RAX, 1), wrap, ...this.from(RCX), wrap, 0xfc, 11, 0]
 				: [...place, ...this.from(RAX), ...this.from(RCX), wrap, 0x10, FILL];
+			const fill = !this.shared || !(this.now & bit(RDI)) ? near : [
+				...this.from(RDI), ...this.set(PLACE), ...this.near(), 0x04, empty, ...near, 0x05,
+				...i64(FILLS), ...this.get(PLACE), ...this.from(RAX), ...this.from(RCX), ...i64(b === 0xaa ? 1 : 8), ...i64(0), ...i64(0), 0x10, SYS, 0x1a, 0x0b,
+			];
 			const end = [...this.from(RDI), ...this.from(RCX), ...(b === 0xaa ? [] : [...i64(3), shl]), add, ...this.into(RDI)];
 			return this.step([...fill, ...end, ...i64(0), ...this.into(RCX)]);
 		}
@@ -571,6 +697,7 @@ class Image {
 		if (b >= 0xb8 && b < 0xc0) {
 			if (w === 8) this.pc += 8;
 			const n = w === 8 ? this.view.getBigInt64(this.pc - 8, true) : this.word() >>> 0;
+			if (n === BigInt(sharedAt)) this.shared = this.born = true;
 			return this.step([...i64(n), ...this.into((b & 7) | (rex & 1 ? 8 : 0))]);
 		}
 		if (b === 0xc1 || b === 0xd1) {
@@ -625,6 +752,8 @@ class Image {
 		}
 		if (b === 0xff) {
 			const { reg, rm } = this.modrm(rex), op = reg & 7;
+			// It goes on with another stack, see __ownStacks. There is only one here.
+			if (op === 4) return this.nothing();
 			// INC and DEC. Somebody asks at most for zero and the sign.
 			if (op < 2) return this.sets(this.write(rm, w, [...this.read(rm, w), ...i64(1), op ? sub : add, ...trim(w), ...this.keep(FR)]), { kind: "count", w });
 			if (op === 2) {
@@ -642,7 +771,7 @@ class Image {
 		if (this.at > firstCode + 8 && this.view.getUint32(this.at - 8, true) === 0x25243b48) {
 			const callee = this.fn(target);
 			this.pure = false;
-			return this.step([...this.condition(cc), 0x04, empty, ...this.pass(callee.needs | callee.hands), 0x10, ...u(callee.index), stop, 0x0b], { asks: cc, callee, leaves: true });
+			return this.step([...this.condition(cc), 0x04, empty, ...this.get(RSP), ...i64(8), add, ...this.set(RSP), ...this.pass(callee.needs | callee.hands), ...this.get(BACK), 0x10, ...u(callee.index), stop, 0x0b], { asks: cc, callee, leaves: true });
 		}
 		return this.step(this.condition(cc), { asks: cc, target });
 	}
@@ -653,7 +782,10 @@ class Image {
 			// UD2 follows when the program ends here. Then the other registers hold anything.
 			const all = this.view.getUint16(this.pc, true) === 0x0b0f ? [RAX, RDI] : [RAX, RDI, RSI, RDX, 10, 8, 9];
 			this.pure = false;
-			return this.sets([...all.flatMap((r) => this.from(r)), ...Array(7 - all.length).fill(i64(0)).flat(), 0x10, SYS, ...this.into(RAX)], unknown);
+			const code = [...all.flatMap((r) => this.from(r)), ...Array(7 - all.length).fill(i64(0)).flat(), 0x10, SYS, ...this.into(RAX)];
+			// The runtime only compares an address that the system gives back.
+			this.uses = 0;
+			return this.sets(code, unknown);
 		}
 		if (b === 0x0b) return this.nothing();
 		if (b >= 0x80 && b < 0x90) return this.jump(b & 15, this.word());
@@ -668,14 +800,17 @@ class Image {
 		if (b === 0x18) return this.step([]);
 		if (b === 0x1f) {
 			// Machine code of scripts/ciphers.s stands behind a NOP with its length, its
-			// number and its count of arguments. The host takes its place. Any other NOP
+			// number and its count of arguments. A function takes its place. Any other NOP
 			// leaves room in front of a loop.
 			const mark = (rm as Memory).disp;
 			if (!mark) return this.step([]);
 			this.pure = false;
 			this.pc += mark & 0xffff;
-			const args = [...i64(0x10000 + ((mark >> 16) & 255)), ...this.from(RSP), ...Array(5).fill(i64(0)).flat()];
-			return this.sets([...args, 0x10, SYS, ...this.into(RAX), ...this.drop(mark >>> 24)], unknown);
+			const own = inModule.get((mark >> 16) & 255);
+			// The program asks for the features first, so it never comes to any other routine.
+			if (own) this.used.add(own);
+			const call = own ? [...this.from(RSP), wrap, 0x10, own] : [stop, ...i64(0)];
+			return this.sets([...call, ...(!own || own === INVERSE || sealed[own - SEALS]?.gives ? this.into(RAX) : []), ...this.drop(mark >>> 24)], unknown);
 		}
 		if (b >= 0x40 && b < 0x50) return this.step(this.write(reg, w, [...this.read(rm, w), ...this.read(reg, w), ...this.condition(b & 15), 0x1b]), { asks: b & 15 });
 		if (b >= 0x90 && b < 0xa0) {
@@ -719,7 +854,7 @@ class Image {
 		}
 		if (b === 0x11 && repeat === 0xf2 && !same) {
 			this.pure = false;
-			return this.step([...this.address(rm), ...this.float(reg), 0x39, 0, 0]);
+			return this.step(this.store(rm, 0, this.float(reg)));
 		}
 		if ((b === 0x57 || b === 0xef) && rm === reg) return this.step([...i64(0), ...(this.f.packed ? simd(0x12) : [0xbf]), ...this.into(XMM + reg)]);
 		if (wide && b === 0x6e && w === 8 && !this.f.packed) return this.step([...this.read(rm, 8), 0xbf, ...this.into(XMM + reg)]);
@@ -739,7 +874,7 @@ class Image {
 		if (!same && ((wide && b === 0x11) || ((wide || repeat === 0xf3) && b === 0x7f))) {
 			this.f.packed = true;
 			this.pure = false;
-			return this.step([...this.address(rm), ...this.vector(reg), ...simd(11, 0, 0)]);
+			return this.step(this.store(rm, 16, this.vector(reg)));
 		}
 		if (b === 0x5a && !same && !wide && repeat !== 0xf2) {
 			const pair = [...this.vector(rm, repeat ? 4 : 8), ...simd(0x5f)];
@@ -811,7 +946,10 @@ class Image {
 		// With whole vector registers more instructions keep an upper half.
 		for (const f of this.functions.values()) {
 			this.f = f;
-			if (f.packed) for (const s of f.steps.values()) s.reads = this.instruction(s.at, s.before).reads;
+			if (f.packed) for (const s of f.steps.values()) {
+				const { reads, upper } = this.instruction(s.at, s.before);
+				Object.assign(s, { reads, upper });
+			}
 		}
 	}
 	ends(s: Step) {
@@ -927,12 +1065,13 @@ class Image {
 	// Go through a run from its end and tell for each step which registers and flags
 	// are needed behind it.
 	backwards(f: Fn, run: Run, visit: (s: Step, live: number, given: number, flags: boolean) => void) {
-		let live = run.next?.live ?? 0, given = run.next?.given ?? 0, flags = run.next?.flags ?? false;
+		let live = run.next?.live ?? 0, low = run.next?.low ?? 0, given = run.next?.given ?? 0, flags = run.next?.flags ?? false;
 		for (let i = run.steps.length - 1; i >= 0; i--) {
 			const s = run.steps[i]!, goal = f.runs.get(s.target ?? -1);
 			if (s.returns) given = f.gives;
 			if (goal) {
 				live |= goal.live;
+				low |= goal.low;
 				given |= goal.given;
 				flags ||= goal.flags;
 			}
@@ -940,11 +1079,12 @@ class Image {
 			if (this.idle(f, s, live | given, flags)) continue;
 			const lost = s.writes | (s.callee && !s.leaves ? s.callee.changes & RESULTS : 0);
 			live = (live & ~lost) | s.reads | (s.callee?.needs ?? 0);
+			low = (low & ~lost) | (s.reads & ~s.upper) | (s.callee?.needs ?? 0);
 			given = (given & ~lost) | (s.callee?.hands ?? 0);
 			if (s.sets) flags = false;
 			if (s.asks !== undefined) flags = true;
 		}
-		return { live, given, flags };
+		return { live, low, given, flags };
 	}
 	// Whether nobody needs what a step does
 	idle(f: Fn, s: Step, live: number, flags: boolean) {
@@ -975,7 +1115,7 @@ class Image {
 				again = false;
 				for (let i = f.order.length - 1; i >= 0; i--) {
 					const run = f.order[i]!;
-					const { live, given, flags } = this.backwards(f, run, ({ callee, leaves }, live, given) => {
+					const { live, low, given, flags } = this.backwards(f, run, ({ callee, leaves }, live, given) => {
 						if (!callee || leaves) return;
 						// A function that others call by its address has only one result.
 						const gives = callee.gives | ((callee.pointer ? live : live | given) & callee.changes & RESULTS);
@@ -983,15 +1123,17 @@ class Image {
 						callee.gives = gives;
 						left.add(callee);
 					});
-					if (live === run.live && given === run.given && flags === run.flags) continue;
-					Object.assign(run, { live, given, flags });
+					if (live === run.live && low === run.low && given === run.given && flags === run.flags) continue;
+					Object.assign(run, { live, low, given, flags });
 					again = true;
 				}
 			}
 			// The caller of a function by its address passes only one value. Any other
 			// result that such a function does not set holds nothing.
 			if (f.at === firstCode) continue;
-			const { live, given } = f.order[0]!, needs = f.needs | (live & PASSED), hands = f.pointer ? 0 : given & PASSED & ~needs;
+			// Functions pass only the lower half of a vector register. Nobody can need the upper one of
+			// a register that has no value yet.
+			const { low, given } = f.order[0]!, needs = f.needs | (low & PASSED), hands = f.pointer ? 0 : given & PASSED & ~needs;
 			if (needs === f.needs && hands === f.hands) continue;
 			f.needs = needs;
 			f.hands = hands;
@@ -1001,17 +1143,85 @@ class Image {
 			if (f.needs !== HANDLER || f.gives !== bit(RAX)) throw Error("Unsupported Duoryn code: the function at " + f.at + " takes more than a value.");
 	}
 
+	// Find out which registers can hold an address of shared memory. It starts from a constant and
+	// goes through registers, frames and calls. Only what uses such a register for an address
+	// looks into the table, so all other code is as quick as without shared memory.
+	findFar() {
+		const whole = 0xffff & ~setOf(RSP, RBP);
+		// The functions to look at again, because something that they depend on has changed
+		const left = new Set(this.functions.values()), byAddresses = new Set<Fn>();
+		const more = (f: Fn, what: "enters" | "exits", set: number) => {
+			if (!(set & ~f[what])) return;
+			f[what] |= set;
+			for (const other of what === "enters" ? [f] : [...f.callers, ...(f.pointer ? byAddresses : [])]) left.add(other);
+		};
+		for (const f of left) {
+			left.delete(f);
+			for (let again = true; again; ) {
+				again = false;
+				f.order[0]!.far |= f.enters;
+				const above = [...f.callers].some((c) => c.waits);
+				for (const run of f.order) {
+					let now = run.far, held = run.held;
+					const goes = (to?: Run) => {
+						if (!to || !((now & ~to.far) | (held & ~to.held))) return;
+						to.far |= now;
+						to.held |= held;
+						again = true;
+					};
+					for (const s of run.steps) {
+						s.far = now;
+						goes(f.runs.get(s.target ?? -1));
+						if (s.returns) more(f, "exits", now & f.gives);
+						if (f.keeps.has(s.at)) continue;
+						if (s.callee) {
+							// What it only hands back is no value for it.
+							more(s.callee, "enters", now & s.callee.needs);
+							const lost = s.callee.changes & ~s.callee.kept;
+							if (s.leaves) more(f, "exits", s.callee.exits & f.gives);
+							else now = (now & ~lost) | (s.callee.exits & s.callee.gives & lost);
+							continue;
+						}
+						const moves = !!(s.uses & now), byAddress = this.bytes[s.at] === 0xff || (this.bytes[s.at]! >> 4 === 4 && this.bytes[s.at + 1] === 0xff);
+						if (moves && s.saves === 1 && s.frame === undefined && !f.waits) {
+							f.waits = again = true;
+							for (const callee of f.callees) left.add(callee);
+						}
+						if (byAddress) byAddresses.add(f);
+						// What goes to any other place is a number of the program, because the runtime
+						// keeps no such address there. The tests make sure of it, see strict.
+						if (byAddress) for (const p of this.pointers) more(p, "enters", now & HANDLER);
+						const from = s.loads === 1 && (s.frame === undefined ? f.waits : s.frame > 8 ? above : !!(held & (f.slots.get(s.frame) ?? 0)));
+						const has = moves || s.born || from || (byAddress && this.pointers.some((p) => p.exits & bit(RAX)));
+						if (s.saves === 1 && s.frame !== undefined) {
+							// All places after the first 31 have the last bit in common, so nothing clears it.
+							if (has && !f.slots.has(s.frame)) f.slots.set(s.frame, 1 << Math.min(31, f.slots.size));
+							const one = f.slots.get(s.frame) ?? 0;
+							held = has ? held | one : held & ~(one & 0x7fffffff);
+						}
+						now = ((now & ~s.writes) | (has ? s.writes : 0)) & whole;
+					}
+					goes(run.next);
+				}
+			}
+		}
+	}
+
 	// ---- writing ----
 	body(f: Fn): Code {
 		const passed = registers(f.needs | f.hands), out: Code = [];
 		this.f = f;
 		this.places = [];
 		this.kinds = [];
-		this.parameters = passed.length;
+		// The start of the program has no caller.
+		const called = f.at !== firstCode && passed.includes(RSP);
+		if (called) this.places[BACK] = passed.length;
+		this.parameters = passed.length + (called ? 1 : 0);
 		passed.forEach((r, i) => {
 			if (r < XMM || !f.packed) this.places[r] = i;
 			else out.push(0x20, i, ...simd(0x14), ...this.set(r));
 		});
+		if (called) out.push(...this.get(RSP), ...i64(8), sub, ...this.tee(RSP), wrap, ...this.get(BACK), 0x37, 0, 0);
 		// The runs whose place can be the goal of a jump, from the outermost block or
 		// loop to the innermost, and what is left to do: a run, or the end of a block
 		const labels: Run[] = [], tasks: (Run | undefined)[] = [f.order[0]];
@@ -1062,6 +1272,7 @@ class Image {
 			if (this.idle(f, s, live, flags)) continue;
 			this.quiet = !flags;
 			this.wanted = live;
+			this.now = s.far;
 			const now = this.instruction(s.at, before);
 			if (s.sets && now.after.left && next?.asks !== undefined && (next.sets || !needed[i + 1]!.flags) && once(now.after, next.asks)) {
 				compared = now.after;
@@ -1085,29 +1296,41 @@ class Image {
 	module() {
 		this.explore();
 		this.settle();
+		if (this.shared) this.findFar();
 		const word = 0x7e, half = 0x7f;
 		const shapes = [
 			this.shape(Array(7).fill(word), [word]), this.shape([word, word], [word]), this.shape([word], [word]), this.shape([half, word, half], []),
-			this.shape([word, word, word], [half]),
+			this.shape([word, word, word], [half]), this.shape([word, half], [half]), this.shape([word], [half]), this.shape([word, word, half], []), this.shape([word, 0x7b], []),
+			this.shape([half, half, half], []), this.shape([word, word, word], []), this.shape([half], []),
+			this.shape([half], [word]), this.shape([half], []), this.shape([half], []), ...sealed.map((s) => this.shape([half], s.gives ? [word] : [])),
 		];
-		const all = [...this.functions.values()], bodies = [high, swap, fill, misfit].map(vec);
+		const all = [...this.functions.values()], bodies = [high, swap, fill, misfit, ...looking(this.top + argumentBytes), put64, putWide, copy, move(this.mask), limbs(this.mask, this.top + argumentBytes + 64), inverse, swapIf(this.mask), pick(this.mask),
+			...sealed.map((s, i) => (this.used.has(SEALS + i) ? s.code(this.mask, this.top + argumentBytes + 1024) : [0, stop, 0x0b]))].map(vec);
 		for (const f of all) {
-			shapes.push(this.type(f.needs | f.hands, f.gives));
+			shapes.push(f.at === firstCode ? this.shape([word, word], registers(f.gives).map(() => word)) : this.type(f.needs | f.hands, f.gives));
 			bodies.push(this.body(f));
 		}
-		const imports = [2, ...text("env"), ...text("sys"), 0, shapes[0]!, ...text("env"), ...text("memory"), 2, 0, 0];
+		// What the start of the program calls last is its own main. A library runs it again for
+		// the next call, and everything that it has kept is still there. It takes no values, so
+		// a register that it only saves can have any.
+		const own = this.functions.get(firstCode)!.order.flatMap((run) => run.steps).filter((s) => s.callee).pop()!.callee!;
+		shapes.push(this.shape([word, word], []));
+		bodies.push(vec([0, ...registers(own.needs | own.hands).flatMap((r) => (r === RSP ? [...get(0), ...i64(8), add] : r === RBP ? get(1) : r < XMM ? i64(0) : f64(0))),
+			...((own.needs | own.hands) & bit(RSP) ? i64(0) : []), 0x10, ...u(own.index), ...registers(own.gives).map(() => 0x1a), 0x0b]));
+		const imports = [1, ...text("env"), ...text("sys"), 0, shapes[0]!];
+		const constant = (n: number) => [half, 0, ...i32(n), 0x0b];
 		const table = this.pointers.length ? [1, 0, ...i32(1), 0x0b, ...u(this.pointers.length), ...this.pointers.flatMap((f) => u(f.index))] : [0];
 		const data = this.data(all);
-		return Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0].concat(
+		return joined([Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0].concat(
 			section(1, u(this.types.size).concat(this.typeCode)),
 			section(2, imports),
 			section(3, u(bodies.length).concat(shapes.slice(1).flatMap(u))),
 			section(4, [1, 0x70, 0, ...u(this.pointers.length + 1)]),
-			section(7, [1, ...text("main"), 0, ...u(FIRST)]),
+			section(5, [1, 1, ...u(Math.ceil((this.top + fixedBytes) / 65536)), ...u(this.memory / 65536)]),
+			section(6, [3, ...constant(this.top), ...constant(this.mask), ...constant(this.workspace ? 1 : 0)]),
+			section(7, [6, ...text("memory"), 2, 0, ...text("top"), 3, 0, ...text("mask"), 3, 1, ...text("workspace"), 3, 2, ...text("main"), 0, ...u(FIRST), ...text("again"), 0, ...u(bodies.length)]),
 			section(9, table),
-			section(10, u(bodies.length).concat(...bodies)),
-			section(11, u(data.length).concat(...data)),
-		));
+		)), ...large(10, bodies), ...large(11, data)]);
 	}
 	// All of the image except for the instructions
 	data(all: Fn[]) {
@@ -1124,9 +1347,13 @@ class Image {
 		return parts;
 	}
 }
+// Tests let the program end when an address is one of shared memory where none was expected.
+export const strict = { on: false };
 const same = (a: Flags, b: Flags) => a.kind === b.kind && a.w === b.w && a.by === b.by;
 // Whether a condition reads each operand of a comparison only once
 const once = (f: Flags, cc: number) => (f.kind === "sub" ? cc > 1 : f.kind === "logic" || (cc & 14) === 2 || (cc & 14) === 6);
+// The place in linear memory of an address that is not one of shared memory
+const inside = (mask: number) => [wrap, ...(mask === -1 ? [] : [...i32(mask), 0x71])];
 const get = (i: number) => [0x20, i], put = (i: number) => [0x21, i];
 // The high word of an unsigned 128-bit product, from four products of halves
 const half = i64(0xffffffff), up = [...i64(32), shr];
@@ -1158,6 +1385,171 @@ const misfit = [
 	...get(2), ...get(1), 0x7f, ...get(0), ne, 0x0b, 0x0b,
 	0x0b,
 ];
-export function translate(image: Uint8Array) {
-	return new Image(image).module();
+// The place in linear memory of an address of the shared memory, see shared.ts for the table. The
+// host has to see to a page that is not there.
+const crosses = (w: Code) => [...get(0), ...i64(4095), and, wrap, ...w, 0x6a, ...i32(4096), 0x4a];
+const host = (op: number, ...args: Code[]) => [...i64(op), ...args.flat(), ...Array(6 - args.length).fill(i64(0)).flat(), 0x10, SYS];
+const found = (tableAt: number, e: number, writes: number) => {
+	const cell = (n: number, kind = 0x28) => [...i32(0), kind, 0, ...u(tableAt + n)];
+	const slot = e + 1, bits = 21 - writes;
+	// For writing, the bit above the place has to be 0 as well.
+	const page = [...get(0), ...i64(12), shr, ...(writes ? [...i64(1), shl] : [])];
+	return [
+		...get(0), ...i64(12), shr, ...i64(spread), mul, ...cell(8, 0x29), shr, wrap, ...i32(3), 0x74, ...put(slot),
+		0x02, empty, 0x03, empty,
+		...cell(0), ...get(slot), 0x6a, 0x29, 0, 0, 0x22, e, ...i64(bits), shr, ...page, eq, 0x0d, 1,
+		...get(e), zero, 0x04, empty, ...host(LOOK, get(0), i64(writes)), ...put(e), 0x0c, 2, 0x0b,
+		...get(slot), ...i32(8), 0x6a, ...cell(4), 0x71, ...put(slot), 0x0c, 0, 0x0b, 0x0b,
+		...get(e), wrap, ...i32(12), 0x74, ...get(0), wrap, ...i32(4095), 0x71, 0x72,
+	];
+};
+const looking = (tableAt: number) => [
+	[2, 1, 0x7e, 1, 0x7f, ...crosses(get(1)), 0x04, empty, ...host(SPLIT, get(0), [...get(1), widen]), wrap, 0x0f, 0x0b, ...found(tableAt, 2, 0), 0x0b],
+	[2, 1, 0x7e, 1, 0x7f, ...found(tableAt, 1, 1), 0x0b],
+];
+const eight = [...get(2), ...i32(8), 0x46];
+const put64 = [
+	0,
+	...eight, ...crosses(get(2)), 0x45, 0x71, 0x04, empty, ...get(0), 0x10, CHANGED, ...get(1), 0x37, 0, 0, 0x0f, 0x0b,
+	0x03, empty, ...get(0), 0x10, CHANGED, ...get(1), 0x3c, 0, 0,
+	...get(0), ...i64(1), add, ...put(0), ...get(1), ...i64(8), shr, ...put(1), ...get(2), ...i32(1), 0x6b, 0x22, 2, 0x0d, 0, 0x0b,
+	0x0b,
+];
+// Copy a block of memory that may overlap its new place. Everything is read before the first byte
+// is written: the first bytes and the last ones, which can have some in common.
+const start = i32(0), last = (n: number) => [...get(2), ...i32(n), 0x6b];
+const pieces = (load: Code, store: Code, places: Code[]) =>
+	[...places.flatMap((p) => [...get(0), ...p, 0x6a, ...get(1), ...p, 0x6a, ...load]), ...places.flatMap(() => store)];
+const upTo = (least: number, then: Code, others: Code) => [...get(2), ...i32(least), 0x4f, 0x04, empty, ...then, 0x05, ...others, 0x0b];
+const wideLoad = simd(0, 0, 0), wideStore = simd(11, 0, 0);
+const copy = [
+	0,
+	...upTo(65, [...get(0), ...get(1), ...get(2), 0xfc, 10, 0, 0],
+		upTo(33, pieces(wideLoad, wideStore, [start, i32(16), last(16), last(32)]),
+			upTo(16, pieces(wideLoad, wideStore, [start, last(16)]),
+				upTo(8, pieces([0x29, 0, 0], [0x37, 0, 0], [start, last(8)]),
+					upTo(4, pieces([0x28, 0, 0], [0x36, 0, 0], [start, last(4)]),
+						upTo(2, pieces([0x2f, 0, 0], [0x3b, 0, 0], [start, last(2)]),
+							upTo(1, pieces([0x2d, 0, 0], [0x3a, 0, 0], [start]), []))))))),
+	0x0b,
+];
+// The same when one of the places can be in shared memory
+const over = (p: number) => [...get(p), ...i64(4095), and, ...get(2), add, ...i64(4096), gtu, ...get(p), ...i64(44), shr, zero, 0x45, 0x71];
+const placed = (p: number, mask: number, look: Code) => [...get(p), ...i64(44), shr, zero, 0x04, 0x7f, ...get(p), ...inside(mask), 0x05, ...get(p), ...look, 0x0b];
+const move = (mask: number) => [
+	0,
+	...get(2), zero, 0x04, empty, 0x0f, 0x0b,
+	...over(0), ...over(1), 0x72, 0x04, empty, ...host(MOVES, get(0), get(1), get(2)), 0x1a, 0x0f, 0x0b,
+	// The look for the second place can move the first one, but then there is room for it again.
+	...placed(1, mask, [...i32(1), 0x10, SEEN]), 0x1a,
+	...placed(0, mask, [0x10, CHANGED]), ...placed(1, mask, [...i32(1), 0x10, SEEN]), ...get(2), wrap, 0x10, COPY,
+	0x0b,
+];
+const putWide = [
+	0,
+	...crosses(i32(16)), 0x04, empty,
+	...get(0), ...get(1), ...simd(0x1d, 0), ...i32(8), 0x10, PUT, ...get(0), ...i64(8), add, ...get(1), ...simd(0x1d, 1), ...i32(8), 0x10, PUT,
+	0x05, ...get(0), 0x10, CHANGED, ...get(1), ...simd(11, 0, 0), 0x0b,
+	0x0b,
+];
+// The arithmetic of curves and RSA, what __limbs of scripts/ciphers.s does, with the same steps for
+// all numbers of the same size. Here a number has parts of 32 bits, because WebAssembly has no
+// product of 128 bits. The factor of a product stays the same.
+const limbs = (mask: number, room: number) => {
+	const count = 1, steps = 2, values = 3, field = 4, size = 5, out = 6, x = 7, y = 8, i = 9, j = 10, sign = 11, p = 12, b = 13, c = 14, d = 15, q = 16, v = 17;
+	const t = i32(room), low = [...i64(0xffffffff), and], high = [...i64(32), shr], borrow = [...i64(63), shr];
+	const load = (at: Code) => [...at, 0x35, 2, 0], at = (from: Code, k = j) => [...from, ...get(k), 0x6a];
+	const store = (place: Code, value: Code) => [...place, ...value, 0x3e, 2, 0];
+	const set = (to: number, value: Code) => [...value, ...put(to)];
+	const each = (k: number, from: number, body: Code) => [...set(k, i32(from)), 0x03, empty, ...body, ...get(k), ...i32(4), 0x6a, 0x22, k, ...get(size), 0x49, 0x0d, 0, 0x0b];
+	const end = [...t, ...get(size), 0x6a];
+	const register = (n: number) => [...get(values), ...get(steps), 0x2d, 0, n, ...i32(65), 0x6b, ...get(size), 0x6c, 0x6a];
+	const times = (a: Code, by: number, ...more: Code[]) => [...a, ...get(by), mul, ...more.flatMap((m) => [...m, add])];
+	// Take the modulus away, unless the result would be negative.
+	const reduce = [
+		...set(c, i64(0)), ...each(j, 0, set(c, [...load(at(t)), ...load(at(get(p))), sub, ...get(c), sub, ...borrow])),
+		...set(q, [...load(end), ...get(c), sub, ...borrow, ...i64(1), sub]), ...set(c, i64(0)),
+		...each(j, 0, [...set(v, [...load(at(t)), ...load(at(get(p))), ...get(q), and, sub, ...get(c), sub]), ...store(at(get(out)), get(v)), ...set(c, [...get(v), ...borrow])]),
+	];
+	const product = [
+		...t, ...i32(0), ...get(size), ...i32(4), 0x6a, 0xfc, 11, 0,
+		...each(i, 0, [
+			...set(b, load(at(get(x), i))), ...set(v, times(load(get(y)), b, load(t))),
+			...set(q, [...get(v), ...get(field), 0x29, 3, 8, mul, ...low]), ...set(c, [...get(v), ...high]),
+			...set(d, [...times(load(get(p)), q, [...get(v), ...low]), ...high]),
+			...each(j, 4, [
+				...set(v, times(load(at(get(y))), b, load(at(t)), get(c))), ...set(c, [...get(v), ...high]),
+				...set(v, times(load(at(get(p))), q, [...get(v), ...low], get(d))), ...store([...at(t), ...i32(4), 0x6b], get(v)), ...set(d, [...get(v), ...high]),
+			]),
+			...set(v, [...load(end), ...get(c), add, ...get(d), add]), ...store([...end, ...i32(4), 0x6b], get(v)), ...store(end, [...get(v), ...high]),
+		]),
+		...reduce,
+	];
+	const sum = [
+		...set(c, i64(0)),
+		...each(j, 0, [...set(v, [...load(at(get(x))), ...load(at(get(y))), add, ...get(c), add]), ...store(at(t), get(v)), ...set(c, [...get(v), ...high])]),
+		...store(end, get(c)), ...reduce,
+	];
+	const difference = [
+		...set(c, i64(0)),
+		...each(j, 0, [...set(v, [...load(at(get(x))), ...load(at(get(y))), sub, ...get(c), sub]), ...store(at(t), get(v)), ...set(c, [...get(v), ...borrow])]),
+		...set(q, [...i64(0), ...get(c), sub]), ...set(c, i64(0)),
+		...each(j, 0, [...set(v, [...load(at(t)), ...load(at(get(p))), ...get(q), and, add, ...get(c), add]), ...store(at(get(out)), get(v)), ...set(c, [...get(v), ...high])]),
+	];
+	return [
+		2, 12, 0x7f, 5, 0x7e,
+		...set(field, [...argument(0), ...inside(mask)]), ...set(values, [...argument(1), ...inside(mask)]), ...set(count, [...argument(2), wrap]), ...set(steps, [...argument(3), ...inside(mask)]),
+		...get(count), 0x45, 0x04, empty, 0x0f, 0x0b,
+		// The room is a page that the table of shared memory leaves free.
+		...set(size, [...get(field), 0x28, 2, 0, ...i32(8), 0x6c]), ...get(size), ...i32(4000), 0x4b, 0x04, empty, stop, 0x0b,
+		...set(p, [...get(field), ...i32(16), 0x6a]),
+		0x03, empty,
+		...set(out, register(0)), ...set(x, register(1)), ...set(y, register(3)), ...set(sign, [...get(steps), 0x2d, 0, 2]),
+		...get(sign), ...i32(42), 0x46, 0x04, empty, ...product, 0x05, ...get(sign), ...i32(43), 0x46, 0x04, empty, ...sum, 0x05, ...difference, 0x0b, 0x0b,
+		...set(steps, [...get(steps), ...i32(5), 0x6a]), ...get(count), ...i32(1), 0x6b, 0x22, count, 0x0d, 0, 0x0b,
+		// Nothing of a secret stays.
+		...t, ...i32(0), ...get(size), ...i32(4), 0x6a, 0xfc, 11, 0,
+		0x0b,
+	];
+};
+// -1/n modulo 2^64 for an odd number n. Each round doubles the correct bits.
+const inverse = [
+	1, 2, 0x7e,
+	...get(0), 0x29, 3, 0, 0x22, 1, ...put(2),
+	...Array(5).fill([...get(2), ...i64(2), ...get(2), ...get(1), mul, sub, mul, ...put(2)]).flat(),
+	...i64(0), ...get(2), sub, 0x0b,
+];
+const argument = (n: number, mask?: number) => [...get(0), 0x29, 3, 8 * n, ...(mask === undefined ? [] : inside(mask))];
+// Exchange two numbers when the bit is 1, with the same steps either way.
+const swapIf = (mask: number) => {
+	const words = 1, a = 2, b = 3, all = 4, x = 5, y = 6, both = 7, step = (p: number) => [...get(p), ...i32(8), 0x6a, ...put(p)];
+	return [
+		2, 3, 0x7f, 4, 0x7e,
+		...argument(0), wrap, ...put(words), ...argument(1, mask), ...put(b), ...argument(2, mask), ...put(a), ...i64(0), ...argument(3), sub, ...put(all),
+		0x03, empty,
+		...get(a), 0x29, 3, 0, 0x22, x, ...get(b), 0x29, 3, 0, 0x22, y, xor, ...get(all), and, ...put(both),
+		...get(a), ...get(x), ...get(both), xor, 0x37, 3, 0, ...get(b), ...get(y), ...get(both), xor, 0x37, 3, 0,
+		...step(a), ...step(b), ...get(words), ...i32(1), 0x6b, 0x22, words, 0x0d, 0, 0x0b,
+		0x0b,
+	];
+};
+// Copy one entry of a table and read all of them.
+const pick = (mask: number) => {
+	const out = 1, size = 2, count = 3, table = 4, i = 5, j = 6, index = 7, all = 8;
+	const place = [...get(out), ...get(j), 0x6a], next = [...get(j), ...i32(8), 0x6a, 0x22, j, ...get(size), 0x49, 0x0d, 0, 0x0b];
+	return [
+		2, 6, 0x7f, 2, 0x7e,
+		...argument(0, mask), ...put(out), ...argument(1), wrap, ...i32(3), 0x74, ...put(size), ...argument(2), ...put(index), ...argument(3), wrap, ...put(count), ...argument(4, mask), ...put(table),
+		...get(out), ...i32(0), ...get(size), 0xfc, 11, 0,
+		0x03, empty,
+		// All ones for the wanted entry
+		...i64(0), ...get(i), widen, ...get(index), eq, widen, sub, ...put(all), ...i32(0), ...put(j),
+		0x03, empty, ...place, ...place, 0x29, 3, 0, ...get(table), ...get(j), 0x6a, 0x29, 3, 0, ...get(all), and, or, 0x37, 3, 0, ...next,
+		...get(table), ...get(size), 0x6a, ...put(table), ...get(i), ...i32(1), 0x6a, 0x22, i, ...get(count), 0x49, 0x0d, 0, 0x0b,
+		0x0b,
+	];
+};
+// memory is how many bytes the program can have, up to 4 GiB.
+export function translate(image: Uint8Array, memory = usual) {
+	return new Image(image, memory).module();
 }

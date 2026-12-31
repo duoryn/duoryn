@@ -1,6 +1,6 @@
 // Built-in functions for TLS and the machine code beneath them.
 fn cipherName(id: Int) -> Bool uses workspace {
-    if named(id, "digest") || named(id, "sponge") || named(id, "keyedDigest") || named(id, "stretchedKey") || named(id, "sealBytes") || named(id, "openBytes") { return true }
+    if named(id, "digest") || named(id, "sponge") || named(id, "argonFill") || named(id, "keyedDigest") || named(id, "stretchedKey") || named(id, "sealBytes") || named(id, "openBytes") { return true }
     if named(id, "curveKey") || named(id, "curveShared") || named(id, "curveVerify") || named(id, "rsaPower") || named(id, "pemBlocks") { return true }
     if named(id, "curveSign") || named(id, "edwardsKey") || named(id, "edwardsSum") || named(id, "edwardsVerify") || named(id, "rsaSecretPower") { return true }
     return named(id, "cipherSuites") || named(id, "secureConnection") || named(id, "alertConnection") || named(id, "keptCertificates")
@@ -16,6 +16,11 @@ fn cipherCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "sponge") && sig == 1141 {
         effect(64)
         runtime("__sponge")
+        return 4
+    }
+    if named(id, "argonFill") && sig == 4111 {
+        effect(64)
+        runtime("__argonFill")
         return 4
     }
     if named(id, "keyedDigest") && sig == 144 {
@@ -516,6 +521,33 @@ fn cipherPrimitive(id: Int, signature: Int) -> Int uses workspace, console {
         emit("0f1f84002c001503595e584889ca48c1ea03740ff2480f38f1064883c60848ffca75f183e107740cf20f38f00648ffc6")
         emit("ffc975f4")
         return 1
+    }
+    // A block of Argon2 from two others. __argonMix(to, a, b, work, keep) writes 1024 bytes, together
+    // with what stands there when keep is 1. The 1024 bytes at work are free.
+    if named(id, "__argonMix") {
+        checkType(signature, 11111)
+        emit("0f1f8400e503160558595a5e5f48f7d8664c0f6ec866450f6cc94531c0f3420f6f0406f3420f6f0c02660fefc1f3420f")
+        emit("6f0c07f3420f7f040166410fdbc9660fefc1f3420f7f04074983c0104981f80004000075c841ba10000000be80000000")
+        emit("4989c94f8d1c5241b8080000004b8d0491f3410f6f01f3430f6f0c11f3430f6f1451f3430f6f1c19f30f6f20f3420f6f")
+        emit("2c10f3420f6f3450f3420f6f3c1866440f6fc066440ff4c2660fd4c266450fd4c066410fd4c0660feff0660f70f6b166")
+        emit("440f6fc466440ff4c6660fd4e666450fd4c066410fd4e0660fefd466440f6fc2660f73d21866410f73f02866410febd0")
+        emit("66440f6fc066440ff4c2660fd4c266450fd4c066410fd4c0660feff0f20f70f639f30f70f63966440f6fc466440ff4c6")
+        emit("660fd4e666450fd4c066410fd4e0660fefd466440f6fc266410f73d03f660fd4d266410febd066440f6fc166440ff4c3")
+        emit("660fd4cb66450fd4c066410fd4c8660feff9660f70ffb166440f6fc566440ff4c7660fd4ef66450fd4c066410fd4e866")
+        emit("0fefdd66440f6fc3660f73d31866410f73f02866410febd866440f6fc166440ff4c3660fd4cb66450fd4c066410fd4c8")
+        emit("660feff9f20f70ff39f30f70ff3966440f6fc566440ff4c7660fd4ef66450fd4c066410fd4e8660fefdd66440f6fc366")
+        emit("410f73d03f660fd4db66410febd866440f6fc2660fc6d30166410fc6d80166440f6fc7660fc6fe0166410fc6f0016644")
+        emit("0f6fc066440ff4c2660fd4c266450fd4c066410fd4c0660feff8660f70ffb166440f6fc566440ff4c7660fd4ef66450f")
+        emit("d4c066410fd4e8660fefd566440f6fc2660f73d21866410f73f02866410febd066440f6fc066440ff4c2660fd4c26645")
+        emit("0fd4c066410fd4c0660feff8f20f70ff39f30f70ff3966440f6fc566440ff4c7660fd4ef66450fd4c066410fd4e8660f")
+        emit("efd566440f6fc266410f73d03f660fd4d266410febd066440f6fc166440ff4c3660fd4cb66450fd4c066410fd4c8660f")
+        emit("eff1660f70f6b166440f6fc466440ff4c6660fd4e666450fd4c066410fd4e0660fefdc66440f6fc3660f73d31866410f")
+        emit("73f02866410febd866440f6fc166440ff4c3660fd4cb66450fd4c066410fd4c8660feff1f20f70f639f30f70f6396644")
+        emit("0f6fc466440ff4c6660fd4e666450fd4c066410fd4e0660fefdc66440f6fc366410f73d03f660fd4db66410febd86644")
+        emit("0f6fc3660fc6da0166410fc6d00166440f6fc6660fc6f70166410fc6f801f3410f7f01f3430f7f0c11f3430f7f1c51f3")
+        emit("430f7f1419f30f7f20f3420f7f2c10f3420f7f3c50f3420f7f34184901f141ffc80f85b6fcffff4987f24181fa800000")
+        emit("000f8499fcffff4531c0f3420f6f0401f3420f6f0c07660fefc1f3420f7f04074983c0104981f80004000075dd")
+        return 0
     }
     // Generated code ends here.
     return -1

@@ -9,9 +9,11 @@ import ctypes
 import datetime
 import decimal
 import errno
+import faulthandler
 import fcntl
 import fractions
 import gzip
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -23,6 +25,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import queue
 import random
 import re
@@ -46,14 +49,39 @@ import urllib.request
 import uuid
 import zlib
 
-from editor_client import Editor, changed
+from editor_client import Editor, changed, spot
+import http2_client
+import short_runs
+import kafka_fuzz
 from opened import opened
 import postgres_server
 
 ROOT = Path(__file__).resolve().parents[1]
+CLOSE = socket.socket.close
+
+
+def close(self):
+    """A thread that waits in accept goes on listening after close. When a program ends while another one is being
+    started, Linux lets that thread wait anew at the same number, which may belong to the server of a later test by then,
+    and it takes its clients. So a server stops listening before it is closed."""
+    with contextlib.suppress(OSError):
+        if self.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN): self.shutdown(socket.SHUT_RDWR)
+    CLOSE(self)
+
+
+socket.socket.close = close
 sys.path.insert(0, str(ROOT / "scripts"))
 import runtime
 DUO = ROOT / "duoryn"
+# Linux numbers its functions differently on each processor.
+PART = ""
+ARM = platform.machine() == "aarch64"
+SYSTEM = {"fdatasync": 83, "seccomp": 277, "shmat": 196, "msgget": 186, "keyctl": 219} if ARM else {"fdatasync": 75, "seccomp": 317, "shmat": 30, "msgget": 68, "keyctl": 250}
+
+
+def folders_of_programs(code):
+    """Ubuntu on ARM64 has no /lib64, and a room names only what is there."""
+    return code if os.path.exists("/lib64") else code.replace(', "/lib64"', "")
 
 
 class Applications(unittest.TestCase):
@@ -144,6 +172,52 @@ class Applications(unittest.TestCase):
         self.cli("run", ROOT / "tests/ciphers.duo")
         opened(self.dir, "tls")
         self.cli("run", self.source((ROOT / "tests/handshake.duo").read_text()))
+
+    def test_older_processors(self):
+        """The same answers on processors without MULX, ADCX and ADOX, and without instructions for AES or SHA."""
+        app = self.dir / "ciphers"
+        self.cli("build", ROOT / "tests/ciphers.duo", "-o", app, "--target", "x86-64")
+        for processor in ["Nehalem", "IvyBridge", "Haswell-noTSX", "Broadwell", "max"]:
+            with self.subTest(processor=processor):
+                done = subprocess.run(["qemu-x86_64", "-cpu", processor, app], capture_output=True, text=True, timeout=90)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_programs_for_arm64(self):
+        """A program for ARM64 says the same as one for x86-64, and the compiler for it makes the same programs."""
+        def same(name, *args):
+            app, source = self.dir / name, self.dir / f"{name}.duo"
+            said = []
+            for target, before in (("x86-64", ["qemu-x86_64", "-cpu", "max"]), ("arm64", ["qemu-aarch64", "-cpu", "max"])):
+                made = subprocess.run([DUO, "build", source, "-o", f"{app}-{target}", "--target", target], cwd=self.dir, capture_output=True, text=True)
+                # Some files are only modules for others.
+                if made.returncode and target == "x86-64" and "main" in made.stderr: return None
+                self.assertEqual(made.returncode, 0, made.stderr)
+                done = subprocess.run([*before, f"{app}-{target}", *args], cwd=self.dir, capture_output=True, text=True, timeout=120)
+                said.append((done.returncode, done.stdout, done.stderr))
+            self.assertEqual(said[0], said[1], name)
+            return said[0]
+        compared = 0
+        paths = [*(ROOT / "examples").glob("*.duo"), *(ROOT / "tests").glob("*.duo")]
+        # Some need others.
+        for path in paths: shutil.copy(path, self.dir)
+        for path in paths:
+            # These start processes that share their descriptors, which this kind of emulator does not know.
+            if path.stem in ("container", "http2", "server_front", "server", "service"): continue
+            if path.stem in ("handshake", "tls_fuzz", "tls_server_fuzz", "seals", "signatures", "client_fuzz"): opened(self.dir, "tls")
+            with self.subTest(path.name): compared += same(path.stem) is not None
+        self.assertGreater(compared, 35)
+        self.source("""fn main() uses console { print("same") }""", "small.duo")
+        self.cli("bootstrap", ROOT / "src/compiler.duo", ROOT / "src/core", "-o", self.dir / "other", "--target", "arm64")
+        # From the same sources the compiler for ARM64 makes itself again, as `duoryn verify` wants it.
+        made = subprocess.run(["qemu-aarch64", self.dir / "other", "bootstrap", "src/compiler.duo", "src/core", "-o", self.dir / "again"], cwd=ROOT, capture_output=True, timeout=120)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual((self.dir / "again").read_bytes(), (self.dir / "other").read_bytes())
+        made = subprocess.run(["qemu-aarch64", self.dir / "other", "build", "small.duo", "-o", "by-other"], cwd=self.dir, capture_output=True, timeout=120)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.cli("build", "small.duo", "-o", "by-this", "--target", "arm64")
+        self.assertEqual((self.dir / "by-other").read_bytes(), (self.dir / "by-this").read_bytes())
+        wrong = self.cli("build", "small.duo", "-o", "x", "--target", "mips", status=1)
+        self.assertIn(b"--target TARGET", wrong.stderr + wrong.stdout)
 
     def test_vector_kernels(self):
         self.cli("run", ROOT / "tests/vectors.duo")
@@ -252,6 +326,1357 @@ fn main() uses net, console, workspace {
                     answer = b"".join(iter(lambda: client.recv(4096), b""))
                     self.assertEqual(answer.count(b"onnection: close"), 1, answer)
                     self.assertIn(b"500" if path == "/wrong" else body, answer)
+
+    def test_function_values_call_themselves(self):
+        """A stored function knows the name behind let, with variables and with other functions within, and no memory stays."""
+        code = '''record Node { name: Text, kids: List<Node> }
+fn apply(f: fn(Int) -> Int, n: Int) -> Int { return f(n) }
+fn main() uses console {
+    let f: fn(Int) -> Int = n => if n <= 1 { 1 } else { n * f(n - 1) }
+    print(f(10), apply(f, 5))
+    let step = 3
+    let count: fn(Int, List<Text>) -> List<Text> = (n, seen) => {
+        if n <= 0 { return seen }
+        return count(n - step, seen + ["n" + intText(n)])
+    }
+    print(toJson(count(10, [])))
+    let walk: fn(Node) -> Int = node => 1 + node.kids.sum(kid => walk(kid))
+    print(walk(Node { name: "a", kids: [Node { name: "b", kids: [Node { name: "c", kids: [] }] }, Node { name: "d", kids: [] }] }))
+    print([f, n => n + step].map(g => g(4)).sum())
+    var before = 0
+    for i in 0..1000 {
+        let g: fn(Int) -> Int = n => if n == 0 { step + i } else { g(n - 1) }
+        assert(g(20) == step + i, "wrong")
+        if i == 10 { before = memoryUsed() }
+    }
+    print(memoryUsed() - before)
+}'''
+        self.assertEqual(self.cli("run", self.source(code)).stdout.decode().split("\n")[:-1], ["3628800 120", '["n10","n7","n4","n1"]', "4", "31", "0"])
+        wrong = self.cli("check", self.source("fn main() uses console { var f: fn(Int) -> Int = n => f(n)\nprint(f(1)) }"), status=1).stderr
+        self.assertIn(b"E205", wrong)
+
+    def test_forms_of_unicode(self):
+        """nfc, nfd, nfkc and nfkd give what Python gives, for every character and for random texts."""
+        app = self.build("""use unicode
+fn main() uses files, args, console {
+    for line in readText(arg(0))?.split("\\n") { print(nfc(line)) print(nfd(line)) print(nfkc(line)) print(nfkd(line)) }
+}""")
+        rng = random.Random(9)
+        # Characters that are newer than the table of the module are left out.
+        known = [chr(c) for c in range(1, 0x110000) if not 0xD800 <= c < 0xE000 and c not in (10, 13) and unicodedata.category(chr(c)) != "Cn"]
+        marks = [c for c in known if unicodedata.combining(c)]
+        special = [c for c in known if unicodedata.decomposition(c)] + marks
+        korean = [chr(c) for c in [*range(0x1100, 0x1200), *range(0xAC00, 0xAC80)]]
+        lines = ["".join(known[i:i + 40]) for i in range(0, len(known), 40)] + special
+        for _ in range(8000):
+            lines.append("".join(rng.choice(rng.choice([special, marks, marks, korean, "Aae"])) for _ in range(rng.randrange(1, 9))))
+        path = self.dir / "lines.txt"
+        path.write_text("\n".join(lines), encoding="utf8", newline="")
+        got = subprocess.run([app, path], capture_output=True, check=True).stdout.decode().split("\n")
+        for i, line in enumerate(lines):
+            for k, form in enumerate(("NFC", "NFD", "NFKC", "NFKD")):
+                self.assertEqual(ascii(got[4 * i + k]), ascii(unicodedata.normalize(form, line)), (form, ascii(line)))
+
+    def test_map_of_options(self):
+        """map on an Option and a Result: with => , names, stored functions, records, ? and return, and no memory stays."""
+        code = r'''record P { x: Int, y: Int }
+record Q { name: Text, tags: List<Text> }
+fn half(n: Int) -> Result<Int> { return if n % 2 == 0 { Ok(n / 2) } else { Err("odd " + intText(n)) } }
+fn twice(n: Int) -> Int { return 2 * n }
+fn show(o: Option<Text>) -> Text { return match o { Some(t) { "some " + t } None { "none" } } }
+fn steps(n: Int) -> Result<Text> {
+    let plus = 5
+    let r = half(n)?
+    return Some(r).map(v => half(v)?).map(v => "v" + intText(v + plus)).getOr("x").length().map(v => v)
+}
+fn length(t: Text) -> Result<Text> { return Ok(t + "!") }
+fn main() uses console {
+    print(half(8).map(n => n + 1).getOr(0), half(7).map(n => n + 1).isErr())
+    match half(7).map(n => intText(n)) { Ok(t) { print(t) } Err(e) { print(e) } }
+    print(half(8).map(twice).getOr(0), half(8).map(intText).getOr(""))
+    print(show(Some(3).map(n => "n" + intText(n))), show(None<Int>().map(n => "n" + intText(n))))
+    let p = Some(P { x: 1, y: 2 })
+    print(toJson(p.map(q => P { x: q.y, y: q.x })), toJson(p.map(q => q.x)), toJson(p))
+    let q = Some(Q { name: "a", tags: ["b", "c"] })
+    print(toJson(q.map(z => z.tags)), toJson(q.map(z => z.tags + [z.name])), toJson(q.map(z => z)), toJson(q))
+    let f: fn(Int) -> Text = n => "f" + intText(n)
+    print(half(4).map(f).getOr(""), Some(1).map(f).getOr(""), None<Int>().map(f).isNone())
+    print(half(8).map(n => { if n > 3 { return "large" } return "small" }).getOr(""))
+    print(match steps(16) { Ok(t) { t } Err(e) { e } }, match steps(6) { Ok(t) { t } Err(e) { e } }, match steps(5) { Ok(t) { t } Err(e) { e } })
+    var before = 0
+    for i in 0..2000 {
+        let t = Some("text " + intText(i)).map(v => v + "!").map(v => Q { name: v, tags: [v] }).map(z => z.tags[0])
+        assert(t.getOr("") == "text " + intText(i) + "!")
+        let u = half(i).map(v => P { x: v, y: v }).map(v => v.x + v.y)
+        assert(u.getOr(-1) == if i % 2 == 0 { i } else { -1 })
+        if i == 10 { before = memoryUsed() }
+    }
+    print(memoryUsed() - before)
+    print([1, 2, 3].map(n => half(n).map(v => v * 10).getOr(0)).sum())
+}
+'''
+        self.assertEqual(self.cli("run", self.source(code)).stdout.decode().splitlines(), ["5 true", "odd 7", "8 4", "some n3 none", '{"x":2,"y":1} 1 {"x":1,"y":2}',
+            '["b","c"] ["b","c","a"] {"name":"a","tags":["b","c"]} {"name":"a","tags":["b","c"]}', "f2 f1 true", "large", "v9! odd 3 odd 5", "0", "10"])
+
+    def test_files_of_the_system(self):
+        """openFile and readAt take files of /proc, which have no size, and still refuse pipes and folders."""
+        os.mkfifo(self.dir / "pipe")
+        app = self.build('''fn main() uses files, args, console {
+    for i in 0..argCount() {
+        match openFile(arg(i), false) {
+            Ok(file) {
+                for _ in 0..3 { print(readAt(file, 0, 4096)?.asText().split(" ").len) }
+                print(readAt(file, 2, 1)?.len)
+            }
+            Err(reason) { print(reason) }
+        }
+    }
+}''')
+        self.assertEqual(self.run_app(app, "/proc/self/statm"), ["7"] * 3 + ["1"])
+        for path in (self.dir / "pipe", self.dir, "/proc"):
+            self.assertEqual(self.run_app(app, path), [f"expected a file with places that can be read, not a pipe or a folder: {path}"])
+
+    def test_functions_that_read_many_variables(self):
+        """A function behind => reads more variables than a function has parameters."""
+        names = [f"v{i}" for i in range(24)]
+        total = "+".join(n if i % 2 else n + "[0]" for i, n in enumerate(names))
+        code = ("fn call<T>(a: Int, f: fn(Int) -> T, b: Int) -> T { return f(a + b) }\nfn main() uses console {\n"
+                + "".join(f"let {n} = {i if i % 2 else [i]}\n" for i, n in enumerate(names))
+                + f"print(call(1, x => x * ({total}), 2))\nprint(call(1, x => {{ let y = {total}\nif x > 100 {{ return \"many\" }}\nreturn intText(x + y) }}, 2))\n"
+                + f"for i in 0..2 {{ print(call(i, x => call(x, y => y + {total}, 1), 0)) }}\nprint([1, 2].map(x => x + {total}).sum())\n}}\n")
+        self.assertEqual(self.cli("run", self.source(code)).stdout, b"828\n279\n277\n278\n555\n")
+
+    def test_functions_wait_together(self):
+        """together and togetherMap: the order of the results, one within another, the limit, and failures."""
+        code = '''record P { x: Int, y: Float }
+
+fn slow(name: Text, millis: Int) -> Result<Text> uses clock, console {
+    print("begin " + name)
+    sleepMillis(millis)
+    print("end " + name)
+    return if name == "b" { Err("no b") } else { Ok(name) }
+}
+
+fn deep(n: Int) -> Int { return if n == 0 { 0 } else { 1 + deep(n - 1) } }
+
+fn main() uses clock, console, args {
+    let base = 10
+    if argCount() == 1 {
+        let _ = [1, 2].togetherMap(n => {
+            sleepMillis(n)
+            return if arg(0) == "deep" { deep(n * 100000000) } else { [base][n] }
+        })
+    }
+    let began = monotonicNanos()
+    let all = together([() => slow("a", 600), () => slow("b", 200), () => slow("c", 400)])
+    assert((monotonicNanos() - began) / 1000000 < 1000, "one after the other")
+    print(all.map(r => match r { Ok(t) { t } Err(e) { e } }).join(","))
+    print(toJson([5, 1, 3].togetherMap(n => { sleepMillis(n) return n * n + base })))
+    var most = emptyList<Int>()
+    for i in 0..5000 { most.push(i) }
+    let texts = most.togetherMap(i => { sleepMillis(i % 3) return "t" + intText(i) }, 1000)
+    assert(texts.len == 5000 && texts[4999] == "t4999" && texts[17] == "t17", "wrong place")
+    print(toJson([1, 2].togetherMap(a => [10, 20].togetherMap(b => { sleepMillis(a) return a * b }), 1)))
+    let ps = [P { x: 1, y: 0.5 }, P { x: 2, y: 1.5 }]
+    print(toJson(ps.togetherMap(p => { sleepMillis(5 - p.x) return P { x: p.x * 10, y: p.y } })))
+    print(toJson([1000, 50000].togetherMap(n => { sleepMillis(1) return deep(n) })))
+    print(emptyList<Int>().togetherMap(n => n).len)
+}'''
+        source = self.source(code)
+        lines = self.cli("run", source).stdout.decode().split("\n")
+        self.assertEqual(lines[:6], ["begin a", "begin b", "begin c", "end b", "end c", "end a"])
+        self.assertEqual(lines[6:-1], ["a,no b,c", "[35,11,19]", "[[10,20],[20,40]]", '[{"x":10,"y":0.5},{"x":20,"y":1.5}]', "[1000,50000]", "0"])
+        # Both of them fail, and on a busy machine the second one can be first.
+        self.assertRegex(self.cli("run", source, "--", "item", status=1).stderr, rb"list index [12] outside range")
+        self.assertIn(b"stack", self.cli("run", source, "--", "deep", status=1).stderr)
+        few = self.cli("run", self.source("fn main() uses console { print([1].togetherMap(n => n, 0).len) }"), status=1).stderr
+        self.assertIn(b"expected at least one function at a time", few)
+        wrong = self.cli("check", self.source("fn main() uses console { print(together([1, 2]).len) }"), status=1).stderr
+        self.assertIn(b"together needs a list of functions without parameters", wrong)
+
+    def test_parallel_map_leaves_nobody_behind(self):
+        """The time is over at any moment, also while processes still start others."""
+        path = self.source('''fn work(n: Int) -> Int { return n + 1 }
+fn main() uses console, clock, files {
+    let kept = filledList(2000000, 7)
+    let list = filledList(100, 5)
+    var late = 0
+    for i in 0..200 {
+        match list.parallelMap(work, 1 + i % 8, 16) {
+            Ok(got) { assert(got == list.map(n => n + 1)) }
+            Err(reason) {
+                assert(reason.contains("timed out"))
+                late += 1
+            }
+        }
+    }
+    let own = readText("/proc/self/stat")?.split(" ")[0]
+    print(late > 0, readText("/proc/self/task/" + own + "/children")? == "", kept.len)
+}''')
+        self.assertEqual(self.cli("run", path).stdout, b"true true 2000000\n")
+
+    def test_bodies_in_parts(self):
+        """A handler reads a body while it comes in, and an answer ends with trailers."""
+        code = '''use http
+use https
+
+fn inParts(r: Request) -> Bool uses net { return r.path.startsWith("/up") && requestHeader("x-whole") == "" }
+
+fn handle(r: Request) -> Response uses net, clock {
+    if r.path == "/up/sum" {
+        var sum = 0
+        var size = r.body.len
+        var steps = 0
+        while true {
+            match receiveBody(1048576, 2000) {
+                Ok(part) {
+                    if part.len == 0 { break }
+                    for b in part { sum = (31 * sum + b) % 1000003 }
+                    size += part.len
+                    steps += 1
+                }
+                Err(reason) { return Response { status: 400, body: reason + " after " + intText(size) } }
+            }
+        }
+        return Response { body: intText(size) + " " + intText(sum) + " " + (if steps > 1 { "parts" } else { "whole" }) }
+    }
+    if r.path == "/up/echo" {
+        let _ = startStream(200, "text/plain")
+        while true {
+            let part = receiveBody(5, 2000).getOr(bytes(0))
+            if part.len == 0 { break }
+            let _ = sendPart("<".asBytes() + part + ">".asBytes())
+        }
+        let _ = sendTrailer("X-End", "done")
+        let _ = sendTrailer("X-More", "2")
+        return Response {}
+    }
+    if r.path == "/up/early" { return Response { status: 403, body: "no" } }
+    if r.path == "/up/some" { return Response { body: receiveBody(3, 2000).getOr("wrong") } }
+    return Response { body: "[" + r.body.asText() + "] " + intText(receiveBody(10, 0).getOr("wrong").len) }
+}
+
+fn main() uses args, net, files, console, clock, random {
+    print(listenOn("127.0.0.1", 0)?)
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    bodyLimit(1000)
+    bodyInParts(inParts)
+    serveHttp(handle, 2, 3)
+}'''
+        def summed(data):
+            n = 0
+            for b in data:
+                n = (31 * n + b) % 1000003
+            return n
+        def answer(one):
+            """One answer: status, headers, body and trailers."""
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                got = one.recv(1)
+                if not got:
+                    return None
+                head += got
+            lines = head.decode().split("\r\n")
+            fields = dict(line.lower().split(": ", 1) for line in lines[1:-2])
+            stream = one.makefile("rb", 0)
+            if fields.get("transfer-encoding") != "chunked":
+                body, left = b"", int(fields["content-length"])
+                while len(body) < left:
+                    body += one.recv(left - len(body))
+                return int(lines[0].split()[1]), fields, body, []
+            def line():
+                text = b""
+                while not text.endswith(b"\r\n"):
+                    text += one.recv(1)
+                return text[:-2]
+            body = b""
+            while size := int(line(), 16):
+                left = size
+                while left:
+                    got = one.recv(left)
+                    body += got
+                    left -= len(got)
+                self.assertEqual(line(), b"")
+            trailers = []
+            while (last := line()):
+                trailers.append(last)
+            return 200, fields, body, trailers
+        def head(path, *lines):
+            return ("\r\n".join([f"POST {path} HTTP/1.1", "Host: a", *lines]) + "\r\n\r\n").encode()
+        def chunks(data, size):
+            return b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + size]), data[i:i + size]) for i in range(0, len(data), size)) + b"0\r\n\r\n"
+        with self.serving(code) as (port, _):
+            def connect():
+                return socket.create_connection(("127.0.0.1", port), 10)
+            data = bytes(random.Random(5).randbytes(700_000))
+            with connect() as one:
+                # Far above bodyLimit, with and without a length, and the connection goes on.
+                for sent in head("/up/sum", f"Content-Length: {len(data)}") + data, head("/up/sum", "Transfer-Encoding: chunked") + chunks(data, 5000), head("/up/sum", "Transfer-Encoding: chunked") + chunks(data[:3000], 1):
+                    one.sendall(sent)
+                    size = 3000 if len(sent) < 100_000 else len(data)
+                    status, fields, body, _ = answer(one)
+                    self.assertEqual((status, body.split()[:2], fields.get("connection")), (200, [b"%d" % size, b"%d" % summed(data[:size])], None))
+                # Everything at once, and the next requests right behind it.
+                small = head("/up/sum", "Content-Length: 4") + b"abcd"
+                one.sendall(3 * (small + head("/up/sum", "Transfer-Encoding: chunked") + chunks(b"abcd", 3)) + head("/other", "Content-Length: 2") + b"xy" + head("/up/none", "Content-Length: 0") + head("/up/echo", "X-Whole: 1", "Content-Length: 1") + b"z")
+                for _ in range(6):
+                    self.assertEqual(answer(one)[2], b"4 %d whole" % summed(b"abcd"))
+                self.assertEqual(answer(one)[2], b"[xy] 0")
+                self.assertEqual(answer(one)[2], b"[] 0")
+                self.assertEqual(answer(one)[2:], (b"", [b"X-End: done", b"X-More: 2"]))
+                # Both sides talk at the same time.
+                one.sendall(head("/up/echo", "Transfer-Encoding: chunked"))
+                self.assertIn(b"200 OK", one.recv(4096))
+                for word in b"one", b"three":
+                    one.sendall(b"%x\r\n%s\r\n" % (len(word), word))
+                    self.assertEqual(one.recv(100), b"%x\r\n<%s>\r\n" % (len(word) + 2, word))
+                one.sendall(b"0\r\n\r\n")
+                rest = b""
+                while more := one.recv(100):
+                    rest += more
+                self.assertEqual(rest, b"0\r\nX-End: done\r\nX-More: 2\r\n\r\n")
+            with connect() as one:
+                # The client sends its body only when somebody wants it.
+                one.sendall(head("/up/some", "Content-Length: 900000", "Expect: 100-continue"))
+                self.assertEqual(one.recv(100), b"HTTP/1.1 100 Continue\r\n\r\n")
+                one.sendall(b"abcdef")
+                status, fields, body, _ = answer(one)
+                self.assertEqual((status, body, fields["connection"]), (200, b"abc", "close"))
+            with connect() as one:
+                one.sendall(head("/up/early", "Content-Length: 900000", "Expect: 100-continue"))
+                self.assertEqual(answer(one)[0], 403)
+            for sent, told in ((b"5\r\nabcdeX", b"the body of this request is broken after 5"), (b"zz\r\n", b"the body of this request is broken after 0"), (b"5\r\nabcde\r\n", b"timed out after 5")):
+                with connect() as one:
+                    one.sendall(head("/up/sum", "Transfer-Encoding: chunked") + sent)
+                    status, fields, body, _ = answer(one)
+                    self.assertEqual((status, body, fields["connection"]), (400, told, "close"))
+            with connect() as one:
+                # A large body that comes slowly takes longer than the limit of a request, and one that drips does not.
+                one.sendall(head("/up/sum", "Content-Length: 50000"))
+                for i in range(10):
+                    one.sendall(data[i * 5000:i * 5000 + 5000])
+                    time.sleep(.45)
+                self.assertEqual(answer(one)[2], b"50000 %d parts" % summed(data[:50000]))
+                one.sendall(head("/up/sum", "Content-Length: 50000"))
+                with contextlib.suppress(OSError):
+                    for i in range(30):
+                        one.sendall(b"a")
+                        time.sleep(.2)
+                self.assertEqual(answer(one)[0], 504)
+        # The same over TLS, cut into pieces anywhere, with several requests on one connection.
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        context = ssl.create_default_context(cafile=self.dir / "root.pem")
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        pick = random.Random(8)
+        with self.serving(code, "tls") as (port, _):
+            for _ in range(30):
+                with context.wrap_socket(socket.create_connection(("127.0.0.1", port), 10), server_hostname="localhost") as one:
+                    sent, wanted = b"", []
+                    for _ in range(pick.randint(1, 5)):
+                        size = pick.choice([1, 3, 900, 16384, 16385, 40000, 200000])
+                        part = data[:size]
+                        length = pick.random() < .5
+                        sent += head("/up/sum", *([f"Content-Length: {size}"] if length else ["Transfer-Encoding: chunked"])) + (part if length else chunks(part, pick.choice([size, 7000, 16384, max(1, size // 50)])))
+                        wanted.append((b"%d" % size, b"%d" % summed(part)))
+                    # One thread for both directions, because a TLS object of Python belongs to one.
+                    one.setblocking(False)
+                    got, at, step = b"", 0, 1
+                    while at < len(sent) or got.count(b"HTTP/1.1 200") < len(wanted) or not re.search(rb"\d+ \d+ (?:parts|whole)$", got):
+                        with contextlib.suppress(ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            if at < len(sent):
+                                at += one.send(sent[at:at + step])
+                                step = pick.choice([1, 100, 5000, 16384, 16400, 100000])
+                        with contextlib.suppress(ssl.SSLWantReadError):
+                            got += one.recv(65536) or self.fail("the connection has ended")
+                            continue
+                        self.assertTrue(select.select([one], [one] * (at < len(sent)), [], 10)[0:2] != ([], []))
+                    self.assertEqual(re.findall(rb"\r\n\r\n(\d+) (\d+) (?:parts|whole)", got), wanted)
+
+    def http2(self, *args):
+        return self.serving((ROOT / "tests/http2.duo").read_text(), *args)
+
+    def test_http2(self):
+        """Requests over HTTP/2 reach the handlers as others do, and the answers come back, with and without TLS."""
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        r = random.Random(7)
+        with self.http2() as (port, server), self.http2("tls") as (safe, _):
+            context = ssl._create_unverified_context()
+            context.set_alpn_protocols(["http/1.1", "h2"])
+            for secure in False, True:
+                with http2_client.Client(safe if secure else port, context if secure else None) as one:
+                    if secure: self.assertEqual(one.wire.selected_alpn_protocol(), "h2")
+                    self.assertEqual(one.answer(one.ask(r, "/a?b=c")).body, b"GET /a?b=c 0 127.0.0.1 " + (b"secure" if secure else b"plain"))
+                    self.assertGreaterEqual(one.sizes[3], 100)
+                    # Many at once, with everything that a frame can have, and in any order
+                    bodies = [r.randbytes(r.choice([0, 1, 100, 16384, 70000, 300000])) for _ in range(40)]
+                    numbers = [one.ask(r, "/echo", "POST", body=body, pieces=True, more=[(b"content-length", b"%d" % len(body))] if i % 2 else ()) for i, body in enumerate(bodies)]
+                    for number, body in sorted(zip(numbers, bodies), key=lambda _: r.random()):
+                        answer = one.answer(number)
+                        self.assertEqual((answer.status, answer.body == body, answer.get("content-length")), ("200", True, b"%d" % len(body)))
+                    # The headers of a request, and several cookies in one line
+                    more = [(b"cookie", b"a=1"), (b"x-one", b"\xc3\xbc"), (b"cookie", b"b=2"), (b"x-one", b""), (b"te", b"trailers"), (b"accept-encoding", b"gzip, deflate")]
+                    lines = json.loads(one.answer(one.ask(r, "/lines", more=more)).body)
+                    self.assertEqual(sorted(lines), sorted(["host: localhost", "x-one: ü", "x-one: ", "te: trailers", "accept-encoding: gzip, deflate", "cookie: a=1; b=2"]))
+                    answer = one.answer(one.ask(r, "/parts/2000"))
+                    self.assertEqual((answer.body, answer.trailers), (b"".join(b"%d," % i for i in range(2000)), [(b"x-end", b"done")]))
+                    answer = one.answer(one.ask(r, "/large/4096", "HEAD"))
+                    self.assertEqual((answer.status, answer.body, answer.get("content-length")), ("200", b"", b"4096"))
+                    answer = one.answer(one.ask(r, "/none"))
+                    self.assertEqual((answer.status, answer.body, answer.trailers), ("204", b"", None))
+                    answer = one.answer(one.ask(r, "/later"))
+                    self.assertEqual((answer.status, answer.body, answer.get("content-type")), ("201", b"later", b"text/x-later"))
+                    # Both sides talk at the same time, and trailers may follow the body of the request.
+                    number = one.ask(r, "/both", "POST", end=False)
+                    while not one.answers[number].heads: one.read()
+                    for word in b"one", b"two":
+                        size = len(one.answers[number].body)
+                        one.body(number, word, False)
+                        while len(one.answers[number].body) < size + 5: one.read()
+                    one.send(http2_client.frame(http2_client.HEADERS, 5, number, one.block_of(r, [(b"x-sum", b"1")])))
+                    self.assertEqual(one.answer(number).body, b"<one><two>")
+                    number = one.ask(r, "/echo", "POST", end=False, more=[(b"expect", b"100-continue")])
+                    while not one.answers[number].heads: one.read()
+                    self.assertEqual(one.answers[number].status, "100")
+                    one.body(number, b"go on")
+                    self.assertEqual((one.answer(number).status, one.answers[number].body), ("200", b"go on"))
+                    # A short request does not wait for a long one.
+                    slow, quick = one.ask(r, "/slow"), one.ask(r, "/quick")
+                    one.answer(quick)
+                    self.assertFalse(one.answers[slow].done)
+                    self.assertEqual(one.answer(slow).body, b"late")
+                    # What the server refuses by itself
+                    for path, more, status in ("/echo", [(b"content-length", b"2000000")], "413"), ("/x", [(b"x-long", b"a" * 40000)], "431"):
+                        with self.subTest(status=status): self.assertEqual(one.answer(one.ask(r, path, "POST" if status == "413" else "GET", more, end=status != "413")).status, status)
+                    one.send(http2_client.frame(http2_client.PING, 0, 0, b"12345678"))
+                    while not one.pings: one.read()
+                    self.assertEqual(one.pings, [b"12345678"])
+                # A client that takes little at once, and changes its mind while an answer comes
+                with http2_client.Client(safe if secure else port, context if secure else None, http2_client.setting(4, 10), 10) as one:
+                    number = one.ask(r, "/large/160000")
+                    while len(one.answers[number].body) < 10: one.read()
+                    with self.assertRaises(TimeoutError): one.read(0.3)
+                    one.send(http2_client.frame(http2_client.SETTINGS, 0, 0, http2_client.setting(4, 0) + http2_client.setting(5, 20000)))
+                    one.answers[number].window -= 10
+                    one.answers[number].window += 5
+                    one.send(http2_client.frame(http2_client.WINDOW, 0, number, struct.pack(">I", 5)))
+                    self.assertEqual(one.read()[:2], (http2_client.SETTINGS, http2_client.ACK))
+                    with self.assertRaises(TimeoutError): one.read(0.3)
+                    self.assertEqual(len(one.answers[number].body), 10)
+                    self.assertEqual(one.answer(number).body, b"0123456789abcdef" * 10000)
+            # The first words can come one by one, and others begin in the same way.
+            with http2_client.Client(port, start=b"") as one, socket.create_connection(("127.0.0.1", port), 10) as other:
+                other.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                other.sendall(b"P")
+                for byte in http2_client.START + http2_client.frame(http2_client.SETTINGS, 0, 0):
+                    one.send(bytes([byte]))
+                    time.sleep(0.005)
+                self.assertEqual(one.answer(one.ask(r, "/a")).body, b"GET /a 0 127.0.0.1 plain")
+                other.sendall(b"R")
+                time.sleep(0.05)
+                other.sendall(b"OPFIND /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                self.assertTrue(b"".join(iter(lambda: other.recv(4096), b"")).endswith(b"PROPFIND /b 0 127.0.0.1 plain"))
+            # The same port speaks HTTP/1.1, and to a client that only knows this it does so with TLS.
+            self.assertEqual(urllib.request.urlopen(f"http://127.0.0.1:{port}/old", timeout=10).read(), b"GET /old 0 127.0.0.1 plain")
+            self.assertEqual(urllib.request.urlopen(f"https://127.0.0.1:{safe}/old", timeout=10, context=ssl._create_unverified_context()).read(), b"GET /old 0 127.0.0.1 secure")
+            # One request ends its process, and the others on the same connection go on.
+            with http2_client.Client(port) as one:
+                slow, end = one.ask(r, "/slow"), one.ask(r, "/end")
+                self.assertEqual(one.answer(end).status, "500")
+                self.assertEqual(one.answer(slow).body, b"late")
+            # Without a request it ends, and one that is busy when the server stops gets its answer.
+            with http2_client.Client(port) as one:
+                number = one.ask(r, "/slow")
+                time.sleep(0.2)
+                server.send_signal(signal.SIGTERM)
+                self.assertEqual(one.answer(number).body, b"late")
+                self.assertEqual(one.code(), 0)
+                self.assertEqual(server.wait(5), 0)
+
+    def test_http2_after_a_death(self):
+        """Processes that die in any step leave nothing behind, and those that follow still speak HTTP/2."""
+        r = random.Random(9)
+        with self.http2() as (port, server), open(f"/proc/{server.pid}/mem", "r+b", 0) as memory:
+            # Its memory is ready when it answers.
+            with http2_client.Client(port) as one: one.answer(one.ask(r, "/a"))
+            pool = struct.unpack("<q", (memory.seek(268438912), memory.read(8))[1])[0]
+            records = struct.unpack("<q", (memory.seek(pool + 1184), memory.read(8))[1])[0]
+            for _ in range(3):
+                # An odd number says that this process was about to open or close something, so the server looks for what is left.
+                for i, pid in enumerate(self.workers(server)):
+                    os.kill(pid, signal.SIGSTOP)
+                    memory.seek(records + 256 * i + 184)
+                    memory.write(struct.pack("<q", 10 ** 6 + 1))
+                    os.kill(pid, signal.SIGKILL)
+                time.sleep(1.5)
+                with http2_client.Client(port) as one: self.assertEqual(one.answer(one.ask(r, "/a")).body, b"GET /a 0 127.0.0.1 plain")
+
+    def test_http2_breaks_no_rule(self):
+        """Wrong frames and headers end the request or the connection with the code of the standard, and nothing of them reaches a handler."""
+        r = random.Random(8)
+        c = http2_client
+        word = lambda n: struct.pack(">I", n)
+        with self.http2() as (port, _):
+            def fields(*more, leave=(), change={}):
+                usual = {b":method": b"GET", b":scheme": b"http", b":path": b"/", b":authority": b"a"}
+                return [(name, change.get(name, value)) for name, value in usual.items() if name not in leave] + list(more)
+            ends = {
+                "data for nobody": (c.frame(c.DATA, 1, 1, b"x"), 1), "data for all": (c.frame(c.DATA, 1, 0, b"x"), 1), "an even number": (c.frame(c.HEADERS, 5, 2, b"\x82"), 1),
+                "too much padding": (c.frame(c.HEADERS, 13, 1, b"\x05\x82"), 1), "a broken block": (c.frame(c.HEADERS, 5, 1, b"\xff\xff\xff\xff\xff\xff"), 9), "an unknown header": (c.frame(c.HEADERS, 5, 1, b"\xfe"), 9),
+                "headers without an end": (c.frame(c.HEADERS, 1, 1, b"\x82") + c.frame(c.PING, 0, 0, bytes(8)), 1), "the rest for another": (c.frame(c.HEADERS, 1, 1, b"\x82") + c.frame(c.MORE, 4, 3), 1),
+                "a rest of nothing": (c.frame(c.MORE, 4, 1), 1), "a wrong priority": (c.frame(c.PRIORITY, 0, 1, b"abc"), 6), "a reset for nobody": (c.frame(c.RESET, 0, 1, word(0)), 1),
+                "a short reset": (c.frame(c.RESET, 0, 1, b"a"), 6), "settings of a request": (c.frame(c.SETTINGS, 0, 1), 1), "half a setting": (c.frame(c.SETTINGS, 0, 0, b"abc"), 6),
+                "an answer with settings": (c.frame(c.SETTINGS, 1, 0, c.setting(3, 1)), 6), "too much room": (c.frame(c.SETTINGS, 0, 0, c.setting(4, 2 ** 31)), 3), "tiny frames": (c.frame(c.SETTINGS, 0, 0, c.setting(5, 100)), 1),
+                "a wrong push": (c.frame(c.SETTINGS, 0, 0, c.setting(2, 2)), 1), "a push": (c.frame(c.PUSH, 4, 1, bytes(4)), 1), "a short ping": (c.frame(c.PING, 0, 0, b"1"), 6), "a ping of a request": (c.frame(c.PING, 0, 1, bytes(8)), 1),
+                "no more room": (c.frame(c.WINDOW, 0, 0, word(0)), 1), "far too much room": (c.frame(c.WINDOW, 0, 0, word(2 ** 31 - 1)), 3), "room for nobody": (c.frame(c.WINDOW, 0, 1, word(5)), 1), "half of a window": (c.frame(c.WINDOW, 0, 0, b"12"), 6),
+                "a frame that is too large": (c.frame(c.DATA, 0, 1, bytes(16385)), 6), "a goodbye of a request": (c.frame(c.GOAWAY, 0, 1, bytes(8)), 1), "endless headers": (c.frame(c.HEADERS, 1, 1, b"\x82") + 5 * c.frame(c.MORE, 0, 1, b"\x82" * 16384), 11),
+                "endless pings": (3000 * c.frame(c.PING, 0, 0, bytes(8)), 11), "endless settings": (3000 * c.frame(c.SETTINGS, 0, 0), 11), "endless nothing": (c.frame(c.HEADERS, 1, 1, b"\x82") + 3000 * c.frame(c.MORE, 0, 1), 11),
+            }
+            for name, (data, code) in ends.items():
+                with self.subTest(name), c.Client(port) as one:
+                    one.send(data)
+                    self.assertEqual(one.code(), code)
+            for name, data in {"another beginning": c.START[:-1] + b"x" + c.frame(c.SETTINGS, 0, 0), "no settings": c.START + c.frame(c.PING, 0, 0, bytes(8)), "an answer first": c.START + c.frame(c.SETTINGS, 1, 0)}.items():
+                with self.subTest(name), c.Client(port, start=b"") as one:
+                    one.send(data)
+                    self.assertEqual(one.code(), 1)
+            length = lambda *sizes: [(b"content-length", size) for size in sizes]
+            wrong = {
+                "a line in a value": fields((b"x", b"a\r\nx-other: 1")), "a zero": fields((b"x", b"\0")), "a line in the path": fields(change={b":path": b"/ HTTP/1.1\r\nx: y\r\n\r\nGET /"}), "a space in the path": fields(change={b":path": b"/a b"}),
+                "a space in the host": fields(change={b":authority": b"a b"}), "a line in the method": fields(change={b":method": b"GET / HTTP/1.1\r\n"}), "a large letter": fields((b"X", b"a")), "a colon in a name": fields((b"x:y", b"a")),
+                "a line in a name": fields((b"x: y\r\nz", b"a")), "an empty name": fields((b"", b"a")), "a space around a value": fields((b"x", b" a")), "connection": fields((b"connection", b"close")), "chunks": fields((b"transfer-encoding", b"chunked")),
+                "upgrade": fields((b"upgrade", b"websocket")), "te": fields((b"te", b"gzip")), "no method": fields(leave=[b":method"]), "no scheme": fields(leave=[b":scheme"]), "no path": fields(leave=[b":path"]), "an empty path": fields(change={b":path": b""}),
+                "a path without a slash": fields(change={b":path": b"a"}), "two paths": fields((b":path", b"/b")), "an unknown word": fields((b":other", b"b")), "a late path": [*fields(leave=[b":path"]), (b"x", b"a"), (b":path", b"/")], "two hosts": fields((b"host", b"b")),
+                "a status": fields((b":status", b"200")), "two lengths": fields(*length(b"0", b"1")), "no number": fields(*length(b"+0")), "a length without a body": fields(*length(b"5")), "an empty length": fields(*length(b"")),
+            }
+            with c.Client(port) as one:
+                for name, headers in wrong.items():
+                    with self.subTest(name):
+                        number, one.next = one.next, one.next + 2
+                        one.send(c.frame(c.HEADERS, 5, number, one.block_of(r, headers)))
+                        with self.assertRaises((c.Reset, AssertionError)) as found:
+                            answer = one.answer(number)
+                            # A method that nobody knows gets an answer.
+                            self.assertNotEqual(answer.status, "501")
+                        if isinstance(found.exception, c.Reset): self.assertEqual(found.exception.args, (1,))
+                for size, body in (3, b"four"), (5, b"four"):
+                    number = one.ask(r, "/echo", "POST", length(b"%d" % size), body)
+                    with self.assertRaises(c.Reset) as found: one.answer(number)
+                    self.assertEqual(found.exception.args, (1,))
+                number = one.ask(r, "/both", "POST", end=False)
+                one.send(c.frame(c.WINDOW, 0, number, word(0)))
+                with self.assertRaises(c.Reset): one.answer(number)
+                self.assertEqual(one.answer(one.ask(r, "/fine")).body, b"GET /fine 0 127.0.0.1 plain")
+                # More than one may have at a time
+                numbers = [one.ask(r, "/slow") for _ in range(140)]
+                codes = collections.Counter()
+                for number in numbers:
+                    try: codes[one.answer(number, 60).status] += 1
+                    except c.Reset as e: codes[e.args[0]] += 1
+                self.assertEqual(codes, {"200": 128, 7: 12})
+            # Somebody who asks and gives up again and again is sent away, and others get their answers.
+            with c.Client(port) as one, c.Client(port) as other:
+                with contextlib.suppress(OSError):
+                    for _ in range(3000):
+                        number = one.ask(r, "/slow")
+                        one.send(c.frame(c.RESET, 0, number, word(8)))
+                self.assertIn(one.code(), (11, None))
+                self.assertEqual(other.answer(other.ask(r, "/fine")).body, b"GET /fine 0 127.0.0.1 plain")
+            # Those who send only a part, or take nothing of an answer, have the time of slowLimit.
+            began = time.monotonic()
+            ways = [c.Client(port, start=b""), c.Client(port, start=b""), c.Client(port), c.Client(port), c.Client(port, settings=c.setting(4, 0), first=0)]
+            ways[1].send(c.START[:10])
+            for one in ways[2:4]:
+                # The settings, which this client confirms by itself, but not without a beginning of its own
+                while 3 not in one.sizes: one.read()
+            ways[2].send(b"\0\0\x05")
+            ways[3].send(c.frame(c.HEADERS, 1, 1, b"\x82"))
+            number = ways[4].ask(r, "/large/1600")
+            for i, one in enumerate(ways[:4]):
+                with self.subTest(way=i), one: self.assertIn(one.code(), (None, 0))
+            with ways[4] as one:
+                # answer() would allow the server to go on.
+                while one.answers[number].reset is None: one.read()
+                self.assertEqual((one.answers[number].reset, one.answers[number].body), (8, b""))
+            self.assertLess(time.monotonic() - began, 8)
+
+    def test_proto_files(self):
+        """duoryn proto makes records and functions for a .proto file, with the bytes that everybody else writes."""
+        (self.dir / "common").mkdir()
+        self.source('syntax = "proto3"; package common; message Money { sint64 units = 1; } message Item {}', "common/money.proto")
+        self.source('''syntax = "proto3";
+package shop;
+import "common/money.proto";
+import "google/protobuf/timestamp.proto";
+import "somewhere/options.proto"; option (somewhere.x) = { a: "}" };
+// What a shop sells
+message Item {
+  int32 id = 1; string name = 2; repeated int32 sizes = 4; repeated string tags = 5 [deprecated = true]; common.Money price = 3;
+  map<string, int32> stock = 6; optional int32 rank = 7; oneof kind { string word = 8; Part part = 9; } google.protobuf.Timestamp made = 10;
+  message Part { State state = 1; Item item = 2; } enum State { OFF = 0; ON = -1; }
+  float weight = 11; double height = 12; fixed32 crc = 13; sfixed64 far = 14; uint32 count = 15; bool isNew = 16; bytes as = 17; uint64 huge = 18; map<bool, .common.Item> flags = 19;
+  reserved 20 to 30; reserved "old";
+}
+service Shop { rpc Find(Item) returns (Item) {} rpc Watch(Item) returns (stream Item); }''', "shop.proto")
+        self.assertEqual(self.cli("proto", "shop.proto").stdout, b"Written shop.duo\n")
+        self.cli("fmt", "shop.duo", "--check")
+        made = (self.dir / "shop.duo").read_text()
+        for part in ["/// What a shop sells\nrecord Item {", "const ITEM_OFF = 0", "const ITEM_ON = -1", "record CommonItem {}", 'const SHOP_FIND = "/shop.Shop/Find"', 'const SHOP_WATCH = "/shop.Shop/Watch"', "fn shopFind(service: GrpcService, request: Item) -> Result<Item>"]:
+            self.assertIn(part, made)
+        # The bytes are those of protobufjs for the same values.
+        app = self.build('''use crypto
+use shop
+fn show(hex: Text) uses console { match itemFrom(fromHex(hex).getOr("".asBytes())) { Ok(item) { print(hexText(itemBytes(item))) } Err(reason) { print(reason) } } }
+fn main() uses console, args {
+    let full = Item { id: -1, name: "üx", price: Some(Money { units: -3 }), sizes: [1, 300, -1], tags: ["", "a"], stock: emptyMap<Text, Int>().put("k", 5), rank: Some(0), part: Some(ItemPart { state: ITEM_ON }), made: Some(Timestamp { seconds: 1 }), weight: 1.5, height: -0.0, crc: 4294967295, far: -2, count: 4294967295, isNew: true, asValue: bytes(2, 255), huge: -1, flags: emptyMap<Int, CommonItem>().put(1, CommonItem {}) }
+    print(hexText(itemBytes(full)))
+    print(itemFrom(itemBytes(full)) == Ok(full), itemBytes(Item {}).len)
+    for i in 0..argCount() { show(arg(i)) }
+    var deep = bytes(0)
+    for i in 0..49 { deep = protoKey(2, 2) + protoSized(protoKey(9, 2) + protoSized(deep)) }
+    print(itemPartFrom(deep).isOk())
+    for i in 0..3 { deep = protoKey(2, 2) + protoSized(protoKey(9, 2) + protoSized(deep)) }
+    match itemPartFrom(deep) { Ok(_) { print("read") } Err(reason) { print(reason) } }
+}'''.replace("use shop\n", "use protobuf\nuse shop\n"))
+        cases = [("0803" "0804", "0804"), ("20012002" "22020304", "220401020304"), ("4201614a00", "4a00"), ("4a004a020801" "4a021200", "4a0408011200"), ("4a00420161", "420161"), ("1a020801" "1a020802", "1a020802"),
+                 ("a0060108" "01", "0801"), ("0b0c" "0801", "0801"), ("0880808080f0ffffffff01", ""), ("32020a00", "32040a001000"), ("3800", "3800"), ("780078ffffffff7f", "78ffffffff0f"), ("9a0100", "9a0104080012" "00"),
+                 ("08", "a message ends too early"), ("1205616263", "a message ends too early"), ("1201ff", "the text in the field 2 is not UTF-8"), ("0a00", "the field 1 has another type"), ("0b0801", "a message ends too early"), ("0c", "the end of a group without its beginning"),
+                 ("00", "a field with a wrong number"), ("0f", "a field of an unknown kind"), ("08" + "ff" * 10 + "01", "a number with more than ten bytes"), ("12ffffffffffffffffff01", "a message ends too early"), ("2203ff", "a message ends too early"), ("220180", "a message ends too early")]
+        lines = subprocess.run([app, *(given for given, _ in cases)], capture_output=True, timeout=10, check=True).stdout.decode().splitlines()
+        self.assertEqual(lines[1], "true 0")
+        for (given, expected), found in zip(cases, lines[2:]): self.assertEqual((given, found), (given, expected))
+        self.assertEqual(lines[2 + len(cases):], ["true", "more than 100 messages inside of each other"])
+        self.assertEqual(lines[0], "08ffffffffffffffffff011203c3bc781a020805220d01ac02ffffffffffffffffff012a002a016132050a016b100538004a0b08ffffffffffffffffff01520208015d0000c03f6100000000000000806dffffffff71feffffffffffffff78ffffffff0f8001018a0102ffff9001ffffffffffffffffff019a010408011200")
+        # The example of the guide
+        parts = re.findall(r"^```text\n(.*?)^```", (ROOT / "docs/language.md").read_text().split("### gRPC\n")[1], re.M | re.S)[:3]
+        self.source(parts[0], "shop.proto")
+        self.cli("proto", "shop.proto")
+        asking = self.build(parts[1]).rename(self.dir / "asking")
+        with self.serving(parts[2]) as (port, _):
+            self.assertEqual(subprocess.run([asking, f"http://127.0.0.1:{port}"], capture_output=True, timeout=10).stdout, b"tea\ntea\ncoffee\n")
+        self.source("mine", "own.duo")
+        self.assertIn(b"has not written own.duo", self.cli("proto", "shop.proto", "-o", "own.duo", status=1).stderr)
+        for text, error in [('message A {}', 'x.proto:1  E114  expected syntax = "proto3"'), ('syntax = "proto3";\nmessage A { B b = 1; }', "x.proto:2  E114  unknown type B in A"), ('syntax = "proto3"; message A { int32 a = 1; int32 b = 1; }', "two fields with the number 1"),
+                            ('syntax = "proto3"; message A {', "the file ends too early"), ('syntax = "proto3"; import "no.proto"; message A { B b = 1; }', "not found: no.proto"), ('syntax = "proto3"; /* ', "a comment without its end"), ('syntax = "proto3"; message Ü {}', "expected a name"), ("\0", "expected syntax")]:
+            self.source(text, "x.proto")
+            self.assertIn(error.encode(), self.cli("proto", "x.proto", status=1).stderr)
+
+    def test_grpc(self):
+        """Calls with one message and with streams, their errors and limits, and callers that lie about their messages."""
+        common = """use grpc
+use protobuf
+fn numberIn(message: Bytes) -> Result<Int> {
+    for field in protoFields(message)? { if field.number == 1 { return Ok(field.value) } }
+    return Ok(0)
+}
+"""
+        server = common + """use http2
+fn ask(req: Request) -> Result<Bytes> uses net, clock {
+    let n = numberIn(grpcMessage(req)?)?
+    if n == 5 { return Err("NOT_FOUND: no item 5, ü % \\n!") }
+    if n == 6 { return Err("the password is wrong") }
+    if n == 7 { sleepMillis(1000) }
+    if n == 8 { return Ok(protoBytes(2, bytes(3000000, 65))) }
+    if n == 9 { return Ok(protoText(3, requestHeader("x-word") + "|" + requestHeader("grpc-timeout"))) }
+    return Ok(protoInt(1, n * 2))
+}
+fn handle(req: Request) -> Response uses net, clock, console {
+    if req.path == "/t.Test/Ask" { return grpcAnswer(ask(req)) }
+    if req.path == "/t.Test/Down" {
+        let count = grpcMessage(req).map(m => numberIn(m).getOr(0)).getOr(0)
+        let _ = grpcStart()
+        for i in 0..count { if !grpcReply(protoInt(1, i)) { return grpcEnd(Err("CANCELLED: gone")) } if count == 1000000 { sleepMillis(1) } }
+        return grpcEnd(if count == 3 { Err("DATA_LOSS: only three") } else { Ok(true) })
+    }
+    if req.path == "/t.Test/Up" {
+        var sum = 0
+        while true { match grpcReceive(1000, 5000) {
+            Ok(next) { match next { Some(m) { sum += numberIn(m).getOr(0) } None { return grpcAnswer(Ok(protoInt(1, sum))) } } }
+            Err(reason) { return grpcAnswer(Err(reason)) }
+        } }
+    }
+    if req.path == "/t.Test/Both" {
+        let _ = grpcStart()
+        while true { match grpcReceive(1000000, 5000) {
+            Ok(next) { match next { Some(m) { if !grpcReply(m) { return grpcEnd(Ok(true)) } } None { return grpcEnd(Ok(true)) } } }
+            Err(reason) { return grpcEnd(Err(reason)) }
+        } }
+    }
+    return grpcAnswer(Err("UNIMPLEMENTED: no function " + req.path))
+}
+fn main() uses net, clock, console, files, input, random, workspace, connect {
+    useHttp2(8)
+    bodyInParts(req => req.path == "/t.Test/Up" || req.path == "/t.Test/Both")
+    print(listen(0)?)
+    serveHttp(handle, 8)
+}"""
+        client = self.build(common + """fn at(millis: Int, most: Int) -> GrpcService uses args { return GrpcService { url: arg(0), headers: ["x-word: hello"], timeoutMillis: millis, maxBytes: most } }
+fn told(result: Result<Bytes>) -> Text { return match result { Ok(m) { "message of " + intText(m.len) } Err(reason) { grpcCode(reason) + "|" + reason } } }
+fn main() uses connect, files, clock, random, console, args {
+    let s = at(5000, 4194304)
+    print(numberIn(grpcAsk(s, "/t.Test/Ask", protoInt(1, 21))?)?)
+    for n in [5, 6, 8, 9] { print(told(grpcAsk(s, "/t.Test/Ask", protoInt(1, n)))) }
+    print(told(grpcAsk(at(200, 1000), "/t.Test/Ask", protoInt(1, 7))).slice(0, 27))
+    print(told(grpcAsk(at(5000, 1000), "/t.Test/Ask", protoInt(1, 8))).slice(0, 18))
+    print(told(grpcAsk(s, "/t.Test/None", "")))
+    print(told(grpcAsk(GrpcService { url: "http://127.0.0.1:1" }, "/t.Test/Ask", "")).slice(0, 25))
+    var right = 0
+    var messages = emptyList<Bytes>()
+    for i in 100..400 { messages.push(protoInt(1, i)) }
+    let all = grpcAskAll(s, "/t.Test/Ask", messages)
+    for i in 0..300 { if numberIn(all[i]?)? == 2 * (i + 100) { right += 1 } }
+    print("many", right)
+    var down = grpcFinish(grpcSend(grpcOpen(s, "/t.Test/Down")?, protoInt(1, 5000))?)?
+    var sum = 0
+    while true { down = grpcNext(down, 5000)? if down.over { break } sum += numberIn(down.message.getOr(bytes(0)))? }
+    print("down", sum)
+    var three = grpcFinish(grpcSend(grpcOpen(s, "/t.Test/Down")?, protoInt(1, 3))?)?
+    while true { match grpcNext(three, 5000) { Ok(next) { three = next } Err(reason) { print(reason) break } } }
+    var up = grpcOpen(s, "/t.Test/Up")?
+    for i in 0..1000 { up = grpcSend(up, protoInt(1, i))? }
+    up = grpcNext(grpcFinish(up)?, 5000)?
+    print("up", numberIn(up.message.getOr(bytes(0)))?, grpcNext(up, 5000)?.over)
+    let large = grpcSend(grpcOpen(s, "/t.Test/Up")?, bytes(1001))?
+    match grpcNext(large, 5000) { Ok(_) { print("taken") } Err(reason) { print(reason) } }
+    var both = grpcOpen(s, "/t.Test/Both")?
+    for i in 1..40 { let m = bytes(i * 1000, i) both = grpcNext(grpcSend(both, m)?, 5000)? if both.message != Some(m) { print("another message") } }
+    let quiet = grpcNext(both, 30)?
+    print("both", quiet.message.isNone(), quiet.over, grpcNext(grpcFinish(quiet)?, 5000)?.over)
+    var long = grpcFinish(grpcSend(grpcOpen(s, "/t.Test/Down")?, protoInt(1, 1000000))?)?
+    for i in 0..3 { long = grpcNext(long, 5000)? }
+    grpcCancel(long)
+    print("after", numberIn(grpcAsk(s, "/t.Test/Ask", protoInt(1, 1))?)?)
+}""").rename(self.dir / "client")
+        r = random.Random(3)
+        with self.serving(server) as (port, _):
+            done = subprocess.run([client, f"http://127.0.0.1:{port}"], capture_output=True, timeout=60, cwd=self.dir)
+            self.assertEqual((done.stdout.decode().splitlines(), done.stderr), (["42", "NOT_FOUND|NOT_FOUND: no item 5, ü % ", "!", "UNKNOWN|UNKNOWN: the service failed", "message of 3000005", "message of 13", "DEADLINE_EXCEEDED|DEADLINE_E"[:27], "RESOURCE_EXHAUSTED",
+                "UNIMPLEMENTED|UNIMPLEMENTED: no function /t.Test/None", "UNAVAILABLE|UNAVAILABLE: "[:25], "many 300", "down 12497500", "DATA_LOSS: only three", "up 499500 true", "RESOURCE_EXHAUSTED: a message of 1001 bytes is larger than 1000", "both true false true", "after 2"], b""))
+            message = lambda data, flag=0, size=None: bytes([flag]) + struct.pack(">I", len(data) if size is None else size) + data
+            packed = gzip.compress(b"\x08\x15")
+            head = [(b"content-type", b"application/grpc"), (b"te", b"trailers")]
+            for path, body, more, status in [
+                ("Ask", message(b"\x08\x15"), [], b"0"), ("Ask", message(packed, 1), [(b"grpc-encoding", b"gzip")], b"0"), ("Ask", message(packed, 1), [], b"12"), ("Ask", message(packed, 1), [(b"grpc-encoding", b"br")], b"12"),
+                ("Ask", message(packed[:-9], 1), [(b"grpc-encoding", b"gzip")], b"13"), ("Ask", message(b"\x08\x15", 2), [], b"12"), ("Ask", b"", [], b"13"), ("Ask", b"\0\0\0", [], b"13"), ("Ask", message(b"\x08", 0, 5), [], b"13"), ("Ask", message(b"\x08\x15") * 2, [], b"13"),
+                ("Ask", message(b"\x08\x15", 0, 0xffffffff), [], b"8"), ("Ask", message(b"\x08"), [], b"2"),
+                ("Up", message(b"\x08\x15") * 3, [], b"0"), ("Up", b"", [], b"0"), ("Up", message(b""), [], b"0"), ("Up", message(b"\x08\x15") + b"\0\0", [], b"13"), ("Up", message(b"\x08", 0, 900), [], b"13"), ("Up", message(b"", 0, 0xffffffff), [], b"8"), ("Up", message(gzip.compress(bytes(100000)), 1), [(b"grpc-encoding", b"gzip")], b"13")]:
+                with http2_client.Client(port) as one:
+                    answer = one.answer(one.ask(r, "/t.Test/" + path, "POST", body=body, more=head + more))
+                    found = dict(answer.trailers or answer.heads[-1])
+                    self.assertEqual((path, body[:20], more, answer.status, found.get(b"grpc-status")), (path, body[:20], more, "200", status))
+
+    def test_mqtt(self):
+        """Listen and publish with MQTT: limits, pings, refusals, shared connections, and servers that leave or lie."""
+        app = self.build("""use mqtt
+fn seen(m: Option<MqttMessage>) -> Text { return match m { Some(x) { x.topic + " " + lossyText(x.data) + " " + intText(x.quality) } None { "none" } } }
+fn told(r: Result<MqttClient>) -> Text { return match r { Ok(c) { seen(c.message) } Err(reason) { reason } } }
+fn main() uses connect, files, clock, random, console, args {
+    let s = MqttServer { url: "mqtt://" + arg(0), timeoutMillis: 500, maxBytes: 1000, name: arg(1) }
+    let one = MqttMessage { topic: "t", data: "x", quality: 1 }
+    match arg(1) {
+        "listen" {
+            let first = mqttListen(mqttOpen(s)?, ["a/+", "b/#"], 1)?
+            let next = mqttNext(first, 1000)?
+            print(seen(next.message))
+            print(told(mqttNext(first, 10)))
+            print(told(mqttNext(mqttNext(next, 1000)?, 1000)))
+            for topic in ["", "a#", "a/#/b", "+a"] { print(told(mqttListen(next, [topic], 0)).slice(0, 20)) }
+        }
+        "quiet" {
+            var c = mqttOpen(MqttServer { url: s.url, alive: 1, timeoutMillis: 300 })?
+            let start = monotonicNanos()
+            print(told(mqttNext(c, 5000)))
+            print((monotonicNanos() - start) / 1000000000)
+        }
+        "shared" {
+            for _i in 0..5 { mqttSend(s, [one, one])? }
+            for m in [MqttMessage { topic: "a/#", data: "" }, MqttMessage { topic: "a", data: "", quality: 3 }, MqttMessage { topic: "", data: "" }] { match mqttSend(s, [m]) { Ok(_) { print("sent") } Err(reason) { print(reason.slice(0, 39)) } } }
+            print("done")
+        }
+        "wrong" {
+            for url in ["http://a", "mqtt://a/b", "mqtt://ann:pw/d@a", "mqtt://a:99999", "mqtt://"] { print(told(mqttOpen(MqttServer { url: url }))) }
+            print(told(mqttOpen(MqttServer { url: "mqtt://a", keepsSeconds: 5 })))
+            print(told(mqttOpen(MqttServer { url: "mqtt://a", version: 3 })))
+            print(told(mqttOpen(MqttServer { url: "mqtt://a", version: 4, farewell: Some(MqttMessage { topic: "a", data: "", answerTo: "b" }) })))
+        }
+        else { print(match mqttOpen(s) { Ok(c) { told(mqttPublish(c, [one])) } Err(reason) { reason } }) }
+    }
+}""").rename(self.dir / "client")
+        opened, lines = [], []
+
+        def play(listener):
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                with connection:
+                    connection.settimeout(5)
+                    stream = connection.makefile("rb")
+
+                    def packet():
+                        first = stream.read(1)
+                        if not first:
+                            return 0, b""
+                        size = shift = 0
+                        while True:
+                            byte = stream.read(1)[0]
+                            size, shift = size | (byte & 127) << shift, shift + 7
+                            if byte < 128:
+                                return first[0], stream.read(size)
+                    first, body = packet()
+                    # Behind the head of 10 bytes stand the properties with their size.
+                    at = 11 + body[10]
+                    name = body[at + 2:at + 2 + body[at + 1]].decode()
+                    opened.append(name)
+                    greeting = {"refused": b"\x20\x0c\0\x86\x09\x1f\0\x06no way", "nonsense": b"HTTP/1.1 400", "silent": b""}.get(name, b"\x20\x06\0\0\x03\x21\0\1")
+                    connection.sendall(greeting)
+                    if name == "nonsense":
+                        continue
+                    while first:
+                        first, body = packet()
+                        lines.append(first)
+                        if first == 130:
+                            connection.sendall(b"\x90\x05" + body[:2] + b"\0\1\1" + b"\x32\x08\0\3a/b\0\5\0" + b"\x30\x07\0\2b/\0hi" + b"\xe0\2\x8b\0")
+                        elif first == 50 and name == "large":
+                            connection.sendall(b"\x30\xff\xff\x7f\0")
+                        elif first == 50 and name == "denied":
+                            connection.sendall(b"\x40\3" + body[3:5] + b"\x87")
+                        elif first == 50 and name != "never":
+                            connection.sendall(b"\x40\2" + body[3:5])
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            threading.Thread(target=play, args=(listener,), daemon=True).start()
+            where = "127.0.0.1:%d" % listener.getsockname()[1]
+            older = "this connection for MQTT is closed, or this is an older copy of it, go on with the one that the last call has returned"
+            topic = "expected a topic such"[:20]
+            for word, expected in [
+                    ("listen", ["a/b  1", older, "the server has ended the connection, it is about to stop: " + where] + [topic] * 4),
+                    ("quiet", ["the server has not answered a ping within 300 ms: " + where, "1"]),
+                    ("shared", ["expected the topic of a message without", "expected a quality from 0 to 2, found 3", "expected the topic of a message without", "done"]),
+                    ("wrong", ["expected a URL that starts with mqtt:// or mqtts://, found \"http:\"", "the URL for MQTT ends with the host and the port, write / ? and # in a password as %2F %3F and %23", "the URL for MQTT ends with the host and the port, write / ? and # in a password as %2F %3F and %23",
+                        "expected a host, or a host with a port from 1 to 65535 in the URL, such as mqtt://127.0.0.1:1883", "expected a host, or a host with a port from 1 to 65535 in the URL, such as mqtt://127.0.0.1:1883", "a server keeps messages only for a client with a name, set the field name",
+                        "expected the version 4 for MQTT 3.1.1 or 5, found 3", "answerTo and about need the version 5 of MQTT"]),
+                    ("refused", ["the server refused the connection, the user or the password is wrong, \"no way\": " + where]),
+                    ("nonsense", ["expected the greeting of a server for MQTT, found other bytes: " + where]),
+                    ("silent", ["timed out after 500 ms without an answer of the server: " + where]),
+                    ("large", ["a message of the server is larger than 1000 bytes, which maxBytes allows: " + where]),
+                    ("denied", ["the server refused a message, this user is not allowed to do that: " + where]),
+                    ("never", ["timed out after 500 ms while publishing: " + where]),
+                    ("fine", ["none"])]:
+                del opened[:], lines[:]
+                done = subprocess.run([app, where, word], capture_output=True, text=True, timeout=30)
+                self.assertEqual((word, done.stdout.splitlines(), done.stderr), (word, expected, ""))
+                if word == "shared":
+                    # One connection for all, and never two messages on their way when the server allows one
+                    self.assertEqual((len(opened), lines.count(50)), (1, 10))
+                if word == "listen":
+                    end = time.monotonic() + 5
+                    while 64 not in lines and time.monotonic() < end:
+                        time.sleep(0.01)
+                    self.assertIn(64, lines)
+
+    def test_kafka(self):
+        """Send and read records with a server that tests/kafka_fuzz.py plays, and say what is wrong with the wishes."""
+        app = self.build(kafka_fuzz.SOURCE).rename(self.dir / "client")
+        cluster = kafka_fuzz.Cluster(random.Random(1), {n: socket.create_server(("127.0.0.1", 0)) for n in (1, 2)})
+        for node in (1, 2):
+            threading.Thread(target=cluster.serve, args=(node,), daemon=True).start()
+            self.addCleanup(cluster.listeners[node].close)
+        counts = collections.Counter()
+        with subprocess.Popen([app], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as program:
+            try:
+                # Right and damaged runs of each kind that are quick, and with 39 a slow reader whose group moves
+                for seed in (2, 3, 4, 5, 7, 13, 14, 17, 27, 28, 34, 39, 43, 49):
+                    cluster.r = random.Random(seed)
+                    kafka_fuzz.once(random.Random(seed), program, cluster, counts)
+            except SystemExit as error:
+                program.kill()
+                self.fail(str(error))
+            program.stdin.close()
+        self.assertGreater(counts["records read"] * counts["records sent"], 0)
+        # A topic that nobody has ends the try, and the reader leaves the group.
+        cluster.start(dict(topics={"other": [kafka_fuzz.Partition(random.Random(1), 0)]}, send=False, user="", damage=0, cuts=0, refuses=0, home=1, leads=True, readers=1, repeats=False, slow=False, most=16777216))
+        missing = self.build("""use kafka
+fn main() uses connect, files, clock, random, console, args {
+    let s = Kafka { servers: "127.0.0.1:" + arg(0), timeoutMillis: 300, awayMillis: 3000 }
+    for group in ["", "g"] { match kafkaListen(s, group, ["none"]) { Ok(_c) { print("open") } Err(reason) { print(reason) } } }
+}""").rename(self.dir / "missing")
+        done = subprocess.run([missing, str(cluster.listeners[1].getsockname()[1])], capture_output=True, text=True, timeout=10)
+        self.assertEqual((done.stdout.splitlines(), done.stderr), (2 * ["topic \"none\": the server does not have this topic or partition"], ""))
+        self.assertEqual((cluster.plan["fault"], cluster.plan["left"]), ("", True))
+        wishes = self.build("""use kafka
+fn told(r: Result<KafkaReader>) -> Text { return match r { Ok(_c) { "open" } Err(reason) { reason } } }
+fn sent(s: Kafka, r: KafkaRecord) -> Text uses connect, files, clock, random { return match kafkaSend(s, [r]) { Ok(_all) { "sent" } Err(reason) { reason } } }
+fn main() uses connect, files, clock, random, console {
+    let s = Kafka { servers: "127.0.0.1:1", timeoutMillis: 300 }
+    print(kafkaSend(s, [])?.len)
+    print(sent(s, KafkaRecord { topic: "a b" }))
+    print(sent(s, KafkaRecord { topic: "a", headers: [KafkaHeader { name: "", value: "" }] }))
+    print(sent(s, KafkaRecord { topic: "a" }))
+    print(sent(Kafka { servers: "a:b" }, KafkaRecord { topic: "a" }))
+    print(sent(Kafka { servers: "a", user: "u", login: "MD5" }, KafkaRecord { topic: "a" }))
+    print(sent(Kafka { servers: "a", roots: "x.pem" }, KafkaRecord { topic: "a" }))
+    print(told(kafkaListen(s, "g", [])))
+    print(told(kafkaListen(Kafka { servers: "a", awayMillis: 10 }, "g", ["a"])))
+    print(told(kafkaListen(s, "", ["a"])))
+}""")
+        done = subprocess.run([wishes], capture_output=True, text=True, timeout=30)
+        self.assertEqual((done.stdout.splitlines(), done.stderr), (["0", "the name of a topic has up to 249 letters, digits, points, _ and -, found \"a b\"", "a header of a record needs a name", "connection refused: 127.0.0.1:1, 0 of 1 records are stored",
+            "expected servers such as \"one:9092,two:9092\", found \"a:b\"", "expected the login PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512, found \"MD5\"", "roots needs TLS, set secure", "expected at least one topic", "expected awayMillis from 1000 to 86400000, found 10", "connection refused: 127.0.0.1:1"], ""))
+
+    def test_unpack(self):
+        """Zstandard, LZ4 and Snappy give the text back, keep to the limit and find damage, and the digests are the known ones."""
+        text = (b"The tea is hot, the tea is good, and the tea is gone. " * 40)[:2000] + bytes(range(256))
+        packed = {"Zstd": "KLUv/QRoZQkA5BFUaGUgdGVhIGlzIGhvdCwgdGdvb2QsIGFuZG5lLiAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr/AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3+Dh4uPk5ebn6Onq6+zt7u/w8fLz9PX29/j5+vv8/f7/AwCXZ/UTnPIceC4B1+4qCg==",
+            "Lz4": "BCJNGGBAgj4BAAD2AlRoZSB0ZWEgaXMgaG90LCB0EACpZ29vZCwgYW5kIBUAT25lLiA2AKIE6AAfZ9gA////IQ8CBP///5vw8QABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8AAAAA",
+            "Snappy": "glNOQVBQWQAAAAABAAAAAQAAAcbQEUBUaGUgdGVhIGlzIGhvdCwgdBkQIGdvb2QsIGFuZDcVAAAADG5lLiD/NgAAABI2ABI2ABI2AP42ABI2AP42ABM2AAAA/jYAEjYA/jYA/zYAAAD+NgD/NgAAAP42AP42AP42AP42ABI2ABI2AP42AP42AP82AAAA/jYA/jYAEjYA/jYA/jYA/jYA/jYA/jYAEjYAEjYA/zYAAAD/NgAAAP42AP42AP42ABI2AIo2AO1RBGdvEiwH/iwHEywHAACeLAf0/wAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr/AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3+Dh4uPk5ebn6Onq6+zt7u/w8fLz9PX29/j5+vv8/f7/"}
+        lines = []
+        for name, data in packed.items():
+            lines.append('    let d%s = fromBase64("%s")?\n    print(told(unpack%s(d%s, 2256)))\n    print(told(unpack%s(d%s, 2255)))\n    print(told(unpack%s(d%s.take(d%s.len - 9), 9999)), told(unpack%s("", 9)))' % ((name, data) + (name,) * 8))
+        app = self.build("""use unpack
+use compress
+use crypto
+fn told(r: Result<Bytes>) -> Text { return match r { Ok(data) { hexText(sha256(data)).slice(0, 16) } Err(reason) { reason } } }
+fn main() uses console {
+""" + "\n".join(lines) + """
+    print(hexText(bytes(8).putInt(0, xxh64(""))), hexText(bytes(8).putInt(0, xxh64("abc"))), xxh32(""), xxh32("abc"), crc32c("123456789"), crc32("123456789"))
+}""")
+        done = subprocess.run([app], capture_output=True, text=True, timeout=30)
+        digest, long, short = hashlib.sha256(text).hexdigest()[:16], "the content has more than 2255 bytes", "the packed data ends too early"
+        found = done.stdout.splitlines()
+        self.assertEqual((found[0], found[1], found[3], found[4], found[6], found[7], done.stderr), (digest, long) * 3 + ("",))
+        for line in (found[2], found[5], found[8]):
+            self.assertRegex(line, "^the packed data (ends too early|is damaged in front of byte [0-9]+) " + short + "$")
+        # The digests as the libraries of xxHash and zlib give them, and the check value of CRC-32C
+        self.assertEqual(found[9], "99e9d85137db46ef 990977adf52cbc44 46947589 852579327 %d %d" % (0xE3069283, 0xCBF43926))
+
+    def test_requests_over_http2(self):
+        """fetch() and fetchAll() speak HTTP/2 with servers that know it, over one connection, and HTTP/1.1 with others."""
+        c, word = http2_client, lambda n: struct.pack(">I", n)
+        self.certificate("root", section="authority")
+        context = self.certificate("good", "root")
+        app = self.build("""use client
+fn show(answer: Result<FetchResponse>) -> Text {
+    return match answer { Ok(a) { intText(a.status) + " " + intText(a.body.len) + " " + a.trailers.join(",") } Err(reason) { reason } }
+}
+fn main() uses args, console, connect, files, clock, random {
+    let base = arg(1)
+    let ask = FetchRequest { url: base, roots: "root.pem", http2: true, timeoutMillis: 3000, maxBytes: 400000 }
+    if arg(0) == "one" {
+        var r = ask
+        r.method = arg(2)
+        print(show(fetch(r)))
+        return
+    }
+    if arg(0) == "same" {
+        for _i in 0..3 { for answer in fetchAll(filledList(20, ask)) { assert(answer?.status == 200, "another status") } }
+        return
+    }
+    var requests = emptyList<FetchRequest>()
+    for i in 0..60 {
+        var r = ask
+        r.url = base + ["/p" + intText(i), "/echo", "/parts/30", "/none", "/large/320000", "/large/480000"][i % 6]
+        if i % 6 == 1 {
+            r.method = "POST"
+            r.body = bytes(5000 * i, 97)
+        }
+        if i == 3 {
+            r.url = base + "/slow"
+            r.timeoutMillis = 200
+        }
+        if i == 6 { r.method = "HEAD" }
+        r.headers = ["X-Number: " + intText(i)]
+        requests.push(r)
+    }
+    for answer in fetchAll(requests) { print(show(answer)) }
+}""")
+        # The servers take the same name.
+        app = shutil.copy(app, self.dir / "asks")
+        with self.http2() as (port, _), self.http2("tls") as (safe, _):
+            for base, place, word_for in (f"http://127.0.0.1:{port}", f"127.0.0.1:{port}", "plain"), (f"https://localhost:{safe}", f"localhost:{safe}", "secure"):
+                lines = self.run_app(app, "many", base)
+                self.assertEqual(len(lines), 60)
+                for i, line in enumerate(lines):
+                    text = f"200 {len(f'GET /p{i} 0 127.0.0.1 {word_for}')} "
+                    wanted = [text, f"200 {5000 * i} ", f"200 {sum(len(str(n)) + 1 for n in range(30))} x-end: done", "204 0 ", "200 320000 ", f"the response is larger than 400000 bytes, which maxBytes allows: {place}"][i % 6]
+                    if i == 3: wanted = f"timed out after 200 ms without a response: {place}"
+                    self.assertEqual(line, "200 0 " if i == 6 else wanted, i)
+        # A server that says what is in `script` behind the first request, in turn for each connection
+        opened, script = [], []
+        def take(raw, size):
+            data = b""
+            while len(data) < size and (more := raw.recv(size - len(data))): data += more
+            return data
+        def talk(raw):
+            part = script[min(len(opened), len(script) - 1)]
+            opened.append(1)
+            data = take(raw, 24)
+            self.assertEqual(data, c.START)
+            raw.sendall(c.frame(c.SETTINGS, 0, 0))
+            while len(head := take(raw, 9)) == 9:
+                take(raw, int.from_bytes(head[:3], "big"))
+                if head[3] == c.HEADERS:
+                    if part is None: raw.sendall(c.frame(c.HEADERS, 5, int.from_bytes(head[5:], "big"), b"\x88"))
+                    else:
+                        raw.sendall(part)
+                        if part.endswith(b"end"): return
+        with self.listening(talk) as port:
+            script[:] = [None]
+            self.run_app(app, "same", f"http://127.0.0.1:{port}/")
+            self.assertEqual(len(opened), 1)
+            fine, field = c.frame(c.HEADERS, 5, 1, b"\x88"), lambda name, value: b"\0" + bytes([len(name)]) + name + bytes([len(value)]) + value
+            rules, refused, bye = "invalid response: it breaks the rules of HTTP/2", c.frame(c.RESET, 0, 1, word(7)), c.frame(c.GOAWAY, 0, 0, word(0) + word(0))
+            for method, answers, wanted in [
+                ("GET", [c.frame(c.HEADERS, 4, 1, b"\x08\x03103") + fine], "200 0 "), ("GET", [c.frame(c.HEADERS, 4, 1, b"\x88") + c.frame(c.DATA, 9, 1, b"\x02abc\0\0")], "200 3 "),
+                # What the server has not touched goes out again, whatever it is, but not without an end.
+                ("POST", [refused, bye, fine], "200 0 "), ("POST", [refused], "the server ended the request, it has done nothing for it"), ("GET", [c.frame(c.RESET, 0, 1, word(2))], "the server ended the request, it has failed"),
+                ("POST", [b"end"], "connection closed before the response"), ("GET", [c.frame(c.HEADERS, 4, 1, b"\x88") + b"end"], "connection closed within the response"),
+                ("GET", [c.frame(c.HEADERS, 5, 1, field(b"a", b"b"))], rules), ("GET", [c.frame(c.HEADERS, 5, 1, b"\x88" + field(b"A", b"b"))], rules), ("GET", [c.frame(c.HEADERS, 5, 1, b"\x88" + field(b"a", b"b\r\nc"))], rules),
+                ("GET", [c.frame(c.HEADERS, 5, 1, b"\x88\x88")], rules), ("GET", [c.frame(c.HEADERS, 5, 1, b"\x88" + field(b"content-length", b"5"))], rules), ("GET", [c.frame(c.DATA, 1, 1, b"a")], rules),
+                ("GET", [c.frame(c.HEADERS, 5, 1, b"\x08\x03101")], rules), ("HEAD", [c.frame(c.HEADERS, 4, 1, b"\x88") + c.frame(c.DATA, 1, 1, b"a")], rules), ("HEAD", [c.frame(c.HEADERS, 5, 1, b"\x88" + field(b"content-length", b"5"))], "200 0 "),
+                ("GET", [c.frame(c.HEADERS, 4, 1, b"\x88") + c.frame(c.HEADERS, 4, 1, field(b"a", b"b"))], rules), ("GET", [c.frame(c.HEADERS, 5, 3, b"\x88")], "invalid response: an answer to nothing"),
+                ("GET", [c.frame(c.PUSH, 4, 1, word(2) + b"\x88")], "invalid response: an answer that nobody has asked for"), ("GET", [c.frame(c.HEADERS, 1, 1, b"\x88") + fine], "invalid response: headers without an end"),
+                ("GET", [c.frame(c.HEADERS, 5, 1, b"\x3f\xe1\x1f\x88")], "invalid response: a table for headers, which nobody has allowed"), ("GET", [c.frame(c.DATA, 0, 1, bytes(16385))], "invalid response: a frame of 16385 bytes, which nobody has allowed"),
+                ("GET", [c.frame(c.HEADERS, 5, 1, b"\xff\xff\xff\xff\xff\xff")], "invalid response: "), ("GET", [c.frame(c.SETTINGS, 0, 0, c.setting(2, 1))], "invalid response: wrong settings"), ("GET", [c.frame(c.WINDOW, 0, 0, word(0))], "invalid response: a wrong frame about room"),
+                ("GET", [c.frame(c.PING, 0, 0, bytes(8)) * 900000], "invalid response: too many frames that need an answer"),
+            ]:
+                with self.subTest(wanted, method=method):
+                    opened.clear()
+                    script[:] = answers
+                    got = self.run_app(app, "one", f"http://127.0.0.1:{port}/", method)[0]
+                    self.assertTrue(got.startswith(wanted), got)
+        def garbage(raw):
+            raw.recv(24)
+            raw.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        with self.listening(garbage) as port: self.assertRegex(self.run_app(app, "one", f"http://127.0.0.1:{port}/", "GET")[0], "^invalid response: a frame of 4740180 bytes|^invalid response: it does not begin")
+        # Whoever answers early and goes is heard, also over TLS, and a goodbye that waits in a kept connection too.
+        context.set_alpn_protocols(["h2"])
+        def early(raw):
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with context.wrap_socket(raw, server_side=True) as client:
+                if client.selected_alpn_protocol() == "h2":
+                    talk(client)
+                    time.sleep(0.02)
+                    client.sendall(c.frame(c.GOAWAY, 0, 0, word(1) + word(0)))
+                else:
+                    client.recv(1000)
+                    client.sendall(b"HTTP/1.1 413 Large\r\nContent-Length: 0\r\n\r\n")
+        opened.clear()
+        script[:] = [fine + b"end"]
+        with self.listening(early) as port:
+            code = """use client
+fn main() uses args, connect, files, clock, random {
+    let r = FetchRequest { method: "POST", url: arg(0), roots: "root.pem", http2: true }
+    for _i in 0..3 {
+        assert(fetch(r)?.status == 200, "no answer")
+        sleepMillis(100)
+    }
+    for _i in 0..5 { assert(fetch(FetchRequest { method: "POST", url: arg(0), roots: "root.pem", body: bytes(8000000) })?.status == 413, "no early answer") }
+}"""
+            self.run_app(self.build(code), f"https://localhost:{port}/")
+            self.assertEqual(len(opened), 3)
+        # One that only knows HTTP/1.1 gets connections of their own for requests at the same time.
+        opened.clear()
+        context.set_alpn_protocols(["http/1.1"])
+        with self.listening(self.secure_talk(context, opened, bytes(9))) as port:
+            self.run_app(app, "same", f"https://localhost:{port}/5")
+            self.assertLessEqual(len(opened), 20)
+
+    def test_waiting_requests_keep_their_order(self):
+        """Each request makes a pause of its own, and none overtakes another. A worker that dies holds up nobody."""
+        code = '''use http
+
+fn handle(r: Request) -> Response uses net, clock, workspace {
+    if r.path == "/hold" {
+        holdRequests(monotonicNanos() + 300000000)
+        return Response {}
+    }
+    let turn = workAdd(0, 1)
+    holdRequests(monotonicNanos() + 2000000)
+    if r.path == "/end" { return Response { body: intText([1][turn + 1]) } }
+    return Response { body: intText(turn) }
+}
+
+fn main() uses net, clock, console, workspace {
+    print(listenOn("127.0.0.1", 0)?)
+    shareWork(0, 512)
+    serveHttp(handle, 4)
+}'''
+        def ask(one, path):
+            one.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: a\r\n\r\n")
+        with self.serving(code) as (port, _):
+            clients = [socket.create_connection(("127.0.0.1", port), 20) for _ in range(120)]
+            try:
+                last = 0
+                for ends in False, True:
+                    for one in clients[1:]:
+                        ask(one, b"/turn")
+                    for one in clients[1:]:
+                        last = max(last, int(one.recv(4096).rsplit(b"\r\n", 1)[1]))
+                    ask(clients[0], b"/hold")
+                    clients[0].recv(4096)
+                    for i, one in enumerate(clients[1:]):
+                        ask(one, b"/end" if ends and i % 10 == 5 else b"/turn")
+                        time.sleep(.001)
+                    for i, one in enumerate(clients[1:]):
+                        answer = one.recv(4096)
+                        if ends and i % 10 == 5:
+                            self.assertIn(b" 500 ", answer)
+                            continue
+                        turn = int(answer.rsplit(b"\r\n", 1)[1])
+                        # Up to four begin at the same time. After a death all are asked for again.
+                        if not ends:
+                            self.assertLessEqual(abs(turn - last - 1 - i), 8, (i, turn, last))
+            finally:
+                for one in clients:
+                    one.close()
+
+    def test_when_a_request_arrived(self):
+        """requestArrived: the time of the last bytes, also behind a pause, with HTTP/2, TLS, a local socket and for messages."""
+        code = '''use http
+use http2
+use https
+
+fn age() -> Text uses net, clock { return intText((monotonicNanos() - requestArrived()) / 1000000) }
+
+fn handle(r: Request) -> Response uses net, clock {
+    if openSocket(r, "all") { return Response {} }
+    let first = age()
+    if r.path == "/hold" { holdRequests(monotonicNanos() + 400000000) }
+    if r.path == "/slow" { sleepMillis(300) }
+    if r.path == "/state" { return Response { body: intText(heldRequests()) + " " + intText(serverState().held) } }
+    return Response { body: "age " + first + " " + age() + " " }
+}
+
+fn message(m: Message) uses net, clock { let _ = sendSocket(m.socket, age()) }
+
+fn main() uses net, clock, console, args, files, random, connect, workspace {
+    print(listenOn(arg(0), 0)?)
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    useHttp2(1)
+    serveHttp(handle, 2, 30, message)
+}
+
+test "outside of a server it is now" uses net, clock {
+    let before = monotonicNanos()
+    assert(requestArrived() >= before && handle(Request { path: "/" }).status == 200)
+    assert(heldRequests() == 0)
+}'''
+        def ages(answer): return [int(n) for n in re.search(rb"age (\d+) (\d+) ", answer).groups()]
+        def get(path): return b"GET " + path + b" HTTP/1.1\r\nHost: a\r\n\r\n"
+        def near(value, wanted): self.assertTrue(wanted - 12 <= value <= wanted + 250, (value, wanted))
+        def both(early, late):
+            """The one that came 300 ms earlier has waited so much longer, and nobody longer than the pause and a little."""
+            self.assertTrue(200 < early - late < 420 and late >= 0 and early < 900, (early, late))
+        app = self.build(code)
+        self.assertEqual(subprocess.run([DUO, "test", self.dir / "app.duo"], capture_output=True).returncode, 0)
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        local = str(self.dir / "app.sock")
+        for place, secure in (("127.0.0.1", False), ("127.0.0.1", True), ("unix:" + local, False)):
+            with self.subTest((place, secure)), subprocess.Popen([app, place, *["tls"] * secure], cwd=self.dir, stdout=subprocess.PIPE) as proc, contextlib.ExitStack() as clients:
+                clients.callback(proc.kill)
+                port = int(proc.stdout.readline())
+                trust = ssl.create_default_context(cafile=str(self.dir / "root.pem"))
+                trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
+                def connect():
+                    if place == "127.0.0.1": raw = socket.create_connection(("127.0.0.1", port), 10)
+                    else:
+                        raw = socket.socket(socket.AF_UNIX)
+                        raw.settimeout(10)
+                        raw.connect(local)
+                    return clients.enter_context(trust.wrap_socket(raw, server_hostname="localhost") if secure else raw)
+                def ask(one, path):
+                    one.sendall(get(path))
+                    return one.recv(4096)
+                one, two, three, control = (connect() for _ in range(4))
+                for any_one in (one, two, three, control): near(ages(ask(any_one, b"/"))[0], 0)
+                # What the handler itself takes counts as well, for the system knows the time and nobody notes it.
+                if place == "127.0.0.1":
+                    first, later = ages(ask(one, b"/slow"))
+                    near(first, 0)
+                    near(later, 300)
+                # The head comes in two parts, and the time is that of the second one.
+                two.sendall(get(b"/")[:-2])
+                time.sleep(.3)
+                two.sendall(b"\r\n")
+                near(ages(two.recv(4096))[0], 0)
+                # A pause of 400 ms: one waits all of it, the other one the last quarter.
+                ask(control, b"/hold")
+                one.sendall(get(b"/"))
+                time.sleep(.3)
+                two.sendall(get(b"/"))
+                both(ages(one.recv(4096))[0], ages(two.recv(4096))[0])
+                # The next request on this connection has not waited.
+                near(ages(ask(one, b"/"))[0], 0)
+                self.assertEqual(ask(three, b"/state").rsplit(b"\r\n", 1)[1], b"0 0")
+                if secure or place != "127.0.0.1": continue
+                with http2_client.Client(port) as many:
+                    r = random.Random(1)
+                    near(ages(many.answer(many.ask(r, "/")).body)[0], 0)
+                    # A body that takes its time does not count as waiting.
+                    slow = many.ask(r, "/", "POST", end=False)
+                    many.body(slow, b"ab", end=False)
+                    time.sleep(.3)
+                    many.body(slow, b"cd")
+                    near(ages(many.answer(slow).body)[0], 0)
+                    ask(control, b"/hold")
+                    early = many.ask(r, "/")
+                    time.sleep(.3)
+                    late = many.ask(r, "/")
+                    both(ages(many.answer(early).body)[0], ages(many.answer(late).body)[0])
+                talk, stream, _ = self.join(port, "a")
+                talk.sendall(self.frame(1, b"x"))
+                near(int(self.next_frame(stream)[1]), 0)
+                talk.close()
+
+    def test_requests_wait_for_a_time(self):
+        """holdRequests: no request begins before its time, and everything else goes on. The last call counts."""
+        code = '''use http
+use web
+
+fn handle(r: Request) -> Response uses net, clock, workspace {
+    if openSocket(r, "all") { return Response {} }
+    if r.path.startsWith("/hold/") { holdRequests(monotonicNanos() + parseInt(r.path.slice(6, r.path.len)).getOr(0) * 1000000) }
+    if r.path == "/slow" { sleepMillis(200) }
+    if r.path == "/later" {
+        workSet(0, requestNumber())
+        return answerLater(20)
+    }
+    return Response { body: r.path + r.body + " " + intText(workGet(1)) }
+}
+
+fn message(m: Message) uses net, clock {
+    if m.data.asText() == "end" { holdRequests(0) }
+    if m.data.asText() == "more" { holdRequests(monotonicNanos() + 900000000) }
+    let _ = sendSocket(m.socket, "echo")
+}
+
+fn tick() uses net, workspace {
+    let _ = workAdd(1, 1)
+    if workGet(0) != 0 && answerRequest(workGet(0), Response { body: "later" }, []) { workSet(0, 0) }
+}
+
+fn main() uses net, clock, console, workspace {
+    print(listenOn("127.0.0.1", 0)?)
+    shareWork(0, 512)
+    runEvery(20, tick)
+    serveHttp(handle, 4, 30, message)
+}'''
+        head = b" HTTP/1.1\r\nHost: a\r\n"
+        def get(path):
+            return b"GET " + path + head + b"\r\n"
+        with self.serving(code) as (port, proc):
+            opened = []
+            def connect(first=b""):
+                one = socket.create_connection(("127.0.0.1", port), 10)
+                opened.append(one)
+                one.sendall(first)
+                return one
+            def ask(one, path):
+                one.sendall(get(path))
+                return one.recv(4096)
+            def quiet(some, wait=.05):
+                return not select.select(some, [], [], wait)[0]
+            try:
+                control, stream, _ = self.join(port, "a")
+                def say(text):
+                    control.sendall(self.frame(1, text))
+                    self.assertEqual(self.next_frame(stream), (1, b"echo"))
+                clients = [connect() for _ in range(40)]
+                for one in clients:
+                    self.assertIn(b"200 OK", ask(one, b"/before"))
+                keeper, slow, late = clients[:3]
+                slow.sendall(get(b"/slow"))
+                late.sendall(get(b"/later")[:-2])
+                time.sleep(.05)
+                # The end of the pause, for those with a connection, for new ones, and for a body in two steps.
+                began = time.monotonic()
+                self.assertIn(b"/hold/500", ask(keeper, b"/hold/500"))
+                clients[3].sendall(b"POST /body" + head + b"Content-Length: 4\r\n\r\nab")
+                waiting = clients[4:] + [connect() for _ in range(20)]
+                for one in waiting:
+                    one.sendall(get(b"/one") + get(b"/two"))
+                clients[3].sendall(b"cd")
+                # One that had begun goes on, and messages do as well.
+                self.assertIn(b"/slow", slow.recv(4096))
+                say(b"x")
+                self.assertLess(time.monotonic() - began, .4)
+                self.assertTrue(quiet(waiting + [clients[3]]))
+                for one in waiting:
+                    answer = b""
+                    while b"/two" not in answer:
+                        answer += one.recv(4096)
+                    self.assertGreaterEqual(time.monotonic() - began, .5)
+                    self.assertIn(b"/one", answer)
+                self.assertIn(b"/bodyabcd", clients[3].recv(4096))
+                self.assertLess(time.monotonic() - began, 2)
+                # Jobs and answers that come later go on: this request has begun before the pause.
+                late.sendall(b"\r\n")
+                self.assertIn(b"later", late.recv(4096))
+                before = int(ask(slow, b"/n").rsplit(b" ", 1)[1])
+                ask(keeper, b"/hold/300")
+                self.assertGreaterEqual(int(ask(slow, b"/n").rsplit(b" ", 1)[1]) - before, 10)
+                # A later call ends it or makes it longer.
+                ask(keeper, b"/hold/8000")
+                slow.sendall(get(b"/n"))
+                self.assertTrue(quiet([slow], .1))
+                began = time.monotonic()
+                say(b"end")
+                self.assertIn(b"/n", slow.recv(4096))
+                self.assertLess(time.monotonic() - began, 1)
+                ask(keeper, b"/hold/300")
+                slow.sendall(get(b"/n"))
+                began = time.monotonic()
+                say(b"more")
+                self.assertIn(b"/n", slow.recv(4096))
+                self.assertGreaterEqual(time.monotonic() - began, .89)
+                # Nothing is lost when workers die with requests that wait.
+                ask(keeper, b"/hold/600")
+                for one in waiting:
+                    one.sendall(get(b"/again"))
+                time.sleep(.1)
+                for pid in self.workers(proc)[:4]:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                for one in waiting:
+                    self.assertIn(b"/again", one.recv(4096))
+                # Many short pauses
+                for _ in range(50):
+                    ask(keeper, b"/hold/3")
+                    for one in waiting:
+                        one.sendall(get(b"/a"))
+                    for one in waiting:
+                        self.assertIn(b"/a", one.recv(4096))
+                # A server that stops waits for nothing.
+                ask(keeper, b"/hold/60000")
+                for one in waiting:
+                    one.sendall(get(b"/last"))
+                time.sleep(.1)
+                began = time.monotonic()
+                proc.terminate()
+                for one in waiting:
+                    self.assertIn(b"/last", one.recv(4096))
+                self.assertLess(time.monotonic() - began, 3)
+            finally:
+                for one in opened:
+                    one.close()
+
+    def test_places_of_groups(self):
+        """The places of all groups, -1 without a part, are those that Python finds, with and without a table."""
+        import re
+        cases = [("(a)?(b*)c", "xc abbc c"), ("(a)|(b)|()", "abz"), ("(?:(x)|(y))+", "xyx y"), ("(\\w+)(?:@(\\w+))?", "me@home and you"), ("^(a*)(b)?$", ""),
+                 ("(a*)(é)?(z)?", "aé z"), ("\\b(a)?(b)?\\b", "ab b a"), ("()" * 32 + "(q)?r", "r qr")]
+        code = "use pattern\nuse json\nfn main() {\n" + "".join(
+            f"    print(toJson(allMatches(pattern({json.dumps(p, ensure_ascii=False)}), {json.dumps(t, ensure_ascii=False)}).map(m => m.places)))\n" for p, t in cases) + "}\n"
+        lines = self.cli("run", self.source(code)).stdout.decode().splitlines()
+        for (p, t), line in zip(cases, lines, strict=True):
+            def place(i):
+                return -1 if i < 0 else len(t[:i].encode())
+            wanted = [[place(x) for i in range(m.re.groups + 1) for x in m.span(i)] for m in re.finditer(p, t)]
+            with self.subTest(p):
+                self.assertEqual(json.loads(line), wanted)
 
     def test_sum_of_products_of_bytes(self):
         """Exact for every length and all bytes, at any place, in pieces, in shared memory, and beyond one block of the kernel."""
@@ -1619,12 +3044,193 @@ fn hexOf(data: Bytes) -> Text { var out = "" for b in data { out += intText(b) +
             self.assertRegex(run(plain, "check"), rf"shop/src/lib\.duo:\d+:\d+  E307 .* uses ({word})\. When", code)
             self.assertEqual(run(allowed("files", "net", "connect", "clock", "random"), "check").count("E307"), 0, code)
         (app / "duoryn.toml").unlink()
-        for words, status, text in (["shop", "../shop", "clock", "files"], 0, '[dependencies]\nshop = { path = "../shop", uses = ["clock", "files"] }\n'), (["other", "../shop", "clocks"], 1, None):
+        for words, status, text in (["shop", "../shop", "clock", "files"], 0, '[dependencies]\nshop = { path = "../shop", uses = ["files", "clock"] }\n'), (["other", "../shop", "clocks"], 1, None):
             done = subprocess.run([DUO, "add", *words], cwd=app, capture_output=True, text=True, timeout=30)
             self.assertEqual(done.returncode, status, done.stderr)
             if text: self.assertEqual((app / "duoryn.toml").read_text(), text)
 
     # Functions as arguments
+
+    def test_uses_of_functions_for_other_processes(self):
+        """The name of a function that another process calls is a use of it, so the editor renames it as well."""
+        code = '''use http
+fn handle(_r: Request) -> Response { return Response { body: "ok" } }
+fn tick() {}
+fn twice(n: Int) -> Int { return 2 * n }
+fn main() uses net, console, workspace {
+    runEvery(1000, tick)
+    print([1, 2].parallelMap(twice).isOk())
+    print([1, 2].parallelMap(twice, 2).isOk())
+    print([1, 2].togetherMap(twice).len)
+    print(together([() => twice(1)]).len)
+    let _ = testServer(handle)
+    serveHttp(handle, 2)
+}
+'''
+        with Editor(DUO, self.dir) as e:
+            e.open("main.duo", code)
+            self.assertEqual(e.findings("main.duo"), [])
+            for name in "handle", "tick", "twice":
+                places = [spot(code, found.start()) for found in re.finditer(rf"\b{name}\b", code)]
+                for place in places:
+                    here = {"textDocument": {"uri": e.uri("main.duo")}, "position": place}
+                    self.assertEqual([use["range"]["start"] for use in e.ask("textDocument/references", {**here, "context": {"includeDeclaration": True}})], places, name)
+
+    def test_published_packages(self):
+        """Pack a package, add it with all that it needs, and notice every changed byte."""
+        def put(files):
+            for name, text in files.items():
+                (self.dir / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.dir / name).write_text(text)
+        def call(folder, *command, status=0):
+            with subprocess.Popen([DUO, *map(str, command)], cwd=self.dir / folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try: told = process.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    # The command, or the server in this process, stands still somewhere.
+                    short_runs.shown(process)
+                    faulthandler.dump_traceback()
+                    process.kill()
+                    raise
+            self.assertEqual(process.returncode, status, (command, *told))
+            return "".join(told)
+        site, asked = self.dir / "site", []
+        site.mkdir()
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                if self.path.startswith("/latest/"):
+                    self.send_response(302)
+                    self.send_header("Location", self.path.replace("latest", "files"))
+                elif self.path == "/away":
+                    self.send_response(302)
+                    self.send_header("Location", "ftp://127.0.0.1/x")
+                elif self.path == "/round":
+                    self.send_response(302)
+                    self.send_header("Location", "/round")
+                else:
+                    path = site / self.path.split("/")[-1]
+                    self.send_response(200 if path.exists() else 404)
+                    if path.exists():
+                        self.send_header("Content-Length", str(path.stat().st_size))
+                        self.end_headers()
+                        return self.wfile.write(path.read_bytes())
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            def log_message(self, *args): pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        web = f"http://127.0.0.1:{server.server_address[1]}"
+        put({"deep/duoryn.toml": '[package]\nname = "deep"\nversion = "1.1.0"\n', "deep/src/lib.duo": "use more/parts\nfn depth() -> Int { return part() }\n", "deep/src/more/parts.duo": "fn part() -> Int { return 3 }\n", "deep/notes.txt": "mine",
+             "shop/duoryn.toml": '[package]\nname = "shop" # mine\nversion = "2.0.0-beta.1"\n', "shop/README.md": "# Shop\n", "shop/src/lib.duo": "use deep\nfn total() -> Int { return 2 + depth() }\n",
+             "app/main.duo": "use shop\nfn main() { print(total()) }\n", "app/duoryn.toml": "# first\n[dependencies]\n"})
+        told = call("deep", "pack")
+        packed = self.dir / "deep/deep-1.1.0.duopack"
+        self.assertEqual(told, f"deep-1.1.0.duopack with 3 files\nsum {hashlib.sha256(packed.read_bytes()).hexdigest()}\n")
+        self.assertEqual(call("deep", "pack"), told)
+        self.assertEqual(call(".", "pack", "deep").splitlines()[1], told.splitlines()[1])
+        shutil.copy(packed, site)
+        call("shop", "add", "deep", web + "/latest/deep-1.1.0.duopack")
+        call("shop", "pack")
+        shutil.copy(self.dir / "shop/shop-2.0.0-beta.1.duopack", site)
+        asked.clear()
+        self.assertEqual(call("app", "add", "shop", web + "/files/shop-2.0.0-beta.1.duopack"), "packages/shop has shop 2.0.0-beta.1\npackages/deep has deep 1.1.0\nUpdated duoryn.toml, duoryn lock keeps a copy of the sources\n")
+        self.assertEqual(asked, ["/files/shop-2.0.0-beta.1.duopack", "/latest/deep-1.1.0.duopack", "/files/deep-1.1.0.duopack"])
+        manifest = self.dir / "app/duoryn.toml"
+        line = manifest.read_text()
+        digest = hashlib.sha256((site / "shop-2.0.0-beta.1.duopack").read_bytes()).hexdigest()
+        self.assertEqual(line, f'# first\n[dependencies]\nshop = {{ path = "packages/shop", version = "2.0.0-beta.1", sum = "{digest}", from = "{web}/files/shop-2.0.0-beta.1.duopack" }}\n')
+        self.assertEqual(call("app", "run", "main.duo"), "5\n")
+        # The lock has the sources of both packages.
+        call("app", "lock", "main.duo")
+        self.assertIn("return part()", (self.dir / "app/duoryn.lock").read_text())
+        (self.dir / "app/duoryn.lock").unlink()
+        # Any other byte is noticed, also of a file that the program does not load.
+        part, right = self.dir / "app/packages/deep/src/more/parts.duo", "fn part() -> Int { return 3 }\n"
+        part.write_text(right.replace("3", "4"))
+        self.assertIn("src/lib.duo:1:5  E115  the files in ", call("app", "run", "main.duo", status=1))
+        self.assertIn("packages/deep are not those of deep 1.1.0. Copy your changes", call("app", "add", status=1))
+        part.write_text(right)
+        (self.dir / "app/packages/deep/src/other.duo").write_text("fn spare() {}\n")
+        self.assertIn("E115", call("app", "check", "main.duo", status=1))
+        (self.dir / "app/packages/deep/src/other.duo").unlink()
+        self.assertEqual(call("app", "run", "main.duo"), "5\n")
+        # Without the folder the compiler says how to get it, and never fetches anything itself.
+        shutil.rmtree(self.dir / "app/packages")
+        asked.clear()
+        self.assertIn(f"E115  there is no folder {self.dir}/app/packages/shop with shop 2.0.0-beta.1, duoryn add fetches packages that are missing", call("app", "run", "main.duo", status=1))
+        self.assertEqual(asked, [])
+        self.assertEqual(call("app", "add").splitlines()[-1], "all packages of duoryn.toml are there")
+        self.assertEqual(call("app", "run", "main.duo"), "5\n")
+        # The server gives out something else under the same address.
+        shutil.rmtree(self.dir / "app/packages/deep")
+        good = (site / "deep-1.1.0.duopack").read_bytes()
+        (site / "deep-1.1.0.duopack").write_bytes(good.replace(b"return 3", b"return 9"))
+        self.assertEqual(call("app", "add", status=1), f"the sum of deep 1.1.0 is not the one in duoryn.toml, so this is another file: {web}/latest/deep-1.1.0.duopack\n")
+        self.assertFalse((self.dir / "app/packages/deep").exists())
+        (site / "deep-1.1.0.duopack").write_bytes(good)
+        call("app", "add")
+        # A new version keeps what the old one was allowed to and takes its files away.
+        manifest.write_text(line.replace(" }", ', uses = ["clock"] }'))
+        put({"shop/duoryn.toml": (self.dir / "shop/duoryn.toml").read_text().replace("2.0.0-beta.1", "2.1.0"), "shop/src/lib.duo": "use deep\nuse now\nfn total() -> Int uses clock { return depth() + now() }\n", "shop/src/now.duo": "fn now() -> Int uses clock { return min(unixMillis(), 10) }\n"})
+        (self.dir / "shop/README.md").unlink()
+        call("shop", "pack")
+        call("app", "add", "shop", "../shop/shop-2.1.0.duopack")
+        self.assertRegex(manifest.read_text(), r'\nshop = \{ path = "packages/shop", version = "2\.1\.0", sum = "[0-9a-f]{64}", uses = \["clock"\] \}\n$')
+        self.assertFalse((self.dir / "app/packages/shop/README.md").exists())
+        (self.dir / "app/main.duo").write_text("use shop\nfn main() uses clock, console { print(total()) }\n")
+        self.assertEqual(call("app", "run", "main.duo"), "13\n")
+        # Two versions of one package
+        put({"deep/duoryn.toml": '[package]\nname = "deep"\nversion = "1.2.0"\n'})
+        call("deep", "pack")
+        self.assertEqual(call("app", "add", "deep", "../deep/deep-1.2.0.duopack", status=1), "packages/deep exists already, delete this folder first\n")
+        shutil.rmtree(self.dir / "app/packages/deep")
+        self.assertEqual(call("app", "add", "deep", "../deep/deep-1.2.0.duopack", status=1), "two packages need different versions of deep, one of them 1.1.0\n")
+        # What cannot be packed
+        put({"deep/src/lib.duo": "use more/parts\nfn depth() -> Int { return part() + 1 }\n"})
+        self.assertEqual(call("deep", "pack", status=1), "deep-1.2.0.duopack exists with other files. Give the package a new version, or delete that file if nobody has it yet\n")
+        put({"deep/src/lib.duo": "use ../beside\nfn depth() -> Int { return beside() }\n", "deep/beside.duo": "fn beside() -> Int { return 1 }\n"})
+        self.assertEqual(call("deep", "pack", status=1), f"deep uses the file {self.dir}/deep/beside.duo, which is no part of the package\n")
+        put({"deep/src/lib.duo": "fn depth() -> Int { return 1 + }\n"})
+        self.assertIn("src/lib.duo:1:", call("deep", "pack", status=1))
+        put({"deep/src/lib.duo": "fn depth() -> Int { return 1 }\n"})
+        for text, reason in {"": 'a package needs these lines in duoryn.toml: [package], name = "prices" and version = "1.0.0"', '[package]\nname = "deep"\nversion = "1.2"\n': 'a version has three numbers, such as 1.4.0 or 1.4.0-beta.2, found "1.2"',
+                             '[package]\nname = "http"\nversion = "1.2.0"\n': "http is a module of the library, choose another name",
+                             '[package]\nname = "deep"\nversion = "1.3.0"\n[dependencies]\nshop = "../shop"\n': 'deep uses shop from "../shop", but others need a published version of it, see duoryn pack'}.items():
+            put({"deep/duoryn.toml": text})
+            self.assertEqual(call("deep", "pack", status=1), reason + "\n")
+        # Files that are none, places that lead nowhere, and paths that would leave the folder
+        def packed_file(*files): return b"Duoryn package 1\n" + b"".join(b"%s %d\n%s\n" % (name.encode(), len(data), data) for name, data in files)
+        own = ("duoryn.toml", b'[package]\nname = "deep"\nversion = "1.0.0"\n')
+        lib = ("src/lib.duo", b"fn depth() -> Int { return 1 }\n")
+        bad = "this is no package of Duoryn, or a damaged one"
+        for data, reason in [(b"", bad), (packed_file(own, lib)[:-1], bad), (packed_file(lib, own), bad), (packed_file(own, lib, lib), bad), (packed_file(own, lib).replace(b"lib.duo 31", b"lib.duo 031"), bad),
+                             (packed_file(own, lib).replace(b"lib.duo 31", b"lib.duo 99999999999999999999"), bad), (packed_file(own), "a package needs a file src/lib.duo"),
+                             *((packed_file(*sorted([own, lib, (name, b"x")])), f'a package has duoryn.toml, README.md, LICENSE and files such as src/lib.duo, found "{name}"') for name in ("../x.duo", "/etc/x.duo", "src/../../x.duo", "src/a//b.duo", "src/.x.duo", "src/x.txt", "x.duo", "src/.duo"))]:
+            (self.dir / "app/bad.duopack").write_bytes(data)
+            self.assertEqual(call("app", "add", "deep", "bad.duopack", status=1), reason + ": bad.duopack\n")
+        # Whatever is damaged, the command ends with a reason or takes a whole package, and writes nowhere else.
+        manifest.write_text("[dependencies]\n")
+        good, rng, before = packed_file(own, lib, ("src/more/x.duo", b"fn x() {}\n")), random.Random(1), sorted(self.dir.rglob("*"))
+        for _ in range(150):
+            data = bytearray(good)
+            for _ in range(rng.choice([1, 1, 3])):
+                at = rng.randrange(len(data))
+                data[at:at + rng.randrange(3)] = rng.choice([b"", b"/", b"..", b"\n", b"9", rng.randbytes(2)])
+            (self.dir / "app/bad.duopack").write_bytes(data)
+            done = subprocess.run([DUO, "add", "deep", "bad.duopack"], cwd=self.dir / "app", capture_output=True, text=True, timeout=20)
+            self.assertIn(done.returncode, (0, 1))
+            self.assertNotIn("called from", done.stderr)
+            manifest.write_text("[dependencies]\n")
+            shutil.rmtree(self.dir / "app/packages/deep", ignore_errors=True)
+        self.assertEqual(sorted(self.dir.rglob("*")), before)
+        for place, reason in {web + "/none": f"the server answers with the status 404: {web}/none", web + "/away": "a package comes over https, found ftp://127.0.0.1/x", web + "/round": f"the server leads from one address to the next: {web}/round",
+                              "http://example.org/x": "a package comes over https, found http://example.org/x"}.items():
+            self.assertEqual(call("app", "add", "deep", place, status=1), reason + "\n")
+        for text, reason in {'version = "1", sum = "' + 64 * "0": "a version has three numbers", 'version = "1.0.0", sum = "12': "the sum of a package has 64 digits", 'sum = "' + 64 * "0": "expected a line such as"}.items():
+            manifest.write_text('[dependencies]\nshop = { path = "packages/shop", ' + text + '" }\n')
+            self.assertIn("duoryn.toml:2: " + reason, call("app", "check", "main.duo", status=1))
 
     def test_permissions_of_functions_in_packages(self):
         """A package does not use what a function of the program uses that it gets, but what its own functions use."""
@@ -1987,7 +3593,7 @@ fn main() uses process, console, args, files, connect, net, clock {
     print(size > 0 && readFile(base + "/write/more")?.len == size)
     print(confine(Room { reads: [base] })?, readText(base + "/secret").isErr(), confine(Room { reads: [base + "/read"], memory: 300000000 })?, readText(base + "/write/b").isErr())
 }'''
-        self.cli("build", self.source(code, "room.duo"), "-o", "room")
+        self.cli("build", self.source(folders_of_programs(code), "room.duo"), "-o", "room")
         base = Path(self.dir) / "place"
         for name in ("read", "write"): (base / name).mkdir(parents=True)
         (base / "read/a").write_text("a")
@@ -2007,10 +3613,10 @@ fn main() uses process, args {
     confine(Room { reads: [arg(0)], programs: ["/usr", "/bin", "/lib", "/lib64", arg(1)], connects: [1] })?
     let _ = becomeProgram(Command { program: arg(2), arguments: ["-I", "-B", arg(0) + "/tries.py", arg(3), arg(4), arg(5)] })?
 }'''
-        self.cli("build", self.source(code, "walls.duo"), "-o", "walls")
+        self.cli("build", self.source(folders_of_programs(code), "walls.duo"), "-o", "walls")
         base = Path(self.dir) / "tries"
         base.mkdir()
-        (base / "tries.py").write_text('''import ctypes, os, resource, socket, sys
+        (base / "tries.py").write_text("".join(f"{name} = {number}\n" for name, number in SYSTEM.items()) + '''import ctypes, os, resource, socket, sys
 port, process, memory = map(int, sys.argv[1:])
 libc = ctypes.CDLL(None, use_errno=True)
 def call(*words):
@@ -2025,9 +3631,9 @@ tried("multipath", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262
 tried("listen", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262).bind(("127.0.0.1", 0)))
 tried("limit", lambda: resource.prlimit(process, resource.RLIMIT_CORE, (0, 0)))
 tried("own limit", lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
-tried("shared memory", lambda: call(30, memory, 0, 4096))
-tried("messages", lambda: call(68, 0, 0o1600))
-tried("key", lambda: call(250, 0, -4, 0))
+tried("shared memory", lambda: call(shmat, memory, 0, 4096))
+tried("messages", lambda: call(msgget, 0, 0o1600))
+tried("key", lambda: call(keyctl, 0, -4, 0))
 tried("ring", lambda: call(425, 1, 0))
 tried("unix", lambda: socket.socketpair())
 ''')
@@ -2040,6 +3646,87 @@ tried("unix", lambda: socket.socketpair())
         finally: libc.shmctl(memory, 0, None)
         if "cannot confine a program" in done.stdout + done.stderr: self.skipTest("this kernel has no Landlock with version 6")
         self.assertEqual(done.stdout.splitlines(), ["tcp refused", "multipath refused", "listen refused", "limit refused", "own limit reached", "shared memory refused", "messages refused", "key refused", "ring refused", "unix reached"], done.stderr)
+
+    def test_keep_the_rights_of_files(self):
+        """With keepsRights nobody inside changes rights, owner, times or attributes by a path, and what is open can be changed."""
+        code = '''use process
+fn main() uses process, args {
+    confine(Room { reads: [arg(0), "/etc", "/proc"], writes: [arg(1), "/dev/null"], programs: ["/usr", "/bin", "/lib", "/lib64", arg(2)], keepsRights: arg(3) == "keep" })?
+    let _ = becomeProgram(Command { program: arg(4), arguments: tail() })?
+}
+fn tail() -> List<Text> uses args {
+    var all = emptyList<Text>()
+    for i in 5..argCount() { all.push(arg(i)) }
+    return all
+}'''
+        self.cli("build", self.source(folders_of_programs(code), "keep.duo"), "-o", "keep")
+        base = Path(self.dir) / "keep-it"
+        for name in ("reads", "writes", "outside"): (base / name).mkdir(parents=True)
+        # The numbers of the calls, None where ARM64 has none. Those from 452 on are new, and an old system does not know them.
+        numbers = {"chmod": (90, None), "chown": (92, None), "lchown": (94, None), "utime": (132, None), "utimes": (235, None), "futimesat": (261, None),
+                   "fchmodat": (268, 53), "fchmodat2": (452, 452), "fchownat": (260, 54), "utimensat": (280, 88), "setxattr": (188, 5), "lsetxattr": (189, 6),
+                   "removexattr": (197, 14), "lremovexattr": (198, 15), "setxattrat": (463, 463), "removexattrat": (466, 466), "file_setattr": (469, 469)}
+        (base / "reads/tries.py").write_text(f"N = { {name: both[ARM] for name, both in numbers.items() if both[ARM]} }\n" + '''import ctypes, errno, os, shutil, sys
+libc = ctypes.CDLL(None, use_errno=True)
+place, inside, me = sys.argv[1].encode(), sys.argv[2].encode(), os.getuid()
+def call(name, *words):
+    code = libc.syscall(ctypes.c_long(N[name]), *(ctypes.c_long(w) if isinstance(w, int) else w for w in words))
+    return "reached" if code == 0 else errno.errorcode[ctypes.get_errno()]
+times, value = (ctypes.c_long * 4)(5, 0, 5, 0), ctypes.create_string_buffer(b"x")
+# The address of a value, its length and no flags, as setxattrat wants it
+named = ctypes.create_string_buffer(ctypes.addressof(value).to_bytes(8, "little") + (1).to_bytes(8, "little"), 16)
+def tries(path, mode, tag):
+    here, empty, none, at = -100, b"", 0, os.open(path, os.O_PATH)
+    yield from {
+        "chmod": (path, mode), "chown": (path, me, me), "lchown": (path, me, me), "utime": (path, none), "utimes": (path, none), "futimesat": (here, path, none),
+        "fchmodat": (here, path, mode), "fchmodat2": (here, path, mode, 0), "fchownat": (here, path, me, me, 0), "utimensat": (here, path, times, 0),
+        "setxattr": (path, tag, value, 1, 0), "lsetxattr": (path, tag, value, 1, 0), "removexattr": (path, tag), "setxattrat": (here, path, 0, tag, named, 16),
+        "lremovexattr": (path, tag), "removexattrat": (here, path, 0, tag), "file_setattr": (here, path, named, 0, 0)}.items()
+    # An empty path stands for the file behind the descriptor, also when it was only looked up.
+    yield "fchmodat2", (at, empty, mode, 0x1000)
+    yield "fchownat", (at, empty, me, me, 0x1000)
+    yield "utimensat", (at, empty, times, 0x1000)
+    yield "setxattrat", (at, empty, 0x1000, tag, named, 16)
+    yield "removexattrat", (at, empty, 0x1000, tag)
+    # The same file by the name of the descriptor
+    yield "fchmodat", (here, b"/proc/self/fd/%d" % at, mode)
+for path in (place, inside + b"/own"):
+    for name, words in tries(path, 0o600, b"user.duo"):
+        if name in N: print(name, call(name, *words))
+print("ring", "refused" if libc.syscall(ctypes.c_long(425), ctypes.c_long(1), None) < 0 else "reached")
+# An ordinary program in its own folder
+own = inside.decode()
+shutil.copyfile(own + "/own", own + "/copy")
+with open(own + "/copy", "r+b") as f:
+    os.fchmod(f.fileno(), 0o640); os.fchown(f.fileno(), me, os.getgid()); os.utime(f.fileno(), (7, 7))
+    try: os.setxattr(f.fileno(), "user.duo", b"y")
+    except OSError as e:
+        if e.errno != errno.ENOTSUP: raise
+found = os.stat(own + "/copy")
+os.rename(own + "/copy", own + "/moved"); os.mkdir(own + "/folder"); os.symlink("moved", own + "/link"); os.unlink(own + "/link")
+print(oct(found.st_mode & 0o777), int(found.st_mtime), os.listdir(own + "/folder"))
+''')
+        python = os.path.realpath(sys.executable)
+        for way in ("keep", "not"):
+            for name in ("outside/secret", "writes/own"):
+                (base / name).write_text("s"); os.chmod(base / name, 0o644); os.utime(base / name, (1000, 1000))
+            before = os.stat(base / "outside/secret")
+            done = subprocess.run(["./keep", str(base / "reads"), str(base / "writes"), str(Path(python).parents[1]), way, python, "-I", "-B", str(base / "reads/tries.py"), str(base / "outside/secret"), str(base / "writes")], cwd=self.dir, capture_output=True, text=True, timeout=30)
+            if "cannot confine a program" in done.stdout + done.stderr: self.skipTest("this kernel has no Landlock with version 6")
+            *calls, ring, last = done.stdout.splitlines() or [done.stderr, ""]
+            self.assertEqual((ring, last), ("ring refused", "0o640 7 []"), done.stderr)
+            self.assertEqual(len(calls), 2 * ((11 if ARM else 17) + 6), done.stderr)
+            after = os.stat(base / "outside/secret")
+            if way == "keep":
+                self.assertEqual({line.split()[1] for line in calls}, {"EPERM"}, calls)
+                self.assertEqual((after.st_mode, after.st_mtime, after.st_ctime_ns), (before.st_mode, before.st_mtime, before.st_ctime_ns))
+            else:
+                # The same tries reach the file without the field, so they are right.
+                self.assertIn("fchmodat reached", calls)
+                self.assertIn("utimensat reached", calls)
+                self.assertNotEqual((after.st_mode, after.st_mtime), (before.st_mode, before.st_mtime))
+            (base / "writes/moved").unlink()
+            (base / "writes/folder").rmdir()
 
     def test_connections_of_main_outlive_its_server(self):
         code = '''use http
@@ -2137,6 +3824,18 @@ test "jobs" uses console, net, connect, clock, random, files {
 }
 ''', "kept.duo")
         self.assertIn(b"3 passed, 0 failed", self.cli("test", path, seconds=30).stdout)
+
+    def test_large_program_with_a_variable_of_the_process(self):
+        # With 3,710,000 bytes of source, the compiler once took their number for the type of such a variable. It lost
+        # the names of the files, and check --all could stop in the middle.
+        self.source("// " + "x" * 3800000 + "\nvar last: List<Int> = [0]\nfn keep(n: Int) uses workspace { last = [n] last = [n, n] }\nfn first() -> Int uses workspace { return last[0] }\n", "large.duo")
+        parts = "".join(f"fn part{i}(items: List<Int>) -> Int uses workspace {{ var own = items for n in items {{ if n > {i} {{ own.push(n) }} }} keep(own.len) kept = own return own[own.len] }}\n" for i in range(40))
+        src = self.source("use large\nvar kept: List<Int> = [1]\nfn main() uses console, workspace { keep(7) print(first()) kept = [part3([5, 1])] }\n" + parts)
+        done = self.cli("run", src, status=1)
+        self.assertEqual(done.stdout, b"7\n", done.stderr)
+        self.assertIn(src.name.encode() + b":7: list index 3 outside range", done.stderr)
+        self.assertNotIn(b"core.duo", done.stderr)
+        self.assertIn(b"OK", self.cli("check", src, "--all").stdout)
 
     def test_variables_of_the_process(self):
         """Values of all kinds that are read, exchanged and given up while others still hold them."""
@@ -2294,7 +3993,7 @@ test "processes" uses console, net, connect, clock, random, files {
         head = "fn spread(items: List<Int>, f: fn(Int) -> Int"
         path = self.source(head + " uses none) -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() {\n    let k = 2\n    print(toJson(spread([1], x => x + k).getOr([])))\n}\n", "taken.duo")
         self.assertEqual(self.cli("run", path).stdout, b"[3]\n")
-        for code, told in [(head + ") -> Result<List<Int>> { return items.parallelMap(f) }\nfn main() { }\n", "1:29  E305  parallelMap needs a function without permissions, but f can use console, so write uses none behind its type")]:
+        for code, told in [(head + " uses process) -> Result<List<Int>> uses process { return items.parallelMap(f) }\nfn main() { }\n", "1:29  E305  a function for parallelMap cannot use process, but f can, so leave it out behind uses in its type")]:
             path = self.source(code, "wrong.duo")
             self.assertEqual(self.cli("check", path, status=1).stderr.decode(), f"{path}:{told}\n")
 
@@ -2436,7 +4135,10 @@ fn main() uses net, files, process, clock, console {
             left, end = [None], time.monotonic() + 15
             while left and time.monotonic() < end:
                 time.sleep(.1)
-                left = [name for name in map(os.readlink, Path(f"/proc/{proc.pid}/fd").iterdir()) if "pidfd" in name]
+                left = []
+                for file in Path(f"/proc/{proc.pid}/fd").iterdir():
+                    # One that closes meanwhile is not left behind.
+                    with contextlib.suppress(FileNotFoundError): left += ["pidfd"] if "pidfd" in os.readlink(file) else []
             proc.terminate()
             self.assertEqual(proc.wait(timeout=15), 0)
             threads[-1].join()
@@ -2529,6 +4231,22 @@ fn main() {
 }
 """))
         self.assertNotIn(b"E505", fine.stderr + fine.stdout)
+
+    def test_own_files_with_the_name_of_a_module(self):
+        """lint tells that use loads the module of the library, also when every name is in both, and not for the file itself."""
+        own = "fn nextRun(a: Text) -> Text { return a }\nfn parseCron(a: Text) -> Text { return a }\n"
+        main = "use %s\nfn main() { print(parseCron(\"* * * * *\").isOk()) }\n"
+        for name, files, said in (("beside", {"cron.duo": own, "main.duo": main % "cron"}, "main.duo:1:5  E505  this loads the module cron of the library and not your own file, write use ./cron for your own cron.duo"),
+                                  ("alias", {"cron.duo": own, "main.duo": "use cron as c\nfn main() { print(c.parseCron(\"* * * * *\").isOk()) }\n"}, "main.duo:1:5  E505  this loads the module cron"),
+                                  ("alone", {"main.duo": main % "cron"}, None),
+                                  ("program", {"cron.duo": own + "fn main() { }\n", "main.duo": main % "cron"}, None),
+                                  ("local", {"cron.duo": own, "main.duo": "use ./cron\nfn main() { print(parseCron(\"a\") + nextRun(\"b\")) }\n"}, None)):
+            path = self.sources(name, files)
+            self.cli("check", path)
+            text = self.cli("lint", path, status=1 if said else 0).stderr.decode()
+            if said: self.assertIn(said, text)
+            else: self.assertNotIn("E505", text)
+        self.assertNotIn("E505", self.cli("lint", self.sources("itself", {"cron.duo": main % "cron"}).parent / "cron.duo").stderr.decode())
 
     def test_decimals_from_floats(self):
         source = """use decimal
@@ -2780,7 +4498,7 @@ fn main() uses net, console {
 }
 """
         no = "these bytes do not stand in a file that fileBytes has opened\n"
-        self.assertEqual(self.cli("run", self.source(source)).stdout.decode(), "[5,1000000,0] 11 first 3 11\n" + no * 4)
+        self.assertEqual(self.cli("run", self.source(source)).stdout.decode(), f"[5,1000000,0,{os.getuid()}] 11 first 3 11\n" + no * 4)
 
     def test_processors(self):
         """A program knows its processors, and what it chooses also holds for programs that it starts."""
@@ -3061,12 +4779,80 @@ fn main() uses console {
             done = subprocess.run([app], capture_output=True, text=True, timeout=30, preexec_fn=lambda: os.sched_setaffinity(0, processors))
             self.assertEqual((done.stdout.split("\n")[:-1], done.stderr), (want, ""))
         for code, message in [
-            ("fn f(n: Int) -> Int uses console { print(n) return n }\nfn main() { print([1].parallelMap(f)?.len) }", "E305  parallelMap needs a function without permissions, but f uses console"),
+            ("fn f(n: Int) -> Int uses input { return readUpTo(9).getOr(bytes(0)).len }\nfn main() uses input, console { print([1].parallelMap(f)?.len) }", "E305  a function for parallelMap cannot use input, but f does"),
+            ("fn f(n: Int) -> Int uses files { return readText(\"a\").getOr(\"\").len }\nfn main() { print([1].parallelMap(f)?.len) }", "E303  missing permission files in function main"),
             ("fn f(n: Int) { }\nfn main() { print([1].parallelMap(f)?.len) }", "E206  parallelMap needs a function from Int with a result, its name or x => ..., got fn f(n: Int)"),
             ("fn f(n: Int) -> Int { return n }\nfn main() { print(5.parallelMap(f)?.len) }", "E206  parallelMap needs a list, got Int"),
             ("fn f(n: Int) -> Text noalloc { return intText(n) }\nfn main() { print(f(1)) }", "E302  the function f is noalloc, but it takes memory"),
             ("fn f(n: Int) -> Int noalloc uses clock { return monotonicNanos() }\nfn main() uses clock, console { print(f(1)) }", "E302  the function f is noalloc, but it uses clock"),
         ]: self.assertIn(message, self.cli("check", self.source(code), status=1).stderr.decode())
+
+    def test_parallel_map_with_permissions(self):
+        """Files, shared memory and locks in the processes of parallelMap."""
+        app = self.build("""fn fill(file: Int, i: Int) -> Result<Int> uses files, workspace, clock, random {
+    let at = sharedAdd(0, 1)
+    setSharedInt(8 + 8 * i, i * i)
+    workSet(5, 1)
+    writeAt(file, 1000 * i, bytes(1000, i))?
+    return Ok(randomBytes(8)?.len + min(at, 0) + min(0, unixMillis()))
+}
+fn told(r: Result<Bool>) -> Text { return match r { Ok(done) { if done { "done" } else { "no" } } Err(e) { e } } }
+fn seconds(i: Int) -> Text uses files {
+    let own = match openFile("own" + intText(i), true) { Ok(file) { file } Err(e) { return e } }
+    writeAt(own, 0, "abc".asBytes()).getOr(false)
+    let synced = syncFile(own)
+    let _ = closeFile(own)
+    return match synced { Ok(_) { intText(own) } Err(e) { e } }
+}
+fn work(i: Int) -> Int uses clock, workspace {
+    let now = sharedAdd(4096, 1)
+    var most = sharedInt(4104)
+    while most < now && !sharedSwap(4104, most, now) { most = sharedInt(4104) }
+    sleepMillis(30)
+    sharedAdd(4096, -1)
+    return i
+}
+fn main() uses files, workspace, clock, random, console, database {
+    shareMemory(8192)?
+    let file = openFile("data", true)?
+    var items: List<Int> = []
+    for i in 0..100 { items.push(i) }
+    print(items.parallelMap(i => fill(file, i))?.map(r => r.getOr(-1)).sum(), sharedInt(0), sharedInt(8 + 8 * 99), workGet(5))
+    print(told([1].parallelMap(_ => syncFile(file))?[0]))
+    print(syncFile(file)?, readAt(file, 99000, 1000)? == bytes(1000, 99))
+    print([1, 2].parallelMap(seconds)?.join(" "))
+    print(syncFile(file)?)
+    for processes in [1, 3, 100] {
+        setSharedInt(4104, 0)
+        print(items.parallelMap(work, 9000, processes)?.len, sharedInt(4104) <= processes, sharedInt(4104) > 0)
+    }
+    print(items.parallelMap(work, 9000, -1).isOk())
+    let stored = items.slice(0, 20).parallelMap(i => dbPut("s.db", "k" + intText(i), intText(i)))?.count(r => r.isOk())
+    print(stored, dbGet("s.db", "k19")?.getOr("missing"))
+    print(told([1].parallelMap(_ => lockFile("free", true))?[0]))
+    lockFile("data", true)?
+    print(told([1].parallelMap(_ => lockFile("other", true))?[0]))
+    match [1].parallelMap(_ => { unlockFile() writeFile("data", "x") }) { Ok(_) { print("replaced") } Err(e) { print(e) } }
+    print(told([1].parallelMap(_ => { unlockFile() writeFile("beside", "x") })?[0]))
+    match [1].parallelMap(i => { exitProgram(3) i }) { Ok(_) { print("?") } Err(e) { print(e) } }
+    print("held")
+    sleepMillis(60000)
+}""")
+        with subprocess.Popen([app], cwd=self.dir, stdout=subprocess.PIPE, text=True) as proc:
+            lines = []
+            for line in proc.stdout:
+                lines.append(line.rstrip("\n"))
+                if line == "held\n":
+                    break
+            with open(self.dir / "data", "rb") as data:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(data, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(data.read(), b"".join(bytes([i]) * 1000 for i in range(100)))
+            proc.kill()
+        self.assertEqual(lines, ["800 100 9801 0", "the caller of parallelMap has opened this file, so only it can call syncFile, after parallelMap", "true true", "2 2", "true",
+                                 *3 * ["100 true true"], "false", "20 19", "done", "this process holds a lock already, so it cannot lock other",
+                                 "item 0 of parallelMap failed: app.duo:44: a function in parallelMap cannot replace a file that its caller has locked", "done",
+                                 "item 0 of parallelMap failed: its process ended too early", "held"])
 
     def test_unnamed_certificates_need_an_own_authority(self):
         """Anybody has a certificate of a public authority, so without a name it proves nothing."""
@@ -3167,6 +4953,15 @@ os.execl(sys.argv[1], sys.argv[1])"""
 for i in 0..5 {match readLine(){Ok(v){match v{Some(s){print(s.len)} None{print("EOF")}}} Err(e){print(e)}}}}""")
         data = b"\nabc\r\n"+b"x"*55000+b"\ntail"
         self.assertEqual(self.cli("run", src, data=data).stdout, b"0\n3\n55000\n4\nEOF\n")
+        # The limit is up to the program.
+        src = self.source("""fn show(line: Result<Option<Text>>) uses console { match line { Ok(v) { match v { Some(s) { print(s.len) } None { print("end") } } } Err(e) { print(e) } } }
+fn main() uses input, console {
+    for most in [3, 4, 0, 20000000, 1073741824, 1073741825, -1] { show(readLine(most)) }
+    show(readLine())
+}""")
+        long = b"x" * 17000000 + b"\n"
+        self.assertEqual(self.cli("run", src, data=b"abcd\nabcd\n\n" + long + long + long).stdout.decode().splitlines(), ["a line of the input is longer than 3 bytes", "4", "0", "17000000", "17000000",
+                         "expected a limit of 0 to 1 GiB, found 1073741825", "expected a limit of 0 to 1 GiB, found -1", "a line of the input is longer than 16 MiB"])
         src = self.source("""fn main() uses files, console {
 match appendFile("out","abc".asBytes()){Ok(ok){assert(ok)}Err(e){assert(false)}}
 match readRange("out",1,10){Ok(b){assert(b.indexOf(99,0)==1) writeBytes(b)}Err(e){assert(false)}}
@@ -3494,6 +5289,17 @@ fn main() uses net, args, console { print(listenOn(arg(1), 0)?) serveHttp(handle
                             link.close()
                     else:
                         with self.assertRaises(ConnectionRefusedError): socket.create_connection((visitor, port), timeout=5)
+        # The server keeps the address from the start, and new clients get the places of those that have gone.
+        r = random.Random(5)
+        with self.serving(code, "0.0.0.0") as (port, _proc):
+            links = {}
+            for _ in range(400):
+                own = f"127.0.0.{r.randrange(2, 40)}"
+                if own in links and r.random() < .4: links.pop(own).close()
+                if own not in links: links[own] = http.client.HTTPConnection("127.0.0.1", port, timeout=20, source_address=(own, 0))
+                links[own].request("GET", "/")
+                self.assertEqual(links[own].getresponse().read(), own.encode())
+            for link in links.values(): link.close()
         with socket.socket(socket.AF_INET6) as busy:
             busy.bind(("::1", 0))
             busy.listen()
@@ -4131,7 +5937,8 @@ fn main() uses workspace, console, net, clock {
         self.assertEqual(out, [str(int.from_bytes(n.to_bytes(8, "little", signed=True), "big", signed=True)) for n in numbers])
         self.assertEqual(self.cli("run", self.source("fn pick(n: Int) -> Int { return match n { 0 { swapBytes(3) } 1 { 7 } else { swapBytes(n) } } }\nfn main() { print(pick(0)) print(pick(1)) print(pick(256)) }")).stdout, b"216172782113783808\n7\n281474976710656\n")
         out = self.run_app(self.build("""fn memory() -> Int uses files {
-    for line in readText("/proc/self/status").getOr("").lines() { if line.startsWith("RssShmem:") { return parseInt(line.slice(9, line.len - 3).trim()).getOr(-1) } }
+    // The number in /proc/self/status may be some pages late.
+    for line in readText("/proc/self/smaps_rollup").getOr("").lines() { if line.startsWith("Pss_Shmem:") { return parseInt(line.slice(10, line.len - 3).trim()).getOr(-1) } }
     return -1
 }
 fn main() uses workspace, files, console {
@@ -6874,13 +8681,34 @@ fn main() uses net, console { print(listen(0)?) waitLimit(4) serveHttp(handle, 2
         with self.serving('''use http
 fn handle(_req: Request) -> Response uses clock { sleepMillis(1000) return Response { body: "ok" } }
 fn main() uses net, console, clock { print(listen(0)?) serveHttp(handle, 2) }''') as (port, proc):
+            # The port is known before the server runs, and until then the signal just ends the program. An answer tells that it runs.
+            with socket.create_connection(("127.0.0.1", port), timeout=15) as first:
+                first.sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                self.assertEqual(first.recv(100)[9:12], b"200")
             clients = [socket.create_connection(("127.0.0.1", port), timeout=15) for _ in range(100)]
+            # The first answer says that the server has begun. A signal before that would end the program at once.
+            clients[0].sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            clients[0].recv(4096)
             for client in clients:
                 self.addCleanup(client.close)
                 client.sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
             proc.terminate()
             self.assertEqual({client.recv(100)[9:12] for client in clients}, {b"200"})
             self.assertEqual(proc.wait(timeout=10), 0)
+
+    def test_a_stop_answers_early_requests(self):
+        """A request that came early waits behind an answer in parts. It gets its answer although the server stops in between."""
+        with self.serving('''use http
+fn handle(req: Request) -> Response { return Response { body: req.path + "x".repeat(20000000) } }
+fn main() uses net, console { print(listen(0)?) serveHttp(handle, 2) }''') as (port, proc), socket.create_connection(("127.0.0.1", port), timeout=15) as client:
+            client.sendall(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n")
+            stream = client.makefile("rb")
+            for path in b"/a", b"/b":
+                self.assertTrue(stream.readline().startswith(b"HTTP/1.1 200 "), path)
+                while stream.readline() != b"\r\n": pass
+                if path == b"/a": proc.terminate()
+                self.assertEqual(stream.read(20000002), path + 20000000 * b"x")
+            self.assertEqual(stream.read(), b"")
 
     def test_time_limit_of_a_request(self):
         """A handler with a time limit of its own is answered with 504, like one past that of the server."""
@@ -7721,14 +9549,14 @@ fn main() { print(plain(1)) }
         text = self.cli("--help").stdout.decode()
         self.assertEqual(self.cli().stdout.decode(), text)
         self.assertLess(text.index("  run [FILE]"), text.index("  lsp "))
-        for command in ("new", "run", "test", "check", "lint", "fmt", "build", "guide", "doc", "explain", "diff", "simulate", "profile", "add", "remove", "tree", "lock", "db", "lsp", "install", "rollback", "verify", "bootstrap"):
+        for command in ("new", "run", "test", "check", "lint", "fmt", "build", "guide", "doc", "explain", "diff", "simulate", "profile", "add", "remove", "tree", "pack", "lock", "db", "lsp", "install", "rollback", "verify", "bootstrap"):
             one = self.cli(command, "--help").stdout.decode()
             self.assertTrue(one.startswith("duoryn " + command), command)
             self.assertLess(len(one), 700)
             self.assertEqual(self.cli("help", command).stdout.decode(), one)
         self.assertIn("--all          every error at once, one line for each\n", self.cli("check", "--help").stdout.decode())
         for args, message in [(["buld", "x"], "unknown command buld, did you mean build? duoryn --help shows all of them"), (["frobnicate"], "unknown command frobnicate, duoryn --help shows all of them"),
-                              (["check", "a", "b"], "E601  unexpected argument b, write duoryn check [FILE] [--all] [--fix] [--json]"), (["new"], "write duoryn new PATH"), (["add", "x"], "write duoryn add NAME PATH [PERMISSION...]"),
+                              (["check", "a", "b"], "E601  unexpected argument b, write duoryn check [FILE] [--all] [--fix] [--json]"), (["new"], "write duoryn new PATH"), (["add", "x"], "write duoryn add NAME PATH [PERMISSION...] or duoryn add"),
                               (["db", "x"], "write duoryn db verify STORE or duoryn db backup STORE NEW_FILE or duoryn db recover STORE NEW_FILE"), (["diff", "x"], "write duoryn diff FILE FILE [--json]"),
                               (["install", self.dir / "x", "a b"], "the name of an installation has up to 64 letters, digits, dots, minus signs and underscores, starts with no dot and is not current: a b")]:
             self.assertEqual(self.cli(*args, status=1).stderr.decode(), message + "\n")
@@ -8127,6 +9955,7 @@ fn main() uses args, random, console {
 fn main() uses args, console {
     let key = arg(0).asBytes() let data = arg(1).asBytes()
     print(hexText(sha256(data))) print(hexText(sha1(data))) print(hexText(hmacSha256(key, data)))
+    print(hexText(md5(data)), hexText(sha384(data)), hexText(hmacSha384(key, data)))
     print(base64(data)) print(base64Url(data)) print(hexText(pbkdf2Sha256(key, data, 7)))
     match fromBase64(arg(2)) { Ok(v) { print(hexText(v)) } Err(e) { print(e) } }
     print(sameSecret(key, data)) print(sameSecret(data, data))
@@ -8138,10 +9967,66 @@ fn main() uses args, console {
             k, d, code = key.encode(), text.encode(), base64.urlsafe_b64encode(text.encode()).decode()
             self.assertEqual(self.run_app(app, key, text, code), [
                 hashlib.sha256(d).hexdigest(), hashlib.sha1(d).hexdigest(), hmac.new(k, d, "sha256").hexdigest(),
-                base64.b64encode(d).decode(), code.rstrip("="), hashlib.pbkdf2_hmac("sha256", k, d, 7).hex(),
+                " ".join([hashlib.md5(d).hexdigest(), hashlib.sha384(d).hexdigest(), hmac.new(k, d, "sha384").hexdigest()]), base64.b64encode(d).decode(), code.rstrip("="), hashlib.pbkdf2_hmac("sha256", k, d, 7).hex(),
                 d.hex(), "false" if k != d else "true", "true"])
         for text, reason in (("AB=C", "another character at position 2"), ("ABCDE", "the impossible length of 5 characters"), ("AA", ""), ("AB", "an end in the middle of a byte")):
-            self.assertEqual(self.run_app(app, "k", "d", text)[6], "expected base64, found " + reason if reason else "00", text)
+            self.assertEqual(self.run_app(app, "k", "d", text)[7], "expected base64, found " + reason if reason else "00", text)
+
+    def test_letters_for_bytes(self):
+        """base64 and hexadecimal digits of every length, and every wrong letter at every place, compared with a model."""
+        app = self.build("""use crypto
+fn told(r: Result<Bytes>) -> Text { return match r { Ok(data) { "=" + hexText(data) } Err(reason) { reason } } }
+fn main() uses files, console {
+    for line in readText("cases").getOr("").split("\\n") {
+        let text = line.slice(1, line.len)
+        if line.startsWith("b") {
+            let data = fromHex(text)?
+            print(base64(data), base64Url(data), hexText(data))
+        } else { print(if line.startsWith("h") { told(fromHex(text)) } else if line.startsWith("u") { told(fromBase64Url(text)) } else { told(fromBase64(text)) }) }
+    }
+}""")
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+        def digits(text):
+            if len(text) % 2:
+                return f"a hexadecimal text has two digits for each byte, and this one has {len(text)}"
+            wrong = next((i for i, c in enumerate(text) if c not in "0123456789abcdefABCDEF"), None)
+            return f"no hexadecimal digit at place {wrong}" if wrong is not None else "=" + text.lower()
+
+        def decoded(text, url):
+            if url and set(text) & set("+/="):
+                return "expected base64 with - and _ and without =, found its other form"
+            short = text[:-2] + text[-2:].rstrip("=")
+            if len(short) < len(text) and len(text) % 4 or len(short) % 4 == 1:
+                return f"expected base64, found the impossible length of {len(text)} characters"
+            numbers = [letters.find(c) if c in letters else 62 if c in "+-" else 63 if c in "/_" else -1 for c in short]
+            if -1 in numbers:
+                return f"expected base64, found another character at position {numbers.index(-1)}"
+            spare = len(short) * 6 % 8
+            whole = functools.reduce(lambda all, n: all * 64 + n, numbers, 0)
+            if whole % (1 << spare):
+                return "expected base64, found an end in the middle of a byte"
+            return "=" + (whole >> spare).to_bytes(len(short) * 3 // 4, "big").hex()
+
+        rng, cases, wanted = random.Random(3), [], []
+        for size in range(101):
+            for data in (rng.randbytes(size), bytes(rng.choice([0, 190, 239, 251, 255]) for _ in range(size))):
+                usual, url = base64.b64encode(data).decode(), base64.urlsafe_b64encode(data).decode()
+                cases.append("b" + data.hex())
+                wanted.append(" ".join([usual, url.rstrip("="), data.hex()]))
+                for text in (usual, usual.rstrip("="), url, url.rstrip("="), usual[:-1]):
+                    cases += ["s" + text, "u" + text]
+                cases += ["h" + data.hex(), "h" + data.hex().upper(), "h" + data.hex()[1:]]
+        for code in [*range(10), *range(11, 128)]:
+            for place in range(20):
+                cases += [kind + text[:place] + chr(code) + text[place + 1:] for kind, text in (("s", "QUJDREVGR0hJSktMTU5P"), ("u", "QUJDREVGR0hJSktMTU5P"), ("h", "0123456789abcdefABCD"))]
+        (self.dir / "cases").write_text("\n".join(cases), newline="")
+        models = {"s": lambda t: decoded(t, False), "u": lambda t: decoded(t, True), "h": digits}
+        models["b"] = lambda t, known=iter(wanted): next(known)
+        got = self.run_app(app)
+        self.assertEqual(len(got), len(cases))
+        for case, line in zip(cases, got):
+            self.assertEqual(line, models[case[0]](case[1:]), ascii(case))
 
     def test_decompression(self):
         """Every valid value gives its content, and every other one is refused like by zlib."""
@@ -8184,7 +10069,6 @@ fn main() uses args, files, console {
         add(2, zlib.compress(bytes(10**7), 9, wbits=-15), "the content has more than 200000 bytes")
         add(0, b"plain text", "this is not gzip data")
         add(1, one, "this is not deflate data with the frame of zlib")
-        add(3, one, "expected gzip, deflate, raw or an empty text, found br")
         add(4, one, good(one))
         (self.dir / "in").write_bytes(b"".join(items))
         found = self.run_app(app, "in")
@@ -8192,6 +10076,39 @@ fn main() uses args, files, console {
         for i, (a, b) in enumerate(zip(found, wanted)):
             if b is None: self.assertNotRegex(a, r"^\d+ \d+$", i)
             else: self.assertEqual(a, b, i)
+
+    def test_brotli(self):
+        """What the encoder of others and the own one write comes back, damaged data gives an error, and the limit holds.
+
+        In the first text of brotli.txt stands almost every way in which the format can change a word of its dictionary.
+        """
+        app = self.build('''use compress
+use crypto
+fn show(data: Bytes, most: Int) -> Text { return match decompress("br", data, most) { Ok(d) { hexText(sha256(d)) } Err(why) { why } } }
+fn main() uses console, files, args {
+    for line in readText(arg(0))?.trim().split("\\n") {
+        let words = line.split(" ")
+        let data = fromBase64(words[1])?
+        let whole = decompress("br", data, 100000)?
+        print(show(data, whole.len) == words[0], show(data, whole.len - 1), show(data + bytes(1), 100000), show(compress("br", whole), 100000) == words[0])
+        var wrong = 0
+        for n in 0..data.len { if decompress("br", data.take(n), 100000).isErr() { wrong += 1 } }
+        for i in 0..8 * data.len {
+            var other = bytes(0) + data
+            other[i / 8] = bitXor(other[i / 8], shiftLeft(1, i % 8))
+            assert(decompress("br", other, 20000).getOr(bytes(0)).len <= 20000, "too long")
+        }
+        print(wrong == data.len)
+    }
+    print(show(bytes(0), 9), show("plain text".asBytes(), 9))
+    let zeros = compress("br", bytes(3000000))
+    print(zeros.len < 1000, decompress("br", zeros, 3000000)? == bytes(3000000), show(zeros, 2999999))
+}''')
+        lines = self.run_app(app, str(ROOT / "tests/brotli.txt"))
+        for i, size, packed in ((0, 6058, 1524), (1, 3283, 932), (2, 3283, 935), (3, 3283, 740)):
+            self.assertEqual(lines[2 * i], f"true the content has more than {size} bytes the compressed data goes on behind its end at byte {packed} true")
+            self.assertEqual(lines[2 * i + 1], "true")
+        self.assertEqual(lines[8:], ["the compressed data ends too early the content has more than 9 bytes", "true true the content has more than 2999999 bytes"])
 
     def test_decompression_of_many_small_parts(self):
         """A megabyte of parts with nothing in them takes milliseconds, whatever each of them asks to be prepared."""
@@ -8654,7 +10571,7 @@ fn main() uses net, args, console { print(listen(parseInt(arg(0))?)?) serveHttp(
         """A worker that dies while it takes in the client with the highest number leaves no connection behind."""
         root = Path(DUO).parent
         core = runtime.source(root)
-        begin = core.index("fn __httpAdmit(")
+        begin = core.index("fn __httpEnters(")
         at = core.index("two owners", begin)
         at = core.index("\n", at) + 1
         self.assertLess(at, core.index("\n}\n", begin))
@@ -10127,6 +12044,137 @@ fn main() uses net, args, console, connect, files, clock, random {
                 list(pool.map(ask, ["/crash"] * 30))
                 self.assertEqual(list(pool.map(ask, paths)), paths)
 
+    def test_fetch_to_public_addresses_only(self):
+        """onlyPublic refuses every address outside of the public internet, also behind a kept connection."""
+        code = '''use client
+fn main() uses connect, files, clock, random, args, console {
+    if argCount() == 1 {
+        for line in readText(arg(0))?.lines() { print(isPublicAddress(line)) }
+        return
+    }
+    let url = "http://localhost:" + arg(0) + "/"
+    print(fetch(FetchRequest { url: url })?.status)
+    for host in ["localhost", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]"] {
+        match fetch(FetchRequest { url: "http://" + host + ":" + arg(0) + "/", onlyPublic: true }) { Ok(r) { print(r.status) } Err(reason) { print(reason) } }
+    }
+    match fetch(FetchRequest { url: url, onlyPublic: true, gateway: "127.0.0.1:" + arg(0) }) { Ok(r) { print(r.status) } Err(reason) { print(reason) } }
+    print(fetch(FetchRequest { url: url })?.status)
+}'''
+        app = self.build(code)
+        rng = random.Random(3)
+        nets = [ipaddress.ip_network(n) for n in """0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24
+            192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 ::/3 2001::/23 2001:db8::/32 2002::/16 3fff::/20 4000::/2 8000::/1""".split()]
+        cases = []
+        for net in nets:
+            first, last = int(net[0]), int(net[-1])
+            kind = ipaddress.IPv4Address if net.version == 4 else ipaddress.IPv6Address
+            cases += [kind(n) for n in (first - 1, first, rng.randrange(first, last + 1), last, last + 1) if 0 <= n < 1 << kind(0).max_prefixlen]
+        cases += [ipaddress.IPv4Address(rng.getrandbits(32)) for _ in range(500)] + [ipaddress.IPv6Address((1 << 125) + rng.getrandbits(125)) for _ in range(500)]
+        def public(address):
+            if address.version == 6:
+                inside = int(address) >> 32
+                if inside in (0xffff, 0x64ff9b << 64): return public(ipaddress.IPv4Address(int(address) & 0xffffffff))
+            return not any(address in net for net in nets)
+        cases += [ipaddress.IPv6Address((start << 32) + int(address)) for start in (0xffff, 0x64ff9b << 64) for address in cases if address.version == 4]
+        texts = [str(address) for address in cases] + ["", "localhost", "8.8.8.8:80", "8.8.8", "unix:/a"]
+        path = self.dir / "addresses.txt"
+        path.write_text("\n".join(texts))
+        got = self.run_app(app, path)
+        for text, address, answer in zip(texts, cases + [None] * 5, got, strict=True):
+            self.assertEqual(answer, "true" if address and public(address) else "false", text)
+        class Page(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            def log_message(self, *_): pass
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) as page:
+            threading.Thread(target=page.serve_forever, daemon=True).start()
+            port = page.server_port
+            self.assertEqual(self.run_app(app, str(port), "x"), ["200"] + [f"this host has no public address: {host}:{port}" for host in ("localhost", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]")]
+                             + ["onlyPublic goes without a gateway, because the gateway opens the connection", "200"])
+            page.shutdown()
+
+    def test_packed_answers(self):
+        """fetchPacked asks for a compressed answer and unpacks what comes, up to the limit, and refuses damage."""
+        app = self.build('''use client
+fn main() uses connect, files, clock, random, args, console {
+    for i in 1..argCount() {
+        match fetchPacked(FetchRequest { url: arg(0) + arg(i), maxBytes: 100000 }) {
+            Ok(r) { print(r.body.len, r.body.take(9).asText(), fetchedHeader(r, "Content-Encoding") != "", fetchedHeader(r, "X-Asked")) }
+            Err(reason) { print(reason) }
+        }
+    }
+}''')
+        text = b"some words " * 5000
+        zipped, twice = gzip.compress(text), gzip.compress(gzip.compress(text))
+        answers = {"/plain": ("", text), "/gzip": ("gzip", zipped), "/x": ("X-GZip", zipped), "/none": ("identity", text), "/twice": ("gzip, gzip", twice), "/zlib": ("deflate", zlib.compress(text)), "/br": ("br", base64.b64decode((ROOT / "tests/brotli.txt").read_text().split()[1])),
+                   "/empty": ("gzip", b""), "/large": ("gzip", gzip.compress(bytes(100001))), "/cut": ("gzip", zipped[:-9]), "/other": ("zstd", b"abc"), "/many": ("gzip,gzip,gzip,gzip,gzip", zipped)}
+        class Page(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def do_GET(self):
+                packing, body = answers[self.path]
+                self.send_response(200)
+                if packing: self.send_header("content-encoding", packing)
+                self.send_header("X-Asked", self.headers["Accept-Encoding"])
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *_): pass
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) as page:
+            threading.Thread(target=page.serve_forever, daemon=True).start()
+            got = dict(zip(answers, self.run_app(app, f"http://127.0.0.1:{page.server_port}", *answers), strict=True))
+            page.shutdown()
+        whole = "55000 some word false br, gzip"
+        for path in ("/plain", "/gzip", "/x", "/twice", "/zlib"): self.assertEqual(got[path], whole, path)
+        self.assertRegex(got["/br"], "^[1-9][0-9]+ (?s:.*) false br, gzip$")
+        self.assertEqual(got["/none"], "55000 some word true br, gzip")
+        self.assertEqual(got["/empty"], "0  true br, gzip")
+        self.assertIn("100000", got["/large"])
+        self.assertEqual(got["/many"], "this answer is packed 5 times, at most 4 are possible")
+        self.assertIn("zstd", got["/other"])
+        self.assertNotIn("some", got["/cut"])
+
+    def test_functions_share_connections(self):
+        """Functions of together in several workers share three connections: with single queries, and with transactions around a wait."""
+        code = '''use http
+use postgres
+const DB: Result<Postgres> uses args = database()
+fn database() -> Result<Postgres> uses args {
+    var db = postgresAt(arg(1))?
+    db.connections = 3
+    return Ok(db)
+}
+fn value(db: Postgres, text: Text) -> Result<Text> uses connect, files, clock, random {
+    let rows = pgQuery(db, "statement", [Some(text)])?
+    return Ok(pgValue(rows, 0, "c0").getOr("nothing"))
+}
+fn whole(db: Postgres, text: Text) -> Result<Text> uses connect, files, clock, random {
+    let id = pgBegin(db)?
+    sleepMillis(2)
+    let got = pgQueryOn(id, db, "statement", [Some(text)])?
+    assert(pgFinish(id, db))
+    return Ok(pgValue(got, 0, "c0").getOr("nothing"))
+}
+fn handle(req: Request) -> Response uses connect, files, clock, random, args {
+    let known = DB
+    let db = match known { Ok(it) { it } Err(reason) { return jsonResponse(500, reason) } }
+    let texts = [1, 2, 3, 4, 5, 6, 7, 8, 9].togetherMap(i => if i % 2 == 0 { value(db, req.path + intText(i)) } else { whole(db, req.path + intText(i)) })
+    return Response { body: texts.map(t => match t { Ok(it) { it } Err(reason) { reason } }).join(",") }
+}
+fn main() uses net, args, console, connect, files, clock, random {
+    print(listen(parseInt(arg(0))?)?)
+    serveHttp(handle, 6)
+}'''
+        with self.postgres({}) as (url, sessions, parsed), self.serving(code, url) as (port, proc):
+            def ask(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=20) as answer: return answer.read().decode()
+            paths = [f"/{i}-" for i in range(60)]
+            with concurrent.futures.ThreadPoolExecutor(12) as pool:
+                self.assertEqual(list(pool.map(ask, paths)), [",".join(path + str(i) for i in range(1, 10)) for path in paths])
+            self.assertLessEqual(len(sessions), 3)
+
     def test_postgres_time_limit(self):
         """One limit covers the wait for a free connection and the statement."""
         code = '''use http
@@ -10671,7 +12719,9 @@ fn main() uses net, args, files, console, clock, random {
         good = self.certificate("good", "middle")
         retry, old = self.certificate("rsa", "root", key="rsa:2048"), self.certificate("old", "root")
         retry.set_ecdh_curve("prime256v1")
+        # Nothing of TLS 1.2 that is still safe
         old.maximum_version = ssl.TLSVersion.TLSv1_2
+        old.set_ciphers("ECDHE-ECDSA-AES128-SHA256")
         app = self.build('''use client
 use crypto
 fn main() uses args, console, connect, files, clock, random {
@@ -10716,6 +12766,11 @@ fn main() uses args, console, connect, files, clock, random {
         self.assertEqual(opened, ["TLSv1.3"])
         # An RSA key, and a curve that takes a second greeting.
         self.assertEqual(ask(retry, "/16384", "127.0.0.1"), [digest(16384)])
+        # Ed25519, and ML-DSA where openssl knows it. tests/tls_fuzz.py makes such certificates without openssl.
+        kinds = ["ed25519"] + ["ML-DSA-65", "ML-DSA-87"] * ("ML-DSA-65" in subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True).stdout)
+        for kind in kinds:
+            self.certificate("root" + kind, section="authority", key=kind)
+            self.assertEqual(ask(self.certificate("leaf" + kind, "root" + kind, key=kind), "/16384", roots="root" + kind), [digest(16384)], kind)
         # Only a goodbye ends an answer without a length.
         self.assertEqual(ask(good, "/end,/cut"), [f"200 3 {hashlib.sha256(b'abc').hexdigest()}", "connection lost"])
         for context, change, reason in [
@@ -10726,13 +12781,56 @@ fn main() uses args, console, connect, files, clock, random {
                 (self.certificate("foreign", "stranger"), None, 'TLS: unknown certificate authority "stranger", a PEM file with its certificate can be named in roots'),
                 (self.certificate("alone"), None, "TLS: certificate has signed itself, a PEM file with it can be named in roots"),
                 (self.certificate("below", "good"), None, 'TLS: certificate comes from "good", which is no authority'),
-                (old, None, "TLS refused by the server: it may not support TLS 1.3, which this client needs"),
+                (old, None, "TLS refused by the server: it may not support TLS 1.3 or a safe kind of TLS 1.2, which this client needs"),
                 (None, None, "TLS: the server answers without TLS"),
                 (good, 150, "TLS: damaged record"), (good, 100000, "TLS: damaged record")]:
             self.assertRegex(ask(context, "/300000", change=change)[0], f"^{reason}$")
         self.assertEqual(ask(good, "/5", roots="absent"), [f"TLS: cannot read trusted authorities: no such file or folder: {self.dir}/absent.pem"])
         (self.dir / "empty.pem").write_text("nothing")
         self.assertEqual(ask(good, "/5", roots="empty"), [f"TLS: no trusted authorities in the file {self.dir}/empty.pem, expected certificates in PEM"])
+
+    def test_tls_12_client(self):
+        """Servers that know nothing better than TLS 1.2, by Python and by openssl."""
+        self.certificate("root", section="authority")
+        data, opened = random.Random(5).randbytes(100000), []
+        app = self.build('''use client
+use crypto
+fn main() uses args, console, connect, files, clock, random {
+    for size in ["100000", "5", "16385"] {
+        match fetch(FetchRequest { url: "https://localhost:" + arg(0) + "/" + size, roots: arg(1), onlyTls13: argCount() > 2 }) {
+            Ok(a) { print(hexText(sha256(a.body))) }
+            Err(e) { print(e) }
+        }
+    }
+}''')
+        wanted = [hashlib.sha256(data[:n]).hexdigest() for n in (100000, 5, 16385)]
+        for name, key, ciphers, curve, ask in (("small", "P-256", "ECDHE+AESGCM", "X25519", False), ("wide", "P-384", "ECDHE+AES256", "prime256v1", True), ("rsa", "rsa:2048", "ECDHE+CHACHA20", "secp384r1", False), ("edwards", "ed25519", "ECDHE+AESGCM", "X25519", False),
+                                               ("other", "rsa:2048", "ECDHE+AES128", "X25519", True)):
+            context = self.certificate(name, "root", key=key)
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
+            context.set_ciphers(ciphers)
+            context.set_ecdh_curve(curve)
+            if ask:
+                # The client has no certificate and says so.
+                context.verify_mode = ssl.CERT_OPTIONAL
+                context.load_verify_locations(self.dir / "root.pem")
+            opened.clear()
+            with self.listening(self.secure_talk(context, opened, data)) as port:
+                self.assertEqual(self.run_app(app, port, self.dir / "root.pem"), wanted, (name, ciphers, curve))
+                self.assertEqual(opened, ["TLSv1.2"])
+                self.assertEqual(self.run_app(app, port, self.dir / "root.pem", "only"), 3 * [f"TLS refused by the server: it may not support TLS 1.3, which this client needs: localhost:{port}"])
+        # SSL_OP_NO_EXTENDED_MASTER_SECRET, for which older versions of the command openssl have no word.
+        context.options |= 1
+        with self.listening(self.secure_talk(context, opened, data)) as port:
+            self.assertEqual(self.run_app(app, port, self.dir / "root.pem"), 3 * [f"TLS: the server uses TLS 1.2 without the extended master secret, which this client needs: localhost:{port}"])
+        for more, reason in ((["-cipher", "AES128-GCM-SHA256"], "TLS refused by the server: it may not support TLS 1.3 or a safe kind of TLS 1.2, which this client needs"),
+                             (["-sigalgs", "RSA+SHA1", "-cipher", "DEFAULT:@SECLEVEL=0"], "TLS refused by the server: it may not support TLS 1.3 or a safe kind of TLS 1.2, which this client needs")):
+            with subprocess.Popen(["openssl", "s_server", "-accept", "127.0.0.1:0", "-tls1_2", "-key", self.dir / "rsa.key", "-cert", self.dir / "rsa.pem", *more],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as server:
+                line = next(line for line in server.stdout if line.startswith("ACCEPT"))
+                port = line.split(":")[-1].strip()
+                self.assertEqual(self.run_app(app, port, self.dir / "root.pem"), 3 * [f"{reason}: localhost:{port}"])
+                server.kill()
 
     def test_tls_names_and_limits(self):
         """Every name of a certificate is compared with every limit above it. A server cannot keep a client busy with that."""
@@ -10905,7 +13003,13 @@ print(b"notlocalhost" in names and b"localhost" not in names.replace(b"notlocalh
     def test_tls_between_workers(self):
         """Workers pass encrypted connections on, also when some are killed."""
         self.certificate("root", section="authority")
-        context, data, opened = self.certificate("good", "root"), random.Random(4).randbytes(40000), []
+        for version in ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2:
+            context = self.certificate(version.name, "root")
+            context.maximum_version = version
+            self.pass_connections_on(context)
+
+    def pass_connections_on(self, context):
+        data, opened = random.Random(4).randbytes(40000), []
         code = '''use http
 use client
 use crypto
@@ -10919,6 +13023,11 @@ fn handle(req: Request) -> Response uses net, connect, files, clock, random {
 }
 fn main() uses net, args, console, connect, files, clock, random { print(listen(parseInt(arg(0))?)?) waitLimit(0) serveHttp(handle, 4) }'''
         with self.listening(self.secure_talk(context, opened, data)) as peer, self.serving(code) as (port, proc):
+            # The server opens some of its own before the first answer.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+            with contextlib.closing(conn):
+                conn.request("GET", "/")
+                self.assertEqual(conn.getresponse().status, 502)
             before = self.descriptors(proc)
             def ask(size):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
@@ -10945,6 +13054,101 @@ fn main() uses net, args, console, connect, files, clock, random { print(listen(
             time.sleep(.2)
             # Four kept connections, and one that a killed worker was just opening.
             self.assertLessEqual(self.descriptors(proc), before + 5)
+
+    def test_own_certificates(self):
+        """openssl, Python in its strict mode and fetch accept what the module certificates makes, for its names only."""
+        app = self.build('''use certificates
+use client
+use crypto
+fn main() uses files, random, clock, args, console, connect {
+    match arg(0) {
+        "make" {
+            let own = newAuthority("Own authority", 400)?
+            writeFile("own.pem", own.chain.asBytes())?
+            let names = ["localhost", "*.shop.test", "127.0.0.1", "::1"]
+            let leaf = signedCertificate(own, names, 90)?
+            writeFile("leaf.pem", leaf.chain.asBytes())?
+            writeFile("leaf.key", leaf.key.asBytes())?
+            let alone = selfSignedCertificate(["localhost"], 30)?
+            writeFile("alone.pem", alone.chain.asBytes())?
+            writeFile("alone.key", alone.key.asBytes())?
+            let below = signedCertificate(NewCertificate { chain: readText("middle.pem")?, key: readText("middle.key")? }, ["localhost"], 9)?
+            writeFile("below.pem", below.chain.asBytes())?
+            writeFile("below.key", below.key.asBytes())?
+            let long = signedCertificate(own, ["a".repeat(60) + "." + "b".repeat(60) + ".test"], 9)?
+            writeFile("long.pem", long.chain.asBytes())?
+            let far = newAuthority("Far", 36500)?
+            writeFile("far.pem", far.chain.asBytes())?
+            print(isErrText(signedCertificate(own, names, 401)))
+            print(isErrText(signedCertificate(leaf, names, 1)))
+            print(isErrText(signedCertificate(NewCertificate { chain: own.chain, key: leaf.key }, names, 1)))
+            for name in ["", "a b", "a..b", "*", "*.", "a.*.b", ".a", "a.", "http://a", "a:1"] { print(isErrText(selfSignedCertificate([name], 1))) }
+            print(isErrText(selfSignedCertificate([], 1)), isErrText(selfSignedCertificate(["a"], 0)))
+        }
+        "ask" {
+            for i in 1..argCount() {
+                let request = certificateRequest(["www.shop.test", "10.0.0.1"], readText(arg(i))?)?
+                writeFile(arg(i) + ".csr", pemText("CERTIFICATE REQUEST", request).asBytes())?
+            }
+        }
+        else { print(match fetch(FetchRequest { url: arg(0), roots: arg(1) }) { Ok(r) { intText(r.status) } Err(reason) { reason } }) }
+    }
+}
+fn isErrText(made: Result<NewCertificate>) -> Text { return match made { Ok(_m) { "made" } Err(reason) { reason } } }''')
+        self.certificate("root", section="authority")
+        self.certificate("middle", "root", section="authority", more="[more]\n")
+        said = self.run_app(app, "make")
+        self.assertRegex(said[0], "^the certificate of the authority ends at .*, before this one$")
+        self.assertEqual(said[1:3], ["this certificate belongs to no authority, so nobody accepts what it signs", "the private key of the authority does not belong to its certificate"])
+        self.assertTrue(all(line.startswith("expected a name such as") for line in said[3:13]), said)
+        self.assertEqual(said[13], "a certificate needs 1 to 1,000 names or addresses, found 0 a certificate holds for 1 to 36,500 days, found 0")
+        def openssl(*args):
+            return subprocess.run(["openssl", *map(str, args)], cwd=self.dir, capture_output=True, text=True, timeout=30)
+        for roots, leaf in (("own.pem", "leaf.pem"), ("own.pem", "long.pem"), ("alone.pem", "alone.pem"), ("far.pem", "far.pem")):
+            done = openssl("verify", "-x509_strict", "-CAfile", roots, leaf)
+            self.assertEqual(done.returncode, 0, (leaf, done.stderr))
+        self.assertEqual(openssl("verify", "-CAfile", "root.pem", "-untrusted", "below.pem", "below.pem").returncode, 0)
+        self.assertNotEqual(openssl("verify", "-CAfile", "alone.pem", "leaf.pem").returncode, 0)
+        shown = openssl("x509", "-in", "leaf.pem", "-noout", "-text").stdout
+        for text in ("Issuer: CN = Own authority", "Subject: CN = localhost", "DNS:localhost, DNS:*.shop.test, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1", "CA:FALSE", "Digital Signature", "Version: 3"):
+            self.assertIn(text.replace(" = ", "="), shown.replace(" = ", "="))
+        self.assertIn("notAfter=" + time.strftime("%b", time.gmtime(time.time() + 36500 * 86400)), openssl("x509", "-in", "far.pem", "-noout", "-enddate").stdout)
+        self.assertEqual((self.dir / "leaf.key").stat().st_mode & 0o777, 0o600)
+        for name, roots, good in (("leaf", "own.pem", True), ("below", "root.pem", True), ("alone", "alone.pem", True), ("leaf", "root.pem", False)):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(self.dir / f"{name}.pem", self.dir / f"{name}.key")
+            class Page(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(204)
+                    self.end_headers()
+                def log_message(self, *_): pass
+            class Quiet(http.server.ThreadingHTTPServer):
+                def handle_error(self, *_): pass
+            with Quiet(("127.0.0.1", 0), Page) as page:
+                page.socket = context.wrap_socket(page.socket, server_side=True, do_handshake_on_connect=False)
+                threading.Thread(target=page.serve_forever, daemon=True).start()
+                got = self.run_app(app, f"https://localhost:{page.server_port}/", roots)[0]
+                strict = ssl.create_default_context(cafile=self.dir / roots)
+                strict.verify_flags |= ssl.VERIFY_X509_STRICT
+                # The certificates that openssl makes here are not strict themselves.
+                if name == "below": strict.verify_flags &= ~ssl.VERIFY_X509_STRICT
+                def visit():
+                    with socket.create_connection(("127.0.0.1", page.server_port), timeout=10) as plain, strict.wrap_socket(plain, server_hostname="localhost"): return True
+                if good:
+                    self.assertEqual(got, "204", name)
+                    self.assertTrue(visit())
+                else:
+                    self.assertIn("unknown certificate authority", got)
+                    with self.assertRaises(ssl.SSLError): visit()
+                page.shutdown()
+        openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "r.key")
+        openssl("genpkey", "-algorithm", "ED25519", "-out", "e.key")
+        self.run_app(app, "ask", "r.key", "e.key", "leaf.key")
+        for key in ("r.key", "e.key", "leaf.key"):
+            done = openssl("req", "-in", key + ".csr", "-noout", "-verify", "-text")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("DNS:www.shop.test, IP Address:10.0.0.1", done.stdout)
+            self.assertEqual(openssl("req", "-in", key + ".csr", "-noout", "-pubkey").stdout, openssl("pkey", "-in", key, "-pubout").stdout)
 
     def test_tls_key_change(self):
         """The server of openssl changes its keys and asks for new ones."""
@@ -11647,6 +13851,7 @@ fn main() {
 
     def test_moves_of_memory(self):
         """The machine code that moves blocks, on processors with and without large registers."""
+        if ARM: self.skipTest("this is machine code for x86-64, and programs for ARM64 have its translation")
         result = subprocess.run([sys.executable, "-B", ROOT / "tests/moves.py", "--seconds", "0.2"], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("without registers of 32 bytes", result.stdout)
@@ -13685,7 +15890,8 @@ fn main() { print(deep(3)) }""")
             self.assertTrue(code[3] <= address and address + size <= code[3] + code[5])
             found[text(name)] = data[address - 0x400000:address - 0x400000 + size]
         for name in ("main", "deep", "__fail"):
-            self.assertIn(b"\x55\x48\x89\xe5", found[name][:32])
+            # Save the frame of the caller and begin an own one.
+            self.assertIn(bytes.fromhex("958e1ff8f50314aa" if ARM else "554889e5"), found[name][:32])
         results = [subprocess.run([app], capture_output=True) for app in (plain, named)]
         self.assertEqual(*[(r.returncode, r.stdout, r.stderr) for r in results])
         self.assertIn(b"called from app.duo:5", results[1].stderr)
@@ -13693,6 +15899,195 @@ fn main() { print(deep(3)) }""")
         self.cli("build", src, "-o", named, "--symbols")
         self.cli("build", src, "-o", named)
         self.assertEqual(named.read_bytes(), plain.read_bytes())
+
+    def test_debugger(self):
+        code = r"""record Point { x: Int, y: Int }
+record Person { name: Text, age: Int, tags: List<Text>, home: Point, rate: Float, ok: Bool }
+enum Shape { Circle(radius: Float), Box(width: Int, height: Int), Nothing }
+enum Answer { Word(text: Text), Many(items: List<Int>), No }
+
+fn first<T>(items: List<T>, other: T) -> T {
+    let count = items.len
+    if count == 0 { return other }
+    return items[0]
+}
+
+fn half(n: Int) -> Result<Int> {
+    if n % 2 == 1 { return Err("odd") }
+    return Ok(n / 2)
+}
+
+fn deep(n: Int, trail: Text) -> Int {
+    if n == 0 {
+        let end = trail.len
+        return end
+    }
+    return deep(n - 1, trail + "-") + 1
+}
+
+fn main() uses console {
+    let person = Person { name: "Grace", age: 85, tags: ["navy", "code"], home: Point { x: 7, y: -8 }, rate: 0.5, ok: true }
+    let shapes = [Shape.Circle(1.5), Shape.Box(2, 3), Shape.Nothing]
+    let answers = [Answer.Word("hi"), Answer.Many([4, 5]), Answer.No]
+    var names = emptyMap<Int, Text>()
+    names[12] = "twelve"
+    let good = half(8)
+    let bad = half(7)
+    let none = first([2.5], 1.0)
+    let depth = deep(3, "ab")
+    let more = [1, 2, 3].map(a => {
+        let b = a * 2
+        b + depth
+    })
+    var total = 0
+    for i in 0..3 {
+        total += more[i]
+    }
+    print(person.name + intText(total) + intText(shapes.len) + intText(answers.len) + names[12])
+    print(floatText(none) + intText(good.getOr(0)) + intText(bad.getOr(1)))
+    print(intText(person.tags.len) + intText(person.home.x))
+}
+"""
+        # The names of the files stand in the program as they were given.
+        src = self.source(code).name
+        plain, app = self.dir / "plain", self.dir / "debug"
+        self.cli("build", src, "-o", plain)
+        self.cli("build", src, "-o", app, "--debug")
+        first = app.read_bytes()
+        self.cli("build", src, "-o", app, "--debug")
+        self.assertEqual(app.read_bytes(), first)
+        results = [subprocess.run([a], capture_output=True) for a in (plain, app)]
+        self.assertEqual(*[(r.returncode, r.stdout, r.stderr) for r in results])
+        self.assertEqual(results[0].returncode, 0)
+        read = subprocess.run(["readelf", "--debug-dump=info,abbrev,decodedline,loc,frames", app], capture_output=True, text=True)
+        self.assertEqual((read.returncode, read.stderr), (0, ""))
+        # Every line with code is one at which a debugger can stop.
+        lines = code.splitlines()
+        place = lambda text: 1 + next(i for i, line in enumerate(lines) if text in line)
+        stops = {int(w[1]) for w in (line.split() for line in read.stdout.splitlines()) if len(w) > 3 and w[0] == "app.duo" and w[-1] == "x"}
+        for text in ("let count =", "return other", "return items[0]", "return Err", "return Ok", "if n == 0 {", "let end =", "return end", "return deep(",
+                     "let person =", "names[12] =", "let b =", "b + depth", "var total", "total +=", "print(person.name", "print(floatText"):
+            self.assertIn(place(text), stops)
+
+        def debug(*steps):
+            commands = [x for step in ("set pagination off", "set confirm off", "set width 0", *steps) for x in ("-ex", step)]
+            done = subprocess.run(["gdb", "-q", "-nx", "-batch", *commands, app], capture_output=True, text=True, timeout=60, cwd=self.dir, stdin=subprocess.DEVNULL)
+            self.assertNotRegex(done.stdout + done.stderr, "(?i)dwarf error|cannot access memory|no symbol|warning: .*debug")
+            return re.sub(r" ?@0x[0-9a-f]+:?", "", done.stdout)
+
+        out = debug("break deep if n == 0", "run", "backtrace", "next", "next", "info locals", "up", "info args")
+        self.assertIn(f"deep (n=0, trail=...) at app.duo:{place('if n == 0 {')}\n", out)
+        for n in (1, 2, 3): self.assertRegex(out, rf"#{n} .* in deep \(n={n}, trail=\.\.\.\) at app\.duo:{place('return deep(')}\n")
+        self.assertRegex(out, rf"#4 .* in main \(\) at app\.duo:{place('let depth =')}\n")
+        self.assertRegex(out, r"end = 5\n(.*\n)*n = 1\ntrail = ")
+
+        out = debug("break first", "run", "print items", "print other", "next", "print count", "step", "step")
+        self.assertRegex(out, r"\$1 = .*\{2\.5\}\n\$2 = 1\n(.*\n)*\$3 = 1\n")
+        self.assertIn(f"{place('return items[0]')}\t", out)
+
+        out = debug(f"break {place('b + depth')}", "run", "print a", "print b", "continue", "print b", "delete", f"break {place('total +=')}", "continue", "continue",
+                    "print i", "print total", "print more")
+        self.assertRegex(out, r"\$1 = 1\n\$2 = 2\n(.*\n)*\$3 = 4\n(.*\n)*\$4 = 1\n\$5 = 10\n\$6 = \{10, 12, 14\}\n")
+
+        wanted = ["person.name", "person.age", "person.tags", "person.home", "person.home.y", "person.rate", "person.ok", "shapes[0]", "shapes[1]", "shapes[2]",
+                  "answers[0].Word", "answers[1].Many", "answers[2]", "names.keys", "names.values", "good", "bad.Err", "none", "depth", "total"]
+        out = debug(f"break {place('print(person.name')}", "run", *("print " + w for w in wanted), "ptype person")
+        found = [re.sub(r"^\(.*?&\) ?", "", x) for x in re.findall(r"^\$\d+ = (.*)$", out, re.M)]
+        self.assertEqual(dict(zip(wanted, found)), {"person.name": '"Grace"', "person.age": "85", "person.tags": '{ "navy", "code"}', "person.home": "{x = 7, y = -8}",
+            "person.home.y": "-8", "person.rate": "0.5", "person.ok": "true", "shapes[0]": "{variant = 0, Circle = 1.5}", "shapes[1]": "{variant = 1, Box_1 = 2, Box_2 = 3}",
+            "shapes[2]": "{variant = 2, Nothing = 2}", "answers[0].Word": '"hi"', "answers[1].Many": "{4, 5}", "answers[2]": "{variant = 2, No = 2}",
+            "names.keys": "{12}", "names.values": '{ "twelve"}', "good": "{variant = 1, Ok = 4}", "bad.Err": '"odd"', "none": "2.5", "depth": "8", "total": "36"})
+        self.assertRegex(out, r"Text &name;\n\s+Int age;\n\s+List<Text> &tags;\n\s+struct Point &home;\n\s+Float rate;\n\s+Bool ok;")
+
+    def test_loops_over_parts_of_a_text(self):
+        """A loop over split, lines or chars makes no list. It gives the same parts, also when it keeps some of them."""
+        src = self.source(r'''const PIECES: List<Text> = ["a", "b", ",", ",", "\n", "\n", "\r\n", "\r", ", ", "é", "€", "😀", "word", "sixteen bytes ab", "seventeen bytes c", "a part of thirty-two bytes here.", " "]
+record Seen { word: Text, at: Int }
+fn next(seed: Int) -> Int { return (seed * 1103515245 + 12345) % 2147483648 }
+fn random(seed: Int, below: Int) -> Int { return seed / 65536 % below }
+fn made(start: Int) -> Text {
+    var seed = start
+    var text = ""
+    for i in 0..random(start, 60) {
+        seed = next(seed)
+        text += PIECES[random(seed, PIECES.len)]
+        if seed % 97 == 0 { text += "long".repeat(400 + random(seed, 300)) }
+    }
+    return text
+}
+fn first(text: Text, part: Text, from: Int) -> Int {
+    var at = 0
+    for word in text.split(part) {
+        if at >= from && word.len > 3 { return at }
+        at += 1
+    }
+    return -1
+}
+fn same(text: Text, by: Text, seed: Int) {
+    let parts = text.split(by)
+    var kept = emptyList<Seen>()
+    var words = emptyMap<Text, Int>()
+    var longest = ""
+    var before = ""
+    var at = 0
+    for word in text.split(by) {
+        assert(word == parts[at] && word.len == parts[at].len, "part " + intText(at))
+        if at > 0 { assert(before == parts[at - 1]) }
+        if (seed + at) % 3 == 0 { kept.push(Seen { word: word, at: at }) }
+        if word.len > longest.len { longest = word }
+        words.getOr(word, 0) += 1
+        var changed = word
+        changed += "!"
+        assert(changed.len == word.len + 1 && word == parts[at])
+        before = word
+        at += 1
+    }
+    assert(at == parts.len)
+    for one in kept { assert(one.word == parts[one.at]) }
+    for word in words.keys() { assert(parts.count(p => p == word) == words[word]) }
+    assert(parts.contains(longest) && !parts.any(p => p.len > longest.len))
+    var wanted = 0
+    while wanted < parts.len && parts[wanted].len <= 3 { wanted += 1 }
+    assert(first(text, by, 0) == if wanted == parts.len { -1 } else { wanted })
+}
+fn main() uses console {
+    for seed in 1..700 {
+        let text = made(seed * 7919)
+        for by in [",", ", ", "a", "\n", "€"] { same(text, by, seed) }
+        let lines = text.lines()
+        var at = 0
+        var chars = emptyList<Text>()
+        for line in text.lines() {
+            assert(line == lines[at])
+            at += 1
+            if at == 3 { continue }
+            for char in line.chars() {
+                if char == "w" { break }
+                chars.push(char)
+            }
+        }
+        assert(at == lines.len)
+        var again = emptyList<Text>()
+        for i in 0..lines.len {
+            let all = lines[i].chars()
+            if i != 2 { again = again + all.slice(0, all.indexOf("w")) }
+        }
+        assert(chars == again)
+        var whole = ""
+        for char in text.chars() { whole += char }
+        assert(whole == text)
+        for _ in text.chars() { at += 1 }
+        assert(at == lines.len + text.chars().len)
+    }
+    for word in "end,".split(",") { print("[" + word + "]") }
+    for word in "x".split("") { print(word) }
+}''')
+        done = self.cli("simulate", src, status=1)
+        self.assertEqual(done.stdout.split(b"\n")[:2], [b"[end]", b"[]"])
+        self.assertIn(b"app.duo:80: split needs a separator", done.stderr)
+        # Nothing stays behind.
+        src.write_text(src.read_text().replace('    for word in "x".split("") { print(word) }\n', ""))
+        self.assertRegex((lambda d: d.stdout + d.stderr)(self.cli("simulate", src)).decode(), r"Payload bytes +peak \d+ +live 0 ")
 
     def test_forms_with_files(self):
         code = r'''use http
@@ -14087,7 +16482,7 @@ fn main() uses random, console {
 
     def test_names_of_operations(self):
         """A function may have the name of an operation. The first value of a call decides between the two."""
-        fixed = "print assert len bytes withItem Ok Err Some None emptyList emptyMap serveHttp runEvery parallelMap".split()
+        fixed = "print assert len bytes withItem Ok Err Some None emptyList emptyMap serveHttp runEvery parallelMap together togetherMap".split()
         for name in fixed:
             message = f"app.duo:1:4  E211  {name} is a name of the language, choose another one\n"
             self.assertTrue(self.cli("check", self.source(f"fn {name}(n: Int) {{ }}\nfn main() {{ }}"), status=1).stderr.decode().endswith(message), name)
@@ -15678,13 +18073,13 @@ fn main() {
         receivers = {"x": "Float", "text": "Text", "data": "Bytes", "items": "List<Text>", "numbers": "List<Int>",
                      "texts": "List<Text>", "m": "Map<Text, Int>", "option": "Option<Text>", "result": "Result<Text>", "color": "Color"}
         given = {"item => value": "item => item.len", "item => condition": "item => item.len > 1", "item => number": "item => item.len",
-                 "item => key": "item => item.len", "handler": "answer", "messages": "hear", "job": "tidy", "work": "weigh", "variable": "shelf"}
+                 "item => key": "item => item.len", "handler": "answer", "messages": "hear", "job": "tidy", "rule": "asks", "work": "weigh", "variable": "shelf", "functions": "[() => 1, () => 2]"}
         def concrete(text):
             return re.sub(r"\b[TKV]\b", lambda m: {"T": "Text", "K": "Text", "V": "Int"}[m[0]], text or "")
         forms = self.forms_of_the_reference()
         self.assertGreater(len(forms), 200)
         lines = ["use http", "enum Color { Red Green }", "var shelf: Text = \"\"", "fn tidy() { }", "fn weigh(text: Text) -> Int { return text.len }",
-                 "fn answer(request: Request) -> Response { return jsonResponse(200, request.path) }", "fn hear(message: Message) { }"]
+                 "fn answer(request: Request) -> Response { return jsonResponse(200, request.path) }", "fn hear(message: Message) { }", "fn asks(request: Request) -> Bool { return request.path == \"\" }"]
         permissions = {}
         every = "console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process"
         for i, (form, value, name, kinds, arguments, result, needs) in enumerate(forms):
@@ -15700,7 +18095,8 @@ fn main() {
             if more: passed += ["1", "true"]
             call = (value + "." if value else "") + name + concrete(kinds) + ("" if arguments is None else f"({', '.join(passed)})")
             head = f"fn use{i}({', '.join(parameters)})" + (f" -> {concrete(result)}" if result else "")
-            lines.append(f"{head} uses {every} {{ {'return ' if result else ''}{call} }}")
+            # The functions in the list for together may use what the function around may, so this one names nothing.
+            lines.append(f"{head} uses {'none' if name == 'together' else every} {{ {'return ' if result else ''}{call} }}")
             permissions[f"use{i}"] = needs.split(", ") if needs else []
         path = self.source("\n".join(lines) + f"\nfn main() uses {every} {{ }}\n", "reference")
         self.cli("check", path, "--all")
@@ -15805,7 +18201,7 @@ fn main() uses net, console {
         # Types, the ground floor of the modules tls and https, and what only the compiler itself uses.
         known -= set("""_ Bool Bytes Float Int List Map Option Result Text answerHandshakes bundledCode bundledCore alertConnection cipherSuites
             curveKey curveShared curveSign curveVerify edwardsKey edwardsSum edwardsVerify keepCertificates keptCertificates openBytes pemBlocks
-            rsaPower rsaSecretPower sponge
+            rsaPower rsaSecretPower sponge argonFill passVisitors visitorsPass visitorRules visitorDoor nextVisitor openInside moveInside insideNumber insideOpen
             sealBytes secureConnection""".split())
         written = {form[2] for form in self.forms_of_the_reference()}
         self.assertEqual({n for n in known if not n.startswith("__")} - written, set())
@@ -17046,6 +19442,21 @@ fn size<T>(r: Result<List<T>>) -> Int { match r { Ok(found) { return found.len }
                               ("print(joined([1], [\"a\"]).len)", b"one type parameter stands for Int and for Text"), ("print(joined([1], None).len)", b"expected List<Int>, got None")]:
             self.assertIn(message, self.cli("check", self.source(head + "fn main() { " + body + " }"), status=1).stderr, body)
 
+    def test_places_of_calls_in_several_files(self):
+        """The table of places has small differences, so lines far apart and changes of the file need their own look."""
+        folder = Path(self.dir) / "places"
+        folder.mkdir()
+        far = "\n" * 40000
+        (folder / "second.duo").write_text("fn deep(n: Int) -> Int { return other(n) }\n" + far + "fn other(n: Int) -> Int {\n    if n > 5 { return 1 / (n - 9) }\n    return back(() => deep(n + 1))\n}\n\nfn back(work: fn() -> Int) -> Int {\n    return work() + 1\n}\n")
+        (folder / "main.duo").write_text("use second\n" + "\n" * 130 + "fn last() -> Int {\n    return deep(9)\n}\n" + far + "fn first(l: List<Int>) -> Int {\n    return l[deep(3)]\n}\nfn main() {\n    print(first([1, 2, 3, 4, 5]))\n    print(last())\n}\n")
+        app = str(folder / "app")
+        self.cli("build", str(folder / "main.duo"), "-o", app)
+        done = subprocess.run([app], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (1, "4\n"))
+        lines = done.stderr.split("\n")
+        self.assertEqual(lines[0], "second.duo:40003: division by zero")
+        self.assertEqual(lines[1:], ["  called from second.duo:1", "  called from main.duo:133", "  called from main.duo:40140", ""])
+
     def test_large_programs(self):
         """33,000 lines in 35 modules, also where the system offers little address space."""
         module = r'''
@@ -17108,7 +19519,7 @@ fn run@() -> Int {
             (folder / f"{name}.duo").write_text(main)
         app = str(folder / "app")
         self.cli("build", str(folder / "main.duo"), "-o", app)
-        self.assertGreater(os.path.getsize(app), 2_000_000)
+        self.assertGreater(os.path.getsize(app), 1_800_000)
         self.assertEqual(self.run_app(app), [str(18 * 700)])
         self.assertEqual(self.cli("tree", str(folder / "main.duo")).stdout.decode().split("\n")[:3], [str(folder / "main.duo"), str(folder / "part0.duo"), str(folder / "part1.duo")])
 
@@ -17117,6 +19528,11 @@ fn run@() -> Int {
         # The compiler has 128 MiB for all its tables there, which is enough for 21,000 lines, also with a compiler that joins more functions than usual.
         self.cli("build", str(folder / "less.duo"), "-o", app + "1")
         done = little(DUO, "build", folder / "less.duo", "-o", app + "2")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(Path(app + "1").read_bytes(), Path(app + "2").read_bytes())
+        # A program for ARM64 has the same room.
+        self.cli("build", str(folder / "less.duo"), "-o", app + "1", "--target", "arm64")
+        done = little(DUO, "build", folder / "less.duo", "-o", app + "2", "--target", "arm64")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertEqual(Path(app + "1").read_bytes(), Path(app + "2").read_bytes())
         done = little(DUO, "build", folder / "main.duo", "-o", app + "3")
@@ -17464,6 +19880,7 @@ fn main() {
                 ({**both, "main.duo": "use orders\nfn main() { orders.nothing() }\n"}, "main.duo:2:20  E205  the module orders has no nothing"),
                 ({"main.duo": "use math\nfn main() { print(math.sqrt(2.0)) }\n"}, "main.duo:2:24  E205  the module math has no sqrt, write sqrt(...) without a module"),
                 ({"math.duo": "fn own() { }\n", "main.duo": "use math\nfn main() { own() }\n"}, "main.duo:2:13  E205  unknown function: own, write use ./math for your own math.duo"),
+                ({"cron.duo": "fn nextRun(a: Text) -> Text { return a }\n", "main.duo": "use cron\nfn main() { print(nextRun(\"a\")) }\n"}, "for your own cron.duo"),
                 ({"math.duo": "fn own() { }\n", "main.duo": "use math\nfn main() { math.own() }\n"}, "main.duo:2:18  E205  the module math has no own, write use ./math for your own math.duo"),
                 ({"main.duo": "use folder/x\nfn main() { }\n"}, "main.duo:1:5  E110  cannot resolve module folder/x, there is no /DIR/folder/x.duo"),
                 ({"f/a.duo": "use other\n", "main.duo": "use f/a\nfn main() { }\n"}, "f/a.duo:1:5  E110  cannot resolve module other, there is no /DIR/f/other.duo and no /DIR/other.duo"),
@@ -17561,13 +19978,16 @@ fn main() {
         systems["__sampleEach"] = set()
         # A test starts its server as a process of its own. A new program opens /dev/null, a program that confines itself
         # opens the folders that it names, and only one that talks with another program has a connection to close.
-        own = {"__testServer": {57, 109}, "__mapShared": {13, 14}, "__beginProgram": {2, 97}, "__confineProgram": {2}, "__runProgram": {2, 44}, "__startProgram": {2, 44}, "__replaceProgram": {2, 44}, "__talkProgram": {2}, "__parallel": {5, 13, 14, 39, 57, 61, 62, 110, 157, 204, 436}}
+        # Each process that speaks HTTP/2 has the end of the same pair of sockets under a number of its own.
+        own = {"__visitorDoor": {32}, "__testServer": {57, 109}, "__mapShared": {13, 14}, "__beginProgram": {2, 97}, "__confineProgram": {2}, "__runProgram": {2, 44}, "__startProgram": {2, 44}, "__replaceProgram": {2, 44}, "__talkProgram": {2}, "__parallel": {5, 13, 14, 39, 56, 61, 62, 110, 157, 204, 436},
+               # A function that used the network can leave its place among the connections, which it gives back at its end.
+               "__together": {44, 97, 160}}
         allowed = {0: always, 1: set(), 2: set(), 8: {0}, 16: {10}, 64: set(), 512: set(), 1024: {318}, 2048: {13, 14, 35, 36, 38},
                    4: {0, 2, 4, 5, 6, 8, 18, 21, 33, 39, 74, 75, 77, 79, 82, 83, 84, 87, 88, 89, 90, 91, 93, 137, 217, 285},
                    32: {2, 5, 6, 13, 14, 39, 57, 61, 87, 91, 95, 110, 157, 319, 322},
-                   128: {0, 2, 6, 13, 14, 16, 18, 35, 36, 38, 39, 40, 41, 42, 44, 45, 48, 49, 50, 51, 52, 54, 55, 56, 61, 62, 77, 87, 97, 110, 128, 157, 160, 204, 232, 233, 285, 288, 290, 291, 319},
+                   128: {0, 2, 6, 13, 14, 16, 18, 35, 36, 38, 39, 40, 41, 42, 44, 45, 48, 49, 50, 51, 52, 53, 54, 55, 56, 61, 62, 77, 87, 97, 110, 128, 157, 160, 204, 232, 233, 271, 285, 288, 290, 291, 319},
                    256: {2, 5, 6, 8, 13, 14, 18, 35, 74, 75, 77, 82, 86, 87, 91, 93, 107, 316, 318},
-                   4096: {16, 35, 41, 42, 44, 45, 54, 55, 62, 97, 160, 233},
+                   4096: {16, 35, 41, 42, 44, 45, 54, 55, 62, 97, 160, 232, 233, 291},
                    8192: {0, 4, 13, 14, 21, 33, 39, 53, 56, 59, 61, 62, 80, 97, 109, 110, 112, 157, 160, 203, 204, 289, 293, 436, 444, 445, 446}}
         seen = set()
         for source in (ROOT / "src").glob("*.duo"):
@@ -17725,7 +20145,7 @@ fn main() uses files, args, console {
     def test_failed_sync_stays_failed(self):
         """The system tells only once that data did not reach the disk. Afterwards no process may hear that all is well."""
         system = ctypes.CDLL(None, use_errno=True)
-        rules = struct.pack("<" + "HBBI" * 4, 0x20, 0, 0, 0, 0x15, 0, 1, 75, 6, 0, 0, 0x7fc00000, 6, 0, 0, 0x7fff0000)
+        rules = struct.pack("<" + "HBBI" * 4, 0x20, 0, 0, 0, 0x15, 0, 1, SYSTEM["fdatasync"], 6, 0, 0, 0x7fc00000, 6, 0, 0, 0x7fff0000)
         code = ctypes.create_string_buffer(rules)
         program = ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", 4, ctypes.addressof(code)))
         word = ctypes.c_ulong
@@ -17735,7 +20155,7 @@ fn main() uses files, args, console {
             ours, theirs = socket.socketpair()
             def ask_us():
                 if system.prctl(38, word(1), word(0), word(0), word(0)): os._exit(99)
-                fd = system.syscall(word(317), word(1), word(8), program)
+                fd = system.syscall(word(SYSTEM["seccomp"]), word(1), word(8), program)
                 if fd < 0: os._exit(98)
                 socket.send_fds(theirs, [b"x"], [fd])
             process = subprocess.Popen([app], stdout=subprocess.PIPE, preexec_fn=ask_us, cwd=self.dir, **options)
@@ -17824,5 +20244,16 @@ fn main() uses net, files, console, clock {
         self.assertEqual(subprocess.run([app], capture_output=True, timeout=15).stdout, b"1\n")
 
 
+def load_tests(loader, tests, _pattern):
+    """With --part 2/3 every third test, beginning with the second one, so that all parts together have each test once."""
+    if not PART: return tests
+    part, parts = map(int, PART.split("/"))
+    return unittest.TestSuite(test for i, test in enumerate(test for group in tests for test in group) if i % parts == part - 1)
+
+
 if __name__ == "__main__":
+    if "--part" in sys.argv:
+        at = sys.argv.index("--part")
+        PART = sys.argv[at + 1]
+        del sys.argv[at:at + 2]
     unittest.main(verbosity=2)

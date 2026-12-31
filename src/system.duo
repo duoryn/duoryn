@@ -48,6 +48,11 @@ fn programCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__readLine")
         return typeOf(2, typeOf(5, 3))
     }
+    if named(id, "readLine") && sig == 1 {
+        effect(8)
+        runtime("__readLineOf")
+        return typeOf(2, typeOf(5, 3))
+    }
     if named(id, "readUpTo") && sig == 1 {
         effect(8)
         runtime("__readUpTo")

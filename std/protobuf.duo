@@ -1,0 +1,154 @@
+// Messages of Protocol Buffers as bytes. `duoryn proto` writes records and functions for a .proto file with these.
+
+/// A field of a message. `kind` is 0 for a number, 1 for 64 bits, 2 for data and 5 for 32 bits, and all but
+/// data stand in `value`.
+record ProtoField { number: Int, kind: Int, value: Int = 0, data: Bytes = "" }
+
+/// The number of a field and how it is written, in front of its value
+fn protoKey(number: Int, kind: Int) -> Bytes { return protoNumber(8 * number + kind) }
+
+/// A whole number in as few bytes as possible. A negative one takes ten.
+fn protoNumber(value: Int) -> Bytes {
+    if value >= 0 && value < 128 { return bytes(1, value) }
+    var out = bytes(10)
+    var rest = value
+    var n = 0
+    while rest < 0 || rest > 127 {
+        out[n] = 128 + bitAnd(rest, 127)
+        rest = shiftRight(rest, 7)
+        n += 1
+    }
+    out[n] = rest
+    return out.take(n + 1)
+}
+
+/// For sint32 and sint64: small numbers stay small, also below zero.
+fn protoZigzag(value: Int) -> Int { return bitXor(shiftLeft(value, 1), if value < 0 { -1 } else { 0 }) }
+
+/// The lowest 4 or 8 bytes of a number, for the types with fixed32 and fixed64 in their name
+fn protoFixed(value: Int, size: Int) -> Bytes {
+    return if size == 8 { bytes(8).putInt(0, value) } else { bytes(size).putNumber(0, size, bitAnd(value, 4294967295)) }
+}
+
+/// Data with its length, for texts, bytes, messages and packed lists
+fn protoSized(data: Bytes) -> Bytes { return protoNumber(data.len) + data }
+
+/// Fields for a message that you write by hand. As the standard says, nothing is written for zero, false and
+/// an empty text.
+fn protoInt(number: Int, value: Int) -> Bytes { return if value == 0 { "" } else { protoKey(number, 0) + protoNumber(value) } }
+fn protoBool(number: Int, value: Bool) -> Bytes { return protoInt(number, if value { 1 } else { 0 }) }
+fn protoDouble(number: Int, value: Float) -> Bytes { return if floatBits(value) == 0 { "" } else { protoKey(number, 1) + protoFixed(floatBits(value), 8) } }
+fn protoFloat(number: Int, value: Float) -> Bytes { return if floatBits(value) == 0 { "" } else { protoKey(number, 5) + bytes32([value]) } }
+fn protoText(number: Int, value: Text) -> Bytes { return protoBytes(number, value) }
+fn protoBytes(number: Int, value: Bytes) -> Bytes { return if value.len == 0 { "" } else { protoMessage(number, value) } }
+
+/// A message inside of another one, also an empty one
+fn protoMessage(number: Int, message: Bytes) -> Bytes { return protoKey(number, 2) + protoSized(message) }
+
+/// The fields of a message in their order. Several with the same number are a list, or parts of one message.
+fn protoFields(data: Bytes) -> Result<List<ProtoField>> {
+    var out = emptyList<ProtoField>()
+    var at = 0
+    var groups = emptyList<Int>()
+    while at < data.len {
+        let key = protoTake(data, at)?
+        at = key.kind
+        let number = shiftRight(key.value, 3)
+        if number == 0 || number > 536870911 { return Err("a field with a wrong number") }
+        var field = ProtoField { number: number, kind: bitAnd(key.value, 7) }
+        match field.kind {
+            0 {
+                let value = protoTake(data, at)?
+                field.value = value.value
+                at = value.kind
+            }
+            1, 5 {
+                let size = if field.kind == 1 { 8 } else { 4 }
+                if data.len - at < size { return Err("a message ends too early") }
+                field.value = protoRaw(data, at, size)
+                at += size
+            }
+            2 {
+                let size = protoTake(data, at)?
+                if size.value < 0 || size.value > data.len - size.kind { return Err("a message ends too early") }
+                field.data = data.slice(size.kind, size.kind + size.value)
+                at = size.kind + size.value
+            }
+            // Groups are an older form, and nobody uses what stands in them.
+            3 {
+                groups.push(number)
+                if groups.len > 100 { return Err("groups in more than 100 groups") }
+            }
+            4 {
+                if groups.len == 0 || groups[groups.len - 1] != number { return Err("the end of a group without its beginning") }
+                groups.dropLast()
+                continue
+            }
+            else { return Err("a field of an unknown kind") }
+        }
+        if groups.len == 0 { out.push(field) }
+    }
+    return if groups.len > 0 { Err("a message ends too early") } else { Ok(out) }
+}
+
+// The number at a position, and in `kind` the position behind it
+private fn protoTake(data: Bytes, from: Int) -> Result<ProtoField> {
+    var value = 0
+    for i in 0..10 {
+        if from + i >= data.len { return Err("a message ends too early") }
+        let part = data[from + i]
+        value = bitOr(value, shiftLeft(part % 128, 7 * i))
+        if part < 128 { return Ok(ProtoField { number: 0, kind: from + i + 1, value: value }) }
+    }
+    return Err("a number with more than ten bytes")
+}
+
+private fn protoRaw(data: Bytes, at: Int, size: Int) -> Int { return if size == 8 { data.intAt(at) } else { data.numberAt(at, size) } }
+
+/// The single values of a list of numbers, which can stand in one field together. `kind` is that of a single one.
+fn protoUnpacked(field: ProtoField, kind: Int) -> Result<List<ProtoField>> {
+    if field.kind != 2 { return Ok([field]) }
+    var out = emptyList<ProtoField>()
+    var at = 0
+    while at < field.data.len {
+        var one = ProtoField { number: field.number, kind: kind }
+        if kind == 0 {
+            let value = protoTake(field.data, at)?
+            one.value = value.value
+            at = value.kind
+        } else {
+            let size = if kind == 1 { 8 } else { 4 }
+            if field.data.len - at < size { return Err("a message ends too early") }
+            one.value = protoRaw(field.data, at, size)
+            at += size
+        }
+        out.push(one)
+    }
+    return Ok(out)
+}
+
+private fn protoOf(field: ProtoField, kind: Int) -> Result<Int> { return if field.kind == kind { Ok(field.value) } else { Err("the field " + intText(field.number) + " has another type") } }
+
+/// The value of a field by the type in the .proto file: this one for int64, uint64 and enums. A uint64 from 2^63 on
+/// comes out below zero, with the same 64 bits.
+fn protoReadInt(field: ProtoField) -> Result<Int> { return protoOf(field, 0) }
+fn protoReadInt32(field: ProtoField) -> Result<Int> { return protoOf(field, 0).map(n => protoShort(n)) }
+fn protoReadUint32(field: ProtoField) -> Result<Int> { return protoOf(field, 0).map(n => bitAnd(n, 4294967295)) }
+fn protoReadSigned(field: ProtoField) -> Result<Int> { return protoOf(field, 0).map(n => bitXor(shiftRight(n, 1), 0 - bitAnd(n, 1))) }
+fn protoReadBool(field: ProtoField) -> Result<Bool> { return protoOf(field, 0).map(n => n != 0) }
+fn protoReadFixed64(field: ProtoField) -> Result<Int> { return protoOf(field, 1) }
+fn protoReadFixed32(field: ProtoField) -> Result<Int> { return protoOf(field, 5) }
+fn protoReadSfixed32(field: ProtoField) -> Result<Int> { return protoOf(field, 5).map(n => protoShort(n)) }
+fn protoReadDouble(field: ProtoField) -> Result<Float> { return protoOf(field, 1).map(n => floatFromBits(n)) }
+fn protoReadFloat(field: ProtoField) -> Result<Float> { return protoOf(field, 5).map(n => floats32(protoFixed(n, 4))[0]) }
+fn protoReadBytes(field: ProtoField) -> Result<Bytes> { return if field.kind == 2 { Ok(field.data) } else { Err("the field " + intText(field.number) + " has another type") } }
+fn protoReadText(field: ProtoField) -> Result<Text> {
+    let data = protoReadBytes(field)?
+    match tryText(data) { Ok(text) { return Ok(text) } Err(_reason) { return Err("the text in the field " + intText(field.number) + " is not UTF-8") } }
+}
+
+// The lowest 32 bits with their sign
+private fn protoShort(n: Int) -> Int {
+    let low = bitAnd(n, 4294967295)
+    return if low > 2147483647 { low - 4294967296 } else { low }
+}

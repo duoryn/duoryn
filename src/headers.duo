@@ -196,7 +196,7 @@ fn effect(mask: Int) uses workspace {
 fn fixedName(id: Int) -> Bool uses workspace {
     if named(id, "print") || named(id, "assert") || named(id, "len") || named(id, "bytes") || named(id, "withItem") { return true }
     if named(id, "Ok") || named(id, "Err") || named(id, "Some") || named(id, "None") || named(id, "emptyList") || named(id, "emptyMap") { return true }
-    return named(id, "serveHttp") || named(id, "runEvery") || named(id, "parallelMap")
+    return named(id, "serveHttp") || named(id, "runEvery") || named(id, "together") || named(id, "togetherMap") || named(id, "parallelMap")
 }
 
 // Whether an operation has this name, and whether it can be called without a

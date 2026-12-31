@@ -224,17 +224,19 @@ private fn httpsName(d: Bytes) -> Result<Text> {
     return tryText(name)
 }
 
-// Whether the client knows HTTP/1.1. Without a list it has no wish.
-private fn httpsSpeaks(protocols: Bytes) -> Result<Bool> {
+// The protocol for a client: HTTP/2 when it knows that and useHttp2 allows it, or HTTP/1.1,
+// also without a list.
+private fn httpsSpeaks(protocols: Bytes) -> Result<Text> uses net {
     var at = 0
-    var found = protocols.len == 0
+    var found = if protocols.len == 0 { "http/1.1" } else { "" }
     while at < protocols.len {
         let name = httpsSized(protocols, at, 1)?
         if name.len == 0 { return Err("malformed message") }
-        if name == "http/1.1" { found = true }
+        if name == "h2" && visitorsPass() { found = "h2" }
+        if name == "http/1.1" && found == "" { found = "http/1.1" }
         at += 1 + name.len
     }
-    return Ok(found)
+    return if found == "" { Err("unknown protocol") } else { Ok(found) }
 }
 
 // The first suite of the client that this server has.
@@ -285,13 +287,12 @@ fn httpsAnswer(input: List<Bytes>) -> List<Bytes> uses files, clock, random, net
     }
 }
 
-private fn httpsTry(message: Bytes, before: Bytes) -> Result<List<Bytes>> uses random {
+private fn httpsTry(message: Bytes, before: Bytes) -> Result<List<Bytes>> uses random, net {
     let h = httpsHello(message)?
     let suite = httpsSuite(h.suites)
     if suite == 0 { return Err("nothing in common") }
     let bits = tlsBits(suite)
-    let known = httpsSpeaks(h.protocols)?
-    if !known { return Err("unknown protocol") }
+    let protocol = httpsSpeaks(h.protocols)?
     let all = keptCertificates()
     let place = httpsChosen(all, h)
     if place < 0 { return Err("nothing in common") }
@@ -345,7 +346,7 @@ private fn httpsTry(message: Bytes, before: Bytes) -> Result<List<Bytes>> uses r
     let keys = tlsKeys(bits, shared, log)
     var settings = bytes(0)
     if h.name != "" { settings = bytes(4) }
-    if h.protocols.len > 0 { settings = settings + tlsHex("0010") + tlsSized(2, tlsSized(2, tlsSized(1, "http/1.1"))) }
+    if h.protocols.len > 0 { settings = settings + tlsHex("0010") + tlsSized(2, tlsSized(2, tlsSized(1, protocol))) }
     var flight = tlsMessage(8, tlsSized(2, settings)) + all[place + 4]
     let proof = bytes(64, 32) + "TLS 1.3, server CertificateVerify" + bytes(1) + digest(bits, log + flight)
     match httpsSigned(all, place, proof, noise.slice(96, 128)) {
@@ -365,7 +366,7 @@ private fn httpsTry(message: Bytes, before: Bytes) -> Result<List<Bytes>> uses r
         tlsExpand(bits, keys.main, "c ap traffic", whole),
         tlsFinished(bits, keys.mine, log),
         // An old device on the way got its extra record with the first answer.
-        bytes(1, suite) + bytes(1, if before.len > 0 { 0 } else { dummy }) + httpsEarly(h)
+        bytes(1, suite) + bytes(1, if before.len > 0 { 0 } else { dummy }) + httpsEarly(h) + bytes(1, if protocol == "h2" { 1 } else { 0 })
     ])
 }
 

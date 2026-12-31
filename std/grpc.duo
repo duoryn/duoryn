@@ -1,0 +1,258 @@
+use client
+use compress
+use http
+use hpack
+use protobuf
+use web
+
+// Calls of services with gRPC, and answers to them. A message is a piece of bytes here, usually one of the
+// module protobuf. Every error begins with a name of gRPC such as "NOT_FOUND: ".
+
+private const GRPC_CODES: List<Text> = ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+
+/// Where a service is: "http://127.0.0.1:50051" or an https address. `headers` go along with every call, such as
+/// "Authorization: Bearer ...". The time limit covers a whole call, and with a stream each step of it. A message may have
+/// `maxBytes`.
+record GrpcService {
+    url: Text
+    headers: List<Text> = []
+    timeoutMillis: Int = 10000
+    maxBytes: Int = 4194304
+    roots: Text = ""
+}
+
+/// A call with streams. grpcNext() puts the next message into `message`, and `over` tells that there is no more.
+record GrpcCall {
+    message: Option<Bytes> = None
+    over: Bool = false
+    rest: Bytes = bytes(0)
+    service: GrpcService
+    open: OpenFetch
+}
+
+/// The name of gRPC in front of an error, or "UNKNOWN" for any other text.
+fn grpcCode(reason: Text) -> Text {
+    let name = reason.slice(0, reason.indexOf(": "))
+    return if name != "OK" && GRPC_CODES.contains(name) { name } else { "UNKNOWN" }
+}
+
+private fn grpcFrame(message: Bytes) -> Bytes {
+    var head = bytes(5)
+    for i in 0..4 { head[1 + i] = shiftRight(message.len, 24 - 8 * i) % 256 }
+    return head + message
+}
+
+// The size of the message at the beginning, or -1 when its five bytes are not there yet
+private fn grpcSize(data: Bytes) -> Int { return if data.len < 5 { -1 } else { ((data[1] * 256 + data[2]) * 256 + data[3]) * 256 + data[4] } }
+
+private fn grpcUnpacked(first: Int, data: Bytes, packing: Text, most: Int) -> Result<Bytes> {
+    if first == 0 { return Ok(data) }
+    if first != 1 || packing != "gzip" && packing != "deflate" { return Err("UNIMPLEMENTED: a message is packed with " + quoted(packing)) }
+    match decompress(packing, data, most) { Ok(whole) { return Ok(whole) } Err(reason) { return Err("INTERNAL: " + reason) } }
+}
+
+private fn grpcLarge(size: Int, most: Int) -> Text { return "RESOURCE_EXHAUSTED: a message of " + intText(size) + " bytes is larger than " + intText(most) }
+
+// The only message of a body
+private fn grpcSingle(body: Bytes, packing: Text, most: Int) -> Result<Bytes> {
+    let size = grpcSize(body)
+    if size > most { return Err(grpcLarge(size, most)) }
+    if size < 0 || body.len != 5 + size { return Err("INTERNAL: expected one whole message") }
+    return grpcUnpacked(body[0], body.slice(5), packing, most)
+}
+
+// ---- calls ----
+private fn grpcRequest(service: GrpcService, path: Text, body: Bytes) -> FetchRequest {
+    var r = FetchRequest { method: "POST", url: service.url + path, headers: service.headers, body: body, timeoutMillis: service.timeoutMillis, maxBytes: service.maxBytes + 5, roots: service.roots, http2: true }
+    for line in ["Content-Type: application/grpc", "TE: trailers", "grpc-accept-encoding: gzip"] { r.headers.push(line) }
+    return r
+}
+
+private fn grpcProblem(reason: Text) -> Text { return if reason.startsWith("timed out") { "DEADLINE_EXCEEDED: " } else if reason.startsWith("the response is larger") { "RESOURCE_EXHAUSTED: " } else { "UNAVAILABLE: " } + reason }
+
+// How a call has ended. The answer to a call that failed at once has only headers.
+private fn grpcOutcome(status: Int, headers: List<Text>, trailers: List<Text>) -> Result<Bool> {
+    let lines = if trailers.len > 0 { trailers } else { headers }
+    let code = fetchedHeader(FetchResponse { headers: lines }, "grpc-status")
+    if code == "0" { return Ok(true) }
+    let words = grpcDecoded(fetchedHeader(FetchResponse { headers: lines }, "grpc-message"))
+    match parseInt(code) {
+        Ok(n) { return Err((if n > 0 && n < GRPC_CODES.len { GRPC_CODES[n] } else { "UNKNOWN" }) + ": " + words) }
+        Err(_reason) { return Err((if status == 401 { "UNAUTHENTICATED" } else if status == 403 { "PERMISSION_DENIED" } else if status == 404 { "UNIMPLEMENTED" } else if status == 429 || status > 501 { "UNAVAILABLE" } else { "UNKNOWN" }) + ": the server answered with the status " + intText(status) + " and no result of gRPC") }
+    }
+}
+
+private fn grpcResult(answer: Result<FetchResponse>, service: GrpcService) -> Result<Bytes> {
+    match answer {
+        Err(reason) { return Err(grpcProblem(reason)) }
+        Ok(response) {
+            let _ = grpcOutcome(response.status, response.headers, response.trailers)?
+            return grpcSingle(response.body, fetchedHeader(response, "grpc-encoding"), service.maxBytes)
+        }
+    }
+}
+
+/// Call a function of a service, such as "/shop.Shop/GetItem", with one message, and wait for the one that comes back.
+fn grpcAsk(service: GrpcService, path: Text, message: Bytes) -> Result<Bytes> uses connect, files, clock, random { return grpcAskAll(service, path, [message])[0] }
+
+/// Many calls at the same time over one connection. The results have the order of the messages.
+fn grpcAskAll(service: GrpcService, path: Text, messages: List<Bytes>) -> List<Result<Bytes>> uses connect, files, clock, random {
+    var requests = emptyList<FetchRequest>()
+    for message in messages {
+        var r = grpcRequest(service, path, grpcFrame(message))
+        r.headers.push("grpc-timeout: " + intText(service.timeoutMillis) + "m")
+        requests.push(r)
+    }
+    return fetchAllWith(requests, 100).map(answer => grpcResult(answer, service))
+}
+
+/// Open a call with a stream of messages in one direction or in both. grpcSend(), grpcFinish() and grpcNext() give it
+/// back, and you go on with that one, as in `call = grpcNext(call, 1000)?`. After an error the call is over.
+fn grpcOpen(service: GrpcService, path: Text) -> Result<GrpcCall> uses connect, files, clock, random {
+    match openFetch(grpcRequest(service, path, "")) { Ok(open) { return Ok(GrpcCall { service: service, open: open }) } Err(reason) { return Err(grpcProblem(reason)) } }
+}
+
+fn grpcSend(call: GrpcCall, message: Bytes) -> Result<GrpcCall> uses connect, clock { return grpcSays(call, grpcFrame(message), false) }
+
+/// Say that no more messages follow. The answers still come.
+fn grpcFinish(call: GrpcCall) -> Result<GrpcCall> uses connect, clock { return grpcSays(call, "", true) }
+
+private fn grpcSays(given: GrpcCall, data: Bytes, ends: Bool) -> Result<GrpcCall> uses connect, clock {
+    var call = given
+    match sendFetch(call.open, data, ends, call.service.timeoutMillis) {
+        Ok(open) {
+            call.open = open
+            return Ok(call)
+        }
+        Err(reason) { return Err(grpcProblem(reason)) }
+    }
+}
+
+/// Wait up to this many milliseconds for the next message. `message` is None when the time is over, and also at the end,
+/// where `over` is true. When the service reports an error, that is the result.
+fn grpcNext(given: GrpcCall, millis: Int) -> Result<GrpcCall> uses connect, clock {
+    var call = given
+    let end = monotonicNanos() + millis * 1000000
+    call.message = None
+    while true {
+        let size = grpcSize(call.rest)
+        if size > call.service.maxBytes {
+            endFetch(call.open)
+            return Err(grpcLarge(size, call.service.maxBytes))
+        }
+        if size >= 0 && call.rest.len >= 5 + size {
+            match grpcUnpacked(call.rest[0], call.rest.slice(5, 5 + size), fetchedHeader(FetchResponse { headers: call.open.headers }, "grpc-encoding"), call.service.maxBytes) {
+                Ok(message) { call.message = Some(message) }
+                Err(reason) {
+                    endFetch(call.open)
+                    return Err(reason)
+                }
+            }
+            call.rest = call.rest.slice(5 + size)
+            return Ok(call)
+        }
+        if call.open.over {
+            let _ = grpcOutcome(call.open.status, call.open.headers, call.open.trailers)?
+            if call.rest.len > 0 { return Err("INTERNAL: the answer ends within a message") }
+            call.over = true
+            return Ok(call)
+        }
+        match nextFetch(call.open, max(0, (end - monotonicNanos()) / 1000000)) {
+            Ok(open) {
+                call.open = open
+                if open.part.len > 0 { call.rest += open.part } else if !open.over { return Ok(call) }
+            }
+            Err(reason) { return Err(grpcProblem(reason)) }
+        }
+    }
+}
+
+/// Give up a call that is not over.
+fn grpcCancel(call: GrpcCall) uses connect, clock { endFetch(call.open) }
+
+// ---- answers ----
+/// The message of a call that has only one. For calls with a stream of them use grpcReceive().
+fn grpcMessage(req: Request) -> Result<Bytes> uses net { return grpcSingle(req.body, requestHeader("grpc-encoding"), 1073741824) }
+
+/// Answer a call with one message, or with an error. An error that does not begin with a name of gRPC such as
+/// "NOT_FOUND: " may tell something about the inside of the server. The caller only gets "UNKNOWN", and the server
+/// writes the reason to its own errors.
+fn grpcAnswer(result: Result<Bytes>) -> Response uses net, console {
+    match result {
+        Ok(message) {
+            let _ = grpcStart() && grpcReply(message)
+            return grpcEnd(Ok(true))
+        }
+        Err(reason) {
+            let status = grpcStatus(reason)
+            responseHeader("grpc-status", status.name.asText())
+            responseHeader("grpc-message", status.value)
+            return Response { contentType: "application/grpc", body: "" }
+        }
+    }
+}
+
+// The number and the words for the caller
+private fn grpcStatus(reason: Text) -> HpackField uses console {
+    let name = grpcCode(reason)
+    if !reason.startsWith(name + ": ") {
+        eprint("a call of gRPC failed: " + reason)
+        return HpackField { name: "2", value: "the service failed" }
+    }
+    return HpackField { name: intText(GRPC_CODES.indexOf(name)), value: grpcEncoded(reason.slice(name.len + 2)) }
+}
+
+/// Begin an answer with a stream of messages. grpcReply() sends each of them, and grpcEnd() makes the end, whose
+/// result the handler returns.
+fn grpcStart() -> Bool uses net { return startStream(200, "application/grpc") }
+
+/// False when the caller has gone.
+fn grpcReply(message: Bytes) -> Bool uses net { return sendPart(grpcFrame(message)) }
+
+fn grpcEnd(result: Result<Bool>) -> Response uses net, console {
+    let status = match result { Ok(_) { HpackField { name: "0", value: "" } } Err(reason) { grpcStatus(reason) } }
+    let _ = sendTrailer("grpc-status", status.name.asText())
+    if status.value.len > 0 { let _ = sendTrailer("grpc-message", status.value.asText()) }
+    return Response {}
+}
+
+/// The next message of a caller that sends a stream, or None behind the last one. `bodyInParts` has to be true for
+/// the path of this call. A message may have `most` bytes.
+fn grpcReceive(most: Int, timeoutMillis: Int) -> Result<Option<Bytes>> uses net {
+    let head = grpcBytes(5, timeoutMillis)?
+    if head.len == 0 { return Ok(None) }
+    let size = grpcSize(head)
+    if size > most { return Err(grpcLarge(size, most)) }
+    let data = if size == 0 { "".asBytes() } else { grpcBytes(size, timeoutMillis)? }
+    if size < 0 || data.len < size { return Err("INTERNAL: the call ends within a message") }
+    return Ok(Some(grpcUnpacked(head[0], data, requestHeader("grpc-encoding"), most)?))
+}
+
+private fn grpcBytes(size: Int, timeoutMillis: Int) -> Result<Bytes> uses net {
+    var out = bytes(0)
+    while out.len < size {
+        let part = match receiveBody(min(size - out.len, 1048576), timeoutMillis) { Ok(data) { data } Err(reason) { return Err((if reason.startsWith("timed out") { "DEADLINE_EXCEEDED: " } else { "CANCELLED: " }) + reason) } }
+        if part.len == 0 { break }
+        out += part
+    }
+    return Ok(out)
+}
+
+// A message for people travels in a header, with everything but usual characters as %41.
+private fn grpcEncoded(words: Text) -> Text {
+    var out = bytes(0)
+    for c in words.asBytes().take(2000) { out += if c < 32 || c > 126 || c == 37 { ("%" + hexText(bytes(1, c)).upper()).asBytes() } else { bytes(1, c) } }
+    return out.asText()
+}
+
+private fn grpcDecoded(words: Text) -> Text {
+    let data = words.asBytes()
+    var out = bytes(0)
+    var at = 0
+    while at < data.len {
+        let value = if data[at] == 37 && at + 2 < data.len { clientHex(data.slice(at + 1, at + 3)) } else { -1 }
+        out += bytes(1, if value < 0 { data[at] } else { value })
+        at += if value < 0 { 1 } else { 3 }
+    }
+    return lossyText(out)
+}

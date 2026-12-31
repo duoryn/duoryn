@@ -83,7 +83,7 @@ fn answeringSource() -> Text uses workspace, console {
     // All lines of a call are read before the first one is checked, so that a wrong value never leaves the others behind, where
     // they would count as the next call.
     return "\nprivate fn linesFromOutside(count: Int) -> List<Result<Option<Text>>> uses input {\n"
-        + "var lines = emptyList<Result<Option<Text>>>()\nfor _ in 0..count { lines.push(readLine()) }\nreturn lines\n}\n"
+        + "var lines = emptyList<Result<Option<Text>>>()\nfor _ in 0..count { lines.push(readLine(1073741824)) }\nreturn lines\n}\n"
         + "private fn givenFromOutside<T>(given: Result<Option<Text>>, name: Text) -> Result<T> {\n"
         + "match given? {\nSome(line) { match fromJson<T>(line) { Ok(value) { return Ok(value) } Err(reason) { return Err(name + \": \" + reason) } } }\n"
         + "None { return Err(\"the value of \" + name + \" is missing\") }\n}\n}\n"

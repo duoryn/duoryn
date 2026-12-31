@@ -70,11 +70,12 @@ fn addedFunction(at: Int, t: Int, what: Int) -> Int uses workspace, console {
     return f
 }
 
-// One more parameter behind the others: the block of the function.
-fn takesBlock(f: Int, t: Int, at: Int) uses workspace, console {
+// One more parameter behind the others: the block of the function. With a name the function can
+// call itself, and nothing in memory leads in a circle.
+fn takesBlock(f: Int, t: Int, name: Int) uses workspace, console {
     let n = workGet(f + 3)
     if n > 15 { tooManyToKeep() }
-    workSet(f + 16 + 2 * n, hiddenName(token(at)))
+    workSet(f + 16 + 2 * n, name)
     workSet(f + 17 + 2 * n, t)
     workSet(f + 3, n + 1)
     workSet(givenOf(f) + 1, n + 1)
@@ -247,6 +248,7 @@ fn keptBehind(start: Int, t: Int, names: List<Int>, first: Int) -> Int uses work
     for i in 0..names.len { workSet(f + 16 + 2 * i, names[i]) }
     let given = givenOf(f)
     workSet(given, around)
+    if t == workGet(AS_AROUND) { workSet(given + 8, 2) }
     // What this function itself changes is found where it does.
     var variables = needs.variables
     for i in 0..variables.len / 2 { variables[2 * i + 1] = 0 }
@@ -255,7 +257,8 @@ fn keptBehind(start: Int, t: Int, names: List<Int>, first: Int) -> Int uses work
         for i in 0..list.len / 2 { variables = withVariable(variables, list[2 * i], list[2 * i + 1]) }
     }
     takeAlong(f, variables, start)
-    takesBlock(f, t, start)
+    let name = nameByLet(start)
+    takesBlock(f, t, if name == 0 { hiddenName(token(start)) } else { name })
     workSet(given + 2, needs.functions.len)
     workSet(given + 3, keepCells(4 * needs.functions.len))
     for i in 0..needs.functions.len { for j in 0..4 { workSet(workGet(given + 3) + 4 * i + j, workGet(needs.functions[i] + j)) } }
@@ -271,7 +274,7 @@ fn keptParameter(at: Int, t: Int, given: Int) -> Int uses workspace, console {
     let f = addedFunction(at, shown, HANDS_ON)
     workSet(givenOf(f), active())
     takeAlong(f, variablesWith([0, workGet(given + 1), workGet(given + 2)], true), at)
-    takesBlock(f, t, at)
+    takesBlock(f, t, hiddenName(token(at)))
     workSet(givenOf(f) + 2, 1)
     workSet(givenOf(f) + 3, given)
     compileInside(f)
@@ -348,6 +351,7 @@ fn makeStored(t: Int, number: Int, names: List<Int>) -> Int uses workspace, cons
 fn unpackBlock(f: Int) uses workspace, console {
     let place = workGet(givenOf(f) + TAKEN_ALONG)
     if place == 0 { return }
+    // One with a name lives as long as the call, for the function can use it anywhere.
     let block = local(workGet(f + 3) - 1)
     for i in 0..workGet(place) {
         let t = workGet(place + 2 + 2 * i)
@@ -356,8 +360,17 @@ fn unpackBlock(f: Int) uses workspace, console {
         if managed(t) { keepValue() }
         save(declare(workGet(place + 1 + 2 * i), t, false))
     }
+    if !isHidden(workGet(block)) { return }
     dropLocal(block)
     workSet(block + 3, 0)
+}
+
+// The name in let name: Type = value, when the value starts here, or 0.
+fn nameByLet(start: Int) -> Int uses workspace {
+    if token(start - 1) != 61 { return 0 }
+    var at = start - 2
+    while at > 0 && token(at) != 61 && token(at) != 123 && token(at) != 125 && !named(token(at), "let") { at -= 1 }
+    return if named(token(at), "let") && token(at + 2) == 58 { token(at + 1) } else { 0 }
 }
 
 // The body for the name of a parameter: the function of this version, with its variables.

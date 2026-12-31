@@ -19,6 +19,51 @@ function build(name, source, status = 0) {
 	same(done.status, status, name + " " + done.stdout + done.stderr);
 	return done.stderr;
 }
+// What stays from one call to the next: variables, cells, an open file and a part of it in shared memory
+const keeping = `var count = 0
+var names: Map<Text, Int> = emptyMap()
+private var file = 0
+
+fn start(path: Text) -> Result<Bool> uses files, workspace {
+    if !tryLockFile(path + ".lock", true)? { return Err("somebody else has it") }
+    file = openFile(path, true)?
+    if openSize(file)? < 8192 { resizeFile(file, 8192)? }
+    return mapShared(file, 0, 1048576, 8192)
+}
+
+fn add(name: Text) -> List<Int> uses workspace {
+    count = count + 1
+    var all = exchange(names, emptyMap())
+    all[name] = count
+    names = all
+    workSet(5, workGet(5) + 10)
+    return [count, names.len, workGet(5), sharedAdd(1048576, 1)]
+}
+
+fn keep() -> Result<Bool> uses files, workspace { return syncFile(file) }
+fn fail(i: Int) -> Int uses workspace { setSharedInt(1048576 + 4096, 99) return [1][i] }
+fn leave() uses workspace, console { exitProgram(0) }
+fn told(name: Text) -> Text uses env { return environment(name).getOr("none") }
+fn letter(path: Text) -> Result<Text> uses files { return readText(path, 1000) }
+
+record Pair { a: Int, b: Int }
+record Row { name: Text, parts: List<Text> }
+private fn why<T>(result: Result<T>) -> Text { return match result { Ok(_) { "done" } Err(reason) { reason } } }
+
+// Results of every form, with a large value around the function
+fn alone(count: Int) -> List<Text> uses files, workspace {
+    let around = "x".repeat(5000000)
+    let items = filledList(count, "item")
+    return [
+        why(items.parallelMap(item => item.len + around.len + workGet(5))),
+        why(items.parallelMap(item => item + around, 600000, items.len)),
+        why(items.parallelMap(item => bytes(around.len), 1000)),
+        why(items.parallelMap(item => [item.len, sharedInt(1048576)], 1000, 1)),
+        why(items.parallelMap(item => Pair { a: item.len, b: around.len }, 1000, 3)),
+        why(items.parallelMap(item => Row { name: item, parts: [around] }, 1000, 100)),
+    ]
+}
+`;
 const source = `use crypto
 use decimal
 
@@ -52,7 +97,9 @@ fn digest(value: Text) -> Text { return hexText(sha256(value)) }
 fn deep(n: Int) -> Int { if n == 0 { return 0 } return 1 + deep(n - 1) }
 fn many(n: Int) -> Int { let all = bytes(n, 1) return all.len }
 fn now() -> Int uses clock { return unixMillis() }
-fn letter(value: Text) -> Result<Text> uses files { return Ok(readText(value)?) }
+record Paper { text: Text, size: Int }
+fn large(n: Int) -> Text { return "aB3/".repeat(n / 4) }
+fn paper(text: Text, size: Int) -> Paper { return Paper { text: text, size: size + 1 } }
 private fn hidden() {}
 `;
 
@@ -87,6 +134,9 @@ try {
 	same(duo("run", "large.duo"), [0, 10 * 3 * 44850 + "\n", ""], "a large program");
 	for (let i = 0; i < 2; i++) same(duo("build", "large.duo", "-o", "large"), [0, "large\n", ""], "a program for Linux");
 	if (process.platform === "linux" && process.arch === "x64") same(spawnSync(join(folder, "large"), { encoding: "utf8" }).stdout, 10 * 3 * 44850 + "\n", "the program for Linux");
+	same(duo("build", "large.duo", "-o", "large-arm", "--target", "arm64"), [0, "large-arm\n", ""], "a program for ARM64");
+	same([18, 19].map((at) => readFileSync(join(folder, "large-arm"))[at]), [183, 0], "the processor of the program for ARM64");
+	for (const wrong of [["-o", "large-arm", "--target", "arm"], ["--target", "arm64", "-o", "arm.mjs"], ["-o", "large-arm", "--target"]]) same(duo("build", "large.duo", ...wrong)[0], 1, "a wrong target " + wrong.join(" "));
 	same(duo("build", "large.duo", "-o", "large.duo")[0], 1, "the source instead of a program");
 	// A shorter program leaves nothing of the longer one, and a file of somebody else stays as it is.
 	const fresh = readFileSync(join(folder, "large"));
@@ -98,6 +148,16 @@ try {
 		same(duo("build", "large.duo", "-o", "notes")[0], 1, "a file of somebody else");
 		same(readFileSync(join(folder, "notes"), "utf8"), text, "the file of somebody else");
 	}
+	for (let i = 0; i < 2; i++) same(duo("build", "large.duo", "-o", "large.mjs"), [0, "large.mjs\n", ""], "a second build of a module");
+	same(spawnSync(process.execPath, [join(folder, "large.mjs")], { encoding: "utf8" }).stdout, 10 * 3 * 44850 + "\n", "a module");
+	put("notes.mjs", "// mine\n");
+	same(duo("build", "large.duo", "-o", "notes.mjs"), [1, "", "another file has this name, choose a new one with -o: notes.mjs\n"], "a module of somebody else");
+	// More than 256 MiB, and a limit that somebody has chosen
+	put("much.duo", "fn main() {\n    var all = emptyList<Bytes>()\n    for i in 0..12 { all.push(bytes(64000000, i)) }\n    var sum = 0\n    for one in all { sum += one[63999999] }\n    print(sum)\n}\n");
+	same(duo("run", "much.duo"), [0, "66\n", ""], "768 MB");
+	same(duo("build", "much.duo", "--max-memory", "300", "-o", "much.mjs"), [0, "much.mjs\n", ""], "a limit");
+	const stopped = spawnSync(process.execPath, [join(folder, "much.mjs")], { encoding: "utf8" });
+	same([stopped.status, stopped.stdout, /^much\.duo:3: .*memory/.test(stopped.stderr)], [1, "", true], "a limit, " + stopped.stderr);
 	console.log("programs with several files passed");
 
 	build("prices", source);
@@ -114,7 +174,7 @@ try {
 		}
 		throw Error("no error: " + message);
 	};
-	same(Object.keys(prices), ["total", "area", "at", "sum", "say", "same", "whole", "gross", "maybe", "digest", "deep", "many", "now", "letter"], "functions");
+	same(Object.keys(prices), ["total", "area", "at", "sum", "say", "same", "whole", "gross", "maybe", "digest", "deep", "many", "now", "large", "paper"], "functions");
 	same(prices.total({ cents: [100, 200] }), { net: 300, vat: 57, note: null }, "default values");
 	same(prices.total({ cents: [100], percent: 7, note: "ü\n\u2028\"" }), { net: 100, vat: 7, note: "ü\n\u2028\"" }, "all values");
 	same(prices.area({ a: { kind: "circle", r: 2 }, b: { kind: "Dot" } }, "low"), 12, "enums");
@@ -135,6 +195,19 @@ try {
 	} catch (error) {
 		if (!(error instanceof RangeError) || !error.message.startsWith("the Decimal 1234567.01234567891 does not fit")) throw error;
 	}
+	// Texts of many megabytes in both directions, and an Int behind one that is still looked at
+	const long = "aB3/".repeat(8 << 20), marks = '\\"9007199254740993\\\\"'.repeat(300000);
+	same(prices.large(long.length) === long, true, "a long text as the result");
+	for (const text of [long, marks, "\\".repeat(3000001)]) {
+		const paper = prices.paper(text, 4);
+		same([prices.same(text) === text, paper.text === text, paper.size], [true, true, 5], "a long text of " + text.length);
+		try {
+			prices.paper(text, 2 ** 53);
+			throw Error("an Int behind a long text was rounded");
+		} catch (error) {
+			if (!(error instanceof RangeError) || !error.message.startsWith("the Int 9007199254740993 does not fit")) throw error;
+		}
+	}
 	fails(() => prices.total({ cents: [-1] }), "less than\n nothing", false);
 	fails(() => prices.total({ cents: 3 }), "order: expected a list at /cents, found another number", false);
 	// The values behind a wrong one do not count as the next call.
@@ -142,7 +215,6 @@ try {
 	same(prices.sum(1, 2), 3, "a call after a wrong value");
 	fails(() => prices.at([1, 2], 5), "prices.duo:23: list index 5 outside range, the list has 2 items", true);
 	same(prices.at([7], 0), 7, "a call after a failure");
-	fails(() => prices.letter("/etc/passwd"), "Work with files needs Duoryn for Linux x86-64. A portable program can use the console, arguments, input, memory, the clock and random numbers.", true);
 	same(prices.digest("abc").slice(0, 16), "ba7816bf8f01cfea", "a module of the language");
 	same(prices.deep(1000), 1000, "calls inside calls");
 	same(Math.abs(prices.now() - Date.now()) < 5000, true, "clock");
@@ -168,6 +240,49 @@ try {
 	for (let i = 0; i < 20000; i++) if (prices.at([i, i + 1], 1) !== i + 1) throw Error("call " + i);
 	const each = (performance.now() - from) / 20000;
 	if (each > 1) throw Error("a call takes " + each + " ms");
+
+	build("keeping", keeping);
+	const keeper = await import(pathToFileURL(join(folder, "keeping.mjs")).href);
+	const kept = await WebAssembly.compile(readFileSync(join(folder, "keeping.wasm")));
+	const data = join(folder, "data").replaceAll("\\", "/").replace(/^[A-Za-z]:/, "/$&");
+	const stops = (work, message) => {
+		try {
+			work();
+		} catch (error) {
+			if (error instanceof keeper.DuorynError && error.message.includes(message)) return;
+			throw error;
+		}
+		throw Error("no error: " + message);
+	};
+	const first = keeper.default(kept), second = keeper.default(kept);
+	same(first.start(data), true, "a library that opens a file");
+	for (let i = 1; i <= 3; i++) same(first.add("name" + (i % 2)), [i, Math.min(i, 2), 10 * i, i], "what a library keeps");
+	stops(() => second.start(data), "somebody else has it");
+	same(first.keep(), true, "syncFile");
+	same(readFileSync(join(folder, "data")).readInt32LE(0), 3, "the number in the file");
+	for (const count of [1, 16, 100000]) same(first.alone(count), Array(6).fill("parallelMap cannot start another process"), "a program without other processes");
+	same(first.alone(0), Array(6).fill("done"), "nothing to do needs no process");
+	stops(() => first.fail(1), "list index 1 outside range");
+	stops(() => first.add("x"), "this library has ended, load it again: keeping.duo:");
+	same(second.start(data), true, "the lock is free after a failure");
+	same(second.add("x"), [1, 1, 10, 4], "another load goes on with the file");
+	keeper.close(second);
+	stops(() => second.add("x"), "somebody has closed it");
+	same(readFileSync(join(folder, "data")).readInt32LE(0), 4, "the number after close");
+	const third = keeper.default(kept);
+	same(third.start(data), true, "the lock is free after close");
+	stops(() => third.leave(), "the function leave has ended the program");
+	stops(() => third.keep(), "this library has ended");
+	const fourth = keeper.default(kept);
+	writeFileSync(join(folder, "letter"), "dear reader");
+	same(fourth.letter(data.replace(/data$/, "letter")), "dear reader", "a file");
+	process.env.DUORYN_TEST = "from ü outside";
+	const fifth = keeper.default(kept);
+	same([fifth.told("DUORYN_TEST"), fifth.told("DUORYN_NONE")], ["from ü outside", "none"], "environment");
+	if (process.platform === "linux") same(fifth.letter("/proc/self/stat").startsWith(process.pid + " ("), true, "a file that tells no size");
+	keeper.close(fifth);
+	stops(() => fourth.letter(data + ".none"), "no such file");
+	keeper.close(fourth);
 
 	const wrong = (code, message) => {
 		const said = build("wrong", code, 1);

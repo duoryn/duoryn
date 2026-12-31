@@ -2,13 +2,16 @@
 // used by the playground. Only builds need Bun. The generated module uses Node.
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { largest } from "./layout";
 import { translate } from "./translate";
 
 const [source, version, output] = process.argv.slice(2);
 if (!source || !version || !output)
 	throw Error("Expected source tree, version and output directory");
-const wasm = translate(readFileSync(join(source, "duoryn")));
-await WebAssembly.compile(wasm);
+// The command may use all the memory that WebAssembly can have, and a page only little.
+const image = readFileSync(join(source, "duoryn"));
+const wasm = translate(image), roomy = translate(image, largest);
+await Promise.all([wasm, roomy].map((module) => WebAssembly.compile(module)));
 const library = Object.fromEntries(
 	readdirSync(join(source, "std")).filter((name) => name.endsWith(".duo")).sort().map((name) => {
 		const file = "std/" + name;
@@ -36,7 +39,7 @@ const runtime = await bundle("app.ts");
 const calls = (await bundle("library.ts")).replace(/export\s*\{[^}]*\};?\s*$/, "");
 if (/^import |\bexport\b/m.test(calls)) throw Error("The runtime of a library has to stand alone.");
 const cli = await bundle("main.ts", {
-	COMPILER: Buffer.from(wasm).toString("base64"),
+	COMPILER: Buffer.from(roomy).toString("base64"),
 	VERSION: version,
 	LIBRARY: library,
 	APP_RUNTIME: runtime,

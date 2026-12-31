@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.21.0
+
+Released on 31 December 2026.
+
+Programs for 0.20.0 build as they are, with two exceptions that the compiler names:
+
+- `together` and `togetherMap` are now names of the language, so a function of your own needs another one.
+- `use kafka` now loads the module of the standard library, also when a `kafka.duo` of your own lies beside the program. Write `use ./kafka` for yours. An error about a name that the library does not have says so, and `duoryn lint` finds the other cases. The same goes for `certificates`, `grpc`, `hpack`, `http2`, `http2line`, `mqtt`, `protobuf` and `unpack`.
+
+What is new:
+
+- **`holdRequests(until)` lets new requests wait without a process.** No worker of the server begins with a request before this time of `monotonicNanos()`, and the requests wait in their connections. Afterwards they begin in the order in which they came. Everything else goes on: requests that have begun, answers that come later, functions of `runEvery` and WebSockets. Until now a program with a limit for requests had to let each one above it sleep in its handler, which takes a process for each.
+- `requestArrived()` tells when a request came in, so a handler can refuse with 503 what has waited too long. It works with HTTP/1.1, HTTP/2 and TLS and costs a request nothing that does not ask. `heldRequests()` and `serverState().held` tell how many `holdRequests` lets wait. [An example](docs/language.md#a-pause-for-new-requests).
+- `fileInfo` also tells the owner of a file, as a fourth number. So a program can refuse a folder that another user has made, for example in `/dev/shm`.
+- `confine` with `keepsRights: true` also refuses every change to the rights, owner, times and attributes of a file by its path. Without it a confined program can still change those of files outside that belong to its user.
+- **A handler can read a request body while it comes in**, so an upload may have any size and needs little memory. `bodyInParts(req => req.path == "/upload")` says for which requests, and `receiveBody(262144, 10000)?` gives the next part. The answer can begin before the body has ended. [The guide](docs/language.md#large-uploads) has an example.
+- `sendTrailer(name, value)` adds a header behind an answer in parts, for example a checksum.
+- **The server speaks HTTP/2.** `useHttp2(2)` from the new module `http2` before `serveHttp` is all, and handlers stay as they are. A browser then asks for all parts of a page at once over one connection. [The guide](docs/language.md#http2) tells the limits.
+- **`fetch` and `fetchAll` speak HTTP/2** with `http2: true` in the request. All requests of one `fetchAll` to a server then share a connection, and `trailers` in the answer has the headers behind the body.
+- **Services with gRPC.** `duoryn proto shop.proto` writes a module with a record for each message and a function for each call, and the modules `grpc` and `protobuf` do the rest: calls with one message or with streams in both directions, many at once over one connection, and the answers of a server. [The guide](docs/language.md#grpc) has both sides.
+- **The new module `mqtt` speaks MQTT 5 and 3.1.1**, with devices and between programs. It listens to topics and publishes with every quality, over TLS too, and handlers of a server share a few open connections. A program that was away gets the messages that came meanwhile. [The guide](docs/language.md#mqtt) has both sides.
+- **The new module `kafka` sends and reads records of Kafka.** Several programs share the work of a group, and a cluster may lose a server meanwhile. It logs in with SCRAM or PLAIN, over TLS too, and reads records in every packing. [The guide](docs/language.md#kafka) has both sides.
+- **Packages have a version and a checksum.** `duoryn pack` makes one file of a package, and `duoryn add prices https://example.org/prices-1.2.0.duopack` adds it with all that it needs. Every build compares its files with the SHA-256 in `duoryn.toml`. [The guide](docs/language.md#packages-of-others) has an example.
+- **`gdb` shows lines and variables.** `duoryn build app.duo --debug` makes a program that stops at a line, goes on step by step and shows texts, lists, records, maps and enums. [The guide](docs/language.md#a-debugger) has the commands.
+- **Loops over the words, lines or characters of a text are quicker**: `for word in text.split(" ")` takes the parts one after the other and makes no list, so it needs hardly any memory. Counting words takes 30 percent less time, and `split` into a list 20 percent less where the texts are short.
+- `compress` makes gzip and Brotli smaller and gzip quicker: 900 KB of JSON take 12 instead of 19 ms and give 5 percent fewer bytes. The result is always the same for the same input, but not the same as with 0.20.0.
+- `data.intAt(at)` reads eight bytes without a call, also in a loop.
+- `base64`, `fromBase64`, `hexText` and `fromHex` work on eight letters at once. For 3 MB `base64` takes 6 instead of 13 ms, `fromBase64` 7 instead of 34 ms and `fromHex` 9 instead of 71 ms.
+- A certificate with a day that its month does not have, such as 30 February, is a malformed certificate. Until now it counted as a day of the next month.
+- **Native programs for Linux on ARM64.** `duoryn build app.duo --target arm64` makes one on any machine, and there is a compiler for ARM64 itself. Servers, stores, the profiler and `gdb` work there as on x86-64. [The guide](docs/language.md#another-processor) says what such a machine needs. The package for Linux on ARM64 is now the native edition and no longer the portable one.
+- **Signatures, key agreement and TLS work on older processors again.** From 0.16.0 to 0.20.0 a program ended there with an illegal instruction as soon as it used X25519, Ed25519, P-256, P-384 or RSA. This concerned processors that know CRC-32C but not ADCX and ADOX: those of Intel before Broadwell, and those of AMD before Zen.
+- `requestAddress()` no longer asks the system at each request. The server keeps the address from the moment when the client connects.
+- The TLS client accepts certificates with Ed25519, ML-DSA-65 and ML-DSA-87.
+- The new module `unpack` reads Zstandard, LZ4 and Snappy.
+- `openFetch(request)`, `sendFetch`, `nextFetch` and `endFetch` in the module `client` send the body of a request over HTTP/2 in parts while the answer comes in.
+- When a server answers early and closes a connection with TLS, the client reads that answer. Until now the request ended with `connection lost`.
+- `readLine(most)` reads lines beyond 16 MiB. A library for JavaScript takes texts of any length that way, and an answer of many megabytes no longer ends it in Node.js with `Maximum call stack size exceeded`.
+- `watchConnection` and `watchedConnections` let one process wait for thousands of connections at the cost of one.
+- **`together([() => a(), () => b()])` waits for several things at once.** While one function waits for a server, a database or a time, the others go on in the same process, and the results come in the order of the functions. `items.togetherMap(work)` hands every item to one function. Until now only `fetchAll` could do this, and only for requests over HTTP. A function of your own with this name now needs another one.
+- **The new module `certificates` makes certificates**: one that signs itself for a test, an authority of your own with certificates for your services, and the request that a public authority such as Let's Encrypt signs. Until now this needed `openssl`.
+- **The clients also speak TLS 1.2**, with servers that know nothing better. They take only what is still safe there: fresh keys from X25519, P-256 or P-384, AES-GCM or ChaCha20-Poly1305 and the extended master secret. `onlyTls13: true` in a `FetchRequest` allows nothing below TLS 1.3. Until now such a server needed a gateway.
+- The clients can agree on keys with P-384, also in TLS 1.3.
+- **The function for `parallelMap` can use files, shared memory, the clock, random numbers and a store.** Until now it could use no permission. Sockets and other programs stay impossible. [The guide](docs/language.md#parallel-work) says what happens to open files, locks and shared memory.
+- `items.parallelMap(work, 30000, 4)` uses at most four processes, so one request does not take the whole machine. Without this number it is one for each processor, also with more than 64. They start in less than half of the time: sixteen take 0.8 instead of 1.8 milliseconds, and with 30 MB in variables 6 instead of 14.
+- `fetch` with `onlyPublic: true` never reaches this machine or its network, for a URL that a visitor chooses. It checks the address to which it connects, not only the name. `isPublicAddress(address)` tells the same about an address.
+- `fetchPacked(request)` asks for an answer compressed with Brotli or gzip and unpacks it. `unpackedResponse(response, most)` does it for the answers of `fetchAll`.
+- `option.map(value => ...)` and `result.map(value => ...)` work on the value inside and leave `None` and errors as they are.
+- `PatternMatch` has the field `places` with the start and the end of each group, and -1 for a group that took no part in the match. Until now it looked the same as a group that matched an empty text.
+- `decompress("br", data, most)` reads Brotli, for example the answer of a server that sends nothing else. Until now the module `compress` could only write it.
+- A function that is kept as a value can call itself: `let f: fn(Int) -> Int = n => if n < 2 { 1 } else { n * f(n - 1) }`. Until now its name was unknown behind the `=>`.
+- The module `unicode` has the four forms of a text by Unicode: `nfc`, `nfd`, `nfkc` and `nfkd`. So `é` as one character and `e` with a mark behind it become the same key.
+- The module `crypto` has `sha384` and `hmacSha384`.
+- `openFile` and `readAt` work with files of the system such as `/proc/self/statm`, which tell no size. So a program can read one again and again without opening it each time.
+- A function behind `=>` can read any number of variables around it. Until now they counted towards the 16 parameters of a function, and they still do when it changes one of them.
+- **The portable edition works with files and shared memory.** `openFile`, `mapShared`, `syncFile`, folders, locks and all other functions for files give the same answers as on Linux, in Node.js, Bun and Deno. What stands below `/dev/shm` never leaves the memory there.
+- **A library for JavaScript has files in a browser**, which stay when the page is closed: `load(module, await browserFiles("notes"))` in a worker. Each name has one owner at a time, and after a crash or a power cut every file is whole. [Files in a browser](docs/language.md#files-in-a-browser) shows it.
+- **A library for JavaScript keeps its variables, cells and open files from one call to the next.** So it can open a large file once and answer many calls with it. Until now every call began anew. After a mistake in a function that keeps something the library ends and says so, and `close` gives its files and locks back.
+- **The portable edition has room for large programs.** Its compiler and the programs that it runs can use up to 4 GiB of memory instead of 256 MiB, so the limits for source text and machine code are those of the native compiler. A library for JavaScript keeps 256 MiB, and `build --max-memory 1024` gives it more.
+- **Signatures and key agreement work in the portable edition**: X25519, Ed25519, P-256 and RSA. Until now they ended the program there.
+- **Digests and ciphers are up to 300 times faster in the portable edition.** They were JavaScript and are now functions of WebAssembly, with vectors. AES-256-GCM went from 4.5 to about 180 MB a second, SHA-256 from 76 to 220 and SHA-512 from 1 to 350, and a key agreement with `mlkem1024Wrap` from about 10 to 0.3 milliseconds.
+- **Programs are smaller**, a large one by about a quarter. The table that names the file and the line of each call behind an error takes an eighth of the room. In the portable edition a call and the access to a field also take fewer bytes, so a library of 10 MB for a page now has 7.4.
+- **`passwordHash` and `argon2id` are 2.5 times faster**, and in the portable edition four times. With 64 MiB and three rounds they take about 0.24 seconds instead of 0.62.
+- Behind `=>`, a last line such as `Err("no")`, `None` or `[]` takes its type from a `return` before it. Until now it needed the type in words, and the reason for `Err` led the wrong way.
+- **The compiler no longer runs without end** on some programs with a stored function such as `_ => work(file)`, which passes over its value and uses a variable around it.
+- **`writeFile` no longer fails because of a file that a killed program has left behind.** In a browser the reason `it exists already` could come when a page had ended in the middle of a write and a later one wrote at the same moment after its start.
+- `environment` tells the real variables in Node.js, Bun and Deno, and a second `build -o app.mjs` replaces the first one.
+- The module `crypto` has `md5`, for old formats and protocols only. It is not secure, and neither is `sha1`.
+- The portable edition no longer refuses a program in which a function for `parallelMap` works with `dot32` or `dot8`, also far below it.
+- Without other processes, as in the portable edition, `parallelMap` now gives an error for results of every kind. With texts, lists or records as results it ended the program.
+- Repaired: the editor did not count `items.parallelMap(work)`, `runEvery(1000, work)` and `serveHttp(work, 4)` as uses of `work`. Renaming the function left them as they were, and the program no longer compiled.
+- Repaired: a server that was asked to stop while a slow client was still taking an answer dropped the next request that this client had sent already. It answers it now, as it does with all others that came before the signal.
+- Repaired: a program with a variable outside of functions and 3.7 MB of source or more, modules included, got `core.duo` as the name of every file in its errors, and `check --all` could stop in the middle or report errors that are none. Its code was right. 0.19.0 and 0.20.0 have this fault.
+
 ## 0.20.0
 
 Released on 31 December 2026. It is small, so that the repair of requests is out quickly.

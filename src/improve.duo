@@ -13,7 +13,7 @@
 //   19 what it costs to have it in memory
 
 // Whether the operands stand in a list.
-fn hasList(op: Int) -> Bool { return op == PHI || op >= CALL && op <= SYSTEM || op == EXPOSE || op == MAKE }
+fn hasList(op: Int) -> Bool { return op == PHI || op >= CALL && op <= SYSTEM || op == EXPOSE || op == MAKE || op == NOTE }
 
 fn operandsOf(n: Int) -> Int uses workspace {
     let op = workGet(n)
@@ -406,7 +406,7 @@ fn foldOperands() uses workspace, console {
         while n != 0 {
             let next = workGet(n + 7)
             let op = workGet(n)
-            if op == LOAD || op == LOAD_BYTE || op == STORE || op == STORE_BYTE {
+            if op >= LOAD_EIGHT && op <= STORE_BYTE {
                 foldAddress(n)
                 foldPlace(n)
             }
@@ -424,7 +424,7 @@ fn foldOperands() uses workspace, console {
             } else if op == FLOAT_SET || op == FLOAT_BRANCH {
                 if mayHold(workGet(n + 2), n, now) { hold(workGet(n + 2)) }
             } else if op == STORE { foldUpdate(n, now) }
-            if op == LOAD || op == LOAD_BYTE {
+            if readsMemory(op) {
                 if volatile { now += 1 }
                 workSet(n + 12, now)
             } else if op >= STORE && op != CHECK && op < BRANCH { now += 1 }
@@ -584,6 +584,8 @@ fn placeBefore(n: Int, next: Int) uses workspace {
 }
 
 // Whether a node only works out a value from its operands.
+fn readsMemory(op: Int) -> Bool { return op >= LOAD_EIGHT && op <= LOAD_BYTE }
+
 fn isPure(n: Int) -> Bool uses workspace {
     let op = workGet(n)
     return op >= ADD && op <= FLOAT_SET && op != COPY && !acts(n)

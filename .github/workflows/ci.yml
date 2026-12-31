@@ -33,11 +33,13 @@ jobs:
         run: |
           ./duoryn fmt tests/applications.duo --check
           bun portable/check.ts
+          bun portable/files-check.ts
           bun portable/compare.ts
           python3 -B portable/instructions.py --seconds 20
           mkdir -p build/portable
           bun portable/build.ts . candidate build/portable
           bun portable/projects.mjs build/portable/duoryn.mjs
+          bun portable/browser-check.ts build/portable/duoryn.mjs google-chrome
       - name: Run random programs with the portable edition
         run: |
           printf '#!/bin/sh\nexec bun "%s/build/portable/duoryn.mjs" "$@"\n' "$PWD" > build/portable/duoryn
@@ -57,8 +59,6 @@ jobs:
           python3 scripts/ciphers.py --check
       - name: Reproduce the bootstrap compiler and run native tests
         run: ./duoryn verify --production
-      - name: Exercise isolated applications and independent numeric oracles
-        run: python3 -B tests/application_checks.py
       - name: Close outputs, fill disks and take permissions away
         run: python3 -B tests/surroundings.py
       - name: Verify deterministic packaging
@@ -69,9 +69,86 @@ jobs:
           python3 -B scripts/test_release.py --packing
           cd build/first
           sha256sum --check SHA256SUMS
-          tar -xzf duoryn-*.tar.gz
+          tar -xzf duoryn-*-linux-x86_64.tar.gz
           cd duoryn-*-linux-x86_64
           ./duoryn verify --production
+
+  # Every test stands in exactly one of the parts.
+  applications:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/3, 2/3, 3/3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise isolated applications and independent numeric oracles
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends gdb qemu-user
+          python3 -B tests/application_checks.py --part ${{ matrix.part }}
+
+  # The compiler for x86-64 makes the one for ARM64 in an emulator, and that one has to make the same bytes itself.
+  # Only a real processor shows whether several processes see their shared memory in the right order.
+  linux-arm64:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/3, 2/3, 3/3, traffic]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make the compiler with itself
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends gdb qemu-user strace redis-server mosquitto postgresql python3-cryptography python3-argon2
+          sudo systemctl stop redis-server mosquitto postgresql || true
+          mkdir -p build
+          qemu-x86_64 ./duoryn bootstrap src/compiler.duo src/core -o build/arm64 --target arm64
+          cp build/arm64 duoryn
+          ./duoryn --version | grep linux-arm64
+          ./duoryn bootstrap src/compiler.duo src/core -o build/again
+          cmp duoryn build/again
+          ./duoryn verify --production
+      - name: Exercise isolated applications and independent numeric oracles
+        if: matrix.part != 'traffic'
+        run: python3 -B tests/application_checks.py --part ${{ matrix.part }}
+      - name: Start thousands of programs that each fetch something small
+        if: matrix.part == 'traffic'
+        run: python3 -B tests/short_runs.py --seconds 120 --seed "$SEED"
+      - name: Compare random programs, JSON and stores with models in Python
+        if: matrix.part == 'traffic'
+        run: python3 -B tests/fuzz.py --seconds $((120 * TIMES)) --seed "$SEED"
+      - name: Share memory and work between processes
+        if: matrix.part == 'traffic'
+        run: |
+          python3 -m pip install --quiet --require-hashes --only-binary :all: --target "$RUNNER_TEMP/python" -r tests/requirements.txt
+          export PYTHONPATH="$RUNNER_TEMP/python"
+          python3 -B tests/parallel_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/jobs_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/jobs_kill.py --seconds 40 --seed "$SEED"
+          python3 -B tests/http2_fuzz.py --seconds 30 --seed "$SEED" --kill
+          python3 -B tests/tls_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/tls_server_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/client_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/websocket_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/joined_fuzz.py --seconds 30 --seed "$SEED" --tls --kill
+          python3 -B tests/power_loss.py --seconds 40 --seed "$SEED"
+      - name: Serve random traffic while workers are killed
+        if: matrix.part == 'traffic'
+        run: |
+          python3 -B tests/server_stress.py --seconds 180 --kill --seed "$SEED"
+          python3 -B tests/server_stress.py --seconds 60 --kill --tls --seed "$SEED"
+          python3 -B tests/server_stress.py --seconds 60 --kill --local --seed "$SEED"
+      - name: Hold up the processes of servers between any two steps
+        if: matrix.part == 'traffic'
+        run: python3 -B tests/server_pauses.py --seconds 120 --servers 6 --seed "$SEED"
 
   random-programs:
     runs-on: ubuntu-24.04
@@ -98,6 +175,7 @@ jobs:
         run: |
           ./duoryn run tests/ciphers.duo
           python3 -c "import cryptography" || sudo apt-get install --yes python3-cryptography
+          python3 -B tests/short_runs.py --seconds 30 --seed "$SEED"
           python3 -B tests/tls_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/tls_server_fuzz.py --seconds 60 --seed "$SEED"
           python3 -B tests/token_fuzz.py --seconds 40 --seed "$SEED"
@@ -116,14 +194,17 @@ jobs:
           python3 -B tests/joined_fuzz.py --seconds 30 --seed "$SEED" --tls --kill
           python3 -B tests/postgres_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/mysql_fuzz.py --seconds 40 --seed "$SEED"
-      - name: Talk to servers of Redis, WebSocket, mail and object stores, real ones and hostile ones
+      - name: Talk to servers of Redis, MQTT, Kafka, WebSocket, mail and object stores, real ones and hostile ones
         run: |
           sudo apt-get update --quiet
-          sudo apt-get install --yes redis-server
+          sudo apt-get install --yes redis-server mosquitto
           python3 -m pip install --quiet --require-hashes --only-binary :all: --target "$RUNNER_TEMP/python" -r tests/requirements.txt
           export PYTHONPATH="$RUNNER_TEMP/python"
-          sudo systemctl stop redis-server || true
+          sudo systemctl stop redis-server mosquitto || true
           python3 -B tests/redis_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/mqtt_fuzz.py --seconds 40 --seed "$SEED"
+          python3 -B tests/kafka_fuzz.py --seconds 60 --seed "$SEED"
+          python3 -B tests/unpack_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/websocket_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/mail_fuzz.py --seconds 40 --seed "$SEED"
           python3 -B tests/s3_fuzz.py --seconds 40 --seed "$SEED"
@@ -136,6 +217,12 @@ jobs:
           ls /usr/lib/postgresql/*/bin/initdb || sudo apt-get install --yes postgresql
           python3 -B tests/jobs_fuzz.py --seconds 45 --seed "$SEED" --postgres own
           python3 -B tests/jobs_kill.py --seconds 45 --seed "$SEED" --postgres own
+      - name: Attack a server with HTTP/2 and kill its processes
+        run: |
+          python3 -B tests/hpack_fuzz.py --seconds 20 --seed "$SEED"
+          python3 -B tests/http2_fuzz.py --seconds 30 --seed "$SEED"
+          python3 -B tests/http2_fuzz.py --seconds 30 --seed "$SEED" --kill
+          python3 -B tests/fetch2_fuzz.py --seconds 40 --seed "$SEED"
       - name: Compare all time zones and cron expressions with Python and the C library
         run: |
           python3 -B tests/zone_fuzz.py --seconds 40 --seed "$SEED"
@@ -174,7 +261,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Repeat the tests with a changed compiler
-        run: python3 -B tests/${{ matrix.change }}.py --seconds $((120 * TIMES)) --seed "$SEED"
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends gdb qemu-user
+          python3 -B tests/${{ matrix.change }}.py --seconds $((120 * TIMES)) --seed "$SEED"
 
   portable-console:
     needs: linux-x86-64

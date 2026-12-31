@@ -6,7 +6,7 @@ fn emitRuntime() uses workspace, console {
     bits(workGet(32), 4)
     bits(workGet(35) - workGet(34), 4)
     for i in 0..workGet(32) {
-        bits(workGet(func(i) + 13) - workGet(func(i) + 5), 4)
+        bits(2 * (workGet(func(i) + 13) - workGet(func(i) + 5)) + workGet(sharesMemory(func(i))), 4)
         bits(workGet(irTable(func(i)) + 4), 8)
     }
     for i in workGet(34)..workGet(35) {
@@ -37,7 +37,8 @@ fn restoreRuntime(data: Bytes) uses workspace, console {
         workSet(irTable(f) + 4, word32(data, at + 4) + 4294967296 * word32(data, at + 8))
         while start % partFor(f) != 0 { start += 1 }
         workSet(f + 5, start)
-        start += word32(data, at)
+        start += word32(data, at) / 2
+        workSet(sharesMemory(f), word32(data, at) % 2)
         workSet(f + 13, start)
         placeBehind(f)
         at += 12

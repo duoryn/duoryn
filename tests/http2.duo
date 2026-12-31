@@ -1,0 +1,54 @@
+// The server for tests/http2_fuzz.py and test_http2 of the application checks
+use http
+use http2
+use https
+use web
+
+// Another process answers these.
+fn late() uses net, workspace {
+    let number = sharedInt(0)
+    if number != 0 {
+        setSharedInt(0, 0)
+        let _ = answerNumber(number, 201, "text/x-later", "later".asBytes(), ["X-More: 1".asBytes()])
+    }
+}
+
+fn handle(r: Request) -> Response uses net, clock, console, workspace {
+    if r.path == "/echo" { return Response { body: r.body } }
+    if r.path == "/lines" { return Response { body: toJson(requestHeaderLines().map(line => lossyText(line))) } }
+    if r.path == "/none" { return Response { status: 204, body: "" } }
+    if r.path == "/slow" { sleepMillis(700) return Response { body: "late" } }
+    if r.path == "/end" { exitProgram(3) }
+    if r.path == "/later" {
+        while !sharedSwap(0, 0, requestNumber()) { sleepMillis(1) }
+        return answerLater(5)
+    }
+    if r.path.startsWith("/large/") { return Response { body: "0123456789abcdef".repeat(parseInt(r.path.slice(7)).getOr(0) / 16) } }
+    if r.path.startsWith("/parts/") {
+        let _ = startStream(200, "text/plain")
+        for i in 0..parseInt(r.path.slice(7)).getOr(0) { let _ = sendPart((intText(i) + ",").asBytes()) }
+        let _ = sendTrailer("X-End", "done")
+        return Response {}
+    }
+    if r.path == "/both" {
+        let _ = startStream(200, "text/plain")
+        while true {
+            let part = receiveBody(1000, 3000).getOr("")
+            if part.len == 0 { break }
+            let _ = sendPart("<".asBytes() + part + ">".asBytes())
+        }
+        return Response {}
+    }
+    return Response { body: r.method + " " + requestTarget() + " " + intText(r.body.len) + " " + requestAddress() + " " + (if requestSecure() { "secure" } else { "plain" }) }
+}
+
+fn main() uses args, net, files, console, clock, random, connect, workspace {
+    print(listenOn("127.0.0.1", 0)?)
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    bodyInParts(r => r.path == "/both")
+    slowLimit(2)
+    shareMemory(8)?
+    runEvery(10, late)
+    useHttp2(2)
+    serveHttp(handle, 4)
+}

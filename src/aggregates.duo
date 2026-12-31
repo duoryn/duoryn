@@ -132,7 +132,7 @@ fn wrongArguments(f: Int, args: Int, count: Int) uses workspace, console {
     }
     if readsExact(f) { way = ", decimal takes a Text, an Int or a Float" }
     if unnamed(f) { stop("E206 wrong arguments to " + nameAt(cursor()) + ": got " + typeList(args, count) + ", it is a " + functionTypeText(workGet(givenOf(f) + 5)) + way) }
-    stop("E206 wrong arguments to " + fullName(workGet(f)) + ": got " + typeList(args, count) + ", it is declared as " + signatureText(f) + way)
+    stop("E206 wrong arguments to " + fullName(workGet(f)) + ": got " + typeList(args, count) + ", it is declared as " + signatureText(f) + way + ownTwinText(f))
 }
 
 // Whether a function only makes another type of its value.
@@ -577,11 +577,60 @@ fn unknownField(t: Int, field: Int) uses workspace, console {
     stop("E210 unknown field " + spelling(field) + " of " + describeType(t) + known)
 }
 
+// When the code of this loop ends with the call that cuts a text into parts, the loop takes
+// one after the other: the function for the next one, or "".
+fn nextPart() -> Text uses workspace, console {
+    let last = workGet(10) - 1
+    if last < 0 { return "" }
+    let target = workGet(callCells(last) + 1)
+    let end = workGet(callCells(last) + 2) + 4
+    for way in [["__split", "__parts", "__nextPart"], ["__lines", "__walk", "__nextLine"], ["__chars", "__walk", "__nextChar"]] {
+        if target == workGet(symbol(way[0]) + 4) && pc() == end + 7 {
+            if way[0] != "__split" {
+                // They have no separator.
+                rewind(end - 5)
+                workSet(10, last)
+                emit("6a 00")
+                runtime(way[1])
+            } else { callInstead(last, way[1]) }
+            return way[2]
+        }
+    }
+    return ""
+}
+
+fn eachPart(first: Int, id: Int, t: Int, next: Text) uses workspace, console {
+    let parts = declare(0, t, false)
+    save(parts)
+    let again = label()
+    load(parts)
+    emit("50")
+    runtime(next)
+    emit("48 85 c0 0f 84")
+    let done = reserve()
+    let floor = locals()
+    let element = declare(id, 3, false)
+    // The loop keeps the part, and the variable borrows it.
+    workSet(element + 2, 2)
+    save(element)
+    let finish = loopBody(floor)
+    back(again)
+    bind(done)
+    if finish != 0 { bind(finish) }
+    dropLocal(parts)
+    workSet(13, first)
+}
+
 fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
     if t != 4 && kind(t) != 1 {
         if isMap(t) { stop("E206 for needs a List, Bytes or a range, map.keys() and map.values() make lists") }
         if t == 3 { stop("E206 for needs a List, Bytes or a range, text.asBytes() makes Bytes") }
         stop("E206 for needs a List, Bytes or a range, got " + describeType(t) + if t == 1 { ", such as for i in 0..n { }" } else { openForItems(t) })
+    }
+    let next = nextPart()
+    if next != "" {
+        eachPart(first, id, t, next)
+        return
     }
     let collection = declare(0, t, false)
     save(collection)

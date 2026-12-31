@@ -14,10 +14,9 @@ fn permissionNames(needed: Int, declared: Int) -> Text {
     return out
 }
 
-// The first call of a function that needs a missing permission, for the message
-// about it.
-fn neededBy(f: Int) -> Text uses workspace {
-    let allowed = workGet(f + 6)
+// The first call of a function that needs a permission outside of a mask, for the
+// message about it.
+fn neededBy(f: Int, allowed: Int) -> Text uses workspace {
     for i in workGet(f + 1)..workGet(f + 2) {
         let id = token(i)
         if id >= 1120000 && token(i - 1) != 58 && token(i + 1) != 58 {
@@ -58,6 +57,8 @@ fn findLive() uses workspace {
         let f = func(i)
         workSet(f + 12, if workGet(17) == 1 && chosenTest(f) || workGet(17) == 0 && f == workGet(8) { 1 } else { 0 })
     }
+    // What systemRoutine calls
+    if workGet(ARM64) == 1 { workSet(workGet(symbol("__armSys") + 4) + 12, 1) }
     var changed = true
     while changed {
         changed = false
@@ -126,7 +127,7 @@ fn analyze() uses workspace, console {
                 let title = workGet(f + 15) + 1
                 what = " in test " + spanText(begin(title), end(title))
             } else if workGet(f + 48) == 2 { what = if workGet(f + 19) == 1 { " in variable " } else { " in constant " } + fullName(workGet(f)) } else { what = " in function " + fullName(workGet(f)) }
-            problem("E303 missing permission " + permissionNames(actual, allowed) + what + neededBy(f) + ". Write uses " + permissionNames(actual, 0) + ", or run duoryn check --fix")
+            problem("E303 missing permission " + permissionNames(actual, allowed) + what + neededBy(f, workGet(f + 6)) + ". Write uses " + permissionNames(actual, 0) + ", or run duoryn check --fix")
         }
         if workGet(f + 8) == 1 && (actual != 0 || managed(workGet(f + 4))) {
             let used = permissionNames(actual, 0)
@@ -152,36 +153,32 @@ fn lacks(f: Int) -> Bool uses workspace { return !unnamed(f) && !needsForGiven(f
 // Whether check --fix may write into the header of this function: it belongs to the program and to no package.
 fn canWrite(f: Int, limit: Int) -> Bool uses workspace { return limit == EVERYTHING && workGet(f + 48) < 2 && workGet(f + 10) != 1 && !standardFile(fileAt(begin(workGet(f + 15)))) }
 
-// What stands behind => in parallelMap and uses a permission.
-fn behindParallel(f: Int) -> Bool uses workspace {
-    return unnamed(f) && isUnsettled(resultOf(workGet(givenOf(f) + 5))) && workGet(givenOf(f) + TAKEN_ALONG) != 0 && workGet(f + 6) == 0 && merge(64, workGet(f + 7)) != 64
-}
-
 // What stands behind => or in the place of a name, and needs more than its type allows.
 fn refusedUnnamed(f: Int) uses workspace, console {
     let allowed = merge(64, workGet(f + 6))
     let actual = workGet(f + 7)
-    if !unnamed(f) || behindParallel(f) || merge(allowed, actual) == allowed || workGet(WRITES_USES) == 1 { return }
+    if !unnamed(f) || merge(allowed, actual) == allowed || workGet(WRITES_USES) == 1 { return }
     workSet(2, workGet(f + 15))
     let missing = permissionNames(actual, allowed)
-    let where = neededBy(f)
+    let where = neededBy(f, workGet(f + 6))
+    if workGet(givenOf(f) + 8) >= 2 {
+        let around = shownAs(f)
+        problem("E303 missing permission " + missing + " in " + if workGet(around + 48) == 1 { "a test" } else { "function " + fullName(workGet(around)) } + where + ". Write uses " + permissionNames(merge(workGet(f + 6), actual), 0) + ", or run duoryn check --fix")
+        return
+    }
     let what = if workGet(givenOf(f) + 6) != 0 { spelling(workGet(f)) + " needs " + missing } else if where == "" { "what stands behind this => needs " + missing } else { where.slice(2) }
     problem("E303 " + what + ", but the type " + functionTypeText(workGet(givenOf(f) + 5)) + " does not allow it here. Write uses " + permissionNames(merge(workGet(f + 6), actual), 0) + " behind that type")
 }
 
 fn refusedParallel(f: Int) uses workspace, console {
-    let actual = workGet(f + 7)
-    let start = "E305 parallelMap needs a function without permissions, but "
-    if behindParallel(f) {
-        workSet(2, workGet(f + 15))
-        if workGet(f + 48) < 3 { advance() }
-        problem(start + "what stands behind this => uses " + permissionNames(actual, 0) + neededBy(f))
-    } else if (workGet(f + 49) == 1 || givenOf(f) != 0 && workGet(givenOf(f) + 8) == 1) && merge(actual, 64) != 64 {
-        workSet(2, workGet(f + 15))
-        if workGet(f + 48) < 3 { advance() }
-        let byType = unnamed(f) && (workGet(givenOf(f) + 6) == STAND_IN || workGet(givenOf(f) + 6) == FROM_RUNTIME)
-        problem(start + functionName(f) + if byType { " can use " + permissionNames(actual, 0) + ", so write uses none behind its type" } else { " uses " + permissionNames(actual, 0) })
-    }
+    let given = givenOf(f)
+    let byType = unnamed(f) && (workGet(given + 6) == STAND_IN || workGet(given + 6) == FROM_RUNTIME)
+    let used = bitAnd(if byType { allowedBy(workGet(given + 5)) } else { workGet(f + 7) }, NOT_PARALLEL)
+    if used == 0 || (if given != 0 { workGet(given + 8) % 2 } else { workGet(f + 49) }) != 1 { return }
+    workSet(2, workGet(f + 15))
+    if workGet(f + 48) < 3 { advance() }
+    let who = if !unnamed(f) || byType { functionName(f) } else { "what stands behind this =>" }
+    problem("E305 a function for parallelMap cannot use " + permissionNames(used, 0) + ", but " + who + (if byType { " can, so leave it out behind uses in its type" } else { " does" + neededBy(f, 16383 - used) }))
 }
 
 // What a function is responsible for: a package that calls its parameter does not use the
@@ -248,23 +245,73 @@ fn link() uses workspace, console {
             patch(at, workGet(to + 14) - at - 4)
         }
     }
-    if workGet(23) == 1 { linkSymbols() }
+    var room = HANDED_WORDS + 128 - 268435456
+    if workGet(25) + workGet(VARIABLES) > 0 { room = variableCells() - 268435456 + 16 * workGet(VARIABLES) }
+    if workGet(ARM64) == 1 { room = (room + 65535) / 65536 * 65536 + 65536 }
+    patch(workGet(GLOBAL_ROOM), room)
+    if workGet(ARM64) == 1 { linkArm64(268435456 + room) }
+    var tables = emptyList<Int>()
+    if workGet(DEBUG) == 1 { tables = debugTables() }
+    if workGet(23) == 1 { linkSymbols(tables) }
     if workGet(24) == 2 { linkProfile() }
     linkLocations()
     // Mark images emitted by this toolchain, outside executable paths.
     for ch in "\nDuoryn ELF v1\n".asBytes() { out(ch) }
     patch(96, pc())
     patch(104, pc())
-    var room = HANDED_WORDS + 128 - 268435456
-    if workGet(25) + workGet(VARIABLES) > 0 { room = variableCells() - 268435456 + 16 * workGet(VARIABLES) }
-    patch(workGet(GLOBAL_ROOM), room)
+}
+
+// Translate the code, and tell all tables where the functions and the calls stand now. A call there is one
+// instruction of 4 bytes. Of an edge that is no call the place becomes 0.
+fn linkArm64(signals: Int) uses workspace, console {
+    for i in workGet(35)..workGet(10) {
+        let edge = callCells(i)
+        let f = workGet(edge)
+        let here = workGet(edge + 2) + workGet(f + 14) - workGet(f + 5) + 4
+        workSet(edge + 2, if workGet(f + 12) == 1 && workGet(workGet(1016) + here - 5) == 232 { here - 5 } else { 0 })
+    }
+    var starts = emptyList<Int>()
+    var shared = emptyList<Int>()
+    for i in 0..workGet(6) {
+        if workGet(func(i) + 12) == 1 {
+            starts.push(workGet(func(i) + 14))
+            if workGet(sharesMemory(func(i))) == 1 { shared.push(workGet(func(i) + 14)) }
+        }
+    }
+    // The timer of a profiled program calls its handler, and nothing in the code does.
+    let handlers = if workGet(24) == 2 { [workGet(PROFILE + 1), workGet(PROFILE + 2)] } else { [] }
+    toArm64(FIRST_CODE, starts, shared, handlers, signals)
+    for i in 0..handlers.len { workSet(PROFILE + 1 + i, placeNow(handlers[i])) }
+    if handlers.len > 0 { workSet(PROFILE, placeNow(workGet(PROFILE))) }
+    for i in workGet(35)..workGet(10) {
+        let edge = callCells(i)
+        if workGet(edge + 2) != 0 { workSet(edge + 2, workGet(workGet(ARM_PLACES) + workGet(edge + 2)) + 4) }
+    }
+    var note = workGet(1022)
+    while note < workGet(1022) + workGet(NOTED) {
+        let f = workGet(note + 1)
+        if workGet(f + 12) == 1 { workSet(note + 2, workGet(workGet(ARM_PLACES) + workGet(note + 2) + workGet(f + 14) - workGet(f + 5))) }
+        note += workGet(note)
+    }
+    for i in 0..workGet(6) {
+        let f = func(i)
+        if workGet(f + 12) == 1 {
+            let end = placeNow(workGet(f + 14) + workGet(f + 13) - workGet(f + 5))
+            workSet(f + 14, placeNow(workGet(f + 14)))
+            workSet(f + 5, workGet(f + 14))
+            workSet(f + 13, end)
+        }
+    }
 }
 
 // Function names for perf, gdb and similar tools: a section for the code, one
 // for the symbols and one for all names. A running program never reads them.
-fn linkSymbols() uses workspace, console {
+fn linkSymbols(tables: List<Int>) uses workspace, console {
     let names = pc()
     for name in ["", ".text", ".symtab", ".strtab"] { symbolName(name) }
+    // The tables for a debugger: where each of them starts and its size
+    let more = pc() - names
+    if tables.len > 0 { for name in DEBUG_TABLES { symbolName(name) } }
     let first = pc() - names
     for i in 0..workGet(6) { if workGet(func(i) + 12) == 1 { symbolName(functionName(func(i))) } }
     while pc() % 8 != 0 { out(0) }
@@ -284,20 +331,25 @@ fn linkSymbols() uses workspace, console {
     }
     let sections = pc()
     for i in 0..8 { bits(0, 8) }
-    section([1, 1, 6, IMAGE + FIRST_CODE, FIRST_CODE, names - FIRST_CODE, 0, 16, 0])
+    section([1, 1, 6, IMAGE + FIRST_CODE, FIRST_CODE, (if tables.len > 0 { tables[0] } else { names }) - FIRST_CODE, 0, 16, 0])
     section([7, 2, 0, 0, table, sections - table, 3 + 4294967296, 8, 24])
     section([15, 3, 0, 0, names, table - names, 0, 1, 0])
+    var name = more
+    for i in 0..tables.len / 2 {
+        section([name, 1, 0, 0, tables[2 * i], tables[2 * i + 1], 0, 1, 0])
+        name += DEBUG_TABLES[i].len + 1
+    }
     patch(40, sections)
     // Two program headers, four sections of 64 bytes, names in the last one
     patch(56, 2 + 65536 * 64)
-    patch(60, 4 + 65536 * 3)
+    patch(60, 4 + tables.len / 2 + 65536 * 3)
 }
 
 // The functions of a profiled program: handler, way back, both counted from the start of
 // the program, how many, and for each function
 // its place, its size, and its name as a line and as JSON.
 fn linkProfile() uses workspace, console {
-    patch(workGet(PROFILE), pc() - workGet(PROFILE) - 4)
+    patch(workGet(PROFILE), pc() - workGet(PROFILE))
     bits(workGet(PROFILE + 1), 8)
     bits(workGet(PROFILE + 2), 8)
     let count = pc()
@@ -338,12 +390,17 @@ fn placeText(at: Int) -> Text uses workspace {
     return path.asBytes().slice(directory(path).len, path.len).asText() + ":" + intText(line(at))
 }
 
-fn linkLocation(address: Int, at: Int) uses workspace, console {
-    let label = placeText(at) + ": "
-    bits(address, 4)
-    bits(label.len, 4)
-    for ch in label.asBytes() { out(ch) }
+// A number of the table of places, 7 bits in each byte. With a sign the last bit is 1 below zero.
+fn linkNumber(value: Int) uses workspace, console {
+    var left = value
+    while left > 127 {
+        out(128 + left % 128)
+        left /= 128
+    }
+    out(left)
 }
+
+fn signed(value: Int) -> Int { return if value < 0 { -2 * value - 1 } else { 2 * value } }
 
 fn image() -> Bytes uses workspace {
     let n = pc()
@@ -355,23 +412,52 @@ fn image() -> Bytes uses workspace {
     return data
 }
 
-// Which place in the source belongs to the return address of each call. The table
-// stands behind the code and names files, never absolute paths.
+// Where the program goes on after a call, or 0 when the edge is no call
+fn behindCall(i: Int) -> Int uses workspace {
+    let edge = callCells(i)
+    if workGet(ARM64) == 1 { return workGet(edge + 2) }
+    let f = workGet(edge)
+    let here = workGet(edge + 2) + workGet(f + 14) - workGet(f + 5) + 4
+    return if workGet(workGet(1016) + here - 5) == 232 { here } else { 0 }
+}
+
+// Which place in the source belongs to the return address of each call. The table stands behind the
+// code and names files, never absolute paths. Each entry has only the differences to the one before:
+// the address, twice, with 1 more for another file. The number 0 and the name follow for a new
+// file, and for a known one where its name stands in the table. The line is the last.
 fn linkLocations() uses workspace, console {
     let start = pc()
+    var names: Map<Text, Int> = emptyMap()
+    var address = 0
+    var number = 0
+    var file = ""
     // The calls of the runtime come first and have no place in the program.
     for i in workGet(35)..workGet(10) {
         let edge = callCells(i)
         let f = workGet(edge)
-        let address = workGet(edge + 2) + workGet(f + 14) - workGet(f + 5)
-        if workGet(f + 12) == 1 && workGet(workGet(1016) + address - 1) == 232 {
-            // A small function in the place of its call adds the call.
-            linkLocation(address + 4, workGet(edge + 3))
-            var call = workGet(edge + 4)
-            while call != 0 {
-                linkLocation(address + 4, workGet(call))
-                call = workGet(call + 1)
+        let here = if workGet(f + 12) == 1 { behindCall(i) } else { 0 }
+        if here == 0 { continue }
+        // A small function in the place of its call adds the call.
+        var call = edge + 3
+        while call != 0 {
+            let at = workGet(call)
+            let path = filePath(begin(at))
+            let name = path.asBytes().slice(directory(path).len, path.len).asText()
+            linkNumber(2 * (here - address) + if name == file { 0 } else { 1 })
+            if name != file {
+                let known = names.getOr(name, 0)
+                linkNumber(known)
+                if known == 0 {
+                    names[name] = pc() - start
+                    linkNumber(name.len)
+                    for ch in name.asBytes() { out(ch) }
+                }
             }
+            linkNumber(signed(line(at) - number))
+            address = here
+            number = line(at)
+            file = name
+            call = if call == edge + 3 { workGet(edge + 4) } else { workGet(call + 1) }
         }
     }
     bits(start, 8)

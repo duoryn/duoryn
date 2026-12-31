@@ -13,6 +13,7 @@ fn irSpace(n: Int) -> Int uses workspace, console {
 }
 
 fn binding(p: Int) -> Int uses workspace {
+    assert(p >= 3700000)
     return workGet(3762000 + (p - 3700000) / 4)
 }
 
