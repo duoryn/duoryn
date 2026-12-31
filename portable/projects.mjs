@@ -134,6 +134,9 @@ try {
 	same(duo("run", "large.duo"), [0, 10 * 3 * 44850 + "\n", ""], "a large program");
 	for (let i = 0; i < 2; i++) same(duo("build", "large.duo", "-o", "large"), [0, "large\n", ""], "a program for Linux");
 	if (process.platform === "linux" && process.arch === "x64") same(spawnSync(join(folder, "large"), { encoding: "utf8" }).stdout, 10 * 3 * 44850 + "\n", "the program for Linux");
+	same(duo("build", "large.duo", "-o", "large-arm", "--target", "arm64"), [0, "large-arm\n", ""], "a program for ARM64");
+	same([18, 19].map((at) => readFileSync(join(folder, "large-arm"))[at]), [183, 0], "the processor of the program for ARM64");
+	for (const wrong of [["-o", "large-arm", "--target", "arm"], ["--target", "arm64", "-o", "arm.mjs"], ["-o", "large-arm", "--target"]]) same(duo("build", "large.duo", ...wrong)[0], 1, "a wrong target " + wrong.join(" "));
 	same(duo("build", "large.duo", "-o", "large.duo")[0], 1, "the source instead of a program");
 	// A shorter program leaves nothing of the longer one, and a file of somebody else stays as it is.
 	const fresh = readFileSync(join(folder, "large"));

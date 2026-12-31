@@ -31,10 +31,10 @@ The name behind `-o` decides what `build` makes:
 | Command | Result |
 | --- | --- |
 | `build hello.duo -o hello.mjs` | A JavaScript module that runs here with Node.js 24 |
-| `build hello.duo -o hello` | The program for Linux x86-64, the same file that Duoryn on Linux makes. Send it to a server or into a container. |
+| `build hello.duo -o hello` | The program for Linux on x86-64, the same file that Duoryn on Linux makes. Send it to a server or into a container. With `--target arm64` it is for ARM64. |
 | `build prices.duo --library -o prices.js` | A [library that JavaScript can call](../docs/language.md#calls-from-javascript), as `prices.js`, `prices.wasm` and `prices.d.ts` |
 
-A program that runs here cannot use sockets, the store or parallel workers. Tests, `fmt` and the other tools for projects need the edition for Linux x86-64. The included examples cover what runs here.
+A program that runs here cannot use sockets, the store or parallel workers. Tests, `fmt` and the other tools for projects need the edition for Linux. The included examples cover what runs here.
 
 ## Files
 

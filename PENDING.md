@@ -14,7 +14,6 @@ Duoryn 0.21.0 is experimental. This page says what is missing before a version c
 
 | Point | Now | Done when |
 | --- | --- | --- |
-| Linux on ARM64 | The portable edition runs console programs. | The compiler and all its tests run natively on ARM64. |
 | Counting words | Counting 200,000 words in a map takes about 1.5 times as long as in Zig, as long as in Rust and less than in C++. | It takes at most 1.2 times as long as the best of them. |
 
 ## Work beside the language

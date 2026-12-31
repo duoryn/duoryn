@@ -108,7 +108,7 @@ class Pages {
 // another process it gets an error instead, see absent.
 function missing(op: number) {
 	const names: Record<number, string> = { 2: "Work with files", 7: "inputWaiting", 36: "timeLimit", 38: "timeLimit" };
-	return Error((names[op] ?? "The system call " + op) + " is missing here. It needs Duoryn for Linux x86-64, or for files Node.js, Bun, Deno or browserFiles in a browser.");
+	return Error((names[op] ?? "The system call " + op) + " is missing here. It needs Duoryn for Linux, or for files Node.js, Bun, Deno or browserFiles in a browser.");
 }
 // Sockets, processes, the limits and properties of this one, and links
 const absent = new Set([22, 40, 41, 53, 56, 57, 59, 80, 86, 88, 89, 97, 98, 110, 112, 157, 160, 203, 204, 257, 263, 271, 283, 284, 289, 290, 291, 293, 302, 316, 319, 322, 424, 434, 435, 436, 444]);
@@ -416,7 +416,7 @@ export function compile(
 		: { cwd: "/", read: (path: string) => (Object.hasOwn(lib, path) ? encoder.encode((lib as SourceFiles)[path]!) : undefined) };
 	const argv =
 		mode === "run"
-			? ["build", name, "-o", "program"]
+			? ["build", name, "-o", "program", ...options]
 			: mode === "library"
 				? ["build", name, "--library", "-o", "program"]
 			: mode === "doc"

@@ -1265,6 +1265,17 @@ $ gdb ./app
 
 Editors that work with `gdb` show the same in their own windows.
 
+### Another processor
+
+The compiler makes programs for Linux on x86-64 and on ARM64, and each edition of it makes both:
+
+```text
+$ duoryn build app.duo -o app-arm --target arm64
+$ duoryn build app.duo -o app-x86 --target x86-64
+```
+
+Without `--target` the program is for the processor of the machine on which you build. Everything works the same on both, servers, stores, `profile` and `--debug` included. Both need pages of 4 KiB, and Linux on ARM64 needs addresses of 48 bits, which servers have. Some small boards come with 39 bits or larger pages.
+
 ### Tests with random values
 
 A test can have parameters. Then it says something that holds for all values, and `duoryn test` runs it 100 times with different ones:

@@ -12,7 +12,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 
 **Duoryn is for programs that should be safe, fast, small and easy to check. Today that means servers, tools and jobs on Linux.** A JSON service written in it answers more requests than one in C++, Rust or Zig, needs 4.7 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on as if nothing was wrong. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
 
-**For now, choose another language** for native programs on ARM64, macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
+**For now, choose another language** for native programs on macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
 
 | What matters most | Choose |
 | --- | --- |
@@ -70,7 +70,7 @@ Each of these choices has a price:
 
 - **Memory without a collector and without lifetimes.** The memory of a service stays small and nothing pauses it. In return a record with a text, a list or another record in it is an object of its own in a list, and the program counts owners when such objects move. Records with nothing but numbers, `Bool` values and enums without values stand in the list itself, and so do enums with such values.
 - **Processes in place of threads.** No request can damage the memory of another one, and usual programs need no locks. In return a cache in variables exists once for each worker, and whatever requests share goes through the store, a counter, shared memory or a database.
-- **A generator of its own.** One small file builds a program in 0.02 seconds, on a machine without any other tool. In return it uses no vector instructions for loops of your own, and there is native code for Linux x86-64 only.
+- **A generator of its own.** One small file builds a program in 0.02 seconds, on a machine without any other tool. In return it uses no vector instructions for loops of your own, and there is native code for Linux only, on x86-64 and ARM64.
 
 ## What comes with the toolchain
 
@@ -94,7 +94,8 @@ Each of these choices has a price:
 | Formatter and tests | yes | separate programs | yes | yes |
 | Language server | in the same file | a separate program | a separate program | a separate program |
 | Debugger with variables | `gdb` | yes | yes | yes |
-| Native programs for ARM64, macOS and Windows | no | yes | yes | yes, from any system |
+| Native programs for Linux on ARM64 | yes, from any system | yes | yes | yes, from any system |
+| Native programs for macOS and Windows | no | yes | yes | yes, from any system |
 | Libraries of others | hardly any | the largest collection | a large collection | a small collection, and all of C |
 
 ## Speed of small programs
@@ -218,7 +219,7 @@ Duoryn has one kind of build, so its finished program is also the one for tests.
 
 ## What Duoryn does not have
 
-- **Other systems.** Native programs run on Linux x86-64. Elsewhere the [portable edition](../portable/README.md) runs console programs and libraries for JavaScript.
+- **Other systems.** Native programs run on Linux, on x86-64 and ARM64. Elsewhere the [portable edition](../portable/README.md) runs console programs and libraries for JavaScript.
 - **Libraries of others.** The standard library has an HTTP server and client, HTTP/2 and gRPC, TLS 1.3 in both directions and TLS 1.2 for clients, PostgreSQL, MySQL, Redis, Kafka, MQTT, mail, object stores, JSON, CSV, background jobs, schedules, metrics, compression and cryptography. You would write everything else yourself or reach it over the network.
 - **Threads with shared memory.** A server runs several processes. Data that requests share belongs in a store, a database or the shared memory, which only holds numbers and bytes.
 - **Direct access to hardware and C libraries.** Duoryn has no pointers and no way to call C, so it cannot replace C, C++, Rust or Zig in firmware, drivers or games.

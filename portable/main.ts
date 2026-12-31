@@ -20,12 +20,12 @@ const usage = [
 	"duoryn explain <file.duo> [--memory]",
 	"duoryn run <file.duo> [-- arguments...]",
 	"duoryn build <file.duo> -o <app.mjs>",
-	"duoryn build <file.duo> -o <app>            for Linux x86-64",
+	"duoryn build <file.duo> -o <app>            for Linux on x86-64, with --target arm64 on ARM64",
 	"duoryn build <file.duo> --library -o <name.js>",
 	"  --max-memory <MiB>  what the .mjs or the library may use, up to 4096. A library has 256 without it.",
 	"duoryn doc <file.duo> --json",
 	"Run a built application with Node.js 24 or the included runtime.",
-	"Programs with their own and the standard modules. Servers and databases require Linux x86-64.",
+	"Programs with their own and the standard modules. Servers and databases require Duoryn for Linux.",
 ].join("\n");
 
 function main([cmd, file, ...rest]: string[]) {
@@ -43,7 +43,10 @@ function main([cmd, file, ...rest]: string[]) {
 		memory = Number(amount) * 1024 * 1024;
 		if (!/^\d+$/.test(amount) || memory < 32 * 1024 * 1024 || memory > largest) throw Error("--max-memory needs a number of MiB from 32 to 4096.");
 	}
+	const at = build && !library && limit < 0 ? rest.indexOf("--target") : -1;
+	const target = at < 0 ? [] : rest.splice(at, 2);
 	const output = rest[1];
+	if (target.length && (!["arm64", "x86-64"].includes(target[1]!) || output?.endsWith(".mjs"))) throw Error("--target needs arm64 or x86-64 and a program for Linux, whose name does not end in .mjs.");
 	if (
 		!file ||
 		!["check", "explain", "run", "build", "doc"].includes(cmd) ||
@@ -63,7 +66,7 @@ function main([cmd, file, ...rest]: string[]) {
 	const compiler = new WebAssembly.Module(Buffer.from(COMPILER, "base64"));
 	const mode = library ? "library" : cmd === "check" || cmd === "explain" || cmd === "doc" ? cmd : "run";
 	const path = unixPath(file);
-	const result = compile(compiler, project, source, mode, path, rest);
+	const result = compile(compiler, project, source, mode, path, build ? target : rest);
 	if (result.exitCode || !(library || mode === "run")) return report(result);
 	if (build && !library && !output!.endsWith(".mjs")) return writeProgram(output!, result.image);
 	const wasm = translate(result.image, memory);
@@ -109,7 +112,7 @@ const project: Reader = {
 
 // The same file that Duoryn on Linux makes. Only an earlier build is replaced.
 function writeProgram(output: string, image: Uint8Array) {
-	if (/\.(exe|js|cmd)$/i.test(output)) throw Error("Expected a name ending in .mjs for a program that runs here, or another one for a program for Linux x86-64.");
+	if (/\.(exe|js|cmd)$/i.test(output)) throw Error("Expected a name ending in .mjs for a program that runs here, or another one for a program for Linux.");
 	// The file stays open from the look at it until its end, so nobody can exchange it in between.
 	let file: number;
 	let earlier = false;

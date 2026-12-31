@@ -6,16 +6,16 @@ The [release workflow](https://github.com/duoryn/duoryn/actions/workflows/releas
 
 | File | Content |
 | --- | --- |
-| `duoryn-VERSION-linux-x86_64.tar.gz` | The native compiler with sources, standard library, documents, tests and examples |
-| `duoryn-VERSION-PLATFORM.tar.gz` or `.zip` | The portable edition for Linux on ARM64, macOS and Windows, with its own Node.js |
+| `duoryn-VERSION-linux-x86_64.tar.gz` and `-linux-arm64.tar.gz` | The native compiler for each processor with sources, standard library, documents, tests and examples |
+| `duoryn-VERSION-PLATFORM.tar.gz` or `.zip` | The portable edition for macOS and Windows, with its own Node.js |
 | `duoryn-VERSION-portable.mjs` | The portable edition as one module for Node.js 24 |
 | `duoryn-VERSION.vsix` | The extension for VS Code |
 | `duoryn-VERSION-playground.tar.gz` | The files with which the website runs the compiler in a browser |
 | `SHA256SUMS`, and a file `.sha256` beside each package | The checksums |
 
-The tag names the source of the compiler. Workflow and packaging come from the revision of `main` on which the workflow runs, and a public release needs the same revision for both. The packages contain no scripts that run during an installation. The five Node.js runtimes come from nodejs.org and must match the checksums in `scripts/release.py`. Bun, which makes the portable edition, must match the checksum in the workflow.
+The tag names the source of the compiler. Workflow and packaging come from the revision of `main` on which the workflow runs, and a public release needs the same revision for both. The packages contain no scripts that run during an installation. The four Node.js runtimes come from nodejs.org and must match the checksums in `scripts/release.py`. Bun, which makes the portable edition, must match the checksum in the workflow.
 
-The workflow then loads the finished packages on Windows x64 and ARM64, macOS on Intel and Apple silicon, and Linux on x86-64 and ARM64. There it runs every example, asks for input before it is there, writes binary data, passes arguments with blanks, builds and starts programs and checks errors. On Linux x86-64 the compiler from the package also verifies itself.
+The workflow then loads the finished packages on Windows x64 and ARM64, macOS on Intel and Apple silicon, and Linux on x86-64 and ARM64. There it runs every example, asks for input before it is there, writes binary data, passes arguments with blanks, builds and starts programs and checks errors. On Linux the compiler from the package also verifies itself.
 
 ## Rehearsal
 

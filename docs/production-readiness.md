@@ -8,12 +8,12 @@ Checked on 30 December 2026 with the compiler of the release on Linux x86-64 wit
 
 | Use | With 0.21.0 |
 | --- | --- |
-| Command-line tools and jobs on Linux x86-64 | Yes |
+| Command-line tools and jobs on Linux, on x86-64 and ARM64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |
 | The target of another compiler, or programs that an assistant writes and a person checks | Yes, for the same kinds of programs |
 | Payments, personal data, or a server that is open to the internet without a proxy | Not yet |
 | Programs of people that you do not trust | No. The compiler checks permissions, but they are no sandbox. `confine` puts walls around a running program, and nobody outside of the project has reviewed them yet. |
-| Native programs for ARM64, macOS or Windows | No. The portable edition runs console programs and libraries for JavaScript there. |
+| Native programs for macOS or Windows | No. The portable edition runs console programs and libraries for JavaScript there. |
 
 ## What has been tested
 
@@ -29,6 +29,7 @@ Checked on 30 December 2026 with the compiler of the release on Linux x86-64 wit
 | Is the connection of clients to a server safe? | 46,708 altered greetings compared with a model of the rules, each with the right alert, and altered, cut, repeated and exchanged messages and records. 23 planted faults were all noticed. Trials with OpenSSL, curl and Python, and with killed workers under load. | Browsers on real networks. Nobody outside of the project has reviewed it. |
 | Does it withstand attacks? | Before 0.12.0 we went through a list of known ways to attack servers, TLS, clients, stores, the compiler and the memory of its programs, each with programs that try it: 210,000 altered requests, 65,000 WebSockets, 72,000 chains of certificates, 21,000 random programs against the memory and 40,000 killed workers among others. The [changelog](../CHANGELOG.md) names the faults that came out, all repaired. The new parts of each version since then went through the same before their release. | What nobody has thought of. The list was ours. |
 | Is it fast enough? | [The comparison](comparison.md) with C, C++, Rust and Zig on one machine | Other processors, and your program |
+| Does it work on ARM64? | GitHub runs the tests on such a processor for every change, all but the one for machine code of x86-64, together with random programs and servers whose workers are killed. The compiler there makes the same bytes as the one on x86-64. | A full day under load, and other processors than that of GitHub |
 | Does the portable edition work? | GitHub runs it on Linux, macOS and Windows, each on x86-64 and ARM64. | Servers, databases and parallel workers |
 
 The testers are in the folder `tests/` of the repository and run for every change on GitHub, and each night with new random numbers. [Tests under load](server-trials.md#tests-under-load) says how to run them.
@@ -47,7 +48,7 @@ The testers are in the folder `tests/` of the repository and run for every chang
 
 ## Limits
 
-- Native programs need Linux on x86-64 with 4 KiB pages. They are loaded at fixed addresses.
+- Native programs need Linux on x86-64 or ARM64 with 4 KiB pages, and on ARM64 addresses of 48 bits.
 - A worker handles one request at a time in a process of its own. Workers share a store, counters, connections and what `shareMemory` gives them, but no variables.
 - Client certificates and the check for revoked certificates need a gateway, in both directions, and so does TLS 1.2 for clients of a server.
 - An answer of PostgreSQL holds at most 64 MiB, one of MySQL as well unless `maxBytes` allows more, one of `fetch` 8 MiB unless the request allows more, and the headers that a handler adds 32 KiB.

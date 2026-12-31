@@ -12,7 +12,7 @@ code --install-extension duoryn-0.21.0.vsix
 
 The compiler must be on the `PATH`, or set `duoryn.path` in the user settings to its full path. A workspace cannot change this setting, and entries of the `PATH` that are no full paths, such as `.`, are left out. So opening a foreign folder never starts a program from it.
 
-The compiler runs on Linux x86-64. On Windows and macOS open the folder in WSL, in a container or over SSH. VS Code then runs the extension over there.
+The compiler runs on Linux. On Windows and macOS open the folder in WSL, in a container or over SSH. VS Code then runs the extension over there.
 
 ## Commands
 

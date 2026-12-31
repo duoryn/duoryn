@@ -19,6 +19,7 @@ Not released yet.
 - `data.intAt(at)` reads eight bytes without a call, also in a loop.
 - `base64`, `fromBase64`, `hexText` and `fromHex` work on eight letters at once. For 3 MB `base64` takes 6 instead of 13 ms, `fromBase64` 7 instead of 34 ms and `fromHex` 9 instead of 71 ms.
 - A certificate with a day that its month does not have, such as 30 February, is a malformed certificate. Until now it counted as a day of the next month.
+- **Native programs for Linux on ARM64.** `duoryn build app.duo --target arm64` makes one on any machine, and there is a compiler for ARM64 itself. Servers, stores, the profiler and `gdb` work there as on x86-64. [The guide](docs/language.md#another-processor) says what such a machine needs. The package for Linux on ARM64 is now the native edition and no longer the portable one.
 - **Signatures, key agreement and TLS work on older processors again.** From 0.16.0 to 0.20.0 a program ended there with an illegal instruction as soon as it used X25519, Ed25519, P-256, P-384 or RSA. This concerned processors that know CRC-32C but not ADCX and ADOX: those of Intel before Broadwell, and those of AMD before Zen.
 - `requestAddress()` no longer asks the system at each request. The server keeps the address from the moment when the client connects.
 - The TLS client accepts certificates with Ed25519, ML-DSA-65 and ML-DSA-87.

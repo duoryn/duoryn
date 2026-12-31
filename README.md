@@ -2,7 +2,7 @@
 
 [Website](https://www.duoryn.com/) · [Get started](https://www.duoryn.com/get-started) · [Learn](https://www.duoryn.com/learn) · [Documentation](https://www.duoryn.com/docs) · [Playground](https://www.duoryn.com/playground) · [Duoryn, C, C++, Rust and Zig](docs/comparison.md) · [For AI assistants](docs/ai-guide.md)
 
-Duoryn is a general-purpose, memory-safe programming language. It compiles in hundredths of a second to one small and fast program without dependencies. There is no garbage collector, and there are no lifetimes in the source. Every value behaves like a copy of its own, and the memory is shared until somebody changes it. A forgotten case, an ignored failure or a file access that a function does not declare is an error of the compiler. Today it is at home on Linux x86-64, with servers, tools, jobs and data. Console programs also run on Windows, macOS and Linux on ARM64.
+Duoryn is a general-purpose, memory-safe programming language. It compiles in hundredths of a second to one small and fast program without dependencies. There is no garbage collector, and there are no lifetimes in the source. Every value behaves like a copy of its own, and the memory is shared until somebody changes it. A forgotten case, an ignored failure or a file access that a function does not declare is an error of the compiler. Today it is at home on Linux, on x86-64 and ARM64, with servers, tools, jobs and data. Console programs also run on Windows and macOS.
 
 ```duoryn
 use http
@@ -54,7 +54,7 @@ Duoryn is for programs that should be safe, fast, small and easy to check, wheth
 | From a change to a finished program | 0.02 s | 7.0 s | 1.9 s | 19.8 s |
 | Size of the program | 0.13 MB | 0.15 MB and 25 MB of libraries | 0.87 MB | 0.58 MB |
 
-For now, programs for hardware, native programs for other systems than Linux x86-64 and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
+For now, programs for hardware, native programs for other systems than Linux and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
 
 ## Download
 
@@ -63,13 +63,13 @@ For now, programs for hardware, native programs for other systems than Linux x86
 | Operating system | CPU | Edition | Console programs, files, libraries for JavaScript | Servers, databases, native programs |
 | --- | --- | --- | --- | --- |
 | Linux | x86-64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-x86_64.tar.gz) | yes | yes |
-| Linux | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-arm64.tar.gz) | yes | no |
+| Linux | ARM64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-arm64.tar.gz) | yes | yes |
 | macOS | Apple silicon | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-macos-arm64.tar.gz) | yes | no |
 | macOS | Intel | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-macos-x86_64.tar.gz) | yes | no |
 | Windows | x64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-windows-x86_64.zip) | yes | no |
 | Windows | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-windows-arm64.zip) | yes | no |
 
-The native edition for Linux x86-64 also runs in WSL and in containers. The [portable edition](portable/README.md) brings its own Node.js runtime and runs console programs through WebAssembly. It also builds native programs for Linux x86-64, and [libraries that JavaScript can call](docs/language.md#calls-from-javascript) in browsers, at the edge and on servers. With Node.js 24 the [single module](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-portable.mjs) is enough.
+The native editions for Linux also run in WSL and in containers, and each makes programs for both processors. The [portable edition](portable/README.md) brings its own Node.js runtime and runs console programs through WebAssembly. It also builds native programs for Linux, and [libraries that JavaScript can call](docs/language.md#calls-from-javascript) in browsers, at the edge and on servers. With Node.js 24 the [single module](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-portable.mjs) is enough.
 
 ```sh
 curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-x86_64.tar.gz
