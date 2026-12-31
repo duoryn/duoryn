@@ -103,8 +103,9 @@ const work = {
 	},
 	async time(count) { const from = performance.now(); for (let i = 0; i < count; i++) library.step(); return (performance.now() - from) / count; },
 };
+const works = new Map(Object.entries(work));
 onmessage = async ({ data: [id, name, ...values] }) => {
-	try { postMessage({ id, value: await work[name](...values) ?? null }); } catch (error) { postMessage({ id, error: error.message }); }
+	try { postMessage({ id, value: await works.get(name)(...values) ?? null }); } catch (error) { postMessage({ id, error: error.message }); }
 };
 postMessage({ ready: true });`;
 const page = `<!doctype html><script type="module">

@@ -3098,9 +3098,11 @@ fn main() uses net, console, workspace {
         class Site(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 asked.append(self.path)
-                if self.path.startswith("/latest/"):
+                # Only what lies in the folder, whatever the request asks for
+                path = {file.name: file for file in site.iterdir()}.get(self.path.split("/")[-1])
+                if self.path.startswith("/latest/") and path:
                     self.send_response(302)
-                    self.send_header("Location", self.path.replace("latest", "files"))
+                    self.send_header("Location", "/files/" + path.name)
                 elif self.path == "/away":
                     self.send_response(302)
                     self.send_header("Location", "ftp://127.0.0.1/x")
@@ -3108,9 +3110,8 @@ fn main() uses net, console, workspace {
                     self.send_response(302)
                     self.send_header("Location", "/round")
                 else:
-                    path = site / self.path.split("/")[-1]
-                    self.send_response(200 if path.exists() else 404)
-                    if path.exists():
+                    self.send_response(200 if path else 404)
+                    if path:
                         self.send_header("Content-Length", str(path.stat().st_size))
                         self.end_headers()
                         return self.wfile.write(path.read_bytes())
@@ -3709,7 +3710,7 @@ print(oct(found.st_mode & 0o777), int(found.st_mtime), os.listdir(own + "/folder
         python = os.path.realpath(sys.executable)
         for way in ("keep", "not"):
             for name in ("outside/secret", "writes/own"):
-                (base / name).write_text("s"); os.chmod(base / name, 0o644); os.utime(base / name, (1000, 1000))
+                (base / name).write_text("s"); os.chmod(base / name, 0o640); os.utime(base / name, (1000, 1000))
             before = os.stat(base / "outside/secret")
             done = subprocess.run(["./keep", str(base / "reads"), str(base / "writes"), str(Path(python).parents[1]), way, python, "-I", "-B", str(base / "reads/tries.py"), str(base / "outside/secret"), str(base / "writes")], cwd=self.dir, capture_output=True, text=True, timeout=30)
             if "cannot confine a program" in done.stdout + done.stderr: self.skipTest("this kernel has no Landlock with version 6")
