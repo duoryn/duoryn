@@ -10,7 +10,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 | Zig | A modern C without hidden steps, with code that runs while compiling | Embedded systems, building C and C++ for other systems, games |
 | Duoryn | Memory safety without lifetimes in the source, visible permissions and builds in 0.02 seconds | Servers, tools and jobs on Linux |
 
-**Duoryn is for programs that should be safe, fast, small and easy to check. Today that means servers, tools and jobs on Linux.** A JSON service written in it answers more requests than one in C++, Rust or Zig, needs 4.7 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on as if nothing was wrong. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
+**Duoryn is for programs that should be safe, fast, small and easy to check. Today that means servers, tools and jobs on Linux.** A JSON service written in it answers more requests than one in C++ or Rust and about as many as one in Zig, needs 4.9 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on as if nothing was wrong. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
 
 **For now, choose another language** for native programs on macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
 
@@ -22,7 +22,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 | Servers that answer quickly and need little memory, many of them on one machine | Duoryn |
 | Programs that an AI assistant writes and a person has to check | Duoryn |
 
-All numbers were measured on 24 December 2026 in a virtual machine with 12 processors of an AMD EPYC 7763: Duoryn 0.5.0, whose optimizer is the same as in 0.5.1, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
+All numbers were measured on 31 December 2026 in a virtual machine with 16 processors of an AMD EPYC 7763: Duoryn 0.21.0, GCC 15.2 for C and C++, Rust 1.93.1 and Zig 0.17.1. The programs, the script and the raw results are in the [benchmark repository](https://github.com/duoryn/benchmarks).
 
 ## What happens to a mistake
 
@@ -63,7 +63,7 @@ We chose the list, so it favors what Duoryn was made for. Rust can also stop at 
 | An expected failure | A `Result`, which does not compile when nothing looks at it | A return code | An exception or a return code | A `Result`, with a warning when nothing looks at it | An error, which does not compile when nothing looks at it |
 | What a function may do | Stands in its declaration, such as `uses files`, and is checked through all calls | Not visible | Not visible | Not visible | Often visible, because the parameter `io` gives access to files and network |
 | Machine code | A generator of its own with an optimizer over whole functions | GCC or LLVM with decades of optimizations | GCC or LLVM with decades of optimizations | LLVM | LLVM for releases, a generator of its own for tests |
-| What you install | One file of 2.8 MB | A compiler, a linker, headers and libraries | A compiler, a linker, headers and libraries | rustc, Cargo, LLVM and a linker, more than 200 MB | One folder of about 410 MB, which also builds for other systems |
+| What you install | One file of 4.3 MB | A compiler, a linker, headers and libraries | A compiler, a linker, headers and libraries | rustc, Cargo, LLVM and a linker, more than 200 MB | One folder of about 410 MB, which also builds for other systems |
 | The finished program | One file that calls the kernel directly | One file and usually the C library of the system | One file and the shared libraries it uses | One file and usually the C library of the system | One file that calls the kernel directly, or uses the C library if one of its libraries asks for it |
 
 Each of these choices has a price:
@@ -104,16 +104,16 @@ Median of nine runs on one processor, in milliseconds. *Checked* means that the 
 
 | Program | Duoryn | C, `-O2` | C++, `-O2` | Rust | Zig | Rust, checked | Zig, checked |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fib`, calls | 83 | 74 | 74 | 110 | 130 | 219 | 218 |
-| `sieve`, bytes | 61 | 68 | 69 | 85 | 69 | 79 | 76 |
-| `collatz`, whole numbers | 220 | 167 | 176 | 142 | 145 | 219 | 222 |
-| `mandel`, decimals | 48 | 47 | 48 | 48 | 48 | 48 | 48 |
-| `trees`, many small objects | 37 | 83 | 96 | 103 | 52 | 103 | 260 |
-| `nbody`, decimals in records | 167 | 155 | 153 | 104 | 98 | 104 | 99 |
-| `spectral`, decimals in lists | 242 | 246 | 248 | 246 | 244 | 252 | 253 |
-| `fannkuch`, whole numbers in lists | 224 | 223 | 222 | 248 | 275 | 242 | 386 |
+| `fib`, calls | 84 | 74 | 75 | 110 | 131 | 220 | 219 |
+| `sieve`, bytes | 65 | 67 | 69 | 85 | 69 | 79 | 76 |
+| `collatz`, whole numbers | 221 | 168 | 178 | 143 | 146 | 221 | 223 |
+| `mandel`, decimals | 48 | 47 | 48 | 48 | 47 | 48 | 48 |
+| `trees`, many small objects | 37 | 83 | 95 | 98 | 51 | 98 | 249 |
+| `nbody`, decimals in records | 155 | 156 | 154 | 105 | 98 | 104 | 99 |
+| `spectral`, decimals in lists | 245 | 247 | 248 | 248 | 246 | 254 | 254 |
+| `fannkuch`, whole numbers in lists | 225 | 223 | 223 | 248 | 276 | 242 | 389 |
 
-Over all eight (geometric mean) Duoryn takes 0.95 times as long as C, 0.92 times as long as C++, 0.90 times as long as Rust and 0.98 times as long as Zig. Compared with the checked programs, which find as many mistakes, it takes 0.79 times as long as Rust and 0.67 times as long as Zig. It is quick where a program builds many small objects. It is slower where a program changes decimals in records, 1.6 times as long as Rust in `nbody`, and in `collatz`, where each sum is checked.
+Over all eight (geometric mean) Duoryn takes 0.95 times as long as C, 0.92 times as long as C++, 0.91 times as long as Rust and 0.98 times as long as Zig. Compared with the checked programs, which find as many mistakes, it takes 0.79 times as long as Rust and 0.67 times as long as Zig. It is quick where a program builds many small objects. It is slower where a program changes decimals in records, 1.5 times as long as Rust in `nbody`, and in `collatz`, where each sum is checked.
 
 ## Everyday work
 
@@ -121,48 +121,52 @@ What programs do all the time, written the same way in Duoryn and Rust. Median i
 
 | Work | Duoryn | Rust | Duoryn / Rust |
 | --- | ---: | ---: | ---: |
-| Sorting 100,000 texts | 10.2 | 24.5 | 0.41 |
-| A function that calls itself | 1.5 | 3.5 | 0.44 |
-| Trees of enum values | 10.1 | 21.9 | 0.46 |
-| Going through a map in its order | 12.5 | 26.5 | 0.47 |
-| Sorting 100,000 records by a number | 9.5 | 13.4 | 0.71 |
-| A grid with its neighbours | 13.6 | 18.5 | 0.74 |
-| Sums for each name | 15.0 | 17.3 | 0.86 |
-| Searching in a long text | 5.9 | 6.8 | 0.87 |
-| Counting numbers in a map | 11.5 | 12.9 | 0.89 |
+| Sorting 100,000 texts | 9.4 | 24.4 | 0.39 |
+| A function that calls itself | 1.6 | 3.5 | 0.45 |
+| Trees of enum values | 10.2 | 22.0 | 0.46 |
+| Going through a map in its order | 13.2 | 26.3 | 0.50 |
+| Sorting 100,000 records by a number | 9.4 | 13.5 | 0.70 |
+| A grid with its neighbours | 13.8 | 18.5 | 0.75 |
+| Sums for each name | 14.5 | 17.6 | 0.83 |
+| A text of 900,000 parts | 6.1 | 7.2 | 0.85 |
+| Searching in a long text | 6.0 | 6.7 | 0.89 |
+| Decimal numbers to text and back | 12.3 | 13.8 | 0.89 |
 | Small records that functions return | 7.1 | 7.9 | 0.90 |
-| Characters of a text with accents | 4.5 | 4.8 | 0.95 |
-| Decimal numbers to text and back | 13.2 | 13.8 | 0.96 |
-| Replacing in a long text | 7.8 | 8.0 | 0.97 |
+| Counting numbers in a map | 11.7 | 13.0 | 0.90 |
+| Taking a formula apart and working it out | 3.8 | 4.1 | 0.92 |
+| Counting words in a map | 14.4 | 15.4 | 0.93 |
 | Insert and remove in the middle of a list | 1.1 | 1.1 | 1.00 |
-| Counting words in a map | 15.8 | 15.3 | 1.03 |
-| Finding a text in a list | 3.4 | 3.1 | 1.07 |
-| Upper and lower case | 5.8 | 5.3 | 1.09 |
-| Writing a file and reading its lines | 15.1 | 13.6 | 1.11 |
-| A list of two million numbers | 3.1 | 2.8 | 1.12 |
-| Product of two matrices, lists in a list | 5.8 | 5.0 | 1.16 |
+| Characters of a text with accents | 4.8 | 4.8 | 1.00 |
+| Replacing in a long text | 8.4 | 8.1 | 1.04 |
+| Finding a text in a list | 3.4 | 3.2 | 1.06 |
+| Writing a file and reading its lines | 15.0 | 13.5 | 1.11 |
+| Shortest way with a heap of records | 2.7 | 2.4 | 1.12 |
+| A list of two million numbers | 3.2 | 2.8 | 1.14 |
+| Product of two matrices, lists in a list | 5.9 | 5.0 | 1.17 |
+| Upper and lower case | 6.6 | 5.5 | 1.21 |
 | Filter, map and sum | 12.2 | 9.4 | 1.30 |
-| A million single bytes | 7.9 | 5.9 | 1.32 |
-| A text of 900,000 parts | 10.3 | 7.1 | 1.44 |
-| A function that returns an Option | 8.4 | 5.5 | 1.52 |
-| Lines and columns of a table | 14.9 | 9.0 | 1.66 |
-| Shortest way with a heap of records | 4.3 | 2.4 | 1.76 |
-| Taking a formula apart and working it out | 7.9 | 4.0 | 1.98 |
-| A list of records, changed in place | 1.7 | 0.8 | 2.12 |
+| A million single bytes | 7.9 | 6.0 | 1.32 |
+| A list of records, changed in place | 1.1 | 0.8 | 1.39 |
+| A function that returns an Option | 8.4 | 5.9 | 1.43 |
+| Lines and columns of a table | 12.9 | 8.8 | 1.47 |
 
-Over all of them (geometric mean) Duoryn takes as long as Rust. It is quicker at sorting, trees, maps in their order and calls. It is slower where a text is split into many small ones, because each of them is an object of its own. Lists of records and of enum values were slower as well in the version of this table.
+Over all of them (geometric mean) Duoryn takes 0.92 times as long as Rust. It is quicker at sorting, trees, maps in their order and calls. It is slower where a text is split into many small ones, as in a table with lines and columns, where a function returns an `Option`, and at single bytes and records of a list that are changed in place.
 
-The table is older than two improvements. Records of numbers have been part of their list since 0.8.0, and enum values of numbers since 0.9.0. On 26 December 2026 we ran 0.8.0, 0.9.0, 0.10.0 and Rust 25 times side by side on one machine and took the least time of each, in milliseconds:
+The same for a list of records with texts in them, such as the people of an address book:
 
-| Work | 0.8.0 | 0.9.0 | 0.10.0 | Rust | 0.10.0 / Rust |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Taking a formula apart and working it out | 9.4 | 3.9 | 3.9 | 4.0 | 0.98 |
-| A text of 900,000 parts | 10.7 | 6.0 | 6.2 | 7.2 | 0.87 |
-| A list of records, changed in place | 1.1 | 1.1 | 1.1 | 0.8 | 1.41 |
-| Shortest way with a heap of records | 2.8 | 2.9 | 2.8 | 2.5 | 1.13 |
-| Searching in a long text | 6.0 | 6.5 | 6.1 | 6.6 | 0.93 |
+| A list of 100,000 records with texts | Duoryn | Rust | Duoryn / Rust |
+| --- | ---: | ---: | ---: |
+| A list of those that fit | 0.2 | 1.7 | 0.14 |
+| A list of the names | 0.3 | 2.0 | 0.16 |
+| A list sorted by a number | 1.9 | 9.2 | 0.21 |
+| Changing a text in all | 0.6 | 1.4 | 0.41 |
+| A copy with one field changed in all | 3.4 | 4.4 | 0.78 |
+| Building the list | 6.1 | 6.8 | 0.90 |
+| Going through all, with a comparison of texts | 0.3 | 0.3 | 0.95 |
+| Changing a number in all | 0.3 | 0.2 | 1.30 |
+| 200,000 at random places | 1.5 | 0.8 | 1.75 |
 
-Most of the last row is building the text from 150,000 numbers. That was slower in 0.9.0, and 0.10.0 repairs it. Sorting records took 10 percent longer than in 0.9.0 in this run, with the same number of instructions, and in other runs it was the quicker one. All other rows differ from 0.9.0 by 5 percent or less.
+Here Duoryn takes 0.52 times as long as Rust (geometric mean). A list of those that fit or of the names shares the texts with the first list, where the Rust program copies them. One that only refers to them would not need these copies, and the compiler would ask for lifetimes instead. Duoryn is slower at random places of the list and where a number changes in all records.
 
 ## Work of a typical service
 
@@ -171,14 +175,14 @@ Median in milliseconds on one processor. C++ uses glaze, OpenSSL and zlib, Rust 
 | Work | Duoryn | C++ | Rust | Zig |
 | --- | ---: | ---: | ---: | ---: |
 | Write 10,000 records as JSON | 0.9 | 1.2 | 1.1 | 2.3 |
-| Read 10,000 records from JSON | 2.7 | 2.1 | 2.7 | 5.8 |
-| Count 200,000 words in a map | 8.4 | 7.7 | 6.3 | 4.5 |
-| Sort 200,000 numbers | 2.9 | 12.7 | 3.1 | 13.2 |
-| Sort 10,000 records by name | 0.5 | 2.9 | 1.5 | 7.9 |
+| Read 10,000 records from JSON | 2.8 | 2.2 | 2.8 | 5.6 |
+| Count 200,000 words in a map | 6.7 | 7.8 | 6.5 | 4.6 |
+| Sort 200,000 numbers | 2.8 | 12.7 | 3.2 | 13.3 |
+| Sort 10,000 records by name | 0.5 | 3.0 | 1.6 | 7.9 |
 | SHA-256 of 1 MiB | 0.7 | 0.7 | 0.7 | 4.4 |
-| Compress 0.9 MiB of JSON with gzip | 18.8 | 10.2 | 15.2 | 11.8 |
+| Compress 0.9 MiB of JSON with gzip | 11.7 | 10.3 | 15.3 | 11.9 |
 
-The compressed results have 117,725 bytes in Duoryn, 121,751 in C++, 120,068 in Rust and 125,427 in Zig. Duoryn is the quickest at sorting and at writing JSON. To count words and to compress it takes almost twice as long as the best of the others. Zig's SHA-256 is slow here because all programs have to run on every x86-64 processor. Built for this one it takes 0.8 ms.
+The compressed results have 111,908 bytes in Duoryn, 121,751 in C++, 120,068 in Rust and 125,427 in Zig. Duoryn is the quickest at sorting and at writing JSON. To count words it takes 1.5 times as long as Zig, and to compress 1.1 times as long as C++, with the smallest result of all. Zig's SHA-256 is slow here because all programs have to run on every x86-64 processor. Its library uses the instructions for SHA-256 only when a program is built for a processor that has them.
 
 ## The same small web service
 
@@ -186,23 +190,23 @@ The compressed results have 117,725 bytes in Duoryn, 121,751 in C++, 120,068 in 
 
 | Server | Requests/s, connections stay open | p50 / p99 / p99.9 | Requests/s, new connection each time | p50 / p99 / p99.9 |
 | --- | ---: | ---: | ---: | ---: |
-| Duoryn | 221,500 | 283 / 323 / 332 | 91,543 | 667 / 781 / 861 |
-| C++, Drogon | 203,964 | 287 / 766 / 811 | 46,896 | 976 / 4,339 / 4,899 |
-| Rust, axum | 186,084 | 344 / 595 / 682 | 56,307 | 1,001 / 2,482 / 4,263 |
-| Zig, httpz | 198,490 | 311 / 658 / 1,021 | 40,201 | 1,402 / 4,161 / 5,701 |
-| C, nginx | 230,120 | 276 / 384 / 402 | 81,681 | 656 / 1,918 / 2,321 |
+| Duoryn | 225,791 | 284 / 309 / 386 | 84,546 | 729 / 881 / 958 |
+| C++, Drogon | 210,673 | 290 / 776 / 822 | 45,664 | 610 / 4,746 / 5,015 |
+| Rust, axum | 186,593 | 342 / 590 / 677 | 57,549 | 978 / 2,462 / 3,994 |
+| Zig, httpz | 220,688 | 289 / 591 / 844 | 43,111 | 1,368 / 3,461 / 4,950 |
+| C, nginx | 238,194 | 277 / 361 / 422 | 85,028 | 616 / 1,883 / 2,268 |
 
-Each server has four workers and otherwise the defaults of its library. Only httpz gets four threads for the handlers, because it was slower with its default of 32. nginx sends the answer from its configuration, so it shows what HTTP alone costs in C. A worker of Duoryn has its own memory and waits for no other worker, which keeps the slowest answers close to the usual ones: 999 of 1,000 arrive within 0.33 ms.
+Each server has four workers and otherwise the defaults of its library. Only httpz gets four threads for the handlers, because it was slower with its default of 32. nginx sends the answer from its configuration, so it shows what HTTP alone costs in C. A worker of Duoryn has its own memory and waits for no other worker, which keeps the slowest answers close to the usual ones: 999 of 1,000 arrive within 0.39 ms.
 
 Memory counts the data of the processes and what the kernel holds for them, without cached files.
 
 | Server | Start in ms | MiB after 15,000 requests | MiB with 1,000 waiting clients | Processor time in 6 idle seconds |
 | --- | ---: | ---: | ---: | ---: |
-| Duoryn | 2 | 0.6 | 4.7 | 0 ms |
-| C++, Drogon | 9 | 1.8 | 13.5 | 3 ms |
-| Rust, axum | 4 | 0.5 | 17.8 | 0 ms |
-| Zig, httpz | 4 | 8.2 | 21.3 | 0 ms |
-| C, nginx | 15 | 9.4 | 13.7 | 0 ms |
+| Duoryn | 2 | 0.7 | 4.9 | 0 ms |
+| C++, Drogon | 15 | 1.8 | 13.5 | 3 ms |
+| Rust, axum | 4 | 0.5 | 17.9 | 0 ms |
+| Zig, httpz | 6 | 8.3 | 21.4 | 0 ms |
+| C, nginx | 14 | 9.4 | 13.7 | 0 ms |
 
 ## From a change to a finished program
 
@@ -210,12 +214,12 @@ One text in the service changes, then it is checked or built again.
 
 | | Duoryn | C++ | Rust | Zig |
 | --- | ---: | ---: | ---: | ---: |
-| Errors only | 0.01 s | 5.4 s | 0.20 s | 0.69 s |
-| Program for tests | 0.02 s | 6.3 s | 1.5 s | 0.83 s |
-| Finished program | 0.02 s | 7.0 s | 1.9 s | 19.8 s |
-| Size of the program | 0.13 MB | 0.15 MB | 0.87 MB | 0.58 MB |
+| Errors only | 0.02 s | 5.5 s | 0.19 s | 0.67 s |
+| Program for tests | 0.02 s | 6.4 s | 1.4 s | 0.85 s |
+| Finished program | 0.02 s | 7.1 s | 1.8 s | 20.2 s |
+| Size of the program | 0.21 MB | 0.15 MB | 0.87 MB | 0.58 MB |
 
-Duoryn has one kind of build, so its finished program is also the one for tests. The Rust service of this page uses link-time optimization across all crates, which takes 21.8 s. C++ spends most of the time on the templates of its libraries. The sizes leave out debug information. The C++ program also loads 25 MB of shared libraries.
+Duoryn has one kind of build, so its finished program is also the one for tests. The Rust service of this page uses link-time optimization across all crates, which takes 21.9 s. C++ spends most of the time on the templates of its libraries. The sizes leave out debug information. The C++ program also loads 25 MB of shared libraries.
 
 ## What Duoryn does not have
 
@@ -249,5 +253,5 @@ You need Linux, GCC with the C++ libraries, Rust with Cargo, and Zig 0.17. nginx
 ```sh
 git clone https://github.com/duoryn/benchmarks.git
 cd benchmarks
-DUORYN=/path/to/duoryn python3 -B run.py mistakes speed areas work build server memory
+DUORYN=/path/to/duoryn python3 -B run.py mistakes speed areas people work build server memory
 ```
