@@ -3647,6 +3647,87 @@ tried("unix", lambda: socket.socketpair())
         if "cannot confine a program" in done.stdout + done.stderr: self.skipTest("this kernel has no Landlock with version 6")
         self.assertEqual(done.stdout.splitlines(), ["tcp refused", "multipath refused", "listen refused", "limit refused", "own limit reached", "shared memory refused", "messages refused", "key refused", "ring refused", "unix reached"], done.stderr)
 
+    def test_keep_the_rights_of_files(self):
+        """With keepsRights nobody inside changes rights, owner, times or attributes by a path, and what is open can be changed."""
+        code = '''use process
+fn main() uses process, args {
+    confine(Room { reads: [arg(0), "/etc", "/proc"], writes: [arg(1), "/dev/null"], programs: ["/usr", "/bin", "/lib", "/lib64", arg(2)], keepsRights: arg(3) == "keep" })?
+    let _ = becomeProgram(Command { program: arg(4), arguments: tail() })?
+}
+fn tail() -> List<Text> uses args {
+    var all = emptyList<Text>()
+    for i in 5..argCount() { all.push(arg(i)) }
+    return all
+}'''
+        self.cli("build", self.source(folders_of_programs(code), "keep.duo"), "-o", "keep")
+        base = Path(self.dir) / "keep-it"
+        for name in ("reads", "writes", "outside"): (base / name).mkdir(parents=True)
+        # The numbers of the calls, None where ARM64 has none. Those from 452 on are new, and an old system does not know them.
+        numbers = {"chmod": (90, None), "chown": (92, None), "lchown": (94, None), "utime": (132, None), "utimes": (235, None), "futimesat": (261, None),
+                   "fchmodat": (268, 53), "fchmodat2": (452, 452), "fchownat": (260, 54), "utimensat": (280, 88), "setxattr": (188, 5), "lsetxattr": (189, 6),
+                   "removexattr": (197, 14), "lremovexattr": (198, 15), "setxattrat": (463, 463), "removexattrat": (466, 466), "file_setattr": (469, 469)}
+        (base / "reads/tries.py").write_text(f"N = { {name: both[ARM] for name, both in numbers.items() if both[ARM]} }\n" + '''import ctypes, errno, os, shutil, sys
+libc = ctypes.CDLL(None, use_errno=True)
+place, inside, me = sys.argv[1].encode(), sys.argv[2].encode(), os.getuid()
+def call(name, *words):
+    code = libc.syscall(ctypes.c_long(N[name]), *(ctypes.c_long(w) if isinstance(w, int) else w for w in words))
+    return "reached" if code == 0 else errno.errorcode[ctypes.get_errno()]
+times, value = (ctypes.c_long * 4)(5, 0, 5, 0), ctypes.create_string_buffer(b"x")
+# The address of a value, its length and no flags, as setxattrat wants it
+named = ctypes.create_string_buffer(ctypes.addressof(value).to_bytes(8, "little") + (1).to_bytes(8, "little"), 16)
+def tries(path, mode, tag):
+    here, empty, none, at = -100, b"", 0, os.open(path, os.O_PATH)
+    yield from {
+        "chmod": (path, mode), "chown": (path, me, me), "lchown": (path, me, me), "utime": (path, none), "utimes": (path, none), "futimesat": (here, path, none),
+        "fchmodat": (here, path, mode), "fchmodat2": (here, path, mode, 0), "fchownat": (here, path, me, me, 0), "utimensat": (here, path, times, 0),
+        "setxattr": (path, tag, value, 1, 0), "lsetxattr": (path, tag, value, 1, 0), "removexattr": (path, tag), "setxattrat": (here, path, 0, tag, named, 16),
+        "lremovexattr": (path, tag), "removexattrat": (here, path, 0, tag), "file_setattr": (here, path, named, 0, 0)}.items()
+    # An empty path stands for the file behind the descriptor, also when it was only looked up.
+    yield "fchmodat2", (at, empty, mode, 0x1000)
+    yield "fchownat", (at, empty, me, me, 0x1000)
+    yield "utimensat", (at, empty, times, 0x1000)
+    yield "setxattrat", (at, empty, 0x1000, tag, named, 16)
+    yield "removexattrat", (at, empty, 0x1000, tag)
+    # The same file by the name of the descriptor
+    yield "fchmodat", (here, b"/proc/self/fd/%d" % at, mode)
+for path in (place, inside + b"/own"):
+    for name, words in tries(path, 0o600, b"user.duo"):
+        if name in N: print(name, call(name, *words))
+print("ring", "refused" if libc.syscall(ctypes.c_long(425), ctypes.c_long(1), None) < 0 else "reached")
+# An ordinary program in its own folder
+own = inside.decode()
+shutil.copyfile(own + "/own", own + "/copy")
+with open(own + "/copy", "r+b") as f:
+    os.fchmod(f.fileno(), 0o640); os.fchown(f.fileno(), me, os.getgid()); os.utime(f.fileno(), (7, 7))
+    try: os.setxattr(f.fileno(), "user.duo", b"y")
+    except OSError as e:
+        if e.errno != errno.ENOTSUP: raise
+found = os.stat(own + "/copy")
+os.rename(own + "/copy", own + "/moved"); os.mkdir(own + "/folder"); os.symlink("moved", own + "/link"); os.unlink(own + "/link")
+print(oct(found.st_mode & 0o777), int(found.st_mtime), os.listdir(own + "/folder"))
+''')
+        python = os.path.realpath(sys.executable)
+        for way in ("keep", "not"):
+            for name in ("outside/secret", "writes/own"):
+                (base / name).write_text("s"); os.chmod(base / name, 0o644); os.utime(base / name, (1000, 1000))
+            before = os.stat(base / "outside/secret")
+            done = subprocess.run(["./keep", str(base / "reads"), str(base / "writes"), str(Path(python).parents[1]), way, python, "-I", "-B", str(base / "reads/tries.py"), str(base / "outside/secret"), str(base / "writes")], cwd=self.dir, capture_output=True, text=True, timeout=30)
+            if "cannot confine a program" in done.stdout + done.stderr: self.skipTest("this kernel has no Landlock with version 6")
+            *calls, ring, last = done.stdout.splitlines() or [done.stderr, ""]
+            self.assertEqual((ring, last), ("ring refused", "0o640 7 []"), done.stderr)
+            self.assertEqual(len(calls), 2 * ((11 if ARM else 17) + 6), done.stderr)
+            after = os.stat(base / "outside/secret")
+            if way == "keep":
+                self.assertEqual({line.split()[1] for line in calls}, {"EPERM"}, calls)
+                self.assertEqual((after.st_mode, after.st_mtime, after.st_ctime_ns), (before.st_mode, before.st_mtime, before.st_ctime_ns))
+            else:
+                # The same tries reach the file without the field, so they are right.
+                self.assertIn("fchmodat reached", calls)
+                self.assertIn("utimensat reached", calls)
+                self.assertNotEqual((after.st_mode, after.st_mtime), (before.st_mode, before.st_mtime))
+            (base / "writes/moved").unlink()
+            (base / "writes/folder").rmdir()
+
     def test_connections_of_main_outlive_its_server(self):
         code = '''use http
 fn handle(_r: Request) -> Response { return Response { body: "" } }
@@ -4417,7 +4498,7 @@ fn main() uses net, console {
 }
 """
         no = "these bytes do not stand in a file that fileBytes has opened\n"
-        self.assertEqual(self.cli("run", self.source(source)).stdout.decode(), "[5,1000000,0] 11 first 3 11\n" + no * 4)
+        self.assertEqual(self.cli("run", self.source(source)).stdout.decode(), f"[5,1000000,0,{os.getuid()}] 11 first 3 11\n" + no * 4)
 
     def test_processors(self):
         """A program knows its processors, and what it chooses also holds for programs that it starts."""

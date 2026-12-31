@@ -800,11 +800,41 @@ fn __refuseCalls(place: Int) -> Int {
     return __sys(157, 22, 2, place, 0, 0, 0)
 }
 
+// Landlock does not look at who changes the rights, the owner, the times or the attributes of a file by its path. So a
+// second filter refuses these calls, and the kernel asks both. One before it has refused calls with other numbers. What is
+// open can still be changed, also by utimensat, which then has no path. The numbers of the calls have three digits:
+// chmod, chown, lchown, utime, setxattr, lsetxattr, removexattr, lremovexattr, utimes, fchownat, futimesat, fchmodat,
+// fchmodat2, setxattrat, removexattrat and file_setattr. ARM64 has no call for some of them.
+fn __keepRights(place: Int) -> Int {
+    let filter = place + 16
+    let arm = __sys(65536 + 172, 0, 0, 0, 0, 0, 0) > 0
+    let numbers = if arm { "005006014015053054452463466469" } else { "090092094132188189197198235260261268452463466469" }
+    let count = __word(numbers) / 3
+    let yes = count + 6
+    __callStep(filter, 0, 32, 1, 1, 0)
+    for i in 0..count {
+        let digit = numbers + 24 + 3 * i
+        __callStep(filter, i + 1, 21, yes, i + 2, 100 * __byte(digit) + 10 * __byte(digit + 1) + __byte(digit + 2) - 5328)
+    }
+    __callStep(filter, count + 1, 21, count + 2, yes + 1, if arm { 88 } else { 280 })
+    // The address of its path in two halves
+    __callStep(filter, count + 2, 32, count + 3, count + 3, 24)
+    __callStep(filter, count + 3, 21, count + 4, yes, 0)
+    __callStep(filter, count + 4, 32, count + 5, count + 5, 28)
+    __callStep(filter, count + 5, 21, yes + 1, yes, 0)
+    __callStep(filter, yes, 6, yes + 1, yes + 1, 327681)
+    __callStep(filter, yes + 1, 6, yes + 2, yes + 2, 2147418112)
+    __store(place, yes + 2)
+    __store(place + 8, filter)
+    return __sys(157, 22, 2, place, 0, 0, 0)
+}
+
 // This program and all that it starts can use only these files and ports from now on, for ever. The kernel
 // keeps it (Landlock), without a special user. Each path has a number: 1 to read, 2 to read and start
 // programs, 3 to read and change. Each port has 1 to listen at, 2 to connect to and 3 for both, times 65,536.
-// `network` says which of the two are limited at all, `data` the most memory for each process, 0 for no limit.
-fn __confineProgram(paths: Int, uses: Int, ports: Int, network: Int, data: Int) -> Int {
+// `limits` says which of the two are limited at all, and has 4 more when nobody may change the rights of a file by its
+// path. `data` is the most memory for each process, 0 for no limit.
+fn __confineProgram(paths: Int, uses: Int, ports: Int, limits: Int, data: Int) -> Int {
     let place = __SCRATCH
     let path = place + 64
     var problem = 0
@@ -813,7 +843,7 @@ fn __confineProgram(paths: Int, uses: Int, ports: Int, network: Int, data: Int) 
     if __sys(444, 0, 0, 1, 0, 0, 0) < 6 { problem = __error("this system cannot confine a program, it takes Linux 6.12 with Landlock") }
     // Files with all 16 rights, the network, and what else reaches other programs
     __store(place, 65535)
-    __store(place + 8, network)
+    __store(place + 8, __and(limits, 3))
     __store(place + 16, 3)
     var rules = -1
     if problem == 0 {
@@ -862,6 +892,7 @@ fn __confineProgram(paths: Int, uses: Int, ports: Int, network: Int, data: Int) 
         __store(place + 8, 0)
         __sys(160, 4, place, 0, 0, 0, 0)
         var code = __refuseCalls(place)
+        if code == 0 && __and(limits, 4) != 0 { code = __keepRights(place) }
         if code == 0 { code = __sys(446, rules, 0, 0, 0, 0, 0) }
         if code != 0 { problem = __error(__join("cannot confine this program: ", __reason(code))) } else { __store(__CONFINED, 1) }
     }

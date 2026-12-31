@@ -231,7 +231,7 @@ fn __deleteFile(path: Int) -> Int {
 }
 
 // One consistent look at a path: size in bytes, modification time in
-// milliseconds and kind. Files are 0, directories 1 and all others 2.
+// milliseconds, kind and owner. Files are 0, directories 1 and all others 2.
 fn __fileInfo(path: Int) -> Int {
     let n = __word(path)
     let p = __SCRATCH
@@ -282,11 +282,12 @@ fn __infoValues(info: Int) -> Int {
     var kind = 2
     if mode == 8 { kind = 0 }
     if mode == 4 { kind = 1 }
-    let values = __packed(3)
-    __store(values, 3)
+    let values = __packed(4)
+    __store(values, 4)
     __store(values + 32, __word(info + 48))
     __store(values + 40, __word(info + 88) * 1000 + __word(info + 96) / 1000000)
     __store(values + 48, kind)
+    __store(values + 56, __number32(info + 28))
     return __success(values, 1)
 }
 
