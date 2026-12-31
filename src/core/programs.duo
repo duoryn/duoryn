@@ -759,18 +759,21 @@ fn __callStep(filter: Int, i: Int, code: Int, yes: Int, no: Int, value: Int) {
 // 32 bits, which have other numbers. The result is that of the kernel.
 fn __refuseCalls(place: Int) -> Int {
     let filter = place + 16
+    // This is getpid with its number of ARM64, which x86-64 does not know.
+    let arm = __sys(65536 + 172, 0, 0, 0, 0, 0, 0) > 0
     // The last four steps are the ends: not permitted, let through, no such call, and no such protocol.
     __callStep(filter, 0, 32, 1, 1, 4)
-    __callStep(filter, 1, 21, 2, 32, 3221225534)
+    __callStep(filter, 1, 21, 2, 32, if arm { 3221225655 } else { 3221225534 })
     __callStep(filter, 2, 32, 3, 3, 0)
     __callStep(filter, 3, 53, 32, 4, 1073741824)
-    __callStep(filter, 4, 21, 20, 5, 41)
-    __callStep(filter, 5, 21, 24, 6, 302)
+    __callStep(filter, 4, 21, 20, 5, if arm { 198 } else { 41 })
+    __callStep(filter, 5, 21, 24, 6, if arm { 261 } else { 302 })
     __callStep(filter, 6, 21, 32, 7, 425)
     // The first and the last number of calls that stand together
-    let ranges = __listPush(__listPush(__listPush(__listPush(__listPush(__listPush(__packed(6), 29031), 64066), 68071), 220220), 240241), 248250)
+    let old = __listPush(__listPush(__listPush(__listPush(__listPush(__listPush(__packed(12), 29031), 64066), 68071), 220220), 240241), 248250)
+    let ranges = __listPush(__listPush(__listPush(__listPush(__listPush(__listPush(old, 194197), 190191), 186189), 192193), 180181), 217219)
     for k in 0..6 {
-        let range = __word(ranges + 32 + 8 * k)
+        let range = __word(ranges + 32 + 8 * if arm { k + 6 } else { k })
         __callStep(filter, 7 + 2 * k, 53, 8 + 2 * k, 9 + 2 * k, range / 1000)
         __callStep(filter, 8 + 2 * k, 37, 9 + 2 * k, 32, range % 1000)
     }

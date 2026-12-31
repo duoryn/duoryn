@@ -38,6 +38,7 @@ fn __oldOrNew(n: Int) -> Int {
         __wait(p, size)
     } else"""),
     # A small object goes back to the list of its size. RAX is the page and RDI the object.
+    # The labels have numbers that no code around these places uses.
     ("src/machine.s", 3, "        mov     rdx, [rax+24]\n        mov     [rdi], rdx\n        mov     [rax+24], rdi\n", """        push    rax
         push    rcx
         push    rdi
@@ -45,8 +46,12 @@ fn __oldOrNew(n: Int) -> Int {
         mov     rcx, [rcx+8]
         sub     rcx, 8
         add     rdi, 8
-        mov     al, 165
-        rep     stosb
+        jmp     72f
+71:     mov     byte ptr [rdi], 165
+        add     rdi, 1
+        sub     rcx, 1
+72:     test    rcx, rcx
+        jne     71b
         pop     rdi
         pop     rcx
         pop     rax

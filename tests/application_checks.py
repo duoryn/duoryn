@@ -9,6 +9,7 @@ import ctypes
 import datetime
 import decimal
 import errno
+import faulthandler
 import fcntl
 import fractions
 import gzip
@@ -50,6 +51,7 @@ import zlib
 
 from editor_client import Editor, changed
 import http2_client
+import short_runs
 import kafka_fuzz
 from opened import opened
 import postgres_server
@@ -2944,9 +2946,16 @@ fn hexOf(data: Bytes) -> Text { var out = "" for b in data { out += intText(b) +
                 (self.dir / name).parent.mkdir(parents=True, exist_ok=True)
                 (self.dir / name).write_text(text)
         def call(folder, *command, status=0):
-            done = subprocess.run([DUO, *map(str, command)], cwd=self.dir / folder, capture_output=True, text=True, timeout=60)
-            self.assertEqual(done.returncode, status, (command, done.stdout, done.stderr))
-            return done.stdout + done.stderr
+            with subprocess.Popen([DUO, *map(str, command)], cwd=self.dir / folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try: told = process.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    # The command, or the server in this process, stands still somewhere.
+                    short_runs.shown(process)
+                    faulthandler.dump_traceback()
+                    process.kill()
+                    raise
+            self.assertEqual(process.returncode, status, (command, *told))
+            return "".join(told)
         site, asked = self.dir / "site", []
         site.mkdir()
         class Site(http.server.BaseHTTPRequestHandler):
