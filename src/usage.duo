@@ -38,7 +38,7 @@ const COMMANDS = """
       install ROOT [SLOT]  Install this version below a folder
       rollback ROOT SLOT  Go back to a version that is installed there
       verify [--production]  Check a source distribution of Duoryn
-      bootstrap COMPILER CORE -o PATH  Build the compiler from its sources
+      bootstrap COMPILER CORE -o PATH [--target TARGET]  Build the compiler from its sources
     """
 
 const WORDS = """

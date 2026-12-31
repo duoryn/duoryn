@@ -110,10 +110,10 @@ jobs:
           sudo apt-get install --yes --no-install-recommends gdb qemu-user strace redis-server mosquitto postgresql python3-cryptography python3-argon2
           sudo systemctl stop redis-server mosquitto postgresql || true
           mkdir -p build
-          qemu-x86_64 ./duoryn build src/compiler.duo -o build/arm64 --target arm64
+          qemu-x86_64 ./duoryn bootstrap src/compiler.duo src/core -o build/arm64 --target arm64
           cp build/arm64 duoryn
           ./duoryn --version | grep linux-arm64
-          ./duoryn build src/compiler.duo -o build/again
+          ./duoryn bootstrap src/compiler.duo src/core -o build/again
           cmp duoryn build/again
           ./duoryn verify --production
       - name: Exercise isolated applications and independent numeric oracles

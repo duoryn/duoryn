@@ -38,7 +38,7 @@ def package(destination):
     # The compiler makes the one for ARM64 of its own source, like any other program.
     with tempfile.TemporaryDirectory() as tmp:
         other = Path(tmp) / "duoryn"
-        subprocess.run([CLI, "build", "src/compiler.duo", "-o", other, "--target", "arm64"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([CLI, "bootstrap", "src/compiler.duo", "src/core", "-o", other, "--target", "arm64"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         lines = [archived(destination, f"duoryn-{version}-linux-{name}", compiler) for name, compiler in (("arm64", other), ("x86_64", CLI))]
     (destination / "SHA256SUMS").write_text("".join(lines))
 

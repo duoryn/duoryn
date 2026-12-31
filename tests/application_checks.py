@@ -187,7 +187,11 @@ class Applications(unittest.TestCase):
             with self.subTest(path.name): compared += same(path.stem) is not None
         self.assertGreater(compared, 35)
         self.source("""fn main() uses console { print("same") }""", "small.duo")
-        self.cli("build", ROOT / "src/compiler.duo", "-o", self.dir / "other", "--target", "arm64")
+        self.cli("bootstrap", ROOT / "src/compiler.duo", ROOT / "src/core", "-o", self.dir / "other", "--target", "arm64")
+        # From the same sources the compiler for ARM64 makes itself again, as `duoryn verify` wants it.
+        made = subprocess.run(["qemu-aarch64", self.dir / "other", "bootstrap", "src/compiler.duo", "src/core", "-o", self.dir / "again"], cwd=ROOT, capture_output=True, timeout=120)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual((self.dir / "again").read_bytes(), (self.dir / "other").read_bytes())
         made = subprocess.run(["qemu-aarch64", self.dir / "other", "build", "small.duo", "-o", "by-other"], cwd=self.dir, capture_output=True, timeout=120)
         self.assertEqual(made.returncode, 0, made.stderr)
         self.cli("build", "small.duo", "-o", "by-this", "--target", "arm64")

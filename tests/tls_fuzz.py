@@ -499,7 +499,7 @@ def tickets_in_pieces(s, peer):
     goodbye(s)
 
 
-@case("end 3")
+@case("end 3", wait=10000)
 def empty_records(s, peer):
     s.client.sendall(b"".join(s.seal(23, b"") for _ in range(900)) + s.seal(23, b"abc"))
     peer.expect(b"abc")
@@ -520,13 +520,13 @@ def silence(s, peer):
     time.sleep(1.2)
 
 
-def sends(name, want, make, suites=(0x1301,)):
+def sends(name, want, make, suites=(0x1301,), wait=700):
     """A case that sends some records at once."""
     def run(s, peer):
         s.client.sendall(make(s))
     run.__name__ = name
     for suite in suites:
-        case(want, suite=suite)(run)
+        case(want, suite=suite, wait=wait)(run)
 
 
 def altered(record, at):
@@ -538,8 +538,9 @@ def swapped(s):
     return a + c + b
 
 
+# Some versions of the Python library need more than a second for thousands of records.
 UNEXPECTED, UNREADABLE, DAMAGED = ("TLS: " + t for t in ("unexpected message", "cannot decode message", "damaged record"))
-sends("too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)))
+sends("too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)), wait=10000)
 sends("goodbye and more", "end 3", lambda s: s.seal(23, b"abc") + s.seal(21, b"\1\0") + s.seal(23, b"later"))
 sends("altered text", "send: connection lost", lambda s: s.seal(23, b"abc") + altered(s.seal(23, b"def"), 7))
 sends("altered tag", "after 0: " + DAMAGED, lambda s: altered(s.seal(23, b"def"), -1))
@@ -563,8 +564,8 @@ sends("alert", "after 0: TLS refused by the server: internal error", lambda s: s
 
 # The same with TLS 1.2, with a nonce in front of the contents and without
 BOTH = (0xc02b, 0xcca9)
-sends("old: too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)), BOTH)
-sends("old: some empty records", "send: connection lost", lambda s: b"".join(s.seal(23, b"") for _ in range(900)) + s.seal(23, b"abc") + s.seal(24, b""), BOTH)
+sends("old: too many empty records", "after 0: " + UNEXPECTED, lambda s: b"".join(s.seal(23, b"") for _ in range(5000)), BOTH, 10000)
+sends("old: some empty records", "send: connection lost", lambda s: b"".join(s.seal(23, b"") for _ in range(900)) + s.seal(23, b"abc") + s.seal(24, b""), BOTH, 10000)
 sends("old: goodbye and more", "end 3", lambda s: s.seal(23, b"abc") + s.seal(21, b"\1\0") + s.seal(23, b"later"), BOTH)
 sends("old: altered text", "send: connection lost", lambda s: s.seal(23, b"abc") + altered(s.seal(23, b"defghijkl"), 14), BOTH)
 for place in (0, 2, 4, 5, 12, 13, -1):

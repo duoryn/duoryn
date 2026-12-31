@@ -238,7 +238,7 @@ fn main() uses args, files, console, workspace, executable, database, input, con
         } else if (value == "--symbols" || value == "--debug") && build {
             workSet(23, 1)
             if value == "--debug" { workSet(DEBUG, 1) }
-        } else if value == "--target" && build && i + 1 < argCount() && (arg(i + 1) == "arm64" || arg(i + 1) == "x86-64") {
+        } else if value == "--target" && (build || boot) && i + 1 < argCount() && (arg(i + 1) == "arm64" || arg(i + 1) == "x86-64") {
             workSet(ARM64, if arg(i + 1) == "arm64" { 1 } else { 0 })
             i += 1
         } else if value == "--all" && action == "check" {
