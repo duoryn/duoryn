@@ -289,7 +289,7 @@ This prints 2, 1 and 0.
 
 ## E505 A line does something else than it seems to
 
-Only `duoryn lint` reports this, in three cases. `total = total` gives a variable the value that it has already, so mostly another name was meant. An `else if` with a condition that an earlier part of the same `if` has never runs. And `/` between two Ints drops the fraction, so `toFloat(sum / count)` is a whole number:
+Only `duoryn lint` reports this, in four cases. `total = total` gives a variable the value that it has already, so mostly another name was meant. An `else if` with a condition that an earlier part of the same `if` has never runs. And `/` between two Ints drops the fraction, so `toFloat(sum / count)` is a whole number:
 
 ```duoryn
 fn mean(sum: Int, count: Int) -> Float { return toFloat(sum) / toFloat(count) }
@@ -298,6 +298,8 @@ fn main() { print(mean(7, 2)) }
 ```
 
 When the fraction may go, give the quotient a name: `let whole = sum / count`.
+
+The fourth case is a file of yours with the name of a module of the library, such as `kafka.duo`. `use kafka` loads the module of the library, and `use ./kafka` your own file.
 
 ## E601 A command has a word too many
 

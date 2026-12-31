@@ -445,6 +445,8 @@ private fn http2Body(given: H2Hub, id: Int, inner: Int, data: Bytes, size: Int, 
         if ends { hub.streams[inner].up += "0\r\n\r\n" }
     }
     hub.streams[inner].complete = ends
+    // The body has come in now, see requestArrived.
+    if ends { let _ = moveInside(inner, id) }
     hub = http2Up(hub, inner)
     return if data.len == 0 && !ends { http2Vain(hub, id) } else { hub }
 }

@@ -22,7 +22,7 @@ private record PatternTable { width: Int, moves: List<Int>, acts: List<Int>, row
 /// took no part is an empty text. places has the start and the end of each group
 /// one after the other, those of group i at 2 * i and 2 * i + 1, and both are -1
 /// when it took no part.
-record PatternMatch { start: Int, end: Int, groups: List<Text>, places: List<Int> }
+record PatternMatch { start: Int, end: Int, groups: List<Text>, places: List<Int> = [] }
 
 // Every step has three numbers: a kind and two arguments. Jumps are relative.
 //   0 match          1 character a      2 any but a line break   3 any

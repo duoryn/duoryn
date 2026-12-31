@@ -99,7 +99,7 @@ export class Shared {
 		if (entry) this.view().setBigUint64(at, gone, true);
 	}
 	// A page of zeros in linear memory
-	private take() {
+	private take(): number {
 		if (!this.free.length) {
 			let at = this.room.map(block * 4096);
 			if (at < 0 && this.evict() >= 16) return this.take();

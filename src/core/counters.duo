@@ -145,6 +145,24 @@ fn __poolState() -> Int {
 // One word, so a handler can ask for it at every request.
 fn __waitingRequests() -> Int { return __poolCount(1128) }
 
+// How many stand in the line, see __holdRequests.
+fn __heldRequests() -> Int {
+    let gone = __poolCount(1408)
+    return __poolCount(1416) - gone
+}
+
+// When the last bytes of the request came in. The system knows it for each connection over TCP, and
+// the module http2 notes it for its own. For a local socket the line has the time.
+fn __requestArrived() -> Int {
+    let now = __nanos()
+    if __word(__CLIENT) == 0 { return now }
+    let fd = __word(__CLIENT) - 1
+    if __isInside(fd) { return __word(__vault(fd) + 40) }
+    __store(__POLL, 56)
+    if __sys(55, fd, 6, 11, __TOLD, __POLL, 0) == 0 { return now - __number32(__TOLD + 52) * 1000000 }
+    return if __word(__FROM_LINE) == 0 { now } else { __word(__localSince(fd)) }
+}
+
 fn __poolCount(place: Int) -> Int {
     if __word(__POOL) == 0 { return 0 }
     return __word(__word(__POOL) + place)

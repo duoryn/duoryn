@@ -146,6 +146,8 @@ fn __lineTakes(data: Int) -> Bool {
     let phase = __word(e + 24)
     if phase > 4 || phase == 4 && (__word(e + 40) != __word(e + 56) || __word(e + 64) != 0) { return false }
     let pool = __word(__POOL)
+    let since = __localSince(data % 4294967296)
+    if __word(since - 24) % 65536 == 1 { __store(since, __nanos()) }
     while true {
         let end = __word(pool + 1416)
         if end - __word(pool + 1408) >= __word(pool + 40) { return false }

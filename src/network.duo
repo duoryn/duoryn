@@ -190,6 +190,16 @@ fn serverCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__waitingRequests")
         return 1
     }
+    if named(id, "heldRequests") && sig == 0 {
+        effect(128)
+        runtime("__heldRequests")
+        return 1
+    }
+    if named(id, "requestArrived") && sig == 0 {
+        effect(128)
+        runtime("__requestArrived")
+        return 1
+    }
     if named(id, "poolState") && sig == 0 {
         effect(128)
         runtime("__poolState")

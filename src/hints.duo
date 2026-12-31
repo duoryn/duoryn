@@ -21,6 +21,7 @@ fn otherWord(name: Text) -> Text {
         "Promise promiseAll allSettled gather joinAll waitAll: together",
         "system exec spawn subprocess popen Popen execSync shell: runCommand",
         "clientAddress peerAddress remoteAddress remoteAddr clientIp client_ip remote_addr: requestAddress",
+        "requestTime requestStart requestStarted requestAge arrivalTime arrivedAt queueTime: requestArrived",
         "listenAny listenAll bind: listenOn",
         "bufferedAmount socketWaits: socketBacklog",
         "readyState isConnected socketAlive isSocketOpen: socketOpen",
@@ -210,7 +211,7 @@ fn blameCount(at: Int) uses workspace, console {
     let wanted = openParameters(f)
     if count == wanted { return }
     workSet(2, callee)
-    stop("E206 " + fullName(workGet(f)) + " takes " + intText(wanted) + if wanted == 1 { " value" } else { " values" } + ", found " + intText(count) + ", it is declared as " + signatureText(f))
+    stop("E206 " + fullName(workGet(f)) + " takes " + intText(wanted) + if wanted == 1 { " value" } else { " values" } + ", found " + intText(count) + ", it is declared as " + signatureText(f) + ownTwinText(f))
 }
 
 // What is wrong in the arguments of an unknown function says less than its name.

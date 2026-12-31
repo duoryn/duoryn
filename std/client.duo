@@ -91,7 +91,7 @@ fn unpackedResponse(response: FetchResponse, most: Int) -> Result<FetchResponse>
     for line in response.headers {
         match line.slice(0, line.indexOf(":")).asciiLower() {
             "content-encoding" { for word in line.slice(line.indexOf(":") + 1).split(",") { packings.push(word.trim().asciiLower()) } }
-            "content-length" { }
+            "content-length" {}
             else { headers.push(line) }
         }
     }

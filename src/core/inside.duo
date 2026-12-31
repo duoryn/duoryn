@@ -8,7 +8,7 @@
 // For each request it opens a connection inside of the server. One end is a connection of its own,
 // and the other one a client of the pool like any other, so nothing is special about its requests.
 // This client has no TLS. The stage of its keys is 9, and behind that, at +32, stands the visitor,
-// whose address and TLS are those of the request. Word +80 of the first end has the number of the
+// whose address and TLS are those of the request, and at +40 the time at which it came in. Word +80 of the first end has the number of the
 // other one.
 
 // Before serveHttp: hand over visitors with HTTP/2 instead of refusing them.
@@ -167,17 +167,20 @@ fn __openInside(visitor: Int) -> Int {
     __fill(__vault(fd), 0, 256)
     __store(__vault(fd) + 24, 9)
     __store(__vault(fd) + 32, visitor)
+    __store(__vault(fd) + 40, __nanos())
     __store(__recordAt(table, own) + 80, fd + __word(e + 8) * 4294967296)
     __httpMark()
     __httpWait(fd, e, __word(table + 16) + __slowTicks())
     return __success(id, 0)
 }
 
-// The next request on such a connection belongs to this visitor.
+// The next request on such a connection belongs to this visitor and has just come in.
 fn __moveInside(id: Int, visitor: Int) -> Bool {
     let e = __linkEntry(id)
     if e == 0 || __word(e + 80) == 0 || !__insideOpen(__word(e + 80)) { return false }
-    __store(__vault(__word(e + 80) % 4294967296) + 32, visitor)
+    let place = __vault(__word(e + 80) % 4294967296)
+    __store(place + 32, visitor)
+    __store(place + 40, __nanos())
     return true
 }
 

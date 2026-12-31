@@ -1432,6 +1432,105 @@ fn main() uses net, clock, console, workspace {
                 for one in clients:
                     one.close()
 
+    def test_when_a_request_arrived(self):
+        """requestArrived: the time of the last bytes, also behind a pause, with HTTP/2, TLS, a local socket and for messages."""
+        code = '''use http
+use http2
+use https
+
+fn age() -> Text uses net, clock { return intText((monotonicNanos() - requestArrived()) / 1000000) }
+
+fn handle(r: Request) -> Response uses net, clock {
+    if openSocket(r, "all") { return Response {} }
+    let first = age()
+    if r.path == "/hold" { holdRequests(monotonicNanos() + 400000000) }
+    if r.path == "/slow" { sleepMillis(300) }
+    if r.path == "/state" { return Response { body: intText(heldRequests()) + " " + intText(serverState().held) } }
+    return Response { body: "age " + first + " " + age() + " " }
+}
+
+fn message(m: Message) uses net, clock { let _ = sendSocket(m.socket, age()) }
+
+fn main() uses net, clock, console, args, files, random, connect, workspace {
+    print(listenOn(arg(0), 0)?)
+    if argCount() > 1 { useCertificate("good.pem", "good.key")? }
+    useHttp2(1)
+    serveHttp(handle, 2, 30, message)
+}
+
+test "outside of a server it is now" uses net, clock {
+    let before = monotonicNanos()
+    assert(requestArrived() >= before && handle(Request { path: "/" }).status == 200)
+    assert(heldRequests() == 0)
+}'''
+        def ages(answer): return [int(n) for n in re.search(rb"age (\d+) (\d+) ", answer).groups()]
+        def get(path): return b"GET " + path + b" HTTP/1.1\r\nHost: a\r\n\r\n"
+        def near(value, wanted): self.assertTrue(wanted - 12 <= value <= wanted + 250, (value, wanted))
+        def both(early, late):
+            """The one that came 300 ms earlier has waited so much longer, and nobody longer than the pause and a little."""
+            self.assertTrue(200 < early - late < 420 and late >= 0 and early < 900, (early, late))
+        app = self.build(code)
+        self.assertEqual(subprocess.run([DUO, "test", self.dir / "app.duo"], capture_output=True).returncode, 0)
+        self.certificate("root", section="authority")
+        self.certificate("good", "root")
+        local = str(self.dir / "app.sock")
+        for place, secure in (("127.0.0.1", False), ("127.0.0.1", True), ("unix:" + local, False)):
+            with self.subTest((place, secure)), subprocess.Popen([app, place, *["tls"] * secure], cwd=self.dir, stdout=subprocess.PIPE) as proc, contextlib.ExitStack() as clients:
+                clients.callback(proc.kill)
+                port = int(proc.stdout.readline())
+                trust = ssl.create_default_context(cafile=str(self.dir / "root.pem"))
+                trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
+                def connect():
+                    if place == "127.0.0.1": raw = socket.create_connection(("127.0.0.1", port), 10)
+                    else:
+                        raw = socket.socket(socket.AF_UNIX)
+                        raw.settimeout(10)
+                        raw.connect(local)
+                    return clients.enter_context(trust.wrap_socket(raw, server_hostname="localhost") if secure else raw)
+                def ask(one, path):
+                    one.sendall(get(path))
+                    return one.recv(4096)
+                one, two, three, control = (connect() for _ in range(4))
+                for any_one in (one, two, three, control): near(ages(ask(any_one, b"/"))[0], 0)
+                # What the handler itself takes counts as well, for the system knows the time and nobody notes it.
+                if place == "127.0.0.1":
+                    first, later = ages(ask(one, b"/slow"))
+                    near(first, 0)
+                    near(later, 300)
+                # The head comes in two parts, and the time is that of the second one.
+                two.sendall(get(b"/")[:-2])
+                time.sleep(.3)
+                two.sendall(b"\r\n")
+                near(ages(two.recv(4096))[0], 0)
+                # A pause of 400 ms: one waits all of it, the other one the last quarter.
+                ask(control, b"/hold")
+                one.sendall(get(b"/"))
+                time.sleep(.3)
+                two.sendall(get(b"/"))
+                both(ages(one.recv(4096))[0], ages(two.recv(4096))[0])
+                # The next request on this connection has not waited.
+                near(ages(ask(one, b"/"))[0], 0)
+                self.assertEqual(ask(three, b"/state").rsplit(b"\r\n", 1)[1], b"0 0")
+                if secure or place != "127.0.0.1": continue
+                with http2_client.Client(port) as many:
+                    r = random.Random(1)
+                    near(ages(many.answer(many.ask(r, "/")).body)[0], 0)
+                    # A body that takes its time does not count as waiting.
+                    slow = many.ask(r, "/", "POST", end=False)
+                    many.body(slow, b"ab", end=False)
+                    time.sleep(.3)
+                    many.body(slow, b"cd")
+                    near(ages(many.answer(slow).body)[0], 0)
+                    ask(control, b"/hold")
+                    early = many.ask(r, "/")
+                    time.sleep(.3)
+                    late = many.ask(r, "/")
+                    both(ages(many.answer(early).body)[0], ages(many.answer(late).body)[0])
+                talk, stream, _ = self.join(port, "a")
+                talk.sendall(self.frame(1, b"x"))
+                near(int(self.next_frame(stream)[1]), 0)
+                talk.close()
+
     def test_requests_wait_for_a_time(self):
         """holdRequests: no request begins before its time, and everything else goes on. The last call counts."""
         code = '''use http
@@ -4051,6 +4150,22 @@ fn main() {
 }
 """))
         self.assertNotIn(b"E505", fine.stderr + fine.stdout)
+
+    def test_own_files_with_the_name_of_a_module(self):
+        """lint tells that use loads the module of the library, also when every name is in both, and not for the file itself."""
+        own = "fn nextRun(a: Text) -> Text { return a }\nfn parseCron(a: Text) -> Text { return a }\n"
+        main = "use %s\nfn main() { print(parseCron(\"* * * * *\").isOk()) }\n"
+        for name, files, said in (("beside", {"cron.duo": own, "main.duo": main % "cron"}, "main.duo:1:5  E505  this loads the module cron of the library and not your own file, write use ./cron for your own cron.duo"),
+                                  ("alias", {"cron.duo": own, "main.duo": "use cron as c\nfn main() { print(c.parseCron(\"* * * * *\").isOk()) }\n"}, "main.duo:1:5  E505  this loads the module cron"),
+                                  ("alone", {"main.duo": main % "cron"}, None),
+                                  ("program", {"cron.duo": own + "fn main() { }\n", "main.duo": main % "cron"}, None),
+                                  ("local", {"cron.duo": own, "main.duo": "use ./cron\nfn main() { print(parseCron(\"a\") + nextRun(\"b\")) }\n"}, None)):
+            path = self.sources(name, files)
+            self.cli("check", path)
+            text = self.cli("lint", path, status=1 if said else 0).stderr.decode()
+            if said: self.assertIn(said, text)
+            else: self.assertNotIn("E505", text)
+        self.assertNotIn("E505", self.cli("lint", self.sources("itself", {"cron.duo": main % "cron"}).parent / "cron.duo").stderr.decode())
 
     def test_decimals_from_floats(self):
         source = """use decimal
@@ -19684,6 +19799,7 @@ fn main() {
                 ({**both, "main.duo": "use orders\nfn main() { orders.nothing() }\n"}, "main.duo:2:20  E205  the module orders has no nothing"),
                 ({"main.duo": "use math\nfn main() { print(math.sqrt(2.0)) }\n"}, "main.duo:2:24  E205  the module math has no sqrt, write sqrt(...) without a module"),
                 ({"math.duo": "fn own() { }\n", "main.duo": "use math\nfn main() { own() }\n"}, "main.duo:2:13  E205  unknown function: own, write use ./math for your own math.duo"),
+                ({"cron.duo": "fn nextRun(a: Text) -> Text { return a }\n", "main.duo": "use cron\nfn main() { print(nextRun(\"a\")) }\n"}, "for your own cron.duo"),
                 ({"math.duo": "fn own() { }\n", "main.duo": "use math\nfn main() { math.own() }\n"}, "main.duo:2:18  E205  the module math has no own, write use ./math for your own math.duo"),
                 ({"main.duo": "use folder/x\nfn main() { }\n"}, "main.duo:1:5  E110  cannot resolve module folder/x, there is no /DIR/folder/x.duo"),
                 ({"f/a.duo": "use other\n", "main.duo": "use f/a\nfn main() { }\n"}, "f/a.duo:1:5  E110  cannot resolve module other, there is no /DIR/f/other.duo and no /DIR/other.duo"),

@@ -132,7 +132,7 @@ fn wrongArguments(f: Int, args: Int, count: Int) uses workspace, console {
     }
     if readsExact(f) { way = ", decimal takes a Text, an Int or a Float" }
     if unnamed(f) { stop("E206 wrong arguments to " + nameAt(cursor()) + ": got " + typeList(args, count) + ", it is a " + functionTypeText(workGet(givenOf(f) + 5)) + way) }
-    stop("E206 wrong arguments to " + fullName(workGet(f)) + ": got " + typeList(args, count) + ", it is declared as " + signatureText(f) + way)
+    stop("E206 wrong arguments to " + fullName(workGet(f)) + ": got " + typeList(args, count) + ", it is declared as " + signatureText(f) + way + ownTwinText(f))
 }
 
 // Whether a function only makes another type of its value.

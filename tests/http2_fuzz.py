@@ -6,6 +6,7 @@ cut frames, leave in the middle, and processes of the server are killed.
 """
 import argparse
 import collections
+import contextlib
 from pathlib import Path
 import os
 import random
@@ -110,6 +111,15 @@ def children(pid):
     return [int(line) for line in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
 
 
+@contextlib.contextmanager
+def ended(server):
+    """A test that fails does not wait for its server."""
+    try: yield
+    except BaseException:
+        server.kill()
+        raise
+
+
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--seed", type=int, default=1)
@@ -119,9 +129,14 @@ def main():
     r, stop, counts = random.Random(options.seed), threading.Event(), collections.Counter()
     with tempfile.TemporaryDirectory() as folder:
         subprocess.run([HERE.parent / "duoryn", "build", HERE / "http2.duo", "-o", Path(folder) / "server"], check=True, stdout=subprocess.DEVNULL)
-        with open(Path(folder) / "log", "w+") as log, subprocess.Popen([Path(folder) / "server"], stdout=subprocess.PIPE, stderr=log) as server:
+        with open(Path(folder) / "log", "w+") as log, subprocess.Popen([Path(folder) / "server"], stdout=subprocess.PIPE, stderr=log) as server, ended(server):
             port = int(server.stdout.readline())
-            def sockets(): return sum(os.readlink(entry).startswith("socket:") for entry in Path(f"/proc/{server.pid}/fd").iterdir() if entry.is_symlink())
+            def sockets():
+                """The sockets of the server. It can close one while they are counted."""
+                count = 0
+                for entry in Path(f"/proc/{server.pid}/fd").iterdir():
+                    with contextlib.suppress(FileNotFoundError): count += os.readlink(entry).startswith("socket:")
+                return count
             time.sleep(1)
             usual = sockets()
             threads = [threading.Thread(target=good, args=(random.Random(r.random()), port, stop, counts, options.kill)) for _ in range(4)]
@@ -142,7 +157,7 @@ def main():
                 last = sockets()
                 if last <= usual: break
                 time.sleep(0.2)
-            else: raise AssertionError(f"{last} sockets stay open, and {usual} are usual")
+            else: raise AssertionError(f"{last} sockets stay open, and {usual} are usual. " + subprocess.run(["ss", "-tanp", f"( sport = :{port} or dport = :{port} )"], capture_output=True, text=True).stdout[:3000])
             with c.Client(port) as one: assert one.answer(one.ask(r, "/end-check")).body == b"GET /end-check 0 127.0.0.1 plain"
             server.send_signal(signal.SIGTERM)
             assert server.wait(12) == 0

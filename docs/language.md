@@ -877,6 +877,30 @@ fn main() uses workspace, net, clock {
 
 Requests that have begun go on, and so do answers that come later, functions of `runEvery` and WebSockets. The server also accepts new connections. Afterwards those that waited begin in the order in which they came, and one that comes meanwhile stands behind them. The last call counts, whoever makes it: a later time makes the pause longer, an earlier one shorter, and 0 ends it. When the server is asked to stop, the pause ends by itself. It is meant for milliseconds: for a pause of seconds an answer with the status 503 is better, because the client then knows about it.
 
+When more come than may begin, the line grows. `requestArrived()` tells when a request came in, so a handler can refuse the ones that have waited too long. Here nobody waits longer than 200 milliseconds for an answer:
+
+```duoryn
+use http
+
+const LONGEST = 200000000
+
+fn handle(_req: Request) -> Response uses net, clock {
+    if monotonicNanos() - requestArrived() > LONGEST {
+        return Response { status: 503, body: "too many requests, try again soon" }
+    }
+    // The next requests begin in 5 milliseconds.
+    holdRequests(monotonicNanos() + 5000000)
+    return Response { body: "hello" }
+}
+
+fn main() uses net, clock {
+    listen(8080)?
+    serveHttp(handle, 8)
+}
+```
+
+A refused request takes no turn, so the line soon gets short again. Ask at the beginning of the handler: when the client sends its next request early, the time is that of the last bytes. `heldRequests()` tells how many wait at this moment, and `serverState().held` does so for a page about the server.
+
 ### Large uploads
 
 Usually a handler begins when the whole body of a request is there, up to 1 MiB or what `bodyLimit` says. For large files and long streams it can read the body itself while it comes in. A rule in `main` says for which requests:

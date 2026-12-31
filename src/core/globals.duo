@@ -48,6 +48,8 @@ const __USES = 8388608 // from here on the word of a file counts its changes
 const __INPUT_BUFFER = 268438936 // the request in work
 const __BODY_SIZE = 268502456 // what the head says about the length of its body
 const __INPUT_SIZE = 268439016 // bytes in INPUT_BUFFER, also of the next request
+const __FROM_LINE = 268502544 // 1 when the event in work stood in the line of those that wait, see queues.duo
+const __TOLD = 268502072 // 128 bytes that the kernel tells about a connection
 const __VISITORS_PASS = 268502464 // 1 when the module http2 takes over visitors
 const __TRAILERS = 268502400 // 1 when HEADER_LINES has headers for the end of an answer
 const __BODY_BUFFER = 268438944 // the head of a request whose body still comes
@@ -236,7 +238,6 @@ const __COUNTERS = 268439152 // the table that all workers share
 const __COUNTER_FREE = 268499952 // the free cell that a search found
 
 // websocket.duo
-const __TOLD = 268502072 // 128 bytes that the kernel tells about a connection
 const __MASK = 268439176 // the mask of a client, twice
 const __SOCKET_SENT = 268500544 // bytes that this run of the function sent
 

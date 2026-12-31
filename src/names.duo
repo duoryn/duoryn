@@ -149,6 +149,14 @@ fn completeUse(at: Int) -> Bool uses workspace {
     return !(named(token(i + 1), "as") && line(i + 1) == line(at) && (!canName(token(i + 2)) || line(i + 2) != line(at)))
 }
 
+// A module of the library goes before an own file with its name, also when every name that the
+// program uses is in both. Only lint and the editor tell it.
+fn lintModule(file: Int, target: Int) uses workspace, console {
+    let name = spelling(workGet(target + 4))
+    if workGet(target + 5) != 2 || standardFile(file) || ("/" + pathOf(file)).endsWith("/" + name + ".duo") { return }
+    warn("E505 this loads the module " + name + " of the library and not your own file, write use ./" + name + " for your own " + name + ".duo")
+}
+
 // use NAME, use folder/NAME or use ../folder/NAME, and each with as OTHER.
 // Returns the last token of the line.
 fn loadModule(file: Int, at: Int) -> Int uses workspace, files, console {
@@ -185,6 +193,7 @@ fn loadModule(file: Int, at: Int) -> Int uses workspace, files, console {
         problem("E211 another module is called " + spelling(word) + " here, write use " + path + " as " + otherWordFor(path, id))
         return skipUse(at)
     }
+    if workGet(69) == 1 || workGet(48) == 1 { lintModule(file, target) }
     if known == 0 {
         let load = noteSpace(5)
         workSet(load + 4, workGet(EDGE_USES))
@@ -239,7 +248,8 @@ fn moduleFile(file: Int, id: Int, path: Text) -> Int uses workspace, files, cons
             if known == 0 { known = addModule(place, embedded.asBytes(), id, 1) }
             if !standardFile(file) && workGet(known + 5) == 1 {
                 match ordinaryFile(folderOf(file) + path + ".duo", 16777216) {
-                    Ok(own) { workSet(known + 5, 2) }
+                    // A program is no module, whatever its name is.
+                    Ok(own) { if own != embedded.asBytes() && own.indexOf("fn main(".asBytes()) == own.len { workSet(known + 5, 2) } }
                     Err(ignored) {}
                 }
             }
@@ -831,6 +841,14 @@ fn ownFileText(file: Int) -> Text uses workspace {
         load = workGet(load)
     }
     return ""
+}
+
+// The same for a function of such a module, which the own file can have as well.
+fn ownTwinText(f: Int) -> Text uses workspace {
+    let file = fileAt(begin(workGet(f + 15)))
+    if workGet(file + 5) != 2 { return "" }
+    let name = spelling(workGet(file + 4))
+    return ", write use ./" + name + " for your own " + name + ".duo"
 }
 
 fn privateEntry(id: Int) -> Bool uses workspace {

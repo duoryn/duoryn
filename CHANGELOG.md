@@ -4,7 +4,15 @@
 
 Not released yet.
 
+Programs for 0.20.0 build as they are, with two exceptions that the compiler names:
+
+- `together` and `togetherMap` are now names of the language, so a function of your own needs another one.
+- `use kafka` now loads the module of the standard library, also when a `kafka.duo` of your own lies beside the program. Write `use ./kafka` for yours. An error about a name that the library does not have says so, and `duoryn lint` finds the other cases. The same goes for `certificates`, `grpc`, `hpack`, `http2`, `http2line`, `mqtt`, `protobuf` and `unpack`.
+
+What is new:
+
 - **`holdRequests(until)` lets new requests wait without a process.** No worker of the server begins with a request before this time of `monotonicNanos()`, and the requests wait in their connections. Afterwards they begin in the order in which they came. Everything else goes on: requests that have begun, answers that come later, functions of `runEvery` and WebSockets. Until now a program with a limit for requests had to let each one above it sleep in its handler, which takes a process for each.
+- `requestArrived()` tells when a request came in, so a handler can refuse with 503 what has waited too long. It works with HTTP/1.1, HTTP/2 and TLS and costs a request nothing that does not ask. `heldRequests()` and `serverState().held` tell how many `holdRequests` lets wait. [An example](docs/language.md#a-pause-for-new-requests).
 - **A handler can read a request body while it comes in**, so an upload may have any size and needs little memory. `bodyInParts(req => req.path == "/upload")` says for which requests, and `receiveBody(262144, 10000)?` gives the next part. The answer can begin before the body has ended. [The guide](docs/language.md#large-uploads) has an example.
 - `sendTrailer(name, value)` adds a header behind an answer in parts, for example a checksum.
 - **The server speaks HTTP/2.** `useHttp2(2)` from the new module `http2` before `serveHttp` is all, and handlers stay as they are. A browser then asks for all parts of a page at once over one connection. [The guide](docs/language.md#http2) tells the limits.

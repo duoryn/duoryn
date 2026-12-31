@@ -1070,6 +1070,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int, isFirst: Bool) {
     let phase = __word(e + 24)
     // The client before this one may have left the rest of a record.
     __store(__TLS_REST_SIZE, 0)
+    __store(__FROM_LINE, if isFirst { 1 } else { 0 })
     if phase == 5 { __httpLinger(fd, e) return }
     if phase == 6 {
         __lineLeft()
@@ -1173,6 +1174,7 @@ fn __httpServe(fd: Int, e: Int, callback: Int, isFirst: Bool) {
         }
         if ready == 0 { __httpIdle(fd, e) return }
         turns += 1
+        __store(__FROM_LINE, 0)
         // Other clients go first now.
         if turns == 64 || __lineStands() || __requestsHeld() { __httpNextTurn(fd, e, input + from, ready) return }
         __copy(input, input + from, ready)
