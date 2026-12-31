@@ -48,11 +48,11 @@ Duoryn is for programs that should be safe, fast, small and easy to check, wheth
 | | Duoryn | C++, Drogon | Rust, axum | Zig, httpz |
 | --- | ---: | ---: | ---: | ---: |
 | Of fifteen typical mistakes go on as if nothing was wrong | 0 | 12 | 7 | 4 |
-| Memory with 1,000 waiting clients | 4.7 MiB | 13.5 MiB | 17.8 MiB | 21.3 MiB |
-| 99 of 100 answers arrive within | 0.32 ms | 0.77 ms | 0.60 ms | 0.66 ms |
-| Requests per second on four processors | 221,500 | 203,964 | 186,084 | 198,490 |
-| From a change to a finished program | 0.02 s | 7.0 s | 1.9 s | 19.8 s |
-| Size of the program | 0.13 MB | 0.15 MB and 25 MB of libraries | 0.87 MB | 0.58 MB |
+| Memory with 1,000 waiting clients | 4.9 MiB | 13.5 MiB | 17.9 MiB | 21.4 MiB |
+| 99 of 100 answers arrive within | 0.31 ms | 0.78 ms | 0.59 ms | 0.59 ms |
+| Requests per second on four processors | 225,791 | 210,673 | 186,593 | 220,688 |
+| From a change to a finished program | 0.02 s | 7.1 s | 1.8 s | 20.2 s |
+| Size of the program | 0.21 MB | 0.15 MB and 25 MB of libraries | 0.87 MB | 0.58 MB |
 
 For now, programs for hardware, native programs for other systems than Linux and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
 
