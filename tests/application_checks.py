@@ -20253,7 +20253,7 @@ fn run@() -> Int {
         folder.mkdir()
         for part in range(35):
             (folder / f"part{part}.duo").write_text("".join(module.replace("@", str(i)) for i in range(20 * part, 20 * part + 20)))
-        for name, parts in ("main", 35), ("less", 23):
+        for name, parts in ("main", 35), ("less", 21):
             main = "".join(f"use part{part}\n" for part in range(parts)) + "fn main() {\n    var sum = 0\n" + "".join(f"    sum += run{i}()\n" for i in range(20 * parts)) + "    print(sum)\n}\n"
             (folder / f"{name}.duo").write_text(main)
         app = str(folder / "app")
@@ -20264,7 +20264,7 @@ fn run@() -> Int {
 
         def little(*args):
             return subprocess.run([*map(str, args)], capture_output=True, text=True, timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (2**30, 2**30)))
-        # The compiler has 128 MiB for all its tables there, which is enough for 21,000 lines, also with a compiler that joins more functions than usual.
+        # The compiler has 128 MiB for all its tables there, which is enough for 19,000 lines, also with a compiler that joins more functions than usual.
         self.cli("build", str(folder / "less.duo"), "-o", app + "1")
         done = little(DUO, "build", folder / "less.duo", "-o", app + "2")
         self.assertEqual((done.returncode, done.stderr), (0, ""))

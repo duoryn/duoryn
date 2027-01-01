@@ -2241,6 +2241,7 @@ fn openPopup(name: Text) uses workspace {
 
 /// Close what is open: popups, menus and lists.
 fn closePopup() uses workspace {
+    if uiNow.menus.len == 0 { return }
     var u = takeUi()
     u.menus = []
     u.again = true
