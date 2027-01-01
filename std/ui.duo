@@ -16,8 +16,9 @@ use window
 ///         end()
 ///     }
 ///
-/// Only what differs from the picture before is drawn. All sizes are points. Tables and
-/// trees are in the module `uitable`, and dialogs for files in `uifiles`.
+/// Only what differs from the picture before is drawn. All sizes are points. Tables are
+/// in the module `uitable`, tabs, sliders and fields for numbers and days in `uiparts`, and
+/// dialogs for files in `uifiles`.
 ///
 /// Everything that decides how the controls look and move. Nothing of it is fixed in them,
 /// so a package can bring a design of its own as one value of this record.
@@ -366,7 +367,8 @@ private fn plainInk(_text: Text, _from: Int, _to: Int) -> List<Ink> uses none { 
 
 /// How an entry of a menu looks.
 record Item {
-    /// The key that does the same at any time, such as "Control+s" or "F5".
+    /// The key that does the same while the menu is closed, such as "Control+s" or "F5". In
+    /// a `contextMenu` it does so while its control has the keys.
     key: Text = ""
     icon: Text = ""
     /// With a tick in front, or with a dot when it is one of several.
@@ -657,9 +659,11 @@ private record Ui {
     gone: List<Text> = []
     menuX: Float = 0.0
     menuY: Float = 0.0
-    // The lowest layer that can be used, and who had the focus before it came.
+    // The lowest layer that can be used, and the dialogs and popups up to it. True when the
+    // last round of a test is over.
     floor: Int = 0
-    before: List<Text> = []
+    floors: List<Floor> = []
+    over: Bool = false
     query: Text = ""
     // The control whose words are shown, where they stand, until when, and for which one the
     // user has sent them away.
@@ -882,6 +886,15 @@ fn lastPicture() -> Image uses workspace {
 /// What the clipboard of a test holds.
 fn clipboardText() -> Text uses workspace { return uiNow.clip }
 
+/// Give a text to the clipboard: `if button("Copy") { setClipboard(text)? }`.
+fn setClipboard(text: Text) -> Result<Bool> uses connect, workspace {
+    if uiNow.window.id != UNSEEN { return copyText(uiNow.window, text) }
+    var u = takeUi()
+    u.clip = text
+    uiNow = u
+    return Ok(true)
+}
+
 private fn takeUi() -> Ui uses workspace { return exchange(uiNow, NO_UI) }
 
 /// The theme of the window.
@@ -889,6 +902,7 @@ fn theme() -> Theme uses workspace { return uiNow.theme }
 
 /// Give the program other colors or sizes, for example those of `plainTheme(true)`.
 fn useTheme(new: Theme) uses connect, workspace {
+    if new == uiNow.theme { return }
     var u = takeUi()
     u = themed(u, new)
     // What came before in this round has the old colors, so there is one more.
@@ -918,6 +932,8 @@ fn picture() -> Result<Bool> uses clock, connect, workspace {
     if uiNow.window.id == -1 { return Err("openUi comes before the first picture") }
     if uiOuter.len > 0 { return Err("another window has no end()") }
     var u = takeUi()
+    // A test goes on with a round of its own, unless the program has described one.
+    if u.over && u.nodes.len == 1 { u.nodes = [] }
     if u.nodes.len > 0 {
         if u.open.len != 1 || u.off > 0 { return Err(if u.open.len > 0 { "a row, column, menu or list has no end()" } else { "there is one end() too much" }) }
         u = arranged(tellNotices(u))
@@ -1002,8 +1018,7 @@ fn picture() -> Result<Bool> uses clock, connect, workspace {
     uiOthers = all
     goes = goes && !u.closed
     u.closed = false
-    // A test goes on later with a round of its own.
-    if tested && !goes { u.nodes = [] }
+    u.over = tested && !goes
     uiNow = u
     return Ok(goes)
 }
@@ -1431,7 +1446,7 @@ private fn keyed(before: Ui, key: Key) -> Ui {
         let step = if from == ids.len { if key.shift { ids.len - 1 } else { 0 } } else { from + (if key.shift { ids.len - 1 } else { 1 }) }
         if ids.len > 0 {
             u = focused(u, ids[step % ids.len])
-            if floor < u.floor { u.before = u.before.map(_id => u.focus) }
+            if floor < u.floor { for i in 0..u.floors.len { u.floors[i].before = u.focus } }
             // All of a field is selected, so that typing replaces it.
             if u.edits.has(u.focus) && !u.targets[u.places[u.focus]].many {
                 var e = u.edits[u.focus]
@@ -1668,9 +1683,12 @@ fn uiEvent() -> Option<Event> uses workspace { return uiNow.event }
 fn holdsControl() -> Bool uses workspace { return uiNow.control }
 fn holdsShift() -> Bool uses workspace { return uiNow.shift }
 
+private fn insideRound(u: Ui) { assert(u.open.len > 0, "what a window shows is described inside of `while picture()? { }`, after openUi") }
+
 private fn added(before: Ui, node: Node) -> Ui {
     var u = before
     if u.off > 0 { return u }
+    insideRound(u)
     let parent = u.open[u.open.len - 1]
     var new = node
     if new.look.gap < 0.0 { new.look.gap = u.theme.sizes.gap }
@@ -1701,6 +1719,7 @@ private fn added(before: Ui, node: Node) -> Ui {
 // A name for what has none: its text and the box around it, and a number when there is one
 // like it already.
 private fn named(before: Ui, kind: Text, text: Text) -> Text {
+    insideRound(before)
     let id = kind + " " + text + " " + intText(before.nodes[before.open[before.open.len - 1]].key)
     let same = before.names.getOr(id, 0)
     return if same == 0 { id } else { id + " " + intText(same + 1) }
@@ -1959,8 +1978,8 @@ private fn isDown(u: Ui, id: Text) -> Bool { return u.heldKey == id || u.touched
 
 private fn moves(u: Ui) -> Bool { return u.theme.motion.on && (!u.calm || u.theme.motion.always && u.window.id != UNSEEN) }
 
-/// A row that the user can click. It has the name so that it stays the same one while
-/// others come and go, and ends with `end()`.
+/// A row that the user can click. It has a name of its own among all rows, so that it stays
+/// the same one while others come and go, and ends with `end()`.
 fn rowButton(name: Text, look: Look) -> Bool uses workspace {
     var u = takeUi()
     let id = "row " + name
@@ -2168,7 +2187,7 @@ fn dialog(look: Look) uses workspace {
     var u = takeUi()
     var seen = panel(u.theme, look)
     if look.shadows.len == 0 { seen.shadows = u.theme.shadows.dialog }
-    u = opened(u, Node { kind: Kind.Box, look: seen, spot: Spot.Middle, scrolls: true, id: "popup dialog " + intText(u.nodes[u.open[u.open.len - 1]].key) })
+    u = opened(u, Node { kind: Kind.Box, look: seen, spot: Spot.Middle, scrolls: true, id: named(u, "popup dialog", "") })
     uiNow = u
 }
 
@@ -2213,6 +2232,7 @@ private fn floating(t: Theme, look: Look) -> Look {
 
 /// Open the `popup` with this name.
 fn openPopup(name: Text) uses workspace {
+    if uiNow.menus.contains("at " + name) { return }
     var u = takeUi()
     u = menuOpened(u, "at " + name)
     u.pickFirst = !u.byHand
@@ -3291,6 +3311,7 @@ fn keyIn(name: Text) -> Key uses workspace {
 
 /// Let the keys go to this field. Its cursor stays where it was.
 fn focusField(name: Text) uses workspace {
+    if uiNow.focus == "field " + name { return }
     var u = takeUi()
     u = focused(u, "field " + name)
     var e = u.edits.getOr(u.focus, Edit {})
@@ -3306,9 +3327,11 @@ fn selectIn(name: Text, from: Int, to: Int) uses workspace {
     var u = takeUi()
     u = focused(u, "field " + name)
     var e = u.edits.getOr(u.focus, Edit {})
-    e.asked = [max(0, from), max(0, to)]
+    if e.mark != from || e.at != to || e.asked.len > 0 {
+        e.asked = [max(0, from), max(0, to)]
+        u.again = true
+    }
     u.edits.put(u.focus, e)
-    u.again = true
     uiNow = u
 }
 
@@ -3972,8 +3995,7 @@ private fn arranged(before: Ui) -> Ui {
     u.listed = false
     var overs = [Over { id: "", layer: 0, modal: false, part: 1.0, goes: false, shapes: [] }]
     var clips = emptyList<Option<Frame>>()
-    var floor = 0
-    var inner = 0
+    var floors = emptyList<Floor>()
     var fades = emptyList<Fade>()
     for i in 0..nodes.len {
         // Boxes that let something through end with the last one in them.
@@ -3983,8 +4005,7 @@ private fn arranged(before: Ui) -> Ui {
             nodes[i] = spotted(u, nodes[i], frameOf(nodes[nodes[i].anchor]), whole)
             let id = nodes[i].id
             let modal = match nodes[i].spot { Middle { true } else { false } }
-            if modal { floor = nodes[i].layer }
-            if id.startsWith("popup at ") || id.startsWith("popup pick ") { inner = nodes[i].layer }
+            if modal || id.startsWith("popup at ") || id.startsWith("popup pick ") { floors.push(Floor { id: id, layer: nodes[i].layer, popup: !modal }) }
             u = ease(u, id, true)
             overs.push(Over { id: id, layer: nodes[i].layer, modal: modal, part: u.eases.getOr(id, 1.0), goes: false, shapes: [] })
             u.targets.push(Target { id: id, frame: frameOf(nodes[i]), whole: frameOf(nodes[i]), layer: nodes[i].layer, focus: false })
@@ -4087,7 +4108,7 @@ private fn arranged(before: Ui) -> Ui {
         }
     }
     if u.pick != "" && !u.places.has(u.pick) { u.pick = neighbour(u, old, u.pick, false) }
-    u = floored(u, max(inner, floor), inner > floor)
+    u = floored(u, floors)
     if u.focus != "" && !u.listed && !(u.places.has(u.focus) && u.targets[u.places[u.focus]].focus) {
         let next = neighbour(u, old, u.focus, true)
         if next != u.focus { u = focused(u, next) u.again = true }
@@ -4327,26 +4348,40 @@ private fn spotted(u: Ui, before: Node, by: Frame, whole: Frame) -> Node {
     return node
 }
 
-// What lies below a dialog or a popup cannot be used. The focus goes into it, and back to
-// where it was when it closes.
-private fn floored(before: Ui, floor: Int, popup: Bool) -> Ui {
+// What lies on top of the rest, and who had the keys before it came.
+private record Floor { id: Text, layer: Int, popup: Bool, before: Text = "" }
+
+// The keys go into a dialog or a popup that has come, and back when it has gone.
+private fn floored(before: Ui, now: List<Floor>) -> Ui {
     var u = before
-    if floor > u.floor {
-        // The program may have sent it there already.
-        u.before.push(if layerAt(u, u.focus) >= floor { u.left } else { u.focus })
-        if layerAt(u, u.focus) < floor {
-            var first = ""
-            for t in u.targets { if first == "" && takesKeys(t) && t.layer == floor { first = t.id } }
-            // Entries have no focus of their own, so it stays where the popup belongs.
-            if first != "" || !popup { u.focus = first }
-        }
-        u.again = true
-    } else if floor < u.floor {
-        u.focus = u.before[if floor == 0 { 0 } else { u.before.len - 1 }]
-        u.before = if floor == 0 { [] } else { u.before.slice(0, u.before.len - 1) }
+    let were = u.floors
+    u.floors = []
+    var back = None<Text>()
+    for old in were {
+        if now.any(floor => floor.id == old.id) {
+            // What lay below may have gone first, as a menu that has opened a dialog.
+            u.floors.push(Floor { id: old.id, layer: old.layer, popup: old.popup, before: back.getOr(old.before) })
+            back = None
+        } else if back == None { back = Some(old.before) }
+    }
+    if back != None {
+        u.focus = back.getOr("")
         u.again = true
     }
-    u.floor = floor
+    for floor in now {
+        if u.floors.any(old => old.id == floor.id) { continue }
+        // The program may have sent them there already.
+        let there = layerAt(u, u.focus) >= floor.layer
+        u.floors.push(Floor { id: floor.id, layer: floor.layer, popup: floor.popup, before: if there { u.left } else { u.focus } })
+        if !there {
+            var first = ""
+            for t in u.targets { if first == "" && takesKeys(t) && t.layer == floor.layer { first = t.id } }
+            // Entries have no focus of their own, so it stays where the popup belongs.
+            if first != "" || !floor.popup { u.focus = first }
+        }
+        u.again = true
+    }
+    u.floor = if now.len > 0 { now[now.len - 1].layer } else { 0 }
     return u
 }
 

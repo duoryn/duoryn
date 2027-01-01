@@ -2835,7 +2835,7 @@ fn main() uses clock, connect, console, env, files, workspace {
             words(results[i], Type { grow: 1.0 })
             end()
             contextMenu()
-            if item("Copy") { copyText(uiWindow(), results[i])? }
+            if item("Copy") { setClipboard(results[i])? }
             if itemWith("Remove", Item { danger: true, key: "Delete", off: results.len == 1 }) { gone = i }
             end()
         }

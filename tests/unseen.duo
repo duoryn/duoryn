@@ -3,6 +3,7 @@ use draw
 use font
 use png
 use ui
+use uiparts
 use window
 
 // A window of one's own: a count, a name and a button that looks as the program wants.
@@ -457,4 +458,107 @@ test "from right to left a text stands at the right, also when it wraps" uses cl
         let p = lastPicture()
         for x in 0..200 { for y in 10..50 { assert(colorAt(p, x, y) == colorAt(p, 0, 0)) } }
     }
+}
+
+test "a dialog that a menu opens has the keys until it closes" uses clock, connect, env, files, workspace {
+    for from in ["menu", "context"] {
+        openUnseen(Unseen {})?
+        act([if from == "menu" { Act.Click("File") } else { Act.RightClick("field name") }, Act.Click("Ask"), Act.Type("new"), Act.Press("Tab"), Act.Press("Enter"), Act.Type("!")])
+        var asks = false
+        var name = ""
+        var word = ""
+        while picture()? {
+            menuBar()
+            menu("File")
+            if item("Ask") { asks = true }
+            end()
+            end()
+            name = field("name", name, Entry {})
+            if from == "context" {
+                contextMenu()
+                if item("Ask") { asks = true }
+                end()
+            }
+            if asks {
+                dialog(Look {})
+                word = field("word", word, Entry {})
+                if button("Close") { asks = false }
+                end()
+            }
+        }
+        // Behind the dialog the keys go back to who had them.
+        assert(!asks && word == "new" && name == (if from == "context" { "!" } else { "" }))
+    }
+}
+
+test "a program can ask before it closes" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Happen(Event.Close), Act.Click("Stay"), Act.Happen(Event.Close), Act.Click("Close anyway")])
+    var asks = false
+    var stayed = 0
+    while true {
+        if !picture()? {
+            assert(!asks)
+            asks = true
+        }
+        label("Work")
+        if asks {
+            dialog(Look {})
+            if button("Stay") {
+                asks = false
+                stayed += 1
+            }
+            if button("Close anyway") { break }
+            end()
+        }
+    }
+    assert(stayed == 1)
+}
+
+test "the same wish in every round lets the window rest" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Type("x")])
+    var rounds = 0
+    var text = "ab"
+    while picture()? {
+        rounds += 1
+        assert(rounds < 50)
+        useTheme(plainTheme(true))
+        text = field("text", text, Entry {})
+        focusField("text")
+        let _ = button("Open")
+        openPopup("more")
+        if popup("more", Look {}) {
+            label("More")
+            end()
+        }
+    }
+    assert(text == "abx" || text == "xab")
+}
+
+test "a button can copy, and a field takes it" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Click("Copy"), Act.Click("field text"), Act.Press("Control+v")])
+    var text = ""
+    while picture()? {
+        if button("Copy") { setClipboard("Grüße")? }
+        text = field("text", text, Entry {})
+    }
+    assert(text == "Grüße" && clipboardText() == "Grüße")
+}
+
+test "a number goes to the next step, and an empty day opens at one that can be chosen" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Click("field n"), Act.Press("Up"), Act.Press("Up"), Act.Press("Down"), Act.Click("field day"), Act.Press("Down")])
+    var n = 2.5
+    var seen = emptyList<Float>()
+    var day = ""
+    while picture()? {
+        let now = numberField("n", n, Range { from: 1.0, to: 10.0, step: 1.0 })
+        if now != n { seen.push(now) }
+        n = now
+        day = dateField("day", day, Days { from: "2950-03-04" })
+    }
+    assert(seen == [3.0, 4.0, 3.0])
+    assert(lastTexts().contains("March 2950"))
 }

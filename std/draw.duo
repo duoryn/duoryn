@@ -129,7 +129,8 @@ fn imageOf(width: Int, height: Int, pixels: Bytes) -> Result<Image> {
     return Ok(Image { width: width, height: height, levels: levels })
 }
 
-/// The color of one pixel of a picture, as `rgb` gives it.
+/// The color of one pixel of a picture, as `rgb` gives it. Where something shines through,
+/// red, green and blue are already as much darker as they cover less.
 fn colorAt(image: Image, x: Int, y: Int) -> Int { return image.levels[0].numberAt(4 * (y * image.width + x), 4) }
 
 // Two of the four bytes of a pixel, with room between them.
@@ -160,8 +161,8 @@ record Painter {
 /// How much of each pixel something covers, from 0 to 255, and where it starts.
 record Mask { x: Int, y: Int, width: Int, height: Int, cover: Bytes }
 
-/// A color of red, green and blue from 0 to 255.
-fn rgb(red: Int, green: Int, blue: Int) -> Int { return 4278190080 + 65536 * red + 256 * green + blue }
+/// A color of red, green and blue from 0 to 255. Anything outside is taken as the nearer end.
+fn rgb(red: Int, green: Int, blue: Int) -> Int { return 4278190080 + 65536 * max(0, min(255, red)) + 256 * max(0, min(255, green)) + max(0, min(255, blue)) }
 
 /// The same color, of which only this part from 0.0 to 1.0 covers what lies below.
 fn faded(color: Int, part: Float) -> Int {
@@ -1013,6 +1014,7 @@ fn lineLetters(p: Painter, font: Int, size: Float, text: Text) -> List<Letter> {
     var glyphBefore = 0
     var usedBefore = -1
     var characterBefore = 0
+    assert(font < p.fonts.len, "a Painter draws text with the fonts in its field `fonts`, such as openFont(path, 400), and there is no font " + intText(font))
     let main = p.fonts[font]
     let scale = size / main.units
     while at < data.len {

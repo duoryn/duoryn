@@ -124,6 +124,7 @@ The program starts in `demo/src/main.duo`. The compiler carries the [standard mo
 | `./duoryn test examples/parallel.duo` | Failure and cancellation in parallel work |
 | `./duoryn run examples/blocks.duo` | Copies that share memory until one of them changes |
 | `./duoryn run examples/ai.duo` | A dot product and a ReLU activation |
+| `./duoryn run examples/tasks.duo` | A list of things to do in a window |
 | `./duoryn run examples/gallery.duo` | A window with every button, list, menu and table of the library |
 | `./duoryn run examples/notebook.duo -- notes` | Notes in a window, kept as files of a folder |
 | `./duoryn explain examples/future.duo --memory` | What the compiler knows about the memory of a program |

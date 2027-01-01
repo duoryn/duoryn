@@ -217,7 +217,7 @@ fn numberField(name: Text, value: Float, range: Range) -> Float uses clock, conn
     end()
     end()
     if stepsTo != 0.0 && !range.off {
-        now = stepped(now + stepsTo * range.step, range)
+        now = stepped(if stepped(now, range) == now { now + stepsTo * range.step } else { now + 0.5 * stepsTo * range.step }, range)
         keepDraft(name, "", "")
     } else { keepDraft(name, text, shortFloat(now)) }
     return now
@@ -264,7 +264,9 @@ fn dateField(name: Text, value: Text, days: Days) -> Text uses clock, connect, w
     let opens = buttonWith("", Push { icon: "M4 6h16v14H4z M4 10h16 M8 3v5 M16 3v5", off: days.off })
     end()
     if (opens || keyIn(name).name == "Down") && !days.off {
-        partDay = dayIn(now).getOr(unixMillis() / DAY * DAY)
+        let today = isoDate(unixMillis())
+        // Without a day yet it opens at the one nearest to today.
+        partDay = dayIn(now).getOr(dayIn(if days.from > today { days.from } else if days.to != "" && days.to < today { days.to } else { today }).getOr(0))
         openPopup("date " + name)
         focusControl("days " + name)
     }

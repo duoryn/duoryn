@@ -123,7 +123,7 @@ fn main() uses args, clock, connect, env, files, workspace {
         note.name = field("name " + note.file, note.name, Entry { hint: "Name", grow: 1.0 })
         if buttonWith("Save", Push { main: true, off: !isChanged(note) }) { saves = true }
         if button("Copy") {
-            copyText(uiWindow(), note.text)?
+            setClipboard(note.text)?
             told = "The text is on the clipboard"
         }
         if buttonWith("Delete", Push { danger: true, off: note.file == "" }) { deletes = true }

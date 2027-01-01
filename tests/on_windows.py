@@ -87,8 +87,15 @@ def window(folder):
     found = []
     until(lambda: found.append(user.FindWindowW(None, "Trial")) or found[-1], "no window")
     until(lambda: lines, "the program says nothing")
-    user.SetForegroundWindow(found[-1])
-    time.sleep(1)
+    user.GetForegroundWindow.restype = wintypes.HWND
+
+    def front():
+        """A new user of Windows 11 gets questions about privacy, the menu and the search above all windows."""
+        if user.GetForegroundWindow() == found[-1]: return True
+        for name in "WWAHost.exe", "SearchHost.exe", "StartMenuExperienceHost.exe": subprocess.run(["taskkill", "/f", "/im", name], capture_output=True)
+        time.sleep(1)
+        click(250, -12)
+        return user.GetForegroundWindow() == found[-1]
 
     def click(x, y):
         at = wintypes.POINT(x, y)
@@ -106,6 +113,8 @@ def window(folder):
         for one in held: user.keybd_event(one, 0, 2, 0)
         time.sleep(0.1)
     try:
+        time.sleep(1)
+        until(front, "another window stays in front")
         click(100, 75)
         for letter in "ANNA": key(ord(letter))
         until(lambda: lines[-1].startswith("anna|"), "typing")

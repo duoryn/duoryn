@@ -35,6 +35,7 @@ fn readPng(data: Bytes, most: Int) -> Result<Image> {
         }
         at += 12 + size
     }
+    if packed.len == 0 { return Err("the PNG file ends too early") }
     // Seven passes over some of the pixels each, or one over all of them.
     let passes = if data[28] == 1 { [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] } else { [[0, 0, 1, 1]] }
     let bits = channels * depth

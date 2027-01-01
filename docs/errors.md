@@ -15,7 +15,6 @@ The message names what has to stand here and what stands there instead. When a l
 | `P { x: 1 y: 2 }` | `P { x: 1, y: 2 }` |
 | `if ready print(1)` | `if ready { print(1) }` |
 | `if ready and late { }` | `if ready && late { }` |
-| `for i, item in items { }` | `for i in 0..items.len { }` and `items[i]` |
 | `let pair = (1, 2)` | a record with two fields |
 | `Ok(value) => { }` | `Ok(value) { }` |
 
