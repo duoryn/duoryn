@@ -1,0 +1,378 @@
+/// Keyboards and mice at USB, for controllers with the interface xHCI, which every computer of the last ten years has.
+/// A hub between them and the computer is not looked into.
+///
+/// The controller and this driver talk through rings in memory: entries of 16 bytes, where one side writes and the
+/// other reads. The lowest bit of the last word of an entry changes its value with each turn of the ring and shows
+/// which entries are new.
+use pci
+
+/// What happened: a key by the number that a keyboard at the old plug sends too, or a move of the mouse in points with
+/// the buttons that are down (1 left, 2 right, 4 in the middle).
+enum UsbNews { Key(number: Int, down: Bool) Mouse(right: Int, down: Int, buttons: Int) }
+
+private const ENTRIES = 256
+
+private record Ring { start: Int, at: Int = 0, turn: Int = 1 }
+
+private record Plug { slot: Int, port: Int, ring: Ring, ends: List<End> }
+
+// One that tells of itself: the keys of a keyboard (1) or the moves of a mouse (2)
+private record End { kind: Int, number: Int, size: Int, ring: Ring, data: Int, last: Bytes }
+
+private record Controller { base: Int, run: Int, bells: Int, ports: Int, wide: Int, spaces: Int, commands: Ring, events: Ring, plugs: List<Plug> = [], waiting: List<List<Int>> = [], answer: List<Int> = [] }
+
+private var controllers: List<Controller> = []
+
+// The numbers of USB from 4 on, as those of the old plug
+private const KEYS: List<Int> = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 0, 70, 0, 82, 71, 73, 83, 79, 81, 77, 75, 80, 72, 69, 53, 55, 74, 78, 28, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82, 83, 86]
+private const HELD: List<Int> = [29, 42, 56, 91, 29, 54, 56, 92]
+
+/// Start every controller. It gives how many there are.
+fn usbStart() -> Result<Int> uses clock, machine, workspace {
+    for d in devices() { if d.kind == 0x0C0330 { controllers = controllers + [started(wake(d))?] } }
+    return Ok(controllers.len)
+}
+
+/// What has happened since the last call. Ask a hundred times in a second, so that no key waits.
+fn usbNews() -> List<UsbNews> uses clock, machine, workspace {
+    var news = emptyList<UsbNews>()
+    var all = exchange(controllers, [])
+    for i in 0..all.len {
+        var c = taken(all[i])
+        while c.waiting.len > 0 {
+            let event = c.waiting[0]
+            c.waiting = c.waiting.slice(1)
+            // Somebody has put something in or taken it out.
+            if event[3] / 1024 % 64 == 34 { c = looked(c, event[0] / 16777216) }
+            if event[3] / 1024 % 64 == 32 {
+                let slot = event[3] / 16777216
+                let number = event[3] / 65536 % 32
+                for p in 0..c.plugs.len {
+                    if c.plugs[p].slot != slot { continue }
+                    for e in 0..c.plugs[p].ends.len {
+                        var end = c.plugs[p].ends[e]
+                        let code = event[2] / 16777216
+                        if end.number != number || code != 1 && code != 13 { continue }
+                        let told = deviceBytes(end.data, end.size)
+                        news = news + meant(end, told)
+                        end.last = told
+                        end.ring = asked(end.ring, end.data, end.size)
+                        deviceWrite(c.bells + 4 * slot, 4, number)
+                        c.plugs[p].ends[e] = end
+                    }
+                }
+            }
+            c = taken(c)
+        }
+        all[i] = c
+    }
+    controllers = all
+    return news
+}
+
+private fn meant(end: End, told: Bytes) -> List<UsbNews> {
+    var news = emptyList<UsbNews>()
+    if end.kind == 2 {
+        if told.len >= 3 { news.push(UsbNews.Mouse(signed(told[1]), signed(told[2]), told[0] % 8)) }
+        return news
+    }
+    if told.len < 8 || told[2] == 1 { return news }
+    for i in 0..8 {
+        let now = bitAnd(shiftRight(told[0], i), 1)
+        if now != bitAnd(shiftRight(end.last[0], i), 1) { news.push(UsbNews.Key(HELD[i], now == 1)) }
+    }
+    for i in 2..8 { if end.last[i] > 3 && !has(told, end.last[i]) { news.push(UsbNews.Key(keyOf(end.last[i]), false)) } }
+    for i in 2..8 { if told[i] > 3 && !has(end.last, told[i]) { news.push(UsbNews.Key(keyOf(told[i]), true)) } }
+    return news
+}
+
+private fn keyOf(number: Int) -> Int { return if number - 4 < KEYS.len { KEYS[number - 4] } else { 0 } }
+
+private fn has(told: Bytes, number: Int) -> Bool {
+    for i in 2..8 { if told[i] == number { return true } }
+    return false
+}
+
+private fn signed(n: Int) -> Int { return if n > 127 { n - 256 } else { n } }
+
+// ---- The controller ----
+
+private fn started(base: Int) -> Result<Controller> uses clock, machine, workspace {
+    let first = deviceRead(base, 4)
+    let sizes = deviceRead(base + 4, 4)
+    let more = deviceRead(base + 8, 4)
+    let facts = deviceRead(base + 16, 4)
+    let run = base + deviceRead(base + 24, 4) / 32 * 32
+    takeOver(base, facts / 65536 * 4)
+    let at = base + first % 256
+    // Stop it, and begin from nothing.
+    deviceWrite(at, 4, 0)
+    until(at + 4, 1, 1)?
+    deviceWrite(at, 4, 2)
+    until(at, 2, 0)?
+    until(at + 4, 2048, 0)?
+    let slots = sizes % 256
+    deviceWrite(at + 56, 4, slots)
+    let spaces = deviceMemory(8 * (slots + 1))?
+    // Pages that the controller wants for itself
+    let count = more / 2097152 % 32 * 32 + more / 134217728
+    if count > 0 {
+        let page = 4096 * (deviceRead(at + 8, 4) % 65536)
+        let list = deviceMemory(8 * count)?
+        // One more, so that each can begin at a multiple of its size
+        let room = (deviceMemory(page * (count + 1))? + page - 1) / page * page
+        for i in 0..count { deviceWrite(list + 8 * i, 8, room + page * i) }
+        deviceWrite(spaces, 8, list)
+    }
+    setWide(at + 48, spaces)
+    let commands = ring()?
+    setWide(at + 24, commands.start + 1)
+    let events = Ring { start: deviceMemory(16 * ENTRIES)? }
+    let table = deviceMemory(64)?
+    deviceWrite(table, 8, events.start)
+    deviceWrite(table + 8, 8, ENTRIES)
+    deviceWrite(run + 40, 4, 1)
+    setWide(run + 56, events.start)
+    setWide(run + 48, table)
+    deviceWrite(at, 4, 1)
+    until(at + 4, 1, 0)?
+    var c = Controller { base: at, run: run, bells: base + deviceRead(base + 20, 4) / 4 * 4, ports: sizes / 16777216, wide: if facts / 4 % 2 == 1 { 64 } else { 32 }, spaces: spaces, commands: commands, events: events }
+    sleepMillis(100)
+    for port in 1..c.ports + 1 { c = looked(c, port) }
+    return Ok(c)
+}
+
+// The firmware gives the controller away, and is not called for it any more.
+private fn takeOver(base: Int, first: Int) uses clock, machine {
+    var at = base + first
+    while at != base {
+        let word = deviceRead(at, 4)
+        if word % 256 == 1 {
+            deviceWrite(at, 4, bitOr(word, 16777216))
+            let _ = until(at, 65536, 0)
+            deviceWrite(at + 4, 4, 0xE0000000)
+        }
+        let step = word / 256 % 256 * 4
+        if step == 0 { return }
+        at += step
+    }
+}
+
+// Wait up to a second for a bit.
+private fn until(at: Int, bit: Int, value: Int) -> Result<Bool> uses clock, machine {
+    for _ in 0..1000 {
+        if deviceRead(at, 4) / bit % 2 == value { return Ok(true) }
+        sleepMillis(1)
+    }
+    return Err("the controller for USB does not answer")
+}
+
+private fn ring() -> Result<Ring> uses machine {
+    let start = deviceMemory(16 * ENTRIES)?
+    // The last entry leads back to the first one.
+    deviceWrite(start + 16 * (ENTRIES - 1), 8, start)
+    return Ok(Ring { start: start })
+}
+
+private fn put(r: Ring, value: Int, size: Int, kind: Int) -> Ring uses machine {
+    let at = r.start + 16 * r.at
+    deviceWrite(at, 8, value)
+    deviceWrite(at + 8, 4, size)
+    deviceWrite(at + 12, 4, kind + r.turn)
+    var after = r
+    after.at += 1
+    if after.at == ENTRIES - 1 {
+        deviceWrite(r.start + 16 * after.at + 12, 4, 6 * 1024 + 2 + r.turn)
+        after.at = 0
+        after.turn = 1 - r.turn
+    }
+    return after
+}
+
+// A register with 8 bytes. Not every controller takes them at once.
+private fn setWide(at: Int, value: Int) uses machine {
+    deviceWrite(at, 4, value % 4294967296)
+    deviceWrite(at + 4, 4, value / 4294967296)
+}
+
+// Take what the controller has written for us.
+private fn taken(before: Controller) -> Controller uses machine {
+    var c = before
+    while true {
+        let at = c.events.start + 16 * c.events.at
+        let last = deviceRead(at + 12, 4)
+        if last % 2 != c.events.turn { break }
+        c.waiting.push([deviceRead(at, 4), deviceRead(at + 4, 4), deviceRead(at + 8, 4), last])
+        c.events.at += 1
+        if c.events.at == ENTRIES {
+            c.events.at = 0
+            c.events.turn = 1 - c.events.turn
+        }
+        setWide(c.run + 56, c.events.start + 16 * c.events.at + 8)
+    }
+    return c
+}
+
+// Wait for the answer to an order (33), or to a request to the device in this slot (32). Its first number says how it
+// went, 1 is good. What else comes stays for later.
+private fn answered(before: Controller, kind: Int, slot: Int) -> Controller uses clock, machine {
+    var c = before
+    c.answer = [0, 0]
+    for _ in 0..1000 {
+        c = taken(c)
+        for i in 0..c.waiting.len {
+            let last = c.waiting[i][3]
+            if last / 1024 % 64 == kind && (kind == 33 || last / 16777216 == slot && last / 65536 % 32 == 1) {
+                c.answer = [c.waiting[i][2] / 16777216, last / 16777216]
+                c.waiting = c.waiting.slice(0, i) + c.waiting.slice(i + 1)
+                return c
+            }
+        }
+        sleepMillis(1)
+    }
+    return c
+}
+
+private fn ordered(before: Controller, value: Int, kind: Int) -> Controller uses clock, machine {
+    var c = before
+    c.commands = put(c.commands, value, 0, kind)
+    deviceWrite(c.bells, 4, 0)
+    return answered(c, 33, 0)
+}
+
+// ---- What is plugged in ----
+
+private fn looked(before: Controller, port: Int) -> Controller uses clock, machine {
+    var c = before
+    let at = c.base + 1024 + 16 * (port - 1)
+    let state = deviceRead(at, 4)
+    // Writing a 1 takes back the notes about changes, and only those bits that stay may be written otherwise.
+    deviceWrite(at, 4, bitOr(bitAnd(state, 0x0E00C3E0), 0x00FE0000))
+    let known = c.plugs.filter(p => p.port == port)
+    if state % 2 == 0 {
+        for p in known { c = ordered(c, 0, 10 * 1024 + p.slot * 16777216) }
+        c.plugs = c.plugs.filter(p => p.port != port)
+        return c
+    }
+    if known.len > 0 { return c }
+    if state / 2 % 2 == 0 {
+        deviceWrite(at, 4, bitAnd(state, 0x0E00C3E0) + 16)
+        if until(at, 2, 1).isErr() { return c }
+        sleepMillis(20)
+        deviceWrite(at, 4, bitOr(bitAnd(deviceRead(at, 4), 0x0E00C3E0), 0x00FE0000))
+    }
+    match plugged(c, port, deviceRead(at, 4) / 1024 % 16) {
+        Ok(now) { return now }
+        Err(_) { return c }
+    }
+}
+
+private fn plugged(before: Controller, port: Int, speed: Int) -> Result<Controller> uses clock, machine {
+    var c = ordered(before, 0, 9 * 1024)
+    if c.answer[0] != 1 { return Err("no slot") }
+    let slot = c.answer[1]
+    let space = deviceMemory(32 * c.wide)?
+    deviceWrite(c.spaces + 8 * slot, 8, space)
+    let wishes = deviceMemory(33 * c.wide)?
+    let data = deviceMemory(1024)?
+    var size = match speed { 3 { 64 } 1, 2 { 8 } else { 512 } }
+    var p = Plug { slot: slot, port: port, ring: ring()?, ends: [] }
+    deviceWrite(wishes + 4, 4, 3)
+    deviceWrite(wishes + c.wide, 4, speed * 1048576 + 134217728)
+    deviceWrite(wishes + c.wide + 4, 4, port * 65536)
+    let zero = wishes + 2 * c.wide
+    deviceWrite(zero + 4, 4, size * 65536 + 4 * 8 + 6)
+    deviceWrite(zero + 8, 8, p.ring.start + 1)
+    deviceWrite(zero + 16, 4, 8)
+    c = ordered(c, wishes, 11 * 1024 + slot * 16777216)
+    if c.answer[0] != 1 { return Err("no address") }
+    // A slow device says first how much it takes at once.
+    let start = told(c, p, 0x80, 6, 256, 0, data, 8)
+    c = start.c
+    p = start.p
+    if c.answer[0] != 1 { return Err("no description") }
+    if speed == 1 && deviceRead(data + 7, 1) != size {
+        size = deviceRead(data + 7, 1)
+        deviceWrite(wishes + 4, 4, 2)
+        deviceWrite(zero + 4, 4, size * 65536 + 4 * 8 + 6)
+        c = ordered(c, wishes, 13 * 1024 + slot * 16777216)
+    }
+    let whole = told(c, p, 0x80, 6, 512, 0, data, 1024)
+    c = whole.c
+    p = whole.p
+    let all = deviceBytes(data, 1024)
+    if c.answer[0] != 1 && c.answer[0] != 13 { return Err("no description") }
+    // Its parts follow each other, and each begins with its length and its kind.
+    var at = 0
+    var kind = 0
+    var part = 0
+    var parts = emptyList<Int>()
+    var highest = 1
+    var wanted = 1
+    while at + 7 < all.len && all[at] > 0 && at < all[2] + 256 * all[3] {
+        if all[at + 1] == 4 {
+            kind = if all[at + 5] == 3 && all[at + 6] == 1 && (all[at + 7] == 1 || all[at + 7] == 2) { all[at + 7] } else { 0 }
+            part = all[at + 2]
+        }
+        if all[at + 1] == 5 && kind > 0 && all[at + 2] > 128 && all[at + 3] % 4 == 3 {
+            let number = all[at + 2] % 16 * 2 + 1
+            let most = (all[at + 4] + 256 * all[at + 5]) % 2048
+            let end = End { kind: kind, number: number, size: min(most, 64), ring: ring()?, data: deviceMemory(64)?, last: bytes(64) }
+            let place = wishes + (number + 1) * c.wide
+            // How often it is asked: 2 to the power of this, times an eighth of a millisecond
+            var often = if speed > 2 { max(0, all[at + 6] - 1) } else { 3 }
+            if speed < 3 { while often < 10 && shiftLeft(1, often + 1) <= 8 * all[at + 6] { often += 1 } }
+            deviceWrite(place, 4, often * 65536)
+            deviceWrite(place + 4, 4, most * 65536 + 7 * 8 + 6)
+            deviceWrite(place + 8, 8, end.ring.start + 1)
+            deviceWrite(place + 16, 4, most * 65536 + most)
+            p.ends.push(end)
+            parts.push(part)
+            highest = max(highest, number)
+            wanted = bitOr(wanted, shiftLeft(1, number))
+            kind = 0
+        }
+        at += all[at]
+    }
+    if p.ends.len == 0 { return Err("neither a keyboard nor a mouse") }
+    deviceWrite(wishes + 4, 4, wanted)
+    deviceWrite(wishes + c.wide, 4, speed * 1048576 + highest * 134217728)
+    c = ordered(c, wishes, 12 * 1024 + slot * 16777216)
+    if c.answer[0] != 1 { return Err("no room") }
+    let chosen = told(c, p, 0, 9, all[5], 0, data, 0)
+    c = chosen.c
+    p = chosen.p
+    for i in 0..p.ends.len {
+        // The simple form of its messages, which is the same for all
+        let simple = told(c, p, 0x21, 11, 0, parts[i], data, 0)
+        c = simple.c
+        p = simple.p
+        p.ends[i].ring = asked(p.ends[i].ring, p.ends[i].data, p.ends[i].size)
+        deviceWrite(c.bells + 4 * slot, 4, p.ends[i].number)
+    }
+    c.plugs.push(p)
+    return Ok(c)
+}
+
+// Wait for the next message of this end.
+private fn asked(r: Ring, data: Int, size: Int) -> Ring uses machine { return put(r, data, size, 1024 + 32 + 4) }
+
+private record Told { c: Controller, p: Plug }
+
+// A request to the device itself, and its answer at `data`
+private fn told(c: Controller, before: Plug, kind: Int, name: Int, value: Int, index: Int, data: Int, size: Int) -> Told uses clock, machine {
+    var p = before
+    let reads = kind >= 128
+    p.ring = put(p.ring, kind + 256 * name + 65536 * value + 4294967296 * (index + 65536 * size), 8, 2048 + 64 + (if size == 0 { 0 } else { 196608 }))
+    if size > 0 { p.ring = put(p.ring, data, size, 3072 + (if reads { 65536 } else { 0 })) }
+    p.ring = put(p.ring, 0, 0, 4096 + 32 + (if reads && size > 0 { 0 } else { 65536 }))
+    deviceWrite(c.bells + 4 * p.slot, 4, 1)
+    var after = answered(c, 32, p.slot)
+    if after.answer[0] == 6 {
+        // It does not know this request. Its end stands still until somebody says where to go on.
+        after = ordered(after, 0, 14 * 1024 + 65536 + p.slot * 16777216)
+        after = ordered(after, p.ring.start + 16 * p.ring.at + p.ring.turn, 16 * 1024 + 65536 + p.slot * 16777216)
+        after.answer = [6, 0]
+    }
+    return Told { c: after, p: p }
+}

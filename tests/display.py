@@ -44,12 +44,24 @@ def press(name):
     for m in ms: fake(2, m)
     fake(2, c); fake(3, c)
     for m in ms[::-1]: fake(3, m)
+def inside(w):
+    req(15, 0, struct.pack('<I', w)); r = reply(); n = struct.unpack('<H', r[16:18])[0]
+    return struct.unpack('<%dI' % n, r[32:32+4*n])[::-1]
+def named(w):
+    # The window of a program below this one, or 0. A desktop puts its own frame around each.
+    req(16, 0, struct.pack('<Hxx', 12) + b'WM_PROTOCOLS'); ends = struct.unpack('<I', reply()[8:12])[0]
+    req(20, 0, struct.pack('<IIIII', w, ends, 0, 0, 1))
+    if struct.unpack('<I', reply()[8:12])[0]: return w
+    return next((n for n in map(named, inside(w)) if n), 0)
 def child():
     # The highest window that can be seen.
-    req(15, 0, struct.pack('<I', root)); r = reply(); n = struct.unpack('<H', r[16:18])[0]
-    for w in struct.unpack('<%dI' % n, r[32:32+4*n])[::-1]:
+    seen = []
+    for w in inside(root):
         req(3, 0, struct.pack('<I', w))
-        if reply()[26] == 2: return w
+        if reply()[26] == 2: seen.append(w)
+    for w in seen:
+        if n := named(w): return n
+    if seen: return seen[0]
     raise SystemExit('no window')
 a = sys.argv[2:]
 while a:
@@ -84,6 +96,29 @@ while a:
         own = struct.unpack('<I', st[4:8])[0] + 1; kind = atom(b'_XSETTINGS_SETTINGS')
         req(1, 0, struct.pack('<IIhhHHHHII', own, root, 0, 0, 1, 1, 0, 0, 0, 0)); req(18, 0, struct.pack('<IIIBxxxI', own, kind, kind, 8, len(data)) + data)
         req(22, 0, struct.pack('<III', own, atom(b'_XSETTINGS_S0'), 0)); req(43, 0); reply(); print('there', flush=True); time.sleep(600)
+    elif c == 'drag':
+        # Another program brings these addresses over the window: 'drag 40 50 drop file:///a', or 'leave' instead of 'drop'.
+        def atom(n): req(16, 0, struct.pack('<Hxx', len(n)) + n); return struct.unpack('<I', reply()[8:12])[0]
+        x, y, ends, text = int(a.pop(0)), int(a.pop(0)), a.pop(0), a.pop(0).encode(); to = child(); own = struct.unpack('<I', st[4:8])[0] + 2
+        A = {n: atom(n.encode()) for n in ('XdndEnter', 'XdndPosition', 'XdndStatus', 'XdndLeave', 'XdndDrop', 'XdndFinished', 'XdndSelection', 'XdndTypeList', 'XdndActionCopy', 'XdndAware', 'text/uri-list', 'A', 'B')}
+        req(20, 0, struct.pack('<IIIII', to, A['XdndAware'], 0, 0, 1)); aware = reply()
+        if struct.unpack('<I', aware[16:20])[0] == 0: print('takes nothing', flush=True); continue
+        req(1, 0, struct.pack('<IIhhHHHHII', own, root, 0, 0, 1, 1, 0, 0, 0, 0)); req(22, 0, struct.pack('<III', own, A['XdndSelection'], 0))
+        kinds = [A['A'], A['B'], 1, A['text/uri-list']]; req(18, 0, struct.pack('<IIIBxxxI', own, A['XdndTypeList'], 4, 32, 4) + struct.pack('<4I', *kinds))
+        def tell(kind, *words): req(25, 0, struct.pack('<II', to, 0) + struct.pack('<BBHII5I', 33, 32, 0, to, A[kind], *(words + (0,) * 5)[:5]))
+        def heard(kind):
+            while True:
+                r = rd(32)
+                if r[0] & 127 == 33 and struct.unpack('<I', r[8:12])[0] == A[kind]: return struct.unpack('<5I', r[12:32])
+                if r[0] == 30:
+                    asker, _, target, where = struct.unpack('<4I', r[12:28]); knows = target == A['text/uri-list']
+                    if knows: req(18, 0, struct.pack('<IIIBxxxI', asker, where, target, 8, len(text)) + text)
+                    req(25, 0, struct.pack('<II', asker, 0) + b'\x1f\0\0\0' + r[4:8] + r[12:24] + (r[24:28] if knows else bytes(4)) + bytes(8))
+        tell('XdndEnter', own, 5 << 24 | (1 if ends == 'drop' else 0), *([] if ends == 'drop' else [A['text/uri-list']]))
+        for step in range(3): tell('XdndPosition', own, 0, x - 2 + step << 16 | y, 0, A['XdndActionCopy']); status = heard('XdndStatus')
+        print('status', status[1] & 1, status[4] == A['XdndActionCopy'], flush=True); time.sleep(.3)
+        if ends == 'leave': tell('XdndLeave', own)
+        else: tell('XdndDrop', own); print('finished', heard('XdndFinished')[1], flush=True)
     elif c == 'focus': req(42, 1, struct.pack('<II', child(), 0))
     elif c == 'size': req(12, 0, struct.pack('<IHxxII', child(), 12, int(a.pop(0)), int(a.pop(0))))
     elif c == 'shot':

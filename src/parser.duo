@@ -29,6 +29,7 @@ fn primary() -> Int uses workspace, console {
             workSet(2, cursor() + 3)
             return constantValue(prepared)
         }
+        if named(id, "embed") && called(id) == 0 { return embedded() }
         return callArgs(id, 0, 0)
     }
     let p = lookup(id)

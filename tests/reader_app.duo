@@ -1,0 +1,40 @@
+/// Controls of every usual kind for tests/reader.py, which tells each change of them.
+use ui
+use uiparts
+
+fn main() uses clock, connect, console, env, files, workspace {
+    match app() { Ok(_) {} Err(reason) { print(reason) } }
+}
+
+fn app() -> Result<Bool> uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Reader", width: 500, height: 420 })?
+    var name = "Ann"
+    var word = ""
+    var loud = false
+    var size = 20.0
+    var count = 0
+    var last = ""
+    while picture()? {
+        column(Look { pad: 20.0, gap: 8.0 })
+        heading("Settings")
+        label("Count: " + intText(count))
+        name = field("name", name, Entry {})
+        word = field("word", word, Entry { secret: true })
+        loud = tick("Loud", loud)
+        size = slider("Size", size, Range { from: 0.0, to: 50.0, step: 5.0 })
+        if button("More") { count += 1 }
+        if count > 1 { label("Many") }
+        if count == 3 {
+            count = 4
+            notice("Saved")
+        }
+        // The desktop shows this one, and its button counts too.
+        if button("Outside") { print(noticeOutside("Done <b>", Outside { name: "film", text: "1 < 2 & more", buttons: ["Play"] })?) }
+        if outsideUsed("film") != "" { print("outside", outsideUsed("film"), outsideUsed("other") == "") }
+        end()
+        let now = [name, word, if loud { "loud" } else { "quiet" }, intText(size.toInt()), intText(count)].join("|")
+        if now != last { print(now) }
+        last = now
+    }
+    return Ok(true)
+}

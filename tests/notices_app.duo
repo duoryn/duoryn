@@ -1,0 +1,21 @@
+/// The part of a desktop that shows notices, for tests/reader.py: it answers each with its button.
+use dbus
+
+fn main() uses args, clock, connect, console, env, files, workspace {
+    if argCount() == 0 { return }
+    let bus = openBus("").getOr(Bus { id: -1, name: "" })
+    if !nameOnBus(bus, "org.freedesktop.Notifications").getOr(false) { print("no name") return }
+    while true {
+        match busNews(bus, 60000) {
+            Ok(news) {
+                for one in news {
+                    if one.name != "Notify" { continue }
+                    print([0, 3, 4].map(n => busTextOf(one.values[n])).join("|"), busItemsOf(one.values[5]).map(v => busTextOf(v)).join(","))
+                    let _ = answerBus(bus, one, Ok([busWord(7)]))
+                    let _ = signalBus(bus, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", [busWord(7), busText("button 0")])
+                }
+            }
+            Err(_) { return }
+        }
+    }
+}

@@ -1,0 +1,740 @@
+use dbus
+use draw
+use uibar
+use window
+
+/// What a control tells. The record `Says` of the module `ui` explains each of them.
+record Spoken {
+    role: Text = ""
+    name: Text = ""
+    value: Text = ""
+    on: Bool = false
+    partly: Bool = false
+    off: Bool = false
+    fixed: Bool = false
+    wrong: Bool = false
+    busy: Bool = false
+    opens: Bool = false
+    open: Bool = false
+    at: Int = 0
+    of: Int = 0
+    level: Int = 0
+    least: Float = 0.0
+    most: Float = 0.0
+    step: Float = 0.0
+    about: Text = ""
+    focused: Bool = false
+    frame: Frame = Frame { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+/// What a program shows, for people who have it read to them: each control of a window with
+/// its kind, its name, its value and its state. The screen readers of Linux get it over the
+/// protocol AT-SPI, which Orca speaks. `picture` does all of this by itself as soon as a
+/// reader runs, and nothing when there is none.
+///
+/// A control or a text in a window.
+record Piece {
+    /// Tells it from those beside it.
+    key: Text
+    /// The number of the piece around it, or -1 for the window.
+    parent: Int = -1
+    says: Spoken
+    id: Text = ""
+    secret: Bool = false
+    many: Bool = false
+    /// The cursor and the other end of what is selected, in bytes.
+    at: Int = 0
+    mark: Int = 0
+}
+
+/// A window with everything in it, in pixels.
+record Sight { window: Window, front: Bool, pieces: List<Piece> }
+
+/// What a reader wants from a control.
+enum Wish { Press Focus Write(text: Text) Select(at: Int, mark: Int) Keys(name: Text, count: Int) Answer(name: Text, button: Text) }
+
+record Wanted { window: Int, id: Text, frame: Frame, wish: Wish }
+
+// A piece with the number that the reader knows it by, its parent and its children.
+private record Item { number: Int, window: Int, piece: Piece, states: Int, parent: Int, children: List<Int> = [] }
+
+private record Reader {
+    address: Text = ""
+    user: Text = ""
+    // The bus of the desktop, which tells whether a reader runs, and the one of the readers.
+    session: Option<Bus> = None
+    bus: Option<Bus> = None
+    items: List<Item> = []
+    windows: List<Window> = []
+    numbers: Map<Text, Int> = emptyMap()
+    places: Map<Int, Int> = emptyMap()
+    next: Int = 1
+    // The notices on the desktop by their numbers.
+    told: Map<Int, Posted> = emptyMap()
+}
+
+
+private var uiReader: Reader = Reader {}
+
+private const ROOT: Text = "/org/a11y/atspi/accessible/root"
+private const THINGS: Text = "/org/a11y/atspi/accessible/"
+private const ATSPI: Text = "org.a11y.atspi."
+
+// The numbers of the states in AT-SPI.
+private const ACTIVE = 1
+private const BUSY = 3
+private const CHECKED = 4
+private const COLLAPSED = 5
+private const EDITABLE = 7
+private const ENABLED = 8
+private const EXPANDABLE = 9
+private const EXPANDED = 10
+private const FOCUSABLE = 11
+private const FOCUSED = 12
+private const MULTI_LINE = 17
+private const SELECTABLE = 22
+private const SELECTED = 23
+private const SENSITIVE = 24
+private const SHOWING = 25
+private const SINGLE_LINE = 26
+private const VISIBLE = 30
+private const INDETERMINATE = 32
+private const INVALID_ENTRY = 36
+private const SELECTABLE_TEXT = 38
+private const CHECKABLE = 41
+private const HAS_POPUP = 42
+private const READ_ONLY = 43
+
+// The states whose changes a reader hears, and their names.
+private const CHANGES: List<Int> = [1, 3, 4, 8, 10, 23, 24, 25, 30, 32, 36, 43]
+private const CHANGE_NAMES: List<Text> = ["active", "busy", "checked", "enabled", "expanded", "selected", "sensitive", "showing", "visible", "indeterminate", "invalid-entry", "read-only"]
+
+/// Keep the address of the desktop for later, when a reader begins.
+fn readerPlace() uses env, files, workspace {
+    let usual = environment("XDG_RUNTIME_DIR").getOr("")
+    let address = environment("DBUS_SESSION_BUS_ADDRESS").getOr(if usual == "" { "" } else { "unix:path=" + usual + "/bus" })
+    uiReader = Reader { address: if systemName() == "windows" { "" } else { address }, user: userNumber() }
+    barPlace(uiReader.address, uiReader.user)
+}
+
+/// What a notice on the desktop has besides its title, see `Outside` of the module `ui`.
+record Posted { name: Text, text: Text, buttons: List<Text>, urgent: Bool }
+
+/// The work of `noticeOutside`.
+fn desktopNotice(program: Text, title: Text, look: Posted) -> Result<Bool> uses clock, connect, workspace {
+    let _ = readerListens()
+    var r = exchange(uiReader, Reader {})
+    let said = match r.session { Some(bus) { noticeShown(bus, program, r.told, title, look) } None { Ok(0) } }
+    match said {
+        Ok(number) {
+            for n in r.told.keys() { if r.told[n].name == look.name { r.told.remove(n) } }
+            if number > 0 { r.told.put(number, look) }
+        }
+        Err(_) {}
+    }
+    uiReader = r
+    return Ok(said? > 0)
+}
+
+private const NOTICES: Text = "org.freedesktop.Notifications"
+
+private fn noticeShown(bus: Bus, program: Text, told: Map<Int, Posted>, title: Text, look: Posted) -> Result<Int> uses clock, connect, workspace {
+    if told.len() == 0 { hearBus(bus, "type='signal',interface='" + NOTICES + "'")? }
+    var before = 0
+    for n in told.keys() { if told[n].name == look.name { before = n } }
+    var buttons = [busText("default"), busText("")]
+    for i, button in look.buttons { buttons = buttons + [busText("button " + intText(i)), busText(button)] }
+    let hints = [BusValue.Pair(busText("urgency"), BusValue.Any(BusValue.Number("y", if look.urgent { 2 } else { 1 })))]
+    // Some desktops read a few tags in the text, so none may come from it.
+    let text = look.text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return match askBus(bus, BusCall { to: NOTICES, path: "/org/freedesktop/Notifications", of: NOTICES, name: "Notify", values: [busText(program), busWord(before), busText(""), busText(title), busText(text), BusValue.List("s", buttons), BusValue.List("{sv}", hints), busInt(-1)] }, 2000) {
+        Ok(values) { Ok(number(values, 0)) }
+        // A desktop without this service is no fault of the program.
+        Err(reason) { if reason.contains("ServiceUnknown") || reason.contains("not provided by any") { Ok(0) } else { Err(reason) } }
+    }
+}
+
+/// The connections whose news are for `readerNews`.
+fn readerBuses() -> List<Int> uses workspace {
+    var out = emptyList<Int>()
+    match uiReader.session { Some(bus) { out.push(bus.id) } None {} }
+    match uiReader.bus { Some(bus) { out.push(bus.id) } None {} }
+    return out + barBuses()
+}
+
+/// Whether somebody reads the windows, asked for the first time before the first picture.
+fn readerListens() -> Bool uses clock, connect, workspace {
+    if uiReader.address != "" && uiReader.session.isNone() {
+        var r = exchange(uiReader, Reader {})
+        let place = r.address
+        r.address = ""
+        match joinBus(place, r.user) {
+            Ok(bus) {
+                r.session = Some(bus)
+                let _ = hearBus(bus, "type='signal',path='/org/a11y/bus',interface='org.freedesktop.DBus.Properties'")
+                let _ = hearBus(bus, "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.Bus'")
+                r = looked(r, bus)
+            }
+            Err(_) {}
+        }
+        uiReader = r
+    }
+    return uiReader.bus.isSome()
+}
+
+// Join the readers when there are some, and leave when the last one has gone.
+private fn looked(before: Reader, session: Bus) -> Reader uses clock, connect, workspace {
+    var r = before
+    let desktop = BusCall { to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", of: "org.freedesktop.DBus", name: "NameHasOwner", values: [busText("org.a11y.Bus")] }
+    var on = false
+    // A question to a service that does not run would start it.
+    if first(askBus(session, desktop, 1000)).map(v => busNumberOf(v)).getOr(0) == 1 {
+        for name in ["IsEnabled", "ScreenReaderEnabled"] {
+            let asked = askBus(session, BusCall { to: "org.a11y.Bus", path: "/org/a11y/bus", of: "org.freedesktop.DBus.Properties", name: "Get", values: [busText("org.a11y.Status"), busText(name)] }, 1000)
+            on = on || first(asked).map(v => busNumberOf(v)).getOr(0) == 1
+        }
+    }
+    if on && r.bus.isNone() { r = joined(r, session).getOr(r) }
+    if !on { r = left(r) }
+    return r
+}
+
+private fn first(said: Result<List<BusValue>>) -> Option<BusValue> { return match said { Ok(values) { if values.len > 0 { Some(values[0]) } else { None } } Err(_) { None } } }
+
+private fn joined(before: Reader, session: Bus) -> Result<Reader> uses clock, connect, workspace {
+    var r = before
+    let address = busTextOf(askBus(session, BusCall { to: "org.a11y.Bus", path: "/org/a11y/bus", of: "org.a11y.Bus", name: "GetAddress" }, 1000)?[0])
+    let bus = joinBus(address, r.user)?
+    r.bus = Some(bus)
+    askBus(bus, BusCall { to: ATSPI + "Registry", path: ROOT, of: ATSPI + "Socket", name: "Embed", values: [thing(bus.name, ROOT)] }, 2000)?
+    return Ok(r)
+}
+
+private fn left(before: Reader) -> Reader uses connect, workspace {
+    var r = before
+    match r.bus { Some(bus) { closeBus(bus) } None {} }
+    r.bus = None
+    r.items = []
+    r.numbers = emptyMap()
+    r.places = emptyMap()
+    return r
+}
+
+private fn thing(name: Text, path: Text) -> BusValue { return BusValue.Group([busText(name), BusValue.Words("o", path)]) }
+
+private fn pathOf(item: Item) -> Text { return THINGS + intText(item.number) }
+
+// The kinds of `Says` with their numbers in AT-SPI.
+private fn kindOf(piece: Piece, around: Text) -> Int {
+    return match piece.says.role {
+        "window" { 23 }
+        "text", "tip" { if piece.says.role == "tip" { 64 } else if around == "row" { 56 } else { 29 } }
+        "button", "day", "control" { 43 }
+        "tick" { 7 }
+        "switch" { 130 }
+        "radio", "choice" { 44 }
+        "link" { 88 }
+        "field" { if piece.secret { 40 } else if piece.says.most > piece.says.least { 52 } else { 79 } }
+        "heading" { 83 }
+        "item" { if around == "popup" { 32 } else { 35 } }
+        "menu" { 33 }
+        "list" { 11 }
+        "row" { if around == "table" { 90 } else { 32 } }
+        "table" { 55 }
+        "column" { 57 }
+        "tree" { 65 }
+        "branch", "leaf" { 91 }
+        "tab" { 37 }
+        "slider" { 51 }
+        "progress" { 42 }
+        "notice" { 101 }
+        "calendar" { 5 }
+        "bar" { 50 }
+        "dialog" { 16 }
+        "picture" { 27 }
+        else { 39 }
+    }
+}
+
+private fn kindName(kind: Int) -> Text {
+    return match kind {
+        23 { "frame" }
+        64 { "tool tip" }
+        29 { "label" }
+        43 { "button" }
+        7 { "check box" }
+        130 { "switch" }
+        44 { "radio button" }
+        88 { "link" }
+        11 { "combo box" }
+        40 { "password text" }
+        52 { "spin button" }
+        79 { "entry" }
+        83 { "heading" }
+        32 { "list item" }
+        35 { "menu item" }
+        33 { "menu" }
+        56 { "table cell" }
+        90 { "table row" }
+        55 { "table" }
+        57 { "table column header" }
+        65 { "tree" }
+        91 { "tree item" }
+        37 { "page tab" }
+        51 { "slider" }
+        42 { "progress bar" }
+        101 { "notification" }
+        5 { "calendar" }
+        50 { "separator" }
+        16 { "dialog" }
+        27 { "image" }
+        39 { "panel" }
+        75 { "application" }
+        else { "panel" }
+    }
+}
+
+private fn bit(n: Int, on: Bool) -> Int { return if on { shiftLeft(1, n) } else { 0 } }
+
+private fn has(states: Int, n: Int) -> Bool { return bitAnd(shiftRight(states, n), 1) == 1 }
+
+private fn statesOf(piece: Piece) -> Int {
+    let s = piece.says
+    let seen = s.frame.width > 0.0 && s.frame.height > 0.0
+    let field = s.role == "field"
+    let ticks = s.role == "tick" || s.role == "switch" || s.role == "radio" || s.role == "choice"
+    let chosen = s.role == "row" || s.role == "item" || s.role == "tab" || s.role == "leaf" || s.role == "branch" || s.role == "day"
+    return bit(ENABLED, !s.off) + bit(SENSITIVE, !s.off) + bit(VISIBLE, true) + bit(SHOWING, seen) + bit(FOCUSABLE, piece.id != "" && !s.off) + bit(FOCUSED, s.focused) + bit(BUSY, s.busy) + bit(CHECKABLE, ticks) + bit(CHECKED, ticks && s.on) + bit(INDETERMINATE, s.partly) + bit(SELECTABLE, chosen) + bit(SELECTED, chosen && s.on) + bit(EXPANDABLE, s.opens) + bit(EXPANDED, s.opens && s.open) + bit(COLLAPSED, s.opens && !s.open) + bit(HAS_POPUP, s.role == "menu" || s.role == "list") + bit(EDITABLE, field && !s.fixed && !s.off) + bit(READ_ONLY, s.fixed) + bit(SINGLE_LINE, field && !piece.many) + bit(MULTI_LINE, piece.many) + bit(SELECTABLE_TEXT, field) + bit(INVALID_ENTRY, s.wrong)
+}
+
+// What can be read letter by letter.
+private fn contentOf(piece: Piece) -> Text { return match piece.says.role { "field", "list" { piece.says.value } "text", "heading" { piece.says.name } else { "" } } }
+
+private fn hasContent(piece: Piece) -> Bool { return piece.says.role == "field" || piece.says.role == "list" || piece.says.role == "text" || piece.says.role == "heading" }
+
+private fn hasNumber(piece: Piece) -> Bool { return piece.says.role == "progress" || piece.says.most > piece.says.least }
+
+// How many characters stand in front of a byte.
+private fn charactersTo(text: Text, at: Int) -> Int {
+    let data = text.asBytes()
+    var n = 0
+    for i in 0..min(at, data.len) { if bitAnd(data[i], 192) != 128 { n += 1 } }
+    return n
+}
+
+private fn bytesTo(letters: List<Text>, characters: Int) -> Int {
+    var at = 0
+    for i in 0..max(0, min(characters, letters.len)) { at += letters[i].len }
+    return at
+}
+
+/// Tell the readers what the windows show now. They hear only what has changed.
+fn readerShown(sights: List<Sight>) uses connect, workspace {
+    var r = exchange(uiReader, Reader {})
+    match r.bus {
+        Some(bus) {
+            let before = r.items
+            let placesBefore = r.places
+            r = numbered(r, sights)
+            match changesTold(r, bus, before, placesBefore) { Ok(_) {} Err(_) { r = left(r) } }
+        }
+        None {}
+    }
+    uiReader = r
+}
+
+private fn numbered(before: Reader, sights: List<Sight>) -> Reader uses connect, workspace {
+    var r = before
+    r.windows = sights.map(s => s.window)
+    r.items = []
+    r.places = emptyMap()
+    var numbers = emptyMap<Text, Int>()
+    for w, sight in sights {
+        let top = r.items.len
+        var names = ["window " + intText(sight.window.id)]
+        let size = Frame { x: 0.0, y: 0.0, width: toFloat(sight.window.width), height: toFloat(sight.window.height) }
+        let window = Piece { key: "", says: Spoken { role: "window", name: titleOf(sight.window), frame: size } }
+        r.items.push(Item { number: 0, window: w, piece: window, states: statesOf(window) + bit(ACTIVE, sight.front), parent: -1 })
+        for piece in sight.pieces {
+            names.push(names[piece.parent + 1] + "/" + piece.key)
+            let parent = top + piece.parent + 1
+            r.items[parent].children.push(r.items.len)
+            r.items.push(Item { number: 0, window: w, piece: piece, states: statesOf(piece), parent: parent })
+        }
+        for i, name in names {
+            let number = r.numbers.getOr(name, r.next)
+            if number == r.next { r.next += 1 }
+            numbers.put(name, number)
+            r.items[top + i].number = number
+            r.places.put(number, top + i)
+        }
+    }
+    r.numbers = numbers
+    return r
+}
+
+private fn event(bus: Bus, item: Item, kind: Text, name: Text, detail: Text, one: Int, two: Int, value: BusValue) -> Result<Bool> uses connect, workspace {
+    return signalBus(bus, pathOf(item), ATSPI + "Event." + kind, name, [busText(detail), busInt(one), busInt(two), BusValue.Any(value), BusValue.List("{sv}", [])])
+}
+
+private fn changesTold(r: Reader, bus: Bus, before: List<Item>, places: Map<Int, Int>) -> Result<Bool> uses connect, workspace {
+    let none = busInt(0)
+    // Which things are there comes first, then what has become of them, and the focus last.
+    for item in r.items {
+        let at = places.getOr(item.number, -1)
+        if at < 0 {
+            if item.parent < 0 {
+                signalBus(bus, ROOT, ATSPI + "Event.Object", "ChildrenChanged", [busText("add"), busInt(item.window), busInt(0), BusValue.Any(thing(bus.name, pathOf(item))), BusValue.List("{sv}", [])])?
+                event(bus, item, "Window", "Create", "", 0, 0, busText(item.piece.says.name))?
+            }
+            if item.piece.says.role == "notice" { event(bus, item, "Object", "Announcement", "", 1, 0, busText(item.piece.says.name))? }
+            continue
+        }
+        let old = before[at]
+        let now = item.children.map(n => r.items[n].number)
+        let was = old.children.map(n => before[n].number)
+        if now == was { continue }
+        for i, number in was { if !r.places.has(number) { event(bus, item, "Object", "ChildrenChanged", "remove", i, 0, thing(bus.name, THINGS + intText(number)))? } }
+        for i, number in now { if !places.has(number) { event(bus, item, "Object", "ChildrenChanged", "add", i, 0, thing(bus.name, THINGS + intText(number)))? } }
+    }
+    for item in r.items {
+        let at = places.getOr(item.number, -1)
+        let old = if at < 0 { item } else { before[at] }
+        let says = item.piece.says
+        if says.name != old.piece.says.name { event(bus, item, "Object", "PropertyChange", "accessible-name", 0, 0, busText(says.name))? }
+        if hasNumber(item.piece) && says.value != old.piece.says.value { event(bus, item, "Object", "PropertyChange", "accessible-value", 0, 0, BusValue.Real(parseFloat(says.value).getOr(0.0)))? }
+        let text = contentOf(item.piece)
+        let textBefore = contentOf(old.piece)
+        if text != textBefore && hasContent(item.piece) {
+            let a = textBefore.chars()
+            let b = text.chars()
+            var same = 0
+            while same < a.len && same < b.len && a[same] == b[same] { same += 1 }
+            var end = 0
+            while end < a.len - same && end < b.len - same && a[a.len - 1 - end] == b[b.len - 1 - end] { end += 1 }
+            if a.len - same - end > 0 { event(bus, item, "Object", "TextChanged", "delete", same, a.len - same - end, busText(a.slice(same, a.len - end).join("")))? }
+            if b.len - same - end > 0 { event(bus, item, "Object", "TextChanged", "insert", same, b.len - same - end, busText(b.slice(same, b.len - end).join("")))? }
+        }
+        if item.states != old.states {
+            for i, n in CHANGES { if has(item.states, n) != has(old.states, n) { event(bus, item, "Object", "StateChanged", CHANGE_NAMES[i], if has(item.states, n) { 1 } else { 0 }, 0, none)? } }
+            if has(item.states, ACTIVE) != has(old.states, ACTIVE) { event(bus, item, "Window", if has(item.states, ACTIVE) { "Activate" } else { "Deactivate" }, "", 0, 0, busText(says.name))? }
+            if has(old.states, FOCUSED) && !has(item.states, FOCUSED) { event(bus, item, "Object", "StateChanged", "focused", 0, 0, none)? }
+        }
+    }
+    for item in r.items {
+        let at = places.getOr(item.number, -1)
+        let fresh = at < 0 || !has(before[at].states, FOCUSED)
+        if has(item.states, FOCUSED) && fresh { event(bus, item, "Object", "StateChanged", "focused", 1, 0, none)? }
+        if at >= 0 && item.piece.says.role == "field" {
+            let old = before[at].piece
+            if old.at != item.piece.at { event(bus, item, "Object", "TextCaretMoved", "", charactersTo(item.piece.says.value, item.piece.at), 0, none)? }
+            if (old.at != old.mark || item.piece.at != item.piece.mark) && (old.at != item.piece.at || old.mark != item.piece.mark) { event(bus, item, "Object", "TextSelectionChanged", "", 0, 0, none)? }
+        }
+    }
+    return Ok(true)
+}
+
+/// Answer the questions of the readers, and give what they want to be done.
+fn readerNews() -> List<Wanted> uses clock, connect, workspace {
+    var out = emptyList<Wanted>()
+    var r = exchange(uiReader, Reader {})
+    match r.session {
+        Some(session) {
+            match busNews(session, 0) {
+                Ok(news) {
+                    if news.any(one => one.of != NOTICES) { r = looked(r, session) }
+                    for one in news {
+                        let n = number(one.values, 0)
+                        if one.of != NOTICES || !r.told.has(n) { continue }
+                        let look = r.told[n]
+                        if one.name == "ActionInvoked" && one.values.len > 1 {
+                            let key = busTextOf(one.values[1])
+                            let button = if key.startsWith("button ") { parseInt(key.slice(7)).getOr(-1) } else { -1 }
+                            out.push(Wanted { window: 0, id: "", frame: Frame { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, wish: Wish.Answer(look.name, if button >= 0 && button < look.buttons.len { look.buttons[button] } else { "open" }) })
+                        }
+                        if one.name == "NotificationClosed" { r.told.remove(n) }
+                    }
+                }
+                Err(_) { r.session = None }
+            }
+        }
+        None {}
+    }
+    match r.bus {
+        Some(bus) {
+            match busNews(bus, 0) {
+                Ok(news) {
+                    for call in news {
+                        if call.kind != BusKind.Call { continue }
+                        let said = answered(r, bus, call)
+                        if answerBus(bus, call, said.values).isErr() { break }
+                        out = out + said.wants
+                    }
+                }
+                Err(_) { r = left(r) }
+            }
+        }
+        None {}
+    }
+    uiReader = r
+    for choice in barNews() { out.push(Wanted { window: 0, id: "", frame: Frame { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, wish: Wish.Answer(BAR, choice) }) }
+    return out
+}
+
+/// The name under which the news of the bar come.
+const BAR: Text = "\u0000bar"
+
+private record Said { values: Result<List<BusValue>>, wants: List<Wanted> = [] }
+
+private fn fine(value: BusValue) -> Said { return Said { values: Ok([value]) } }
+
+private fn number(values: List<BusValue>, n: Int) -> Int { return if n < values.len { busNumberOf(values[n]) } else { 0 } }
+
+private fn answered(r: Reader, bus: Bus, call: BusMessage) -> Said uses connect, workspace {
+    if call.path == "/org/a11y/atspi/cache" && call.name == "GetItems" { return fine(BusValue.List("((so)(so)(so)iiassusau)", [])) }
+    let at = if call.path == ROOT { -1 } else { r.places.getOr(parseInt(call.path.slice(min(call.path.len, THINGS.len))).getOr(0), -2) }
+    if at == -2 { return Said { values: Err("this is not there any more") } }
+    if call.of == "org.freedesktop.DBus.Properties" {
+        let of = if call.values.len > 0 { busTextOf(call.values[0]) } else { "" }
+        let name = if call.values.len > 1 { busTextOf(call.values[1]) } else { "" }
+        match call.name {
+            "Get" { return match valueOf(r, bus, at, of, name) { Some(value) { fine(BusValue.Any(value)) } None { Said { values: Err("there is no " + name) } } } }
+            "GetAll" {
+                var pairs = emptyList<BusValue>()
+                for one in ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "ToolkitName", "Version", "ToolkitVersion", "AtspiVersion", "Id", "NActions", "CharacterCount", "CaretOffset", "MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue"] {
+                    match valueOf(r, bus, at, of, one) { Some(value) { pairs.push(BusValue.Pair(busText(one), BusValue.Any(value))) } None {} }
+                }
+                return fine(BusValue.List("{sv}", pairs))
+            }
+            "Set" {
+                if name == "CurrentValue" && at >= 0 && call.values.len > 2 { return Said { values: Ok([]), wants: stepsTo(r.items[at], realOf(call.values[2])) } }
+                return Said { values: Ok([]) }
+            }
+            else {}
+        }
+    }
+    return if at < 0 { rootSaid(r, bus, call) } else { itemSaid(r, bus, r.items[at], call) }
+}
+
+private fn realOf(value: BusValue) -> Float { return match value { Real(x) { x } Any(inner) { realOf(inner) } else { toFloat(busNumberOf(value)) } } }
+
+// A number changes with the keys Up and Down, as for everybody.
+private fn stepsTo(item: Item, wanted: Float) -> List<Wanted> {
+    let says = item.piece.says
+    if says.step <= 0.0 || says.off || says.fixed { return [] }
+    let steps = ((max(says.least, min(says.most, wanted)) - parseFloat(says.value).getOr(says.least)) / says.step).round().toInt()
+    return if steps == 0 { [] } else { [Wanted { window: item.window, id: item.piece.id, frame: says.frame, wish: Wish.Keys(if steps > 0 { "Up" } else { "Down" }, min(1000, steps.abs())) }] }
+}
+
+private fn rootSaid(r: Reader, bus: Bus, call: BusMessage) -> Said {
+    let windows = r.items.filter(item => item.parent < 0)
+    return match call.name {
+        "GetChildren" { fine(BusValue.List("(so)", windows.map(item => thing(bus.name, pathOf(item))))) }
+        "GetChildAtIndex" {
+            let n = number(call.values, 0)
+            fine(if n >= 0 && n < windows.len { thing(bus.name, pathOf(windows[n])) } else { thing("", "/org/a11y/atspi/null") })
+        }
+        "GetIndexInParent" { fine(busInt(-1)) }
+        "GetRole" { fine(busWord(75)) }
+        "GetRoleName", "GetLocalizedRoleName" { fine(busText("application")) }
+        "GetState" { fine(words(0)) }
+        "GetRelationSet" { fine(BusValue.List("(ua(so))", [])) }
+        "GetAttributes" { fine(BusValue.List("{ss}", [])) }
+        "GetApplication" { fine(thing(bus.name, ROOT)) }
+        "GetInterfaces" { fine(BusValue.List("s", ["Accessible", "Application"].map(name => busText(ATSPI + name)))) }
+        "GetLocale" { fine(busText("")) }
+        else { Said { values: Err("unknown: " + call.name) } }
+    }
+}
+
+private fn words(states: Int) -> BusValue { return BusValue.List("u", [busWord(bitAnd(states, 4294967295)), busWord(shiftRight(states, 32))]) }
+
+private fn valueOf(r: Reader, bus: Bus, at: Int, of: Text, name: Text) -> Option<BusValue> uses workspace {
+    if at < 0 {
+        return match name {
+            "Name" { Some(busText(if r.windows.len > 0 { titleOf(r.windows[0]) } else { "" })) }
+            "Description", "Locale", "AccessibleId" { Some(busText("")) }
+            "Parent" { Some(thing(ATSPI + "Registry", ROOT)) }
+            "ChildCount" { Some(busInt(r.windows.len)) }
+            "ToolkitName" { Some(busText("Duoryn")) }
+            "Version", "ToolkitVersion" { Some(busText("1")) }
+            "AtspiVersion" { Some(busText("2.1")) }
+            "Id" { Some(busInt(0)) }
+            else { None }
+        }
+    }
+    let item = r.items[at]
+    let says = item.piece.says
+    return match of.slice(min(of.len, ATSPI.len)) {
+        "Accessible" {
+            match name {
+                "Name" { Some(busText(says.name)) }
+                "Description" { Some(busText(says.about)) }
+                "Parent" { Some(thing(bus.name, if item.parent < 0 { ROOT } else { pathOf(r.items[item.parent]) })) }
+                "ChildCount" { Some(busInt(item.children.len)) }
+                "Locale", "AccessibleId" { Some(busText("")) }
+                else { None }
+            }
+        }
+        "Action" { if name == "NActions" { Some(busInt(if item.piece.id == "" { 0 } else { 1 })) } else { None } }
+        "Text" {
+            match name {
+                "CharacterCount" { Some(busInt(contentOf(item.piece).chars().len)) }
+                "CaretOffset" { Some(busInt(if says.role == "field" { charactersTo(says.value, item.piece.at) } else { -1 })) }
+                else { None }
+            }
+        }
+        "Value" {
+            match name {
+                "MinimumValue" { Some(BusValue.Real(says.least)) }
+                "MaximumValue" { Some(BusValue.Real(if says.role == "progress" { 100.0 } else { says.most })) }
+                "MinimumIncrement" { Some(BusValue.Real(says.step)) }
+                "CurrentValue" { Some(BusValue.Real(parseFloat(says.value).getOr(0.0))) }
+                else { None }
+            }
+        }
+        else { None }
+    }
+}
+
+private fn itemSaid(r: Reader, bus: Bus, item: Item, call: BusMessage) -> Said uses connect, workspace {
+    let piece = item.piece
+    let says = piece.says
+    let kind = kindOf(piece, if item.parent < 0 { "" } else { r.items[item.parent].piece.says.role })
+    let f = says.frame
+    return match call.name {
+        "GetChildren" { fine(BusValue.List("(so)", item.children.map(n => thing(bus.name, pathOf(r.items[n]))))) }
+        "GetChildAtIndex" {
+            let n = number(call.values, 0)
+            fine(if n >= 0 && n < item.children.len { thing(bus.name, pathOf(r.items[item.children[n]])) } else { thing("", "/org/a11y/atspi/null") })
+        }
+        "GetIndexInParent" { fine(busInt(if item.parent < 0 { item.window } else { r.items[item.parent].children.indexOf(r.places.getOr(item.number, 0)) })) }
+        "GetRole" { fine(busWord(kind)) }
+        "GetRoleName", "GetLocalizedRoleName" { fine(busText(kindName(kind))) }
+        "GetState" { fine(words(item.states)) }
+        "GetRelationSet" { fine(BusValue.List("(ua(so))", [])) }
+        "GetAttributes" { if call.of == ATSPI + "Text" { Said { values: Ok([BusValue.List("{ss}", []), busInt(0), busInt(contentOf(piece).chars().len)]) } } else { fine(BusValue.List("{ss}", attributesOf(says))) } }
+        "GetApplication" { fine(thing(bus.name, ROOT)) }
+        "GetInterfaces" {
+            var names = ["Accessible", "Component"]
+            if piece.id != "" { names.push("Action") }
+            if hasContent(piece) { names.push("Text") }
+            if says.role == "field" && !says.fixed { names.push("EditableText") }
+            if hasNumber(piece) { names.push("Value") }
+            fine(BusValue.List("s", names.map(name => busText(ATSPI + name))))
+        }
+        "GetExtents", "GetPosition" {
+            let origin = originOf(r, item, number(call.values, 0))
+            let x = busInt(f.x.toInt() + origin[0])
+            let y = busInt(f.y.toInt() + origin[1])
+            if call.name == "GetPosition" { Said { values: Ok([x, y]) } } else { fine(BusValue.Group([x, y, busInt(f.width.toInt()), busInt(f.height.toInt())])) }
+        }
+        "GetSize" { Said { values: Ok([busInt(f.width.toInt()), busInt(f.height.toInt())]) } }
+        "GetLayer" { fine(busWord(if item.parent < 0 { 7 } else { 3 })) }
+        "GetMDIZOrder" { fine(BusValue.Number("n", 0)) }
+        "GetAlpha" { fine(BusValue.Real(1.0)) }
+        "Contains", "GetAccessibleAtPoint" {
+            let origin = originOf(r, item, number(call.values, 2))
+            let x = toFloat(number(call.values, 0) - origin[0])
+            let y = toFloat(number(call.values, 1) - origin[1])
+            if call.name == "Contains" { fine(BusValue.Truth(holds(f, x, y))) } else {
+                // The last one is the innermost and the uppermost.
+                var hit = -1
+                for n, other in r.items { if other.window == item.window && holds(other.piece.says.frame, x, y) { hit = n } }
+                fine(if hit < 0 { thing("", "/org/a11y/atspi/null") } else { thing(bus.name, pathOf(r.items[hit])) })
+            }
+        }
+        "GrabFocus" { Said { values: Ok([BusValue.Truth(piece.id != "")]), wants: wanted(item, Wish.Focus) } }
+        "ScrollTo", "ScrollToPoint" { Said { values: Ok([BusValue.Truth(false)]) } }
+        "GetActions" { fine(BusValue.List("(sss)", if piece.id == "" { [] } else { [BusValue.Group([busText("click"), busText(""), busText("")])] })) }
+        "GetName", "GetLocalizedName" { fine(busText("click")) }
+        "GetDescription", "GetKeyBinding" { fine(busText("")) }
+        "DoAction" { Said { values: Ok([BusValue.Truth(piece.id != "" && !says.off)]), wants: if says.off { [] } else { wanted(item, Wish.Press) } } }
+        "GetText", "GetCharacterAtOffset", "GetStringAtOffset", "GetTextAtOffset", "GetNSelections", "GetSelection", "SetCaretOffset", "SetSelection", "AddSelection", "RemoveSelection", "SetTextContents", "InsertText", "DeleteText" { textSaid(item, call) }
+        else { Said { values: Err("unknown: " + call.name) } }
+    }
+}
+
+private fn holds(f: Frame, x: Float, y: Float) -> Bool { return x >= f.x && y >= f.y && x < f.x + f.width && y < f.y + f.height }
+
+// From where a place counts: 0 the screen, 1 the window and 2 what is around it.
+private fn originOf(r: Reader, item: Item, kind: Int) -> List<Int> uses connect, workspace {
+    if kind == 0 { return windowPlace(r.windows[item.window]).map(area => [area.x, area.y]).getOr([0, 0]) }
+    if kind == 1 || item.parent < 0 { return [0, 0] }
+    let around = r.items[item.parent].piece.says.frame
+    return [0 - around.x.toInt(), 0 - around.y.toInt()]
+}
+
+private fn attributesOf(says: Spoken) -> List<BusValue> {
+    var out = emptyList<BusValue>()
+    if says.level > 0 { out.push(BusValue.Pair(busText("level"), busText(intText(says.level)))) }
+    if says.at > 0 { out.push(BusValue.Pair(busText("posinset"), busText(intText(says.at)))) }
+    if says.of > 0 { out.push(BusValue.Pair(busText("setsize"), busText(intText(says.of)))) }
+    if says.role == "list" { out.push(BusValue.Pair(busText("valuetext"), busText(says.value))) }
+    return out
+}
+
+private fn textSaid(item: Item, call: BusMessage) -> Said {
+    let piece = item.piece
+    let text = contentOf(piece)
+    let letters = text.chars()
+    let a = number(call.values, 0)
+    let b = number(call.values, 1)
+    let low = charactersTo(piece.says.value, min(piece.at, piece.mark))
+    let high = charactersTo(piece.says.value, max(piece.at, piece.mark))
+    let writes = piece.says.role == "field" && !piece.says.fixed && !piece.says.off
+    let change = if call.values.len > 0 { busTextOf(call.values[0]) } else { "" }
+    let select = Said { values: Ok([BusValue.Truth(piece.says.role == "field")]), wants: wanted(item, Wish.Select(bytesTo(letters, if call.name == "SetSelection" { number(call.values, 2) } else if call.name == "AddSelection" { b } else { a }), bytesTo(letters, if call.name == "SetSelection" { b } else { a }))) }
+    return match call.name {
+        "GetText" { fine(busText(letters.slice(max(0, min(a, letters.len)), max(max(0, min(a, letters.len)), if b < 0 { letters.len } else { min(b, letters.len) })).join(""))) }
+        "GetCharacterAtOffset" { fine(busInt(if a >= 0 && a < letters.len { codeOf(letters[a]) } else { 0 })) }
+        "GetStringAtOffset", "GetTextAtOffset" {
+            let span = spanAt(letters, a, if call.name == "GetStringAtOffset" { [0, 1, 2, 3, 4][max(0, min(4, b))] } else { [0, 1, 1, 2, 2, 3, 3][max(0, min(6, b))] })
+            Said { values: Ok([busText(letters.slice(span[0], span[1]).join("")), busInt(span[0]), busInt(span[1])]) }
+        }
+        "GetNSelections" { fine(busInt(if low < high { 1 } else { 0 })) }
+        "GetSelection" { Said { values: Ok([busInt(low), busInt(high)]) } }
+        "SetCaretOffset", "SetSelection", "AddSelection" { select }
+        "RemoveSelection" { Said { values: Ok([BusValue.Truth(writes)]), wants: wanted(item, Wish.Select(piece.at, piece.at)) } }
+        "SetTextContents" { written(item, writes, change) }
+        "InsertText" { written(item, writes, letters.slice(0, max(0, min(a, letters.len))).join("") + (if call.values.len > 1 { busTextOf(call.values[1]) } else { "" }) + letters.slice(max(0, min(a, letters.len))).join("")) }
+        "DeleteText" { written(item, writes, letters.slice(0, max(0, min(a, letters.len))).join("") + letters.slice(max(0, min(max(a, b), letters.len))).join("")) }
+        else { Said { values: Err("unknown: " + call.name) } }
+    }
+}
+
+private fn written(item: Item, may: Bool, text: Text) -> Said {
+    // A secret text is not known to the reader, so it can only be written as a whole.
+    return Said { values: Ok([BusValue.Truth(may)]), wants: if may { wanted(item, Wish.Write(text)) } else { [] } }
+}
+
+private fn wanted(item: Item, wish: Wish) -> List<Wanted> { return if item.piece.id == "" { [] } else { [Wanted { window: item.window, id: item.piece.id, frame: item.piece.says.frame, wish: wish }] } }
+
+private fn codeOf(letter: Text) -> Int {
+    let d = letter.asBytes()
+    if d.len == 1 { return d[0] }
+    var n = bitAnd(d[0], shiftRight(127, d.len))
+    for i in 1..d.len { n = 64 * n + bitAnd(d[i], 63) }
+    return n
+}
+
+// The letter, word, sentence, line or paragraph at a place, from one character to another.
+private fn spanAt(letters: List<Text>, place: Int, kind: Int) -> List<Int> {
+    let at = max(0, min(place, letters.len))
+    if kind == 0 { return [at, min(letters.len, at + 1)] }
+    var from = at
+    var to = at
+    if kind == 1 {
+        // A word goes on up to the beginning of the next one.
+        while from > 0 && !(isGap(letters[from - 1]) && (from == letters.len || !isGap(letters[from]))) { from -= 1 }
+        while to < letters.len && !isGap(letters[to]) { to += 1 }
+        while to < letters.len && isGap(letters[to]) { to += 1 }
+        return [from, to]
+    }
+    let ends = if kind == 2 { [".", "!", "?", "\n"] } else { ["\n"] }
+    while from > 0 && !ends.contains(letters[from - 1]) { from -= 1 }
+    while to < letters.len && !ends.contains(letters[to]) { to += 1 }
+    return [from, min(letters.len, to + 1)]
+}
+
+private fn isGap(letter: Text) -> Bool { return letter == " " || letter == "\n" || letter == "\t" }

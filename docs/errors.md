@@ -87,7 +87,7 @@ Save it as UTF-8. The message names the line.
 
 ## E112 A file cannot be read
 
-The message has the reason of the system, such as a missing file or a missing right.
+The message has the reason of the system, such as a missing file or a missing right. This can also be a file that `embed("logo.png")` puts into the program. It lies beside the source file or in a folder below it, and its name is a text in the parentheses, because the build reads it.
 
 ## E113 The start of the program is missing
 

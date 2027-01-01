@@ -17015,6 +17015,64 @@ fn main() uses net, clock, console {
         few = subprocess.run([app], cwd=self.dir, capture_output=True, text=True, timeout=20, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (3000, 3000)))
         self.assertIn("connectionLimit(200000) needs 228617 descriptors, and the system allows this program 3000, see ulimit -n", few.stderr)
 
+    def test_connections_of_one_address(self):
+        """addressLimit counts each address on its own, also when workers die."""
+        code = """use http
+fn handle(req: Request) -> Response uses net, console {
+    if req.path == "/die" { exitProgram(3) }
+    return Response { body: "fine" }
+}
+fn main() uses net, console {
+    addressLimit(5)
+    print(listen(0)?)
+    serveHttp(handle, 3, 30)
+}"""
+        def connected(port, host):
+            link = socket.socket()
+            link.settimeout(20)
+            link.bind((host, 0))
+            link.connect(("127.0.0.1", port))
+            self.addCleanup(link.close)
+            return link
+        def answers(link, path="/"):
+            try:
+                link.sendall(f"GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".encode())
+                return link.recv(1000)[9:12]
+            except ConnectionError: return b""
+        with (self.dir / "log").open("w") as log, self.serving(code, errors=log) as (port, proc):
+            for turn in range(3):
+                mine = [connected(port, "127.0.0.2") for _ in range(8)]
+                got = [answers(one) for one in mine]
+                self.assertEqual(sorted(got), [b""] * 3 + [b"200"] * 5)
+                other = [connected(port, f"127.0.0.{n}") for n in range(3, 40)]
+                self.assertEqual({answers(one) for one in other}, {b"200"})
+                # One that goes makes room for the next one.
+                mine[got.index(b"200")].close()
+                time.sleep(.2)
+                with connected(port, "127.0.0.2") as link: self.assertEqual(answers(link), b"200")
+                for one in mine + other: one.close()
+                time.sleep(.3)
+                # A worker that dies leaves nothing counted.
+                for _ in range(6):
+                    with connected(port, "127.0.0.2") as link: answers(link, "/die")
+                time.sleep(1.2)
+        # Visitors with HTTP/2 change hands and count all the same.
+        both = code.replace("use http\n", "use http\nuse http2\n").replace("net, console {\n    addressLimit(5)", "net, console, args, clock, connect, files, workspace {\n    addressLimit(5)\n    useHttp2(1)")
+        with self.serving(both) as (port, proc):
+            for turn in range(3):
+                mine = [connected(port, "127.0.0.2") for _ in range(8)]
+                got = []
+                for one in mine:
+                    try:
+                        one.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+                        got.append(one.recv(1000)[3:4])
+                    except ConnectionError: got.append(b"")
+                self.assertEqual(sorted(got), [b""] * 3 + [b"\x04"] * 5)
+                for one in mine: one.close()
+                time.sleep(.5)
+        self.assertIn("a client was refused, because its address 127.0.0.2 has as many connections as addressLimit allows: 5", (self.dir / "log").read_text())
+        self.assertIn("addressLimit expects 1 to 900000 connections, found 0", self.cli("run", self.source("fn main() uses net { addressLimit(0) }"), status=1).stderr.decode())
+
     def test_times_that_a_server_chooses(self):
         """slowLimit, uploadLimit, pingLimit and keepLimit, shorter and longer than without them."""
         code = '''use http
@@ -18052,6 +18110,43 @@ fn main() uses net, console {
                 proc.terminate()
                 self.assertEqual(proc.communicate(timeout=10)[1], b"")
 
+    def test_files_inside_a_program(self):
+        """embed puts a file as it is into the program, which then needs neither the file nor a permission."""
+        data = bytes(range(256)) + b'"\\n\x00\xff'
+        (self.dir / "parts").mkdir()
+        (self.dir / "parts/all.bin").write_bytes(data)
+        (self.dir / "parts/more.duo").write_text('const OWN: Bytes = embed("all.bin")\n')
+        (self.dir / "empty").write_bytes(b"")
+        app = self.source("""use parts/more
+const ALL: Bytes = embed("parts/all.bin")
+fn twice<T>(x: T) -> List<T> { return [x, x] }
+fn main() {
+    var changed = ALL
+    changed[0] = 7
+    print(ALL.len, ALL == OWN, changed == ALL, ALL[255], changed[0], embed("empty").len)
+    print(twice(embed("parts/all.bin"))[1] == ALL, digest())
+}
+fn digest() -> Int {
+    var sum = 0
+    for i in 0..ALL.len { sum += i * ALL[i] }
+    return sum
+}
+""")
+        out = self.dir / "app"
+        self.cli("build", app, "-o", out)
+        (self.dir / "parts/all.bin").unlink()
+        words = ["261 true false 255 7 0", f"true {sum(i * b for i, b in enumerate(data))}"]
+        self.assertEqual(subprocess.check_output([out], text=True, cwd="/").splitlines(), words)
+        for call, text in ('"../x"', "embed takes a file beside this one"), ('"/etc/passwd"', "embed takes a file beside this one"), ('"absent"', "cannot open absent, no such file"), ('"parts"', "cannot open parts, expected a file"), ("name", "embed takes the name of a file as a text"):
+            app.write_text(f'fn main() {{\n    let name = "parts"\n    print(name, embed({call}).len)\n}}\n')
+            done = subprocess.run([DUO, "check", app], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn(text, done.stdout + done.stderr)
+            self.assertIn("E112", done.stdout + done.stderr)
+        # An own function of this name comes first.
+        app.write_text('fn embed(a: Text) -> Text { return a + "!" }\nfn main() { print(embed("own")) }\n')
+        self.assertEqual(self.cli("run", app).stdout, b"own!\n")
+
     def test_constants_with_escapes_above_their_line(self):
         """A constant may have every escape, wherever it is used, and a wrong one is found at its place."""
         code = 'fn main() { print(MARK.len) print(more()) print(MARK == Kind) }\nfn more() -> Text { return MARK.slice(2, MARK.len) + "." }\nconst MARK = "a\\u0000\\u00e9\\ud83d\\ude00\\n\\u0041"\nconst Kind = "a\\u0000\\u00e9\\ud83d\\ude00\\n\\u0041"\n'
@@ -18832,6 +18927,8 @@ fn main() {
                     passed.append(argument.split(":")[0])
                 else: passed.append(given[argument])
             if more: passed += ["1", "true"]
+            # The build reads the file, here the program itself.
+            if name == "embed": passed = ['"reference"']
             call = (value + "." if value else "") + name + concrete(kinds) + ("" if arguments is None else f"({', '.join(passed)})")
             head = f"fn use{i}({', '.join(parameters)})" + (f" -> {concrete(result)}" if result else "")
             # The functions in the list for together may use what the function around may, so this one names nothing.

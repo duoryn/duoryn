@@ -1,0 +1,40 @@
+/// A window that changes how it stands and remembers it, for tests/windows.py: forms_app FILE KEYS.
+use ui
+
+fn main() uses args, clock, connect, console, env, files, workspace {
+    match run() { Ok(_) {} Err(reason) { print(reason) } }
+}
+
+fn run() -> Result<Bool> uses args, clock, connect, console, env, files, workspace {
+    if argCount() == 0 { return Ok(true) }
+    openUi(WindowOptions { title: "Forms", width: 400, height: 300, scale: 1.0, like: readText(arg(0), 100).getOr("") })?
+    var asks = false
+    var size = ""
+    while true {
+        // A window with work that is not saved asks before it closes.
+        if !picture()? {
+            if argCount() == 1 || asks { break }
+            asks = true
+        }
+        if pressed("u") { setForm(uiWindow(), WindowForm.Usual)? }
+        if pressed("m") { setForm(uiWindow(), WindowForm.Maximized)? }
+        if pressed("f") { setForm(uiWindow(), WindowForm.FullScreen)? }
+        if pressed("b") {
+            // Into the bar and back again.
+            setForm(uiWindow(), WindowForm.Minimized)?
+            sleepMillis(300)
+            print(formOf(uiWindow())?.name)
+            setForm(uiWindow(), WindowForm.Usual)?
+            sleepMillis(300)
+            print(formOf(uiWindow())?.name)
+        }
+        let now = intText(uiSize().width.toInt()) + " " + intText(uiSize().height.toInt())
+        if now != size { print(now) }
+        size = now
+        if pressed("w") { print(formOf(uiWindow())?.name) }
+        label(if asks { "Save the changes?" } else { "Press u, m, f" })
+    }
+    writeFile(arg(0), windowMemory(uiWindow())?)?
+    print("ends", asks)
+    return Ok(true)
+}

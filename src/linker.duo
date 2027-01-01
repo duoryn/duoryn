@@ -17,6 +17,7 @@ fn permissionNames(needed: Int, declared: Int) -> Text {
 // The first call of a function that needs a permission outside of a mask, for the
 // message about it.
 fn neededBy(f: Int, allowed: Int) -> Text uses workspace {
+    var value = ""
     for i in workGet(f + 1)..workGet(f + 2) {
         let id = token(i)
         if id >= 1120000 && token(i - 1) != 58 && token(i + 1) != 58 {
@@ -28,9 +29,12 @@ fn neededBy(f: Int, allowed: Int) -> Text uses workspace {
                 g = workGet(g + 60)
             }
             if name != "" { return ", " + spelling(id) + " in line " + intText(line(i)) + " needs " + name }
+            // No function has this name, so a variable or a field holds one.
+            let isVariant = token(i - 1) == 46 && token(i - 2) >= 1120000 && spelling(token(i - 2)).asBytes()[0] < 97
+            if workGet(id + 4) == 0 && value == "" && token(i + 1) == 40 && !isVariant && spelling(id).asBytes()[0] >= 97 && referenceLines(spelling(id)).len == 0 { value = ", the type of " + spelling(id) + ", which line " + intText(line(i)) + " calls, allows it" }
         }
     }
-    return ""
+    return value
 }
 
 // The permission of an operation of the language that is not in a mask.

@@ -76,6 +76,10 @@ fn __stopLimit(seconds: Int) { __setLimit(__STOP_LIMIT, "stopLimit", seconds, 1,
 // are for the server itself.
 fn __connectionLimit(limit: Int) { __setLimit(__CONNECTION_LIMIT, "connectionLimit", limit, 16, 900000, " connections") }
 
+// How many of them one address may have. Without a choice, which is 0 here, nobody counts them.
+fn __addressMost() -> Int { return __word(__ADDRESS_LIMIT) }
+fn __addressLimit(limit: Int) { __setLimit(__ADDRESS_LIMIT, "addressLimit", limit, 1, 900000, " connections") }
+
 // One table of descriptors serves the whole pool. Without a choice use what the system
 // permits, up to 65,536.
 fn __mostDescriptors(limits: Int) -> Int {

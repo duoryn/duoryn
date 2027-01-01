@@ -1,0 +1,46 @@
+// embed("logo.png") is a file as it is when the program is built. Its bytes stand in the program like those of a
+// text, in the same form, so nothing copies or releases them.
+
+// The files by the token with their name
+private var FILES: Map<Int, Bytes> = emptyMap()
+
+private fn namesFile(at: Int) -> Bool uses workspace, console {
+    return named(token(at), "embed") && token(at + 1) == 40 && token(at + 2) == 129 && token(at + 3) == 41 && token(at - 1) != 46 && called(token(at)) == 0
+}
+
+// Read them all, after the headers and before the bodies.
+fn readEmbedded() uses workspace, console, files {
+    var files: Map<Int, Bytes> = emptyMap()
+    for at in workGet(workGet(1012) + 2)..workGet(3) {
+        if !namesFile(at) { continue }
+        let name = spanText(begin(at + 2) + 1, end(at + 2) - 1)
+        workSet(2, at + 2)
+        if name == "" || name.startsWith("/") || name.startsWith("~") || name.contains("\\") || name.split("/").contains("..") {
+            stop("E112 embed takes a file beside this one or in a folder below it, such as embed(\"pictures/logo.png\")")
+        }
+        let path = directory(pathOf(fileAt(begin(at)))) + name
+        match ordinaryFile(path, 67108864) {
+            Ok(data) { files[at + 2] = data }
+            Err(reason) { stop(cannotOpen(path, reason).replace("source, ", name + ", ")) }
+        }
+    }
+    FILES = files
+    workSet(2, 0)
+}
+
+// The value of embed(...), whose name has just been read. The language server does not read the files, and for it they
+// are empty.
+fn embedded() -> Int uses workspace, console {
+    let at = cursor() + 1
+    if token(at) != 129 || token(at + 1) != 41 {
+        workSet(2, at)
+        stop("E112 embed takes the name of a file as a text that stands here, such as embed(\"logo.png\"), because the build reads it")
+    }
+    let header = beginData()
+    let data = FILES.getOr(at, bytes(0))
+    for i in 0..data.len { out(data[i]) }
+    workSet(16, data.len)
+    finishData(header)
+    workSet(2, at + 2)
+    return 4
+}

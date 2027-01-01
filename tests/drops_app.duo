@@ -1,0 +1,25 @@
+/// A window that takes files, for tests/windows.py.
+use ui
+use draw
+
+fn main() uses clock, connect, console, env, files, workspace {
+    match run() { Ok(_) {} Err(reason) { print(reason) } }
+}
+
+fn run() -> Result<Bool> uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Drops", width: 400, height: 300, scale: 1.0 })?
+    var over = false
+    while picture()? {
+        row(Look { gap: 0.0, pad: 0.0 })
+        for name in ["left", "right"] {
+            zone(name, Look { width: 200.0, height: 300.0, color: if filesOver(name) { rgb(0, 128, 0) } else { rgb(240, 240, 240) } })
+            label(name)
+            end()
+            for path in droppedFiles(name) { print(name, path) }
+        }
+        end()
+        if droppedFiles("").len > 0 { print("all", droppedFiles("").len) }
+        if filesOver("right") != over { over = !over print("over", over) }
+    }
+    return Ok(true)
+}

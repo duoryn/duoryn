@@ -1138,12 +1138,15 @@ fn main() uses net, console {
 | `bodyLimit(bytes)` | The body of a request | 1 MiB | up to 1 GiB |
 | `messageLimit(bytes)` | A message of a WebSocket client | 1 MiB | 125 bytes to 1 GiB |
 | `connectionLimit(connections)` | Connections that are open at the same time | up to 57,312 | 16 to 900,000 |
+| `addressLimit(connections)` | Connections that one address has open at the same time | not counted | 1 to 900,000 |
 | `waitLimit(requests)` | Requests that wait at the same time | 1,024 | 0 to 1,000,000 |
 | `bufferLimit(bytes)` | What waits for all slow clients together | 64 MiB, or four times `bodyLimit` or `messageLimit` when that is more | from 1 MiB |
 
 The time for one request is the third argument of `serveHttp`, in seconds. A value outside of these ranges ends the program at the start with a message such as `idleLimit expects 1 to 86400 seconds, found 0`. Larger limits also let one visitor use more of the server, so raise only what you need. A body and a message are in memory while they arrive, and for a moment twice when the handler gets them.
 
 When a request or a message is too large, or a body too slow for `uploadLimit`, a line on standard error names the limit with its value, at most every five seconds for each kind: `a request was refused with 413, because its body is larger than bodyLimit(1048576)`. `serverState()` and `metricsText()` count the answers with 408, 413 and 431. A client that does not end its headers gets a 408 without a line, because programs that search the internet for open ports do that all day.
+
+With `addressLimit` one visitor cannot take all places of `connectionLimit`. A connection above it is closed without an answer, and a line on standard error names the address. Many people can share an address, such as a whole school, and a browser opens up to six connections or one with HTTP/2, so 100 is a careful choice. An IPv6 address counts with its first 64 bits, because one customer usually has all behind them. Leave it out behind a proxy, where all visitors have the address of the proxy.
 
 Some numbers stay fixed, each for a reason:
 
@@ -1400,6 +1403,25 @@ Computing, printing, arguments, files and folders, the clock, random values, `to
 
 The module `ui` makes [windows](#windows-on-the-desktop) there from the same source as on Linux, and `window` gives one with pixels of your own. The [reference](reference.md#windows-of-a-program-for-windows) has the operations below them. A program with a window does not open a console, and what it prints then goes nowhere unless a file takes it. When it fails, its message stands in a small window.
 
+### Files inside the program
+
+`embed` puts a file into the program when you build it, so there is one file to deliver:
+
+```text
+use http
+
+const PAGE: Bytes = embed("pages/start.html")
+
+fn answer(request: Request) -> Response { return Response { contentType: "text/html; charset=utf-8", body: PAGE } }
+
+fn main() uses console, net {
+    print(listen(8080)?)
+    serveHttp(answer, 8)
+}
+```
+
+It works the same for the font of a window, `readFont(embed("font.ttf"), 400)`, and for a picture, `readPng(embed("logo.png"), 1000000)`. The file lies beside the source file or in a folder below it, and its name is a text that stands right there. After a change of the file build again. `duoryn lock` does not look at these files.
+
 ### A file that installs your program
 
 `duoryn package` makes one file that your users install. It needs no other tools, and the same sources always give the same bytes:
@@ -1460,7 +1482,15 @@ $ qemu-system-x86_64 -kernel app -serial stdio
 
 `print` then goes to the serial port and to the screen. Lists, maps, texts, `together`, the clock, random numbers and failures with their line work as always. When the program ends, it says so and the machine stands still. Files, connections, arguments and other processes belong to a system, so a program that uses them does not build and the message names the place.
 
-The file is for x86-64 and for loaders that start PVH kernels, such as QEMU. It does not start from a disk or with UEFI, and it uses one processor.
+The file is for x86-64 and for loaders that start PVH kernels, such as QEMU. The end of its name says when it is for something else:
+
+| Name | What it is |
+| --- | --- |
+| `app` | For `qemu-system-x86_64 -kernel` and other loaders of PVH kernels |
+| `app.img` | A whole disk, which a computer with UEFI or a virtual machine starts. Copied onto a USB stick with a program that writes images, it replaces everything there. |
+| `app.efi` | The program alone for UEFI, such as `EFI/BOOT/BOOTX64.EFI` on a stick with FAT32 |
+
+Secure Boot has to be off, because nothing signs the program. It uses one processor. On a real computer `print` needs the screen that the firmware leaves behind. Keyboards and mice at USB work with the driver in `examples/kernel/usb.duo`, which you copy beside your program together with `pci.duo`. So far this has been tried in QEMU only.
 
 What only a kernel may do has the permission `machine`: ports, the memory of devices, interrupts and the programs of users. [The reference](reference.md#the-machine-itself) has all of it. This program tells which keys go down:
 
@@ -1475,6 +1505,8 @@ fn main() uses console, machine {
     }
 }
 ```
+
+A device such as a disk or a network card reads and writes memory by itself. `deviceMemory(size)?` gives an address for that, and `deviceRead`, `deviceWrite` and their relatives reach both this memory and the registers of the device. The driver for USB is an example with fewer than 400 lines.
 
 No function of your program is ever interrupted in the middle. An interrupt waits until the program asks for it with `nextInterrupt`, so there is nothing to lock. Several tasks of a kernel run with `together` and take turns where they wait.
 
@@ -1496,7 +1528,7 @@ fn main() uses console, machine {
 }
 ```
 
-The folder `examples/kernel` has a small kernel with a keyboard, a command line and programs that take turns.
+The folder `examples/kernel` has a small kernel with a keyboard at either plug, a command line and programs that take turns.
 
 ### Tests with random values
 
@@ -2913,6 +2945,8 @@ fn main() uses clock, connect, console, env, files, workspace {
 
 `chosenFile` shows the dialog while it is open and gives the path once. `Ask` also has `wish: Wish.Save`, which asks before it replaces a file, and `Wish.Folder`. `readPng` reads every kind of PNG file. Its second number is the most pixels that a picture may have, because a small file can stand for very many.
 
+The user can also drag files from the file manager into the window. `droppedFiles("pictures")` gives the paths of those that were just dropped on the control or zone with this name, and `droppedFiles("")` those dropped anywhere. `filesOver(name)` is true while the user holds some over it, so the program can show where they would go. Windows does not tell that before they are dropped. A program that never asks for dropped files takes none, and the pointer shows it.
+
 ### A design of your own
 
 `useTheme` takes a `Theme`, which decides everything that the controls do not: `colors`, `sizes`, `shadows`, `motion` and `notices`. Nothing of it is fixed in a control, so a package can bring a design as one value:
@@ -3118,7 +3152,7 @@ fn main() uses clock, connect, env, files, workspace {
 }
 ```
 
-`Act` has `Click`, `RightClick`, `Over` and `Drag` with the name of a control, `Type` for letters, `Press` for a key, `Hold` and `LetGo` for its two halves, `Wheel` for the wheel, `Clipboard` for what the clipboard holds, `Wait` for milliseconds and `Happen` for any other `Event`. Two controls with one name differ by their kind, as in `"button Save"`. The clock stands still except for `Wait`, and movements are over at once without `Unseen { moves: true }`, so every run gives the same picture. `described()` lists every control of the last picture with its kind, its name, its state and its place, and whether it has the keys, shows a ring, is under the pointer or pressed, `lastTexts()` has the texts, and `lastPicture()` the pixels. `writePng(lastPicture())` of the module `png` makes a file of them. Letters look a little different with other fonts, so a test that compares pixels gives its own in `Unseen { fonts: fonts }`.
+`Act` has `Click`, `RightClick`, `Over` and `Drag` with the name of a control, `Type` for letters, `Press` for a key, `Hold` and `LetGo` for its two halves, `Wheel` for the wheel, `Files` for files that are dropped on it, `Clipboard` for what the clipboard holds, `Wait` for milliseconds and `Happen` for any other `Event`. Two controls with one name differ by their kind, as in `"button Save"`. The clock stands still except for `Wait`, and movements are over at once without `Unseen { moves: true }`, so every run gives the same picture. `described()` lists every control of the last picture with its kind, its name, its state and its place, and whether it has the keys, shows a ring, is under the pointer or pressed, `lastTexts()` has the texts, and `lastPicture()` the pixels. `writePng(lastPicture())` of the module `png` makes a file of them. Letters look a little different with other fonts, so a test that compares pixels gives its own in `Unseen { fonts: fonts }`.
 
 ### Fingers on a touch screen
 
@@ -3126,13 +3160,90 @@ Every control works with a finger, and the program has nothing to do for it. A f
 
 `uiEvent()` gives each finger as `Event.Finger(number, x, y, step)`, also the second one, for a drawing that gets larger between two of them. `openWindow` of the module `window` gives them with `fingers: true`.
 
+### Closing, full screen and the place of last time
+
+```duoryn
+use ui
+use uiparts
+
+fn main() uses clock, connect, console, env, files, workspace {
+    let memory = "window.txt"
+    openUi(WindowOptions { title: "Letter", like: readText(memory, 100).getOr("") })?
+    let saved = readText("letter.txt", 1000000).getOr("")
+    var text = saved
+    var asks = false
+    while true {
+        if !picture()? {
+            if text == saved { break }
+            asks = true
+        }
+        if pressed("F11") {
+            let isFull = formOf(uiWindow())? == WindowForm.FullScreen
+            setForm(uiWindow(), if isFull { WindowForm.Usual } else { WindowForm.FullScreen })?
+        }
+        text = field("Letter", text, Entry { lines: 8 })
+        if asks {
+            dialog(Look { width: 320.0 })
+            heading("Save the letter?")
+            row(Look {})
+            if button("Save") {
+                writeFile("letter.txt", text)?
+                break
+            }
+            if button("Throw away") { break }
+            if button("Go on writing") { asks = false }
+            end()
+            end()
+        }
+    }
+    writeFile(memory, windowMemory(uiWindow())?)?
+}
+```
+
+`picture()` is false when the user wants to close the window. Nothing has been closed by then, so a program with work that is not saved describes this round like every other one and asks. `windowMemory` gives the place, the size and the form of the window as a short text, and `like` brings them back at the next start. When that place is not on the screen any more, the desktop chooses one.
+
+`setForm` takes `WindowForm.Usual`, `Maximized`, `FullScreen`, `Minimized` or `Hidden`, and `formOf` tells which one the window has now, also after the user has changed it.
+
+### Going on in the bar
+
+A program for music or messages goes on when its window is closed, with a picture in the bar of the desktop:
+
+```duoryn
+use draw
+use png
+use ui
+use window
+
+fn main() uses clock, connect, console, env, files, process, workspace {
+    openUi(WindowOptions { title: "Mail" })?
+    let logo = readPng(readFile("logo.png", 1000000)?, 1000000)?
+    let hasBar = barIcon(Some(BarIcon { picture: logo, hint: "No new mail", choices: ["Open", "", "Quit"] }))?
+    while true {
+        if !picture()? {
+            if !hasBar { break }
+            setForm(uiWindow(), WindowForm.Hidden)?
+        }
+        match barUsed() {
+            "open", "Open" { setForm(uiWindow(), WindowForm.Usual)? }
+            "Quit" { break }
+            else {}
+        }
+        label("Your mail")
+    }
+}
+```
+
+`barIcon` shows the picture or changes it, and `None` takes it away. The choices are its menu, and an empty text in them is a line between two parts. `barUsed()` tells what the user did in the round before: `"open"` for a click on the picture, or the words of the choice. A desktop without such a bar gives `false`, and then the window has to stay. On Linux that is GNOME without its extension for these pictures, which Ubuntu brings along.
+
+`noticeOutside("New mail", Outside { name: "mail", text: "From Ann" })?` shows a notice of the desktop, and `outsideUsed("mail")` tells when the user has clicked on it. On Linux it can have buttons too.
+
 ### Several windows
 
 `if otherWindow("settings", WindowOptions { title: "Settings" })? { ... end() }` describes another window in the same loop. It is there as long as each round describes it, and `false` tells that the user has closed it. All windows share the values of the program, so there is nothing to send between them.
 
 ### What is missing
 
-On Linux the program speaks the protocol X11, which desktops with Wayland understand through Xwayland. There is no input of Chinese, Japanese and Korean through a program of the system (a `field` is ready for it: it shows what `Event.Compose` brings, but no window sends that yet), no gestures with two fingers in the controls of `ui`, and nothing that screen readers can use.
+On Linux the program speaks the protocol X11, which desktops with Wayland understand through Xwayland. There are no gestures with two fingers in the controls of `ui`. On Windows a finger acts like a mouse, and screen readers find only the window itself there.
 
 ### Only a window
 

@@ -196,6 +196,7 @@ const __STOP_LIMIT = 268500536 // the seconds of stopLimit, 0 without it
 const __HEADER_LIMIT = 268500552 // the bytes of headerLimit, 0 without it
 const __MESSAGE_LIMIT = 268500968 // the bytes of messageLimit, 0 without it
 const __CONNECTION_LIMIT = 268500464 // the connections of connectionLimit, 0 without it
+const __ADDRESS_LIMIT = 268502560 // the connections of addressLimit, 0 without it
 const __SLOW_LIMIT = 268502032 // the seconds of slowLimit, 0 without it
 const __UPLOAD_LIMIT = 268502040 // the seconds of uploadLimit, 0 without it
 const __PING_LIMIT = 268502048 // the seconds of pingLimit, 0 without it

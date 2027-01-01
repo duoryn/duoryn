@@ -1,0 +1,47 @@
+/// The devices at the bus PCI: what is there, and where its memory stands.
+
+record Device { bus: Int, slot: Int, part: Int, maker: Int, model: Int, kind: Int }
+
+private fn place(d: Device, at: Int) -> Int { return 0x80000000 + d.bus * 65536 + d.slot * 2048 + d.part * 256 + at / 4 * 4 }
+
+/// Four bytes of the settings of a device
+fn setting(d: Device, at: Int) -> Int uses machine {
+    portWrite(0xCF8, 4, place(d, at))
+    return portRead(0xCFC, 4)
+}
+
+fn setSetting(d: Device, at: Int, value: Int) uses machine {
+    portWrite(0xCF8, 4, place(d, at))
+    portWrite(0xCFC, 4, value)
+}
+
+/// All devices. `kind` is three numbers of two digits: 0x0C0330 is a controller for USB 3.
+fn devices() -> List<Device> uses machine {
+    var all = emptyList<Device>()
+    for bus in 0..256 {
+        for slot in 0..32 {
+            for part in 0..8 {
+                var d = Device { bus: bus, slot: slot, part: part, maker: 0, model: 0, kind: 0 }
+                let name = setting(d, 0)
+                if name % 65536 == 65535 {
+                    if part == 0 { break }
+                    continue
+                }
+                d.maker = name % 65536
+                d.model = name / 65536
+                d.kind = setting(d, 8) / 256
+                all.push(d)
+                // Only some have more than one part.
+                if part == 0 && setting(d, 12) / 8388608 % 2 == 0 { break }
+            }
+        }
+    }
+    return all
+}
+
+/// Lets a device answer and read the memory of the machine, and gives the address where it stands.
+fn wake(d: Device) -> Int uses machine {
+    setSetting(d, 4, bitOr(bitAnd(setting(d, 4), 65535), 0x406))
+    let low = setting(d, 16)
+    return low / 16 * 16 + (if low % 8 == 4 { setting(d, 20) * 4294967296 } else { 0 })
+}

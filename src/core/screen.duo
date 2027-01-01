@@ -24,6 +24,13 @@ fn __systemStart(name: Int, words: Int, _patience: Int) -> Bool {
     return true
 }
 fn __systemStarted() -> Int { return __utf8(__bytes(0, 0)) }
+fn __systemPlace(_id: Int) -> Int { return __packed(0) }
+fn __systemDropped() -> Int { return __utf8(__bytes(0, 0)) }
+fn __systemBar(_id: Int, _what: Int, _size: Int, pixels: Int, text: Int) -> Int {
+    __drop(pixels)
+    __drop(text)
+    return 0
+}
 fn __systemIcon(_id: Int, _size: Int, pixels: Int) -> Bool {
     __drop(pixels)
     return false
@@ -54,6 +61,9 @@ const __PUMP_RESULT = 267390288
 const __NEXT_MESSAGE = 267390296 // 48 bytes
 const __STARTS = 267390352 // what later starts of the program have said
 const __STARTS_WINDOW = 267390360 // the window that hears it, which nobody sees
+const __DROPPED = 267390368 // the files that the user has dropped, one in each line
+const __FULL = 267390376 // the window without a frame over the whole screen, and where it was before, 44 bytes
+const __IN_BAR = 267390432 // the picture of the program in the bar, or 1 for one that only belongs to a notice
 
 const __RegisterClassExW = 130
 const __CreateWindowExW = 131
@@ -108,6 +118,25 @@ const __AllowSetForegroundWindow = 202
 const __SetForegroundWindow = 203
 const __ShowWindow = 204
 const __IsIconic = 205
+const __DragAcceptFiles = 206
+const __DragQueryFileW = 207
+const __DragQueryPoint = 208
+const __DragFinish = 209
+const __GetWindowPlacement = 210
+const __SetWindowPlacement = 211
+const __MonitorFromWindow = 212
+const __GetMonitorInfoW = 213
+const __ImmAssociateContextEx = 214
+const __ImmGetContext = 215
+const __ImmSetCompositionWindow = 216
+const __ImmReleaseContext = 217
+const __IsWindowVisible = 218
+const __CreatePopupMenu = 219
+const __AppendMenuW = 220
+const __TrackPopupMenu = 221
+const __DestroyMenu = 222
+const __GetCursorPos = 223
+const __Shell_NotifyIconW = 224
 
 fn __winOpenScreen() {
     if __word(__PUMP_USUAL) != 0 { return }
@@ -117,6 +146,11 @@ fn __winOpenScreen() {
     __winLibrary("dwmapi.dll", 172, "DwmSetWindowAttribute")
     __winLibrary("kernel32.dll", 174, "GlobalAlloc GlobalLock GlobalUnlock GetModuleHandleW CreateMutexW")
     __winLibrary("user32.dll", 200, "FindWindowExW SendMessageTimeoutW AllowSetForegroundWindow SetForegroundWindow ShowWindow IsIconic")
+    __winLibrary("user32.dll", 210, "GetWindowPlacement SetWindowPlacement MonitorFromWindow GetMonitorInfoW")
+    __winLibrary("imm32.dll", 214, "ImmAssociateContextEx ImmGetContext ImmSetCompositionWindow ImmReleaseContext")
+    __winLibrary("user32.dll", 218, "IsWindowVisible CreatePopupMenu AppendMenuW TrackPopupMenu DestroyMenu GetCursorPos")
+    __winLibrary("shell32.dll", 224, "Shell_NotifyIconW")
+    __winLibrary("shell32.dll", 206, "DragAcceptFiles DragQueryFileW DragQueryPoint DragFinish")
     __winLibrary("ntdll.dll", 180, "NtQueryInformationThread")
     __store(__PUMP_USUAL, __word(__LOADED + 8 * (__DefWindowProcW - 100)))
     // Each pixel of the screen is one of ours, whatever size the user has chosen for letters.
@@ -304,6 +338,30 @@ fn __winMessage(window: Int, kind: Int, w: Int, l: Int) {
         __store(__STARTS, if before == 0 { words } else { __join(before, words) })
         __store(__PUMP_ANSWER, 1)
         __winHappens(0, 14, 0, 0, 0, 0)
+    } else if kind == 32769 {
+        // The picture in the bar: a click on it, one with the right button, and one on its notice
+        let happens = __and(l, 65535)
+        if happens == 514 || happens == 517 || happens == 1029 { __winHappens(window, 16, if happens == 514 { 1 } else if happens == 517 { 2 } else { 3 }, 0, 0, 0) }
+        if happens > 1026 && happens < 1030 && __word(__IN_BAR) == 1 { __winBar(window, 0, 0, __bytes(0, 0), __bytes(0, 0)) }
+    } else if kind == 563 {
+        let count = __low(__win(__DragQueryFileW, w, 4294967295, 0, 0))
+        for i in 0..count {
+            let units = __low(__win(__DragQueryFileW, w, i, 0, 0))
+            let wide = __bytes(2 * units + 2, 0)
+            __win(__DragQueryFileW, w, i, __start(wide), units + 1)
+            let room = __bytes(3 * units + 1, 0)
+            let n = __utf8Of(__start(wide), units, __start(room), 3 * units)
+            __writeByte(__start(room) + n, 10)
+            __drop(wide)
+            let before = __word(__DROPPED)
+            let name = __take(room, n + 1)
+            __store(__DROPPED, if before == 0 { name } else { __join(before, name) })
+        }
+        __win(__DragQueryPoint, w, __ABOUT, 0, 0)
+        let across = __signed32(__ABOUT)
+        let down = __signed32(__ABOUT + 4)
+        __win(__DragFinish, w, 0, 0, 0)
+        __winHappens(window, 15, across, down, 0, 0)
     } else if kind == 274 && __and(w, 65520) == 61696 && l != 32 {
         // Alt alone would take the keyboard away for a menu that is not there. With the space bar it opens that of the frame.
     } else if kind != 275 || w != 1 {
@@ -415,6 +473,65 @@ fn __winStarted() -> Int {
     let words = __word(__STARTS)
     __store(__STARTS, 0)
     return __utf8(if words == 0 { __bytes(0, 0) } else { words })
+}
+
+fn __unsigned32(n: Int) -> Int { return if n < 0 { n + 4294967296 } else { n } }
+
+// Where a window is when it has its usual size, and how it is shown: 2 in the bar, 3 as large as possible.
+fn __winPlacement(id: Int, to: Int) -> Bool {
+    __store32(to, 44)
+    return __works(__win(__GetWindowPlacement, id, to, 0, 0))
+}
+
+// Its place, its width and height with the frame, and its form as in __winForm.
+fn __winStands(id: Int) -> Int {
+    if __word(__PUMP_USUAL) == 0 || !__winPlacement(id, __ABOUT) { return __packed(0) }
+    let isFull = __word(__FULL) == id
+    let from = if isFull { __FULL + 8 } else { __ABOUT }
+    let shown = __number32(__ABOUT + 8)
+    let out = __packed(5)
+    __store(out, 5)
+    __store(out + 32, __signed32(from + 28))
+    __store(out + 40, __signed32(from + 32))
+    __store(out + 48, __signed32(from + 36) - __signed32(from + 28))
+    __store(out + 56, __signed32(from + 40) - __signed32(from + 32))
+    __store(out + 64, if !__works(__win(__IsWindowVisible, id, 0, 0, 0)) { 4 } else if shown == 2 { 3 } else if isFull { 2 } else if shown == 3 { 1 } else { 0 })
+    return out
+}
+
+// 0 as the user has made it, 1 as large as possible, 2 over the whole screen without a frame, 3 only in the
+// bar and 4 nowhere.
+fn __winForm(id: Int, form: Int) -> Bool {
+    if form > 2 {
+        __win(__ShowWindow, id, if form == 3 { 6 } else { 0 }, 0, 0)
+        return true
+    }
+    if __word(__FULL) == id && form != 2 {
+        __store(__FULL, 0)
+        __win(__SetWindowLongPtrW, id, -16, 282001408, 0)
+        __win(__SetWindowPlacement, id, __FULL + 8, 0, 0)
+    }
+    if form == 2 && __word(__FULL) == id { __win(__ShowWindow, id, 5, 0, 0) } else if form == 2 {
+        __store32(__STARTING, 40)
+        if !__winPlacement(id, __FULL + 8) || !__works(__win(__GetMonitorInfoW, __win(__MonitorFromWindow, id, 2, 0, 0), __STARTING, 0, 0)) { return false }
+        __store(__FULL, id)
+        let left = __signed32(__STARTING + 4)
+        let top = __signed32(__STARTING + 8)
+        __win(__ShowWindow, id, 9, 0, 0)
+        __win(__SetWindowLongPtrW, id, -16, 2415919104, 0)
+        __store(__CALL + 32, __signed32(__STARTING + 12) - left)
+        __store(__CALL + 40, __signed32(__STARTING + 16) - top)
+        __store(__CALL + 48, 548)
+        __winFour(__SetWindowPos, id, 0, left, top, 7)
+    } else { __win(__ShowWindow, id, if form == 1 { 3 } else { 9 }, 0, 0) }
+    __winSizeOf(id)
+    return true
+}
+
+fn __winDropped() -> Int {
+    let names = __word(__DROPPED)
+    __store(__DROPPED, 0)
+    return __utf8(if names == 0 { __bytes(0, 0) } else { names })
 }
 
 // A function that still runs there has to come to its end before the next one.
@@ -532,23 +649,103 @@ fn __winFramed(width: Int, height: Int) {
 fn __winIcon(id: Int, size: Int, pixels: Int) -> Bool {
     var done = false
     if __word(__PUMP_USUAL) != 0 && size > 0 && size < 1025 && __word(pixels) == 4 * size * size {
-        // One bit for each pixel that the screen keeps: none, because the last byte of each pixel tells it.
-        let none = __bytes((size + 15) / 16 * 2 * size, 0)
-        __touch(__start(pixels), __word(pixels))
-        __store(__CALL + 32, 32)
-        __store(__CALL + 40, __start(none))
-        __store(__CALL + 48, __start(pixels))
-        let icon = __winFour(__CreateIcon, 0, size, size, 1, 7)
+        let icon = __winIconOf(size, pixels)
         if icon != 0 {
             let old = __win(__SendMessageW, id, 128, 1, icon)
             __win(__SendMessageW, id, 128, 0, icon)
             if old != 0 { __win(__DestroyIcon, old, 0, 0, 0) }
             done = true
         }
-        __drop(none)
     }
     __drop(pixels)
     return done
+}
+
+fn __winIconOf(size: Int, pixels: Int) -> Int {
+    // One bit for each pixel that the screen keeps: none, because the last byte of each pixel tells it.
+    let none = __bytes((size + 15) / 16 * 2 * size, 0)
+    __touch(__start(pixels), __word(pixels))
+    __store(__CALL + 32, 32)
+    __store(__CALL + 40, __start(none))
+    __store(__CALL + 48, __start(pixels))
+    let icon = __winFour(__CreateIcon, 0, size, size, 1, 7)
+    __drop(none)
+    return icon
+}
+
+// The picture of the program in the bar of the screen: 0 takes it away, 1 shows it with a few words for the pointer,
+// 2 a notice beside it, whose first line is the title, and 3 a menu with a choice in each line, which gives the number of
+// the chosen one from 1 on.
+fn __winBar(id: Int, what: Int, size: Int, pixels: Int, text: Int) -> Int {
+    var done = 0
+    if __word(__PUMP_USUAL) != 0 && what == 3 { done = __winMenu(id, text) } else if __word(__PUMP_USUAL) != 0 {
+        let before = __word(__IN_BAR)
+        let about = __bytes(976, 0)
+        let at = __start(about)
+        __store(at, 976)
+        __store(at + 8, id)
+        __store32(at + 16, 1)
+        __store32(at + 24, 32769)
+        if what == 0 {
+            if before != 0 { done = __low(__win(__Shell_NotifyIconW, 2, at, 0, 0)) }
+            if before > 1 { __win(__DestroyIcon, before, 0, 0, 0) }
+            __store(__IN_BAR, 0)
+        } else {
+            let icon = if what == 1 && size > 0 && size < 1025 && __word(pixels) == 4 * size * size { __winIconOf(size, pixels) } else { 0 }
+            let own = __win(__LoadIconW, __win(__GetModuleHandleW, 0, 0, 0, 0), 1, 0, 0)
+            let n = __word(text)
+            __store(at + 32, if icon != 0 { icon } else if own != 0 { own } else { __win(__LoadIconW, 0, 32512, 0, 0) })
+            // 1 says that there is a message for clicks, 2 a picture, 4 words and 16 a notice.
+            __store32(at + 20, if what == 1 { 7 } else if before == 0 { 19 } else { 17 })
+            if what == 1 { __utf16Of(__start(text), __min(n, 127), at + 40, 127) } else {
+                var line = 0
+                while line < n && __byte(__start(text) + line) != 10 { line += 1 }
+                __utf16Of(__start(text), __min(line, 63), at + 820, 63)
+                // An empty text would show nothing at all.
+                if n > line + 1 { __utf16Of(__start(text) + line + 1, __min(n - line - 1, 255), at + 304, 255) } else { __writeByte(at + 304, 32) }
+                __store32(at + 948, 4)
+            }
+            done = __low(__win(__Shell_NotifyIconW, if before == 0 { 0 } else { 1 }, at, 0, 0))
+            if before > 1 && what == 1 { __win(__DestroyIcon, before, 0, 0, 0) }
+            if what == 1 { __store(__IN_BAR, if icon != 0 { icon } else { 2 }) } else if before == 0 { __store(__IN_BAR, 1) }
+        }
+        __drop(about)
+    }
+    __drop(pixels)
+    __drop(text)
+    return done
+}
+
+// Each line of the text is a choice, and an empty one a line between them.
+fn __winMenu(id: Int, text: Int) -> Int {
+    __winFinish()
+    let menu = __win(__CreatePopupMenu, 0, 0, 0, 0)
+    var from = 0
+    var number = 0
+    for i in 0..__word(text) + 1 {
+        if i < __word(text) && __byte(__start(text) + i) != 10 { continue }
+        number += 1
+        let units = if i > from { __utf16Of(__start(text) + from, i - from, __WIDE, 16000) } else { 0 }
+        __writeByte(__WIDE + 2 * units, 0)
+        __writeByte(__WIDE + 2 * units + 1, 0)
+        __win(__AppendMenuW, menu, if units == 0 { 2048 } else { 0 }, number, __WIDE)
+        from = i + 1
+    }
+    __win(__GetCursorPos, __ABOUT, 0, 0, 0)
+    // Otherwise the menu stays when the user clicks somewhere else.
+    __win(__SetForegroundWindow, id, 0, 0, 0)
+    __store(__CALL, menu)
+    __store(__CALL + 8, 258)
+    __store(__CALL + 16, __signed32(__ABOUT))
+    __store(__CALL + 24, __signed32(__ABOUT + 4))
+    __store(__CALL + 32, 0)
+    __store(__CALL + 40, id)
+    __store(__CALL + 48, 0)
+    __winAsking(__TrackPopupMenu, 7)
+    __winAnswers(0)
+    let chosen = __low(__word(__PUMP_RESULT))
+    __win(__DestroyMenu, menu, 0, 0, 0)
+    return chosen
 }
 
 // 1 the title, 2 the form of the pointer by its number in Windows, 3 a dark frame, 4 how small its inside may get, 5 the text
@@ -596,6 +793,39 @@ fn __winChanged(id: Int, what: Int, value: Int, text: Int) -> Bool {
             }
         }
     }
+    if what == 11 {
+        // Without a cursor the keys come as they are. With one the input method writes there.
+        __win(__ImmAssociateContextEx, id, 0, if value < 0 { 0 } else { 16 }, 0)
+        let context = if value < 0 { 0 } else { __win(__ImmGetContext, id, 0, 0, 0) }
+        if context != 0 {
+            __store32(__ABOUT, 2)
+            __store32(__ABOUT + 4, __and(value, 65535))
+            __store32(__ABOUT + 8, __and(__shiftRight(value, 16), 65535))
+            __fill(__ABOUT + 12, 0, 16)
+            __win(__ImmSetCompositionWindow, context, __ABOUT, 0, 0)
+            __win(__ImmReleaseContext, id, context, 0, 0)
+        }
+        done = true
+    }
+    if what == 9 { done = __winForm(id, value) }
+    if what == 10 {
+        done = __winPlacement(id, __ABOUT)
+        // What to show it as stays, and the place is a new one.
+        let x = __halfAt(value, 0)
+        let y = __halfAt(value, 1)
+        __store32(__ABOUT + 28, __unsigned32(x))
+        __store32(__ABOUT + 32, __unsigned32(y))
+        __store32(__ABOUT + 36, __unsigned32(x + __halfAt(__shiftRight(value, 32), 0)))
+        __store32(__ABOUT + 40, __unsigned32(y + __halfAt(__shiftRight(value, 32), 1)))
+        __store32(__ABOUT + 8, 1)
+        __win(__SetWindowPlacement, id, __ABOUT, 0, 0)
+        __winSizeOf(id)
+    }
+    if what == 8 {
+        __win(__DragAcceptFiles, id, value, 0, 0)
+        done = true
+    }
+    if what == 6 && __word(__IN_BAR) != 0 { __winBar(id, 0, 0, __bytes(0, 0), __bytes(0, 0)) }
     if what == 6 { done = __works(__win(__DestroyWindow, id, 0, 0, 0)) }
     if what == 7 {
         if __works(__win(__IsIconic, id, 0, 0, 0)) { __win(__ShowWindow, id, 9, 0, 0) }

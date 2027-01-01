@@ -1,0 +1,23 @@
+/// Two fields for tests/input_method.py, which tells each change of them.
+use ui
+
+fn main() uses clock, connect, console, env, files, workspace {
+    match app() { Ok(_) {} Err(reason) { print(reason) } }
+}
+
+fn app() -> Result<Bool> uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Typing", width: 400, height: 200 })?
+    var name = ""
+    var word = ""
+    var last = ""
+    while picture()? {
+        column(Look { pad: 20.0 })
+        name = field("name", name, Entry {})
+        word = field("word", word, Entry { secret: true })
+        end()
+        let now = name + "|" + word
+        if now != last { print(now) }
+        last = now
+    }
+    return Ok(true)
+}

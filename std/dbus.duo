@@ -1,0 +1,501 @@
+/// Messages between the programs of a Linux desktop, and with its services. Over D-Bus a
+/// program shows a notification, learns that the battery is low, or answers others.
+///
+///     let bus = openBus("")?
+///     let said = askBus(bus, BusCall { to: "org.freedesktop.DBus", path: "/", of: "org.freedesktop.DBus", name: "GetId" }, 5000)?
+///
+/// A value on the bus. Its type stands in letters: y for a byte, n q i u x t for whole numbers
+/// from 16 bits with a sign to 64 without, s for a text, o for a path and g for a type.
+enum BusValue {
+    Number(type: Text, n: Int)
+    Real(x: Float)
+    Truth(on: Bool)
+    Words(type: Text, text: Text)
+    /// A list, with the type of its items, which are `Pair` for a table.
+    List(type: Text, items: List<BusValue>)
+    Group(items: List<BusValue>)
+    Pair(key: BusValue, value: BusValue)
+    /// A value that brings its type along, where the other side takes several.
+    Any(value: BusValue)
+}
+
+/// A connection to a bus.
+record Bus {
+    id: Int
+    /// The name of this program there, such as ":1.42".
+    name: Text
+}
+
+/// A call to another program: its name on the bus, the path of a thing in it, what this
+/// thing can do, and the function.
+record BusCall { to: Text, path: Text, of: Text, name: Text, values: List<BusValue> = [] }
+
+/// What others send.
+record BusMessage {
+    kind: BusKind
+    path: Text = ""
+    of: Text = ""
+    name: Text = ""
+    /// Who has sent it.
+    from: Text = ""
+    values: List<BusValue> = []
+    /// Its number, for `answerBus`, and of an answer the number of the call.
+    number: Int = 0
+    answers: Int = 0
+    /// Whether the other side waits for an answer.
+    waits: Bool = false
+}
+
+/// A call needs an answer, a signal only tells something.
+enum BusKind { Call Answer Failure Signal }
+
+private record BusState { rest: Bytes = bytes(0), sent: Int = 0, news: List<BusMessage> = [] }
+
+private var busStates: Map<Int, BusState> = emptyMap()
+
+private const BROKEN: Text = "the bus has sent a broken message"
+
+// More than this is no message of a desktop.
+private const MOST_BYTES: Int = 16777216
+
+/// A whole number of 32 bits with a sign, the type `i`
+fn busInt(n: Int) -> BusValue { return BusValue.Number("i", n) }
+
+/// A whole number of 32 bits without a sign, the type `u`
+fn busWord(n: Int) -> BusValue { return BusValue.Number("u", n) }
+
+/// A text, the type `s`
+fn busText(text: Text) -> BusValue { return BusValue.Words("s", text) }
+
+/// The number in a value, also a whole one, or 0.0 for everything else.
+fn busRealOf(value: BusValue) -> Float { return match value { Real(x) { x } Any(inner) { busRealOf(inner) } else { toFloat(busNumberOf(value)) } } }
+
+/// The type of a value in the letters of D-Bus.
+fn busType(value: BusValue) -> Text {
+    return match value {
+        Number(type, _) { type }
+        Real(_) { "d" }
+        Truth(_) { "b" }
+        Words(type, _) { type }
+        List(type, _) { "a" + type }
+        Group(items) { "(" + items.map(one => busType(one)).join("") + ")" }
+        Pair(key, inner) { "{" + busType(key) + busType(inner) + "}" }
+        Any(_) { "v" }
+    }
+}
+
+/// The text in a value, also when it stands in `Any`, or "" for everything else.
+fn busTextOf(value: BusValue) -> Text { return match value { Words(_, text) { text } Any(inner) { busTextOf(inner) } else { "" } } }
+
+/// The whole number in a value, 1 and 0 for true and false, or 0 for everything else.
+fn busNumberOf(value: BusValue) -> Int { return match value { Number(_, n) { n } Truth(on) { if on { 1 } else { 0 } } Any(inner) { busNumberOf(inner) } else { 0 } } }
+
+/// The items of a list or of a group.
+fn busItemsOf(value: BusValue) -> List<BusValue> { return match value { List(_, items) { items } Group(items) { items } Any(inner) { busItemsOf(inner) } else { [] } } }
+
+private fn sizeOf(type: Int) -> Int {
+    return match type {
+        121, 103, 118 { 1 }
+        110, 113 { 2 }
+        120, 116, 100, 40, 123 { 8 }
+        else { 4 }
+    }
+}
+
+private fn filled(out: Bytes, size: Int) -> Bytes { return if out.len % size == 0 { out } else { out + bytes(size - out.len % size) } }
+
+private fn withNumber(out: Bytes, size: Int, n: Int) -> Bytes {
+    var part = bytes(size)
+    if size == 8 { part.putInt(0, n) } else { part.putNumber(0, size, n) }
+    return filled(out, size) + part
+}
+
+// The value behind what stands there, each at a multiple of its size.
+private fn packed(before: Bytes, value: BusValue) -> Bytes {
+    match value {
+        Number(type, n) {
+            let size = sizeOf(type.asBytes()[0])
+            if size == 8 { return withNumber(before, 8, n) }
+            // The highest bit of a type with a sign says that the number is below zero.
+            let most = shiftLeft(1, 8 * size - if type == "n" || type == "i" { 1 } else { 0 })
+            assert(n < most && n >= (if type == "n" || type == "i" { -most } else { 0 }), intText(n) + " does not fit into the type " + type + " of D-Bus")
+            return withNumber(before, size, if n < 0 { n + 2 * most } else { n })
+        }
+        Real(x) { return withNumber(before, 8, floatBits(x)) }
+        Truth(on) { return withNumber(before, 4, if on { 1 } else { 0 }) }
+        Words(type, text) { return withNumber(before, if type == "g" { 1 } else { 4 }, text.len) + text.asBytes() + bytes(1) }
+        List(type, items) {
+            var out = filled(withNumber(before, 4, 0), sizeOf(type.asBytes()[0]))
+            let start = out.len
+            for item in items { out = packed(out, item) }
+            // The length counts neither itself nor the room behind it.
+            out.putNumber(filled(before, 4).len, 4, out.len - start)
+            return out
+        }
+        Group(items) {
+            var out = filled(before, 8)
+            for item in items { out = packed(out, item) }
+            return out
+        }
+        Pair(key, inner) { return packed(packed(filled(before, 8), key), inner) }
+        Any(inner) { return packed(packed(before, BusValue.Words("g", busType(inner))), inner) }
+    }
+}
+
+// Where the type that begins here ends, or an error.
+private fn typeEnd(types: Text, at: Int, deep: Int) -> Result<Int> {
+    let letters = types.asBytes()
+    if at >= letters.len || deep > 32 { return Err(BROKEN) }
+    let letter = letters[at]
+    if letter == 97 { return typeEnd(types, at + 1, deep + 1) }
+    if letter == 40 || letter == 123 {
+        var end = at + 1
+        while end < letters.len && letters[end] != (if letter == 40 { 41 } else { 125 }) { end = typeEnd(types, end, deep + 1)? }
+        return if end < letters.len && end > at + 1 { Ok(end + 1) } else { Err(BROKEN) }
+    }
+    return if "ybnqiuxtdsogvh".asBytes().indexOf(bytes(1, letter)) < 14 { Ok(at + 1) } else { Err(BROKEN) }
+}
+
+private record Read { value: BusValue, at: Int }
+
+// The value of this type that stands there. Nothing in a message is believed before it is
+// known to lie inside.
+private fn unpacked(data: Bytes, before: Int, type: Text, deep: Int) -> Result<Read> {
+    if deep > 64 { return Err(BROKEN) }
+    let letter = type.asBytes()[0]
+    let size = sizeOf(letter)
+    let at = (before + size - 1) / size * size
+    if at + (if letter == 40 || letter == 123 { 0 } else { size }) > data.len { return Err(BROKEN) }
+    if letter == 115 || letter == 111 || letter == 103 {
+        let long = data.numberAt(at, size)
+        let start = at + size
+        if start + long >= data.len { return Err(BROKEN) }
+        return Ok(Read { value: BusValue.Words(type, tryText(data.slice(start, start + long))?), at: start + long + 1 })
+    }
+    if letter == 118 {
+        let inner = unpacked(data, at, "g", deep + 1)?
+        let types = busTextOf(inner.value)
+        if typeEnd(types, 0, 0)? != types.len { return Err(BROKEN) }
+        let held = unpacked(data, inner.at, types, deep + 1)?
+        return Ok(Read { value: BusValue.Any(held.value), at: held.at })
+    }
+    if letter == 97 {
+        let item = type.slice(1)
+        let long = data.numberAt(at, 4)
+        let room = sizeOf(item.asBytes()[0])
+        var next = (at + 4 + room - 1) / room * room
+        let end = next + long
+        if end > data.len { return Err(BROKEN) }
+        var items = emptyList<BusValue>()
+        while next < end {
+            let one = unpacked(data, next, item, deep + 1)?
+            if one.at <= next || one.at > end { return Err(BROKEN) }
+            items.push(one.value)
+            next = one.at
+        }
+        return Ok(Read { value: BusValue.List(item, items), at: next })
+    }
+    if letter == 40 || letter == 123 {
+        let all = unpackedAll(data, at, type.slice(1, type.len - 1), deep + 1)?
+        if letter == 40 { return Ok(Read { value: BusValue.Group(all.values), at: all.at }) }
+        if all.values.len != 2 { return Err(BROKEN) }
+        return Ok(Read { value: BusValue.Pair(all.values[0], all.values[1]), at: all.at })
+    }
+    let next = at + size
+    if size == 8 {
+        let n = data.intAt(at)
+        return Ok(Read { value: if letter == 100 { BusValue.Real(floatFromBits(n)) } else { BusValue.Number(type, n) }, at: next })
+    }
+    let n = data.numberAt(at, size)
+    if letter == 98 { return if n < 2 { Ok(Read { value: BusValue.Truth(n == 1), at: next }) } else { Err(BROKEN) } }
+    let signed = if letter == 105 && n > 2147483647 { n - 4294967296 } else if letter == 110 && n > 32767 { n - 65536 } else { n }
+    return Ok(Read { value: BusValue.Number(type, signed), at: next })
+}
+
+private record ReadAll { values: List<BusValue>, at: Int }
+
+private fn unpackedAll(data: Bytes, before: Int, types: Text, deep: Int) -> Result<ReadAll> {
+    var values = emptyList<BusValue>()
+    var at = before
+    var from = 0
+    while from < types.len {
+        let to = typeEnd(types, from, 0)?
+        let one = unpacked(data, at, types.slice(from, to), deep)?
+        values.push(one.value)
+        at = one.at
+        from = to
+    }
+    return Ok(ReadAll { values: values, at: at })
+}
+
+private fn part(number: Int, value: BusValue) -> BusValue { return BusValue.Group([BusValue.Number("y", number), BusValue.Any(value)]) }
+
+// A message of one of the kinds 1 to 4, with what stands in its head.
+private fn messageOf(kind: Int, quiet: Bool, number: Int, parts: List<BusValue>, values: List<BusValue>) -> Bytes {
+    var body = bytes(0)
+    for value in values { body = packed(body, value) }
+    var head = bytes(12)
+    head[0] = 108
+    head[1] = kind
+    head[2] = if quiet { 1 } else { 0 }
+    head[3] = 1
+    head.putNumber(4, 4, body.len)
+    head.putNumber(8, 4, number)
+    let all = if values.len == 0 { parts } else { parts + [part(8, BusValue.Words("g", values.map(one => busType(one)).join("")))] }
+    return filled(packed(head, BusValue.List("(yv)", all)), 8) + body
+}
+
+// The size of the message that begins the data, or 0 when it is not complete.
+private fn messageSize(data: Bytes) -> Result<Int> {
+    if data.len < 16 { return Ok(0) }
+    if data[0] != 108 || data[3] != 1 { return Err(BROKEN) }
+    let size = 16 + (data.numberAt(12, 4) + 7) / 8 * 8 + data.numberAt(4, 4)
+    if size > MOST_BYTES { return Err(BROKEN) }
+    return Ok(if data.len < size { 0 } else { size })
+}
+
+private fn readMessage(data: Bytes) -> Result<BusMessage> {
+    let head = unpacked(data, 12, "a(yv)", 0)?
+    var message = BusMessage { kind: match data[1] { 1 { BusKind.Call } 2 { BusKind.Answer } 3 { BusKind.Failure } else { BusKind.Signal } }, number: data.numberAt(8, 4), waits: data[1] == 1 && bitAnd(data[2], 1) == 0 }
+    var types = ""
+    for one in busItemsOf(head.value) {
+        let pair = busItemsOf(one)
+        let text = busTextOf(pair[1])
+        match busNumberOf(pair[0]) {
+            1 { message.path = text }
+            2 { message.of = text }
+            3 { message.name = text }
+            4 { message.name = text }
+            5 { message.answers = busNumberOf(pair[1]) }
+            7 { message.from = text }
+            8 { types = text }
+            else {}
+        }
+    }
+    message.values = unpackedAll(data.slice(16 + (data.numberAt(12, 4) + 7) / 8 * 8), 0, types, 0)?.values
+    return Ok(message)
+}
+
+private fn busTake(id: Int) -> Result<BusState> uses workspace {
+    var all = exchange(busStates, emptyMap())
+    let found = all.get(id)
+    all.remove(id)
+    busStates = all
+    return match found { Some(state) { Ok(state) } None { Err("the bus is closed") } }
+}
+
+private fn busKeep(id: Int, state: BusState) uses workspace {
+    var all = exchange(busStates, emptyMap())
+    all.put(id, state)
+    busStates = all
+}
+
+// The socket of an address such as unix:path=/run/user/1000/bus,guid=…
+private fn socketOf(address: Text) -> Bytes {
+    for one in address.split(";") {
+        if !one.startsWith("unix:") { continue }
+        for word in one.slice(5).split(",") {
+            let text = plainText(word.slice(word.indexOf("=") + 1))
+            if text.len > 106 { continue }
+            var out = bytes(2)
+            out[0] = 1
+            if word.startsWith("path=") { return out + text.asBytes() + bytes(1) }
+            if word.startsWith("abstract=") { return out + bytes(1) + text.asBytes() }
+        }
+    }
+    return bytes(0)
+}
+
+// Without the %20 and the like of an address
+private fn plainText(text: Text) -> Text {
+    let parts = text.split("%")
+    var out = parts[0].asBytes()
+    for part in parts.slice(1) {
+        let high = HEX.indexOf(part.slice(0, min(1, part.len)).lower())
+        let low = HEX.indexOf(part.slice(min(1, part.len), min(2, part.len)).lower())
+        if part.len < 2 || high > 15 || low > 15 { return text }
+        out = out + bytes(1, 16 * high + low) + part.slice(2).asBytes()
+    }
+    return tryText(out).getOr(text)
+}
+
+private const HEX: Text = "0123456789abcdef"
+
+/// Connect to the bus of the user with "", to that of the whole computer with "system", or to
+/// one at an address such as "unix:path=/run/user/1000/bus".
+fn openBus(address: Text) -> Result<Bus> uses clock, connect, env, files, workspace {
+    let place = if address == "system" { environment("DBUS_SYSTEM_BUS_ADDRESS").getOr("unix:path=/run/dbus/system_bus_socket") } else if address != "" { address } else {
+        environment("DBUS_SESSION_BUS_ADDRESS").getOr("unix:path=" + environment("XDG_RUNTIME_DIR").getOr("") + "/bus")
+    }
+    return joinBus(place, userNumber())
+}
+
+/// The number of the user of this program, which a bus wants to hear.
+fn userNumber() -> Text uses files {
+    for line in readText("/proc/self/status").getOr("").split("\n") { if line.startsWith("Uid:") { return line.slice(4).trim().split("\t")[0] } }
+    return "0"
+}
+
+/// `openBus` for a part of a program that may not read files: with the whole address, and
+/// the number from `userNumber`.
+fn joinBus(place: Text, user: Text) -> Result<Bus> uses clock, connect, workspace {
+    let socket = socketOf(place)
+    if socket.len == 0 { return Err("expected the address of a bus such as unix:path=/run/user/1000/bus, found " + quoted(place)) }
+    let id = match openConnection(socket, false, "bus " + place, 10000) { Ok(n) { n } Err(reason) { return Err("no bus at " + quoted(place) + ": " + reason) } }
+    match greeted(id, user) {
+        Ok(name) { return Ok(Bus { id: id, name: name }) }
+        Err(reason) {
+            closeConnection(id)
+            let _ = busTake(id)
+            return Err(reason)
+        }
+    }
+}
+
+// The system tells the other side whether the number of the user is right, so no secret is needed.
+private fn greeted(id: Int, user: Text) -> Result<Text> uses clock, connect, workspace {
+    sendData(id, bytes(1) + ("AUTH EXTERNAL " + user.chars().map(digit => "3" + digit).join("") + "\r\n").asBytes(), 10000)?
+    var said = bytes(0)
+    while said.indexOf(10) == said.len {
+        let more = receiveData(id, 512, 10000)?
+        if more.len == 0 || said.len > 4096 { return Err("the bus does not let this program in") }
+        said = said + more
+    }
+    if said.indexOf("OK ".asBytes()) != 0 { return Err("the bus does not let this program in") }
+    sendData(id, "BEGIN\r\n".asBytes(), 10000)?
+    busKeep(id, BusState {})
+    let bus = Bus { id: id, name: "" }
+    return Ok(busTextOf(askBus(bus, busCall("Hello", []), 10000)?[0]))
+}
+
+// A call to the bus itself
+private fn busCall(name: Text, values: List<BusValue>) -> BusCall { return BusCall { to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", of: "org.freedesktop.DBus", name: name, values: values } }
+
+private fn sendMessage(bus: Bus, kind: Int, quiet: Bool, parts: List<BusValue>, values: List<BusValue>) -> Result<Int> uses connect, workspace {
+    var state = busTake(bus.id)?
+    state.sent += 1
+    let number = state.sent
+    busKeep(bus.id, state)
+    sendData(bus.id, messageOf(kind, quiet, number, parts, values), 10000)?
+    return Ok(number)
+}
+
+private fn partsOf(call: BusCall) -> List<BusValue> { return [part(1, BusValue.Words("o", call.path)), part(2, busText(call.of)), part(3, busText(call.name)), part(6, busText(call.to))] }
+
+/// Call a function of another program and wait for its answer, at most so many milliseconds.
+/// What others send meanwhile waits for `busNews`.
+fn askBus(bus: Bus, call: BusCall, timeoutMillis: Int) -> Result<List<BusValue>> uses clock, connect, workspace {
+    let end = monotonicNanos() + timeoutMillis * 1000000
+    let number = sendMessage(bus, 1, false, partsOf(call), call.values)?
+    var seen = 0
+    while true {
+        var state = busTake(bus.id)?
+        for i in seen..state.news.len {
+            let one = state.news[i]
+            if one.answers == number && (one.kind == BusKind.Answer || one.kind == BusKind.Failure) {
+                state.news.remove(i)
+                busKeep(bus.id, state)
+                if one.kind == BusKind.Answer { return Ok(one.values) }
+                let why = if one.values.len > 0 { busTextOf(one.values[0]) } else { "" }
+                return Err(if why == "" { one.name } else { why })
+            }
+        }
+        seen = state.news.len
+        busKeep(bus.id, state)
+        let left = (end - monotonicNanos() + 999999) / 1000000
+        if left <= 0 { return Err(call.of + "." + call.name + " has not answered in " + intText(timeoutMillis) + " milliseconds") }
+        arrived(bus, left)?
+    }
+}
+
+/// The same without waiting. Nobody learns whether it has worked.
+fn tellBus(bus: Bus, call: BusCall) -> Result<Bool> uses connect, workspace {
+    sendMessage(bus, 1, true, partsOf(call), call.values)?
+    return Ok(true)
+}
+
+/// Tell everybody who listens that something has happened.
+fn signalBus(bus: Bus, path: Text, of: Text, name: Text, values: List<BusValue>) -> Result<Bool> uses connect, workspace {
+    sendMessage(bus, 4, true, [part(1, BusValue.Words("o", path)), part(2, busText(of)), part(3, busText(name))], values)?
+    return Ok(true)
+}
+
+/// Answer a call from `busNews`.
+fn answerBus(bus: Bus, call: BusMessage, values: Result<List<BusValue>>) -> Result<Bool> uses connect, workspace {
+    if !call.waits { return Ok(true) }
+    let to = [part(5, busWord(call.number)), part(6, busText(call.from))]
+    match values {
+        Ok(all) { sendMessage(bus, 2, true, to, all)? }
+        Err(reason) { sendMessage(bus, 3, true, to + [part(4, busText("org.freedesktop.DBus.Error.Failed"))], [busText(reason)])? }
+    }
+    return Ok(true)
+}
+
+/// Hear the signals of a program or a service. The rule stands in the form of D-Bus, such as
+/// "type='signal',interface='org.freedesktop.UPower'".
+fn hearBus(bus: Bus, rule: Text) -> Result<Bool> uses clock, connect, workspace {
+    askBus(bus, busCall("AddMatch", [busText(rule)]), 10000)?
+    return Ok(true)
+}
+
+/// Take a name on the bus, under which others can call this program. It gives false when
+/// another program has it.
+fn nameOnBus(bus: Bus, name: Text) -> Result<Bool> uses clock, connect, workspace {
+    let said = busNumberOf(askBus(bus, busCall("RequestName", [busText(name), busWord(4)]), 10000)?[0])
+    return Ok(said == 1 || said == 4)
+}
+
+// Reads what has come, or waits for it so long. After anything wrong the bus is closed.
+private fn arrived(bus: Bus, millis: Int) -> Result<Bool> uses connect, workspace {
+    let state = busTake(bus.id)?
+    let more = match receiveData(bus.id, 65536, millis) {
+        Ok(data) { data }
+        Err(reason) {
+            if reason == "timed out" {
+                busKeep(bus.id, state)
+                return Ok(false)
+            }
+            bytes(0)
+        }
+    }
+    match if more.len == 0 { Err<BusState>("the bus has closed the connection") } else { withNews(state, more) } {
+        Ok(next) {
+            busKeep(bus.id, next)
+            return Ok(true)
+        }
+        Err(reason) {
+            closeConnection(bus.id)
+            return Err(reason)
+        }
+    }
+}
+
+private fn withNews(before: BusState, more: Bytes) -> Result<BusState> {
+    var state = before
+    state.rest = state.rest + more
+    while true {
+        let size = messageSize(state.rest)?
+        if size == 0 { return Ok(state) }
+        state.news.push(readMessage(state.rest.slice(0, size))?)
+        state.rest = state.rest.slice(size)
+    }
+}
+
+/// The calls and signals that have come. Without any it waits up to so many milliseconds,
+/// and returns none when the time is over. With -1 it waits until something comes.
+fn busNews(bus: Bus, timeoutMillis: Int) -> Result<List<BusMessage>> uses clock, connect, workspace {
+    let end = monotonicNanos() + timeoutMillis * 1000000
+    while arrived(bus, 0)? {}
+    while true {
+        var state = busTake(bus.id)?
+        let news = state.news.filter(one => one.kind == BusKind.Call || one.kind == BusKind.Signal)
+        state.news = []
+        busKeep(bus.id, state)
+        let left = (end - monotonicNanos() + 999999) / 1000000
+        if news.len > 0 || timeoutMillis >= 0 && left <= 0 { return Ok(news) }
+        arrived(bus, if timeoutMillis < 0 { 60000 } else { left })?
+    }
+}
+
+/// Leave the bus. Names and matches end with it. It gives false when it was closed before.
+fn closeBus(bus: Bus) -> Bool uses connect, workspace { return busTake(bus.id).isOk() && closeConnection(bus.id) }

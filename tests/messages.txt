@@ -655,7 +655,7 @@ fn main() uses console { print(1) }
 record K { f: fn(Int) -> Int uses files }
 fn g(f: fn(Int) -> Int uses files) -> Int uses none { let k = K { f: f } return k.f(1) }
 fn main() uses console, files { print(g(x => x)) }
-=> 2:4 E303 missing permission files in function g. Write uses files, or run duoryn check --fix
+=> 2:4 E303 missing permission files in function g, the type of f, which line 2 calls, allows it. Write uses files, or run duoryn check --fix
 
 fn main() { let m: fn(Int, Int) -> Int = max print(m(1, 2)) }
 => 1:42 E206 fn(Int, Int) -> Int is needed here, write (a, b) => max(a, b)

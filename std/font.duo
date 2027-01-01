@@ -27,6 +27,8 @@ record Font {
     // The glyphs of the 95 characters of ASCII, and how each pair of them moves.
     usual: List<Int> = []
     near: List<Float> = []
+    // The glyphs for 0 to 9 that are equally wide, after `evenDigits`.
+    even: List<Int> = []
     // What the font says about scripts whose letters change, and about its glyphs.
     gsub: Int = 0
     gpos: Int = 0
@@ -34,6 +36,12 @@ record Font {
     markKinds: Int = 0
     markSets: Int = 0
     plans: List<Plan> = []
+    // Where colored letters stand: small pictures of `pixels` in size, or layers of outlines.
+    strike: Int = 0
+    pictures: Int = 0
+    pixels: Float = 0.0
+    layers: Int = 0
+    colors: Int = 0
 }
 
 // A damaged font may point anywhere. Behind its end stand only zeros.
@@ -104,14 +112,17 @@ fn readFont(data: Bytes, weight: Int) -> Result<Font> {
         if entry + 16 > data.len || at32(data, entry + 8) + at32(data, entry + 12) > data.len { return Err("this font is not complete") }
         tables.put(tryText(data.slice(entry, entry + 4))?, at32(data, entry + 8))
     }
-    for name in ["head", "hhea", "maxp", "hmtx", "cmap", "loca", "glyf"] { if !tables.has(name) { return Err("this font has no table " + name + ", only TrueType outlines work") } }
+    // A font of nothing but small pictures has no outlines.
+    let drawn = !tables.has("CBDT") || !tables.has("CBLC")
+    for name in ["head", "hhea", "maxp", "hmtx", "cmap"] + (if drawn { ["loca", "glyf"] } else { [] }) { if !tables.has(name) { return Err("this font has no table " + name + ", only TrueType outlines work") } }
     let head = tables["head"]
-    var font = Font { data: data, units: toFloat(at16(data, head + 18)), glyphs: at16(data, tables["maxp"] + 4), shape: tables["glyf"] }
+    var font = Font { data: data, units: toFloat(at16(data, head + 18)), glyphs: at16(data, tables["maxp"] + 4), shape: tables.getOr("glyf", 0) }
     if font.units < 16.0 || font.glyphs == 0 { return Err("this font is damaged") }
     font.above = toFloat(signed(data, tables["hhea"] + 4))
     font.below = 0.0 - toFloat(signed(data, tables["hhea"] + 6))
     let wide = at16(data, head + 50) == 1
-    for i in 0..font.glyphs + 1 { font.places.push(if wide { at32(data, tables["loca"] + 4 * i) } else { 2 * at16(data, tables["loca"] + 2 * i) }) }
+    let loca = tables.getOr("loca", 0)
+    for i in 0..font.glyphs + 1 { font.places.push(if loca == 0 { 0 } else if wide { at32(data, loca + 4 * i) } else { 2 * at16(data, loca + 2 * i) }) }
     font.letters = charactersAt(data, tables["cmap"])
     if font.letters == 0 { return Err("this font has no table of characters that works") }
     font.oldPairs = tables.getOr("kern", 0)
@@ -140,7 +151,87 @@ fn readFont(data: Bytes, weight: Int) -> Result<Font> {
         if at16(data, gdef + 2) > 1 && at16(data, gdef + 12) > 0 { font.markSets = gdef + at16(data, gdef + 12) }
     }
     font.plans = plansOf(font)
+    if !drawn {
+        font.pictures = tables["CBDT"]
+        // The largest of the sizes.
+        for i in 0..min(64, at32(data, tables["CBLC"] + 4)) {
+            let at = tables["CBLC"] + 8 + 48 * i
+            if toFloat(at8(data, at + 45)) > font.pixels {
+                font.pixels = toFloat(at8(data, at + 45))
+                font.strike = tables["CBLC"] + at32(data, at)
+                font.colors = at32(data, at + 8)
+            }
+        }
+        if font.pixels == 0.0 { font.pictures = 0 }
+    } else if tables.has("COLR") && tables.has("CPAL") && at16(data, tables["COLR"] + 2) > 0 {
+        font.layers = tables["COLR"]
+        font.colors = tables["CPAL"] + at32(data, tables["CPAL"] + 8) + 4 * at16(data, tables["CPAL"] + 12)
+    }
     return Ok(font)
+}
+
+/// Whether the font has colored pictures for letters, as those for emoji do.
+fn hasColors(font: Font) -> Bool { return font.pictures > 0 || font.layers > 0 }
+
+/// A letter that is a picture: a PNG file, of which `size` pixels are as large as the text,
+/// and how far its left edge stands from the place of the letter and its upper one above the
+/// line.
+record Picture { data: Bytes, size: Float, left: Float, top: Float }
+
+/// The picture of a glyph, for a font that has pictures. Without one its data are empty.
+fn glyphPicture(font: Font, glyph: Int) -> Picture {
+    let data = font.data
+    let none = Picture { data: bytes(0), size: 1.0, left: 0.0, top: 0.0 }
+    if font.pictures == 0 { return none }
+    // Each part of the list is for glyphs that follow each other.
+    for i in 0..min(4096, font.colors) {
+        let entry = font.strike + 8 * i
+        let first = at16(data, entry)
+        if glyph < first || glyph > at16(data, entry + 2) { continue }
+        let part = font.strike + at32(data, entry + 4)
+        let n = glyph - first
+        let form = at16(data, part)
+        if form != 1 && form != 3 { return none }
+        let from = if form == 1 { at32(data, part + 8 + 4 * n) } else { at16(data, part + 8 + 2 * n) }
+        let to = if form == 1 { at32(data, part + 12 + 4 * n) } else { at16(data, part + 10 + 2 * n) }
+        let at = font.pictures + at32(data, part + 4) + from
+        let kind = at16(data, part + 2)
+        let head = match kind { 17 { 5 } 18 { 8 } else { 0 } }
+        if to <= from || head == 0 { return none }
+        let start = at + head + 4
+        let size = at32(data, at + head)
+        if start + size > data.len { return none }
+        return Picture { data: data.slice(start, start + size), size: font.pixels, left: toFloat(signed8(data, at + 2)), top: toFloat(signed8(data, at + 3)) }
+    }
+    return none
+}
+
+private fn signed8(data: Bytes, at: Int) -> Int { return if at8(data, at) > 127 { at8(data, at) - 256 } else { at8(data, at) } }
+
+/// One of the outlines on top of each other that make up a colored letter. 0 stands for the
+/// color of the text.
+record Layer { glyph: Int, color: Int }
+
+/// The layers of a glyph from the lowest to the highest. A plain letter has only itself.
+fn glyphLayers(font: Font, glyph: Int) -> List<Layer> {
+    let data = font.data
+    var low = 0
+    var high = if font.layers == 0 { 0 } else { at16(data, font.layers + 2) }
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = font.layers + at32(data, font.layers + 4) + 6 * middle
+        if at16(data, entry) < glyph { low = middle + 1 } else if at16(data, entry) > glyph { high = middle } else {
+            var out = emptyList<Layer>()
+            for i in 0..min(256, at16(data, entry + 4)) {
+                let at = font.layers + at32(data, font.layers + 8) + 4 * (at16(data, entry + 2) + i)
+                let c = font.colors + 4 * at16(data, at + 2)
+                let one = at16(data, at)
+                if one < font.glyphs { out.push(Layer { glyph: one, color: if at16(data, at + 2) == 65535 || c + 4 > data.len { 0 } else { data.numberAt(c, 4) } }) }
+            }
+            return out
+        }
+    }
+    return [Layer { glyph: glyph, color: 0 }]
 }
 
 private fn highest(font: Font, character: Int) -> Float {
@@ -176,6 +267,7 @@ fn fontHas(data: Bytes, character: Int) -> Bool {
 
 /// The number of the picture for a character, or 0 when the font does not have it.
 fn glyphOf(font: Font, character: Int) -> Int {
+    if font.even.len == 10 && character >= 48 && character <= 57 { return font.even[character - 48] }
     let glyph = glyphIn(font.data, font.letters, character)
     return if glyph < font.glyphs { glyph } else { 0 }
 }
@@ -767,11 +859,13 @@ private const KANNADA = 15
 private const MALAYALAM = 16
 private const THAI = 17
 private const LAO = 18
+/// The number for pictures such as 😀, which come from a font with colors.
+const EMOJI = 19
 
 // The names of each script in a font, the better one first, and a letter that no font for
 // it is without.
-private const SCRIPTS: List<Text> = ["", "hebr", "arab", "syrc", "thaa", "nko ", "samr", "mand", "dev2 deva", "bng2 beng", "gur2 guru", "gjr2 gujr", "ory2 orya", "tml2 taml", "tel2 telu", "knd2 knda", "mlm2 mlym", "thai", "lao "]
-private const SAMPLES: List<Int> = [0, 1488, 1575, 1808, 1920, 1994, 2048, 2112, 2325, 2453, 2581, 2709, 2837, 2965, 3093, 3221, 3349, 3585, 3713]
+private const SCRIPTS: List<Text> = ["", "hebr", "arab", "syrc", "thaa", "nko ", "samr", "mand", "dev2 deva", "bng2 beng", "gur2 guru", "gjr2 gujr", "ory2 orya", "tml2 taml", "tel2 telu", "knd2 knda", "mlm2 mlym", "thai", "lao ", ""]
+private const SAMPLES: List<Int> = [0, 1488, 1575, 1808, 1920, 1994, 2048, 2112, 2325, 2453, 2581, 2709, 2837, 2965, 3093, 3221, 3349, 3585, 3713, 128512]
 
 /// The number of the script of a character that changes its form, 0 for letters that always
 /// look the same, such as Latin and Chinese ones, and -1 for a sign that belongs to the
@@ -789,12 +883,20 @@ fn scriptOf(code: Int) -> Int {
     return if directionOf(code) == 0 { 0 } else { -1 }
 }
 
+// Older signs that are colored pictures without being asked, such as a clock.
+private const OLDER: List<Int> = [8986, 8987, 9193, 9194, 9195, 9196, 9200, 9203, 9725, 9726, 9748, 9749, 9800, 9801, 9802, 9803, 9804, 9805, 9806, 9807, 9808, 9809, 9810, 9811, 9855, 9875, 9889, 9898, 9899, 9917, 9918, 9924, 9925, 9934, 9940, 9962, 9970, 9971, 9973, 9978, 9981, 9989, 9994, 9995, 10024, 10060, 10062, 10067, 10068, 10069, 10071, 10133, 10134, 10135, 10160, 10175, 11035, 11036, 11088, 11093, 126980, 127183, 127374]
+
+/// Whether a character is a colored picture where the font for these has it.
+fn isEmoji(code: Int) -> Bool {
+    return code >= 127744 && code <= 129791 || code >= 127462 && code <= 127487 || code >= 127377 && code <= 127386 || code >= 127489 && code <= 127569 || code >= 8986 && OLDER.contains(code)
+}
+
 /// Whether a text with this character needs more than one glyph after the other.
 fn isShaped(code: Int) -> Bool { return code >= 1424 && (scriptOf(code) > 0 || isHidden(code)) }
 
 // Characters that only say how others look.
 private fn isHidden(code: Int) -> Bool {
-    return code == 173 || code == 847 || code == 1564 || code >= 8203 && (code <= 8207 || code >= 8234 && code <= 8238 || code >= 8288 && code <= 8303 || code >= 65024 && code <= 65039 || code == 65279)
+    return code == 173 || code == 847 || code == 1564 || code >= 8203 && (code <= 8207 || code >= 8234 && code <= 8238 || code >= 8288 && code <= 8303 || code >= 65024 && code <= 65039 || code == 65279 || code >= 917504 && code <= 921599)
 }
 
 // A lookup of the font: a list of changes of one kind. `stage` says when it comes, `wants`
@@ -840,6 +942,29 @@ private fn plansOf(font: Font) -> List<Plan> {
         plan.moves = withGlyphs(font.data, lookupsOf(font, font.gpos, scriptTable(font.data, font.gpos, names).at, USUAL, 0, PLAIN), true)
         if kind == SYLLABIC { plan.consonants = consonantPlaces(font, plan) }
         out.push(plan)
+    }
+    return out
+}
+
+/// The same font with digits of equal width, so that a number that counts stands still and
+/// numbers below each other line up. A font without such digits gives each the room of its
+/// widest one.
+fn evenDigits(font: Font) -> Font {
+    var out = font
+    var slots = emptyList<Slot>()
+    for digit in 48..58 { slots.push(letterSlot(font, digit, 0)) }
+    let found = lookupsOf(font, font.gsub, scriptTable(font.data, font.gsub, "latn").at, "tnum", 0, PLAIN)
+    out.even = worked(Work { slots: slots, steps: 20000 }, font, withGlyphs(font.data, found, false), 0, false, false).slots.map(slot => if slot.glyph < font.glyphs { slot.glyph } else { 0 })
+    if out.even.len != 10 { return font }
+    var wide = 0.0
+    for glyph in out.even { wide = max(wide, font.widths[glyph]) }
+    for glyph in out.even { out.widths[glyph] = wide }
+    for a in 0..95 {
+        let digit = a >= 16 && a < 26
+        if digit { out.usual[a] = out.even[a - 16] }
+        for b in 0..95 {
+            if digit && b >= 16 && b < 26 { out.near[95 * a + b] = 0.0 } else if digit || b >= 16 && b < 26 { out.near[95 * a + b] = pairMove(font, glyphOf(out, a + 32), glyphOf(out, b + 32)) }
+        }
     }
     return out
 }

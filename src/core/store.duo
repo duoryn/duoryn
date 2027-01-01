@@ -775,8 +775,9 @@ fn __dbQueue(fd: Int, kind: Int) -> Int {
 }
 
 // Nobody waits forever for a process that hangs with the lock. But as long as
-// others change the store, waiting is worth it. So the wait ends after two
-// seconds without a commit, or after thirty seconds in total.
+// others change the store, waiting is worth it. So the wait ends after ten
+// seconds without a commit, as a busy disk can take some for a single one, or after
+// thirty seconds in total.
 fn __dbWait(fd: Int, state: Int) -> Bool {
     let info = state + 40
     let now = __nanos()
@@ -786,7 +787,7 @@ fn __dbWait(fd: Int, state: Int) -> Bool {
         __store(state + 16, __word(info + 48))
         __store(state + 24, __word(info + 112))
     }
-    if now - __word(state + 8) >= 2000000000 || now - __word(state) >= 30000000000 { return false }
+    if now - __word(state + 8) >= 10000000000 || now - __word(state) >= 30000000000 { return false }
     let pause = __word(state + 32)
     __handlerWaits()
     __pause(pause)
