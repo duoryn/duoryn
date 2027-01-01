@@ -12,7 +12,7 @@ This page helps you decide whether Duoryn is worth your time. It compares the sa
 
 **Duoryn is for programs that should be safe, fast, small and easy to check. Today that means servers, tools and jobs on Linux.** A JSON service written in it answers more requests than one in C++ or Rust and about as many as one in Zig, needs 4.9 MiB of memory for 1,000 waiting clients and is built again in 0.02 seconds. None of fifteen typical mistakes goes on as if nothing was wrong. In Zig four of them do, in Rust seven, in C++ twelve and in C thirteen.
 
-**For now, choose another language** for native programs on macOS or Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
+**For now, choose another language** for native programs on macOS, for servers on Windows, for direct access to hardware, for programs that need many libraries of others, and where years of proven operation count.
 
 | What matters most | Choose |
 | --- | --- |
@@ -95,7 +95,7 @@ Each of these choices has a price:
 | Language server | in the same file | a separate program | a separate program | a separate program |
 | Debugger with variables | `gdb` | yes | yes | yes |
 | Native programs for Linux on ARM64 | yes, from any system | yes | yes | yes, from any system |
-| Native programs for macOS and Windows | no | yes | yes | yes, from any system |
+| Native programs for macOS and Windows | for Windows from Linux, without servers | yes | yes | yes, from any system |
 | Libraries of others | hardly any | the largest collection | a large collection | a small collection, and all of C |
 
 ## Speed of small programs

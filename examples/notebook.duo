@@ -1,0 +1,219 @@
+/// Notes in a window, each of them a text file in one folder. The same source makes a
+/// program for Linux and for Windows:
+///
+///     duoryn build examples/notebook.duo -o notebook && ./notebook
+///     duoryn build examples/notebook.duo -o notebook.exe --target windows
+///
+/// The folder is "Notes" among the files of the user, or the first argument.
+use draw
+use ui
+use window
+
+const PLUS = "M12 5v14 M5 12h14"
+
+/// One note: the name of its file without the ending, and as the user has changed it.
+record Note { file: Text = "", name: Text = "", text: Text = "", saved: Text = "" }
+
+// The names of all notes in the order of the alphabet.
+fn notesIn(folder: Text) -> List<Text> uses files {
+    return listDir(folder).getOr([]).filter(name => name.endsWith(".txt")).map(name => name.slice(0, name.len - 4)).sortedBy(name => name.lower())
+}
+
+// A name that every system takes for a file.
+fn fileName(name: Text) -> Text {
+    var out = name.trim()
+    for sign in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\n"] { out = out.replace(sign, "-") }
+    while out.startsWith(".") || out.endsWith(".") { out = if out.startsWith(".") { out.slice(1) } else { out.slice(0, out.len - 1) } }
+    return if out == "" { "Note" } else { out }
+}
+
+// This name, or with a number behind it when another note has it. Windows does not tell
+// large letters from small ones.
+fn freeName(name: Text, all: List<Text>) -> Text {
+    let taken = all.map(other => other.lower())
+    var out = name
+    var n = 2
+    while taken.contains(out.lower()) {
+        out = name + " " + intText(n)
+        n += 1
+    }
+    return out
+}
+
+fn opened(folder: Text, name: Text) -> Result<Note> uses files {
+    let text = readText(folder + "/" + name + ".txt")?.replace("\r\n", "\n")
+    return Ok(Note { file: name, name: name, text: text, saved: text })
+}
+
+fn isChanged(note: Note) -> Bool { return note.text != note.saved || note.name != note.file }
+
+// Write the note, and take away the file with its old name.
+fn saved(folder: Text, note: Note) -> Result<Note> uses files {
+    if !isChanged(note) { return Ok(note) }
+    createDir(folder).getOr(false)
+    let name = freeName(fileName(note.name), notesIn(folder).filter(other => other != note.file))
+    if note.file != "" && note.file != name { renameFile(folder + "/" + note.file + ".txt", folder + "/" + name + ".txt")? }
+    writeFile(folder + "/" + name + ".txt", note.text)?
+    return Ok(Note { file: name, name: name, text: note.text, saved: note.text })
+}
+
+fn countWords(text: Text) -> Int { return text.replace("\n", " ").split(" ").filter(word => word != "").len }
+
+// The picture of the window: a sheet with three lines.
+fn icon() -> Bytes {
+    var painter = Painter { width: 48, height: 48 }
+    painter = paint(painter, [
+        Shape { x: 6.0, y: 2.0, width: 36.0, height: 44.0, radius: 6.0, color: rgb(255, 205, 70) },
+        Shape { x: 13.0, y: 13.0, width: 22.0, height: 3.0, color: rgb(90, 65, 10) },
+        Shape { x: 13.0, y: 22.0, width: 22.0, height: 3.0, color: rgb(90, 65, 10) },
+        Shape { x: 13.0, y: 31.0, width: 14.0, height: 3.0, color: rgb(90, 65, 10) }
+    ])
+    return painter.pixels
+}
+
+fn main() uses args, clock, connect, env, files, workspace {
+    let home = environment(if systemName() == "windows" { "USERPROFILE" } else { "HOME" }).getOr(".")
+    let folder = if argCount() > 0 { arg(0) } else { home + "/Notes" }
+    openUi(WindowOptions { title: "Notebook", width: 860, height: 560, leastWidth: 640, leastHeight: 400 })?
+    setIcon(uiWindow(), 48, icon()).getOr(false)
+    var names = notesIn(folder)
+    var note = Note { name: "First note" }
+    if names.len > 0 { note = opened(folder, names[0]).getOr(note) }
+    // The note that the user wants to see next. It begins with / for a new one.
+    var wanted = ""
+    var search = ""
+    var path = ""
+    var opens = false
+    var deletes = false
+    var told = ""
+    var dark = false
+    while picture()? {
+        let t = theme()
+        var saves = pressed("Control+s")
+        row(Look { grow: 1.0, gap: 0.0 })
+
+        column(Look { width: 250.0, pad: 14.0, gap: 10.0, color: t.colors.panel })
+        row(Look {})
+        search = field("search", search, Entry { hint: "Search", grow: 1.0 })
+        if buttonWith("New", Push { main: true, icon: PLUS }) || pressed("Control+n") { wanted = "/New note" }
+        end()
+        let shown = names.filter(name => name.lower().contains(search.lower()))
+        for i in rows("notes", shown.len, 34.0, Look { grow: 1.0 }) {
+            let on = shown[i] == note.file
+            if rowButton(shown[i], Look { height: 34.0, pad: 10.0, padY: 0.0, radius: 6.0, color: if on { blended(t.colors.panel, t.colors.accent.strong, 0.18) } else { 0 } }) && !on { wanted = shown[i] }
+            words(shown[i], Type { grow: 1.0, bold: on })
+            end()
+        }
+        end()
+        row(Look {})
+        if button("Open a file") || pressed("Control+o") {
+            opens = true
+            focusField("path")
+        }
+        space(1.0)
+        let now = tick("Dark", dark)
+        if now != dark { useTheme(plainTheme(now)) }
+        dark = now
+        end()
+        end()
+
+        column(Look { grow: 1.0, pad: 20.0, gap: 12.0 })
+        row(Look {})
+        // Each note has fields of its own, so undo never brings the text of another one.
+        note.name = field("name " + note.file, note.name, Entry { hint: "Name", grow: 1.0 })
+        if buttonWith("Save", Push { main: true, off: !isChanged(note) }) { saves = true }
+        if button("Copy") {
+            copyText(uiWindow(), note.text)?
+            told = "The text is on the clipboard"
+        }
+        if buttonWith("Delete", Push { danger: true, off: note.file == "" }) { deletes = true }
+        end()
+        let lines = max(3, ((uiSize().height - 130.0) / (t.sizes.text * 1.5)).toInt())
+        note.text = field("text " + note.file, note.text, Entry { hint: "Write something", lines: lines })
+        row(Look {})
+        words(if told != "" { told } else if isChanged(note) { "Not saved yet" } else { "Saved in " + folder }, Type { color: t.colors.soft, grow: 1.0 })
+        let count = countWords(note.text)
+        words(intText(count) + if count == 1 { " word" } else { " words" }, Type { color: t.colors.soft })
+        end()
+        end()
+        end()
+
+        if opens {
+            dialog(Look { width: 460.0 })
+            heading("Open a text file")
+            label("A copy of it becomes a note.")
+            path = field("path", path, Entry { hint: if systemName() == "windows" { "C:\\Users\\me\\list.txt" } else { "/home/me/list.txt" } })
+            row(Look {})
+            space(1.0)
+            if button("Cancel") || pressed("Escape") { opens = false }
+            if (buttonWith("Open", Push { main: true }) || entered("path")) && path != "" {
+                match readText(path) {
+                    Ok(text) {
+                        match saved(folder, note) {
+                            Ok(_old) {
+                                let parts = path.replace("\\", "/").split("/")
+                                let file = parts[parts.len - 1]
+                                note = Note { name: if file.endsWith(".txt") { file.slice(0, file.len - 4) } else { file }, text: text.replace("\r\n", "\n") }
+                                saves = true
+                            }
+                            Err(reason) { told = reason }
+                        }
+                    }
+                    Err(reason) { told = reason }
+                }
+                opens = false
+            }
+            end()
+            end()
+        }
+        if deletes {
+            dialog(Look { width: 360.0 })
+            heading("Delete this note?")
+            words(note.file, Type { wrap: true })
+            row(Look {})
+            space(1.0)
+            if button("Keep") || pressed("Escape") { deletes = false }
+            if buttonWith("Delete it", Push { danger: true }) {
+                match deleteFile(folder + "/" + note.file + ".txt") {
+                    Ok(_) {
+                        names = notesIn(folder)
+                        note = if names.len > 0 { opened(folder, names[0]).getOr(Note { name: "New note" }) } else { Note { name: "New note" } }
+                        told = "Deleted"
+                    }
+                    Err(reason) { told = reason }
+                }
+                deletes = false
+            }
+            end()
+            end()
+        }
+
+        // Whoever goes to another note keeps what stands in this one.
+        if saves || wanted != "" {
+            match saved(folder, note) {
+                Ok(new) {
+                    note = new
+                    told = ""
+                    if wanted.startsWith("/") { note = Note { name: freeName(wanted.slice(1), notesIn(folder)) } } else if wanted != "" {
+                        match opened(folder, wanted) {
+                            Ok(other) { note = other }
+                            Err(reason) { told = reason }
+                        }
+                    }
+                }
+                Err(reason) { told = reason }
+            }
+            names = notesIn(folder)
+            wanted = ""
+            wakeAfter(0)
+        }
+    }
+    // Closing the window keeps it as well, unless there is nothing in it.
+    if note.file != "" || note.text != "" { saved(folder, note)? }
+}
+
+test "names become files that every system takes" {
+    assert(fileName(" a/b: c? ") == "a-b- c-")
+    assert(fileName("...") == "Note")
+    assert(freeName("List", ["list", "List 2"]) == "List 3")
+}

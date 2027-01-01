@@ -559,6 +559,37 @@ fn __setFileMode(path: Int, mode: Int) -> Int {
     return if code == 0 { __confirmed(path) } else { __pathError(path, code) }
 }
 
+// What a symbolic link says, as it stands in it, or None for a path that is none. Nothing follows the link.
+fn __linkTarget(path: Int) -> Int {
+    let p = __SCRATCH
+    var n = -22
+    if !__pathAt(p, path) { return __pathError(path, n) }
+    n = __sys(89, p, __SCRATCH_END, 4096, 0, 0, 0)
+    // That is also the answer for a file or a folder.
+    if n == -22 && __sys(6, p, __FILE_INFO, 0, 0, 0, 0) == 0 {
+        __drop(path)
+        return __success(__none(), 1)
+    }
+    if n < 0 { return __pathError(path, n) }
+    let target = __span(__SCRATCH_END, n)
+    if !__valid(target) {
+        __drop(target)
+        __drop(path)
+        return __error("what this link says is not valid UTF-8")
+    }
+    __drop(path)
+    return __success(__success(target, 1), 1)
+}
+
+// A symbolic link that says `target`, whether that is there or not
+fn __createLink(path: Int, target: Int) -> Int {
+    let p = __SCRATCH
+    var code = -22
+    if __pathAt(p, path) && __pathAt(__SCRATCH_END, target) { code = __sys(88, __SCRATCH_END, p, 0, 0, 0, 0) }
+    __drop(target)
+    return if code == 0 { __confirmed(path) } else { __pathError(path, code) }
+}
+
 // What this process writes to its output and as errors goes to the end of this file from now on, also that of the programs
 // that it starts.
 fn __writeOutputTo(path: Int) -> Int {

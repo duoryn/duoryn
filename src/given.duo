@@ -59,7 +59,7 @@ const HANDED_WORDS = 268504064
 fn takesFunctions(f: Int) -> Bool uses workspace { return workGet(f + 49) == TAKES_FUNCTIONS }
 
 // Whether a function has code only in its versions.
-fn template(f: Int) -> Bool uses workspace { return workGet(f + 59) == 0 && workGet(f + 48) == 0 && (workGet(f + 50) != 0 || takesFunctions(f)) }
+fn template(f: Int) -> Bool uses workspace { return workGet(f + 59) == 0 && (workGet(f + 48) == 0 || workGet(f + 48) == 4) && (workGet(f + 50) != 0 || takesFunctions(f)) }
 
 // What is known about a version or a function behind =>, or 0.
 fn givenOf(f: Int) -> Int uses workspace { return if f != 0 && workGet(f + 49) > TAKES_FUNCTIONS { workGet(f + 49) } else { 0 } }
@@ -531,7 +531,7 @@ fn noteAround() uses workspace, console {
 fn isUnsettled(t: Int) -> Bool uses workspace {
     var inner = t
     while wraps(kind(inner)) { inner = workGet(inner + 1) }
-    return kind(inner) == 4
+    return kind(inner) == 4 || useOf(inner) != 0 && innerTypes(inner).any(part => isUnsettled(part))
 }
 
 // Whether a type leaves open only what this one tells, as that of Err(reason) does.
@@ -893,7 +893,7 @@ fn versionWith(f: Int, bindings: Int, given: List<Int>) -> Int uses workspace, c
         if same { return version }
         version = workGet(version + 60)
     }
-    for i in 0..workGet(f + 50) { if versions == MOST_VERSIONS || typeDepth(workGet(bindings + i)) > 40 { endlessTypes(f) } }
+    checkVersions(f, versions, bindings)
     for i in 0..given.len / 3 {
         if standsInVersion(given[3 * i + 1], f) {
             workSet(2, workGet(81))

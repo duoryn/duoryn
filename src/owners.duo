@@ -234,15 +234,20 @@ fn blockBehind(at: Int, b: Int) -> Int uses workspace, console {
     return new
 }
 
-// A block goes on to another one, which has room for four ways.
-fn goOnTo(b: Int, to: Int) uses workspace {
+// A block goes on to another one.
+fn goOnTo(b: Int, to: Int) uses workspace, console {
     workSet(b + 4, to)
     comesFrom(to, b)
 }
 
-fn comesFrom(to: Int, b: Int) uses workspace {
+// It has room for four ways at first, and for twice as many whenever it is full.
+fn comesFrom(to: Int, b: Int) uses workspace, console {
     let ways = workGet(to + 7)
-    assert(ways < 4)
+    if ways >= 4 && bitAnd(ways, ways - 1) == 0 {
+        let larger = irSpace(2 * ways)
+        for i in 0..ways { workSet(larger + i, workGet(workGet(to + 6) + i)) }
+        workSet(to + 6, larger)
+    }
     workSet(workGet(to + 6) + ways, b)
     workSet(to + 7, ways + 1)
 }

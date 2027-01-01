@@ -107,7 +107,7 @@ fn evidentType(name: Int) -> Int uses workspace, console {
         let next = token(at + 1)
         let other = constantNamed(current())
         if current() >= 1120000 && other != 0 && next != 46 && next != 91 && (precedence(next) == 0 || precedence(next) > 4) { return workGet(other + 4) }
-        if current() >= 1120000 && (next == 123 || next == 46 && enumNamed(current()) != 0) {
+        if current() >= 1120000 && (if typeNames(trueName(current())) != 0 { next == 60 } else { next == 123 || next == 46 && enumNamed(current()) != 0 }) {
             let t = parseType()
             workSet(2, at)
             return t
@@ -148,7 +148,7 @@ fn defaultEnd(start: Int) -> Int uses workspace {
     while token(at) != 0 {
         let c = token(at)
         if depth == 0 && (c == 44 || c == 125 || c >= 1120000 && (token(at + 1) == 58 || token(at + 1) == 129 && named(c, "as"))) { return at }
-        if c == 60 && typesHere(at) { at = closing(at, 60, 62) - 1 }
+        if c == 60 && typesOpen(at) { at = closing(at, 60, 62) - 1 }
         if c == 40 || c == 91 || c == 123 { depth += 1 }
         if c == 41 || c == 93 || c == 125 { depth -= 1 }
         at += 1
@@ -170,6 +170,9 @@ fn defaultHeader(field: Int, t: Int) -> Int uses workspace, console {
     workSet(f + 9, -1)
     workSet(f + 1, cursor())
     workSet(f + 2, last)
+    let names = workGet(TYPE_NAMES)
+    for i in 0..listLength(names) { workSet(f + 51 + i, workGet(names + 1 + i)) }
+    workSet(f + 50, listLength(names))
     workSet(2, last)
     workSet(7, 0)
     if named(current(), "as") { stop("E210 the name for JSON stands in front of the default value, such as " + spelling(field) + ": " + describeType(t) + " as \"name\" = ...") }

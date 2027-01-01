@@ -1,0 +1,807 @@
+// A program that has the machine for itself, see src/bare.duo of the compiler. Nothing of it is in any other program.
+//
+// The runtime calls the system with SYSCALL as always, and scripts/bare.s leads that to __bareSystem below. So this
+// file is the system: memory from the map of the machine, the clock, the serial port and the screen.
+//
+// Nothing interrupts the program inside a function. An interrupt is only noted, and nextInterrupt hands it out. A
+// user program is interrupted, and for the kernel that is the return of userRun.
+//
+// Addresses: the program at 4 MiB, its words at 256 MiB, blocks from __BARE_HEAP on, the stack below __BARE_STACK, all
+// memory of the machine as data from __BARE_MEMORY on, and the gate at __BARE_GATE. Below them is nothing, so a wrong
+// address ends the program. A page gets its memory when it is used first. Until then its entry has the bit __PROMISED,
+// and so have larger parts one or two levels higher.
+const __BARE_HEAP = 0x200000000000
+const __BARE_STACK = 0x300000000000
+const __BARE_MEMORY = 0x400000000000
+const __BARE_GATE = 0x7F8000000000
+const __BARE_WORDS = 0x7F8000001000 // see scripts/bare.s
+const __BARE_ROOT = 0x100000 // the tables that the start has made
+const __BARE_LIMIT = 0x8000000000 // 512 GiB, as far as one table of the third level reaches
+const __PROMISED = 512
+const __PAGE_BITS = 0xFFFFFFFFFF000
+
+// The operations of scripts/bare.s
+const __PORT_IN = 65536
+const __PORT_OUT = 65537
+const __CONTROL_IN = 65538
+const __CONTROL_OUT = 65539
+const __MODEL_IN = 65540
+const __MODEL_OUT = 65541
+const __FORGET = 65542
+const __REST = 65543
+const __ENTER = 65544
+const __STOP = 65545
+const __MEMORY_IN = 65546
+const __MEMORY_OUT = 65547
+const __CYCLES = 65548
+const __TAKE_LINES = 65549
+const __RANDOM = 65550
+
+// Words of scripts/bare.s
+const __BARE_TICKS = 0x7F8000001010
+const __LINES = 0x7F8000001018
+const __EVENT_CODE = 0x7F8000001028
+const __EVENT_PLACE = 0x7F8000001030
+const __USER_SPACE = 0x7F8000001050
+const __USER_STATE = 0x7F8000001080
+const __USER_NUMBERS = 0x7F8000001200
+
+// The page for notes of this file
+const __FREE_FRAMES = 0x7F800000D000 // pages that came back, each has the next one in its first word
+const __NEXT_FRAME = 0x7F800000D008 // the first page that nobody had yet
+const __REGION = 0x7F800000D010 // the part of the memory where it stands
+const __REGION_COUNT = 0x7F800000D018
+const __ALL_MEMORY = 0x7F800000D020 // bytes for the program
+const __USED_MEMORY = 0x7F800000D028
+const __NEXT_PLACE = 0x7F800000D030 // where the search for free addresses begins
+const __BARE_CURSOR = 0x7F800000D038 // the place on the screen, 0 to 1999
+const __START_CYCLES = 0x7F800000D040
+const __CYCLES_EACH = 0x7F800000D048 // in a second
+const __START_TIME = 0x7F800000D050 // seconds since 1970
+const __GIVEN_LINE = 0x7F800000D058 // the interrupt that nextInterrupt gave last + 1
+const __WAITING_LINES = 0x7F800000D060 // a bit for each that it still has to give
+const __LINES_ON = 0x7F800000D068 // a bit for each that the program wants
+const __BOOT_LINE = 0x7F800000D070
+const __BOOT_FILES = 0x7F800000D078
+const __HAS_SERIAL = 0x7F800000D080
+const __HAS_RANDOM = 0x7F800000D088
+const __USERS = 0x7F800000D090 // the record of the first user
+const __REGIONS = 0x7F800000D400 // start and end of up to 128 parts
+const __FILES_AT = 0x7F800000DC00 // the same for up to 64 files of the loader
+
+fn __machine(what: Int, a: Int, b: Int, c: Int) -> Int { return __sys(what, a, b, c, 0, 0, 0) }
+
+// Everything before the program: `info` is the address of what the loader tells. Gives the stack.
+fn __bareBegin(info: Int) -> Int {
+    __screenStart()
+    let told = __BARE_MEMORY + info
+    if __number32(told) != 0x336EC578 || __number32(told + 4) < 1 { __bareEnd("this loader does not tell which memory the machine has\n") }
+    __readMemory(told)
+    __protectImage()
+    __processorStart()
+    __linesStart()
+    __clockStart()
+    if !__bareWalk(__BARE_ROOT, 3, __BARE_STACK - 8388608, __BARE_STACK, true) { __bareEnd("the machine has too little memory\n") }
+    // What a program finds on its stack: no arguments, no environment, and 16 random bytes
+    let stack = __BARE_STACK - 128
+    __store(stack + 24, 25)
+    __store(stack + 32, stack + 64)
+    if __word(__HAS_RANDOM) == 0 || __machine(__RANDOM, stack + 64, 0, 0) == 0 { __store(stack + 64, __machine(__CYCLES, 0, 0, 0)) }
+    return stack
+}
+
+// Which parts of the memory are free. The first 2 MiB, the program and the files of the loader are not.
+fn __readMemory(told: Int) {
+    let count = __number32(told + 48)
+    if count > 128 || __number32(told + 12) > 64 { __bareEnd("the map of the memory has more than 128 parts, or there are more than 64 files\n") }
+    var n = 0
+    for i in 0..count {
+        let part = __BARE_MEMORY + __word(told + 40) + 24 * i
+        if __number32(part + 16) == 1 && __word(part) < __BARE_LIMIT {
+            __store(__REGIONS + 16 * n, (__word(part) + 4095) / 4096 * 4096)
+            __store(__REGIONS + 16 * n + 8, __min(__BARE_LIMIT, __word(part) + __word(part + 8)) / 4096 * 4096)
+            n += 1
+        }
+    }
+    __store(__REGION_COUNT, n)
+    __store(__FILES_AT, 0)
+    __store(__FILES_AT + 8, 0x200000)
+    __store(__FILES_AT + 16, 0x400000)
+    __store(__FILES_AT + 24, 0x400000 + __word(0x400000 + 96))
+    for i in 0..__number32(told + 12) {
+        let file = __BARE_MEMORY + __word(told + 16) + 32 * i
+        __store(__FILES_AT + 32 + 16 * i, __word(file))
+        __store(__FILES_AT + 40 + 16 * i, __word(file) + __word(file + 8))
+    }
+    __store(__BOOT_FILES, __number32(told + 12))
+    if __word(told + 24) != 0 { __store(__BOOT_LINE, __BARE_MEMORY + __word(told + 24)) }
+    __store(__NEXT_PLACE, __BARE_HEAP)
+    for i in 0..n {
+        let from = __word(__REGIONS + 16 * i)
+        let end = __word(__REGIONS + 16 * i + 8)
+        var free = end - from
+        for k in 0..__word(__BOOT_FILES) + 2 {
+            let low = __max(from, __word(__FILES_AT + 16 * k) / 4096 * 4096)
+            let high = __min(end, (__word(__FILES_AT + 16 * k + 8) + 4095) / 4096 * 4096)
+            if high > low { free -= high - low }
+        }
+        __store(__ALL_MEMORY, __word(__ALL_MEMORY) + free)
+    }
+    // The start has the first 4 GiB in its tables.
+    for i in 0..n { for part in __word(__REGIONS + 16 * i) / 1073741824..(__word(__REGIONS + 16 * i + 8) + 1073741823) / 1073741824 { __reachMemory(part, 0x83) } }
+}
+
+// One more GiB of the machine as data
+fn __reachMemory(part: Int, bits: Int) {
+    let cell = __BARE_MEMORY + __BARE_ROOT + 0x1000 + 8 * part
+    if __word(cell) != 0 { return }
+    let table = __bareFrame()
+    if table == 0 { __bareEnd("the machine has no memory left\n") }
+    for i in 0..512 { __store(__BARE_MEMORY + table + 8 * i, 1073741824 * part + 2097152 * i + bits) }
+    __store(cell, table + 3)
+}
+
+// From here on nobody can write into the program or run anything else, and the lowest addresses lead nowhere.
+fn __protectImage() {
+    let table = __BARE_MEMORY + __BARE_ROOT + 0xA000
+    let end = 0x400000 + __word(0x400000 + 96)
+    for i in 0..128 {
+        let start = 2097152 * i
+        var entry = 0
+        if start >= 0x400000 && start < end {
+            entry = __bareFrame() + 3
+            for k in 0..512 { if start + 4096 * k < end { __store(__BARE_MEMORY + entry - 3 + 8 * k, start + 4096 * k + 1) } }
+        }
+        __store(table + 8 * i, entry)
+    }
+    __machine(__FORGET, 0, 0, 0)
+}
+
+// The kernel never runs or reads the memory of a user by its address, where the processor can forbid that.
+fn __processorStart() {
+    let out = __POLL
+    __cpuid(1, out)
+    __store(__HAS_RANDOM, __and(__shiftRight(__number32(out + 8), 30), 1))
+    __cpuid(0, out)
+    if __number32(out) < 7 { return }
+    __cpuid(7, out)
+    let more = __number32(out + 4)
+    var on = __and(more, 128) * 8192 + __and(more, 1048576) * 2
+    if __and(__number32(out + 8), 4) != 0 { on += 2048 }
+    __machine(__CONTROL_OUT, 4, __or(__machine(__CONTROL_IN, 4, 0, 0), on), 0)
+}
+
+// ---- Pages ----
+
+// A page with zeros, as an address of the machine, or 0 without memory
+fn __bareFrame() -> Int {
+    var p = __word(__FREE_FRAMES)
+    if p != 0 { __store(__FREE_FRAMES, __word(__BARE_MEMORY + p)) } else {
+        p = __newFrame()
+        if p == 0 { return 0 }
+    }
+    __store(__USED_MEMORY, __word(__USED_MEMORY) + 4096)
+    __fill(__BARE_MEMORY + p, 0, 4096)
+    return p
+}
+
+fn __newFrame() -> Int {
+    var at = __word(__NEXT_FRAME)
+    while __word(__REGION) < __word(__REGION_COUNT) {
+        let part = __REGIONS + 16 * __word(__REGION)
+        at = __max(at, __word(part))
+        var i = 0
+        while i < __word(__BOOT_FILES) + 2 {
+            let taken = __FILES_AT + 16 * i
+            i += 1
+            if at + 4096 > __word(taken) && at < __word(taken + 8) {
+                at = (__word(taken + 8) + 4095) / 4096 * 4096
+                i = 0
+            }
+        }
+        if at + 4096 <= __word(part + 8) {
+            __store(__NEXT_FRAME, at + 4096)
+            return at
+        }
+        __store(__REGION, __word(__REGION) + 1)
+        at = 0
+    }
+    return 0
+}
+
+fn __frameBack(p: Int) {
+    __store(__BARE_MEMORY + p, __word(__FREE_FRAMES))
+    __store(__FREE_FRAMES, p)
+    __store(__USED_MEMORY, __word(__USED_MEMORY) - 4096)
+}
+
+// A table whose entries all have this value, as an entry for the table above it
+fn __newTable(value: Int) -> Int {
+    let table = __bareFrame()
+    if table != 0 && value != 0 { for i in 0..512 { __store(__BARE_MEMORY + table + 8 * i, value) } }
+    return if table == 0 { 0 } else { table + 3 }
+}
+
+// Promise all pages between two addresses, where nothing may be yet, or take them back. A whole part that nobody has
+// used is a single entry. False without memory for a table.
+fn __bareWalk(table: Int, level: Int, from: Int, to: Int, promise: Bool) -> Bool {
+    let span = __shiftLeft(4096, 9 * level)
+    var at = from
+    while at < to {
+        let cell = __BARE_MEMORY + table + 8 * (at / span % 512)
+        let next = __min(to, at - at % span + span)
+        let whole = next - at == span
+        if promise && whole && level < 3 { __store(cell, __PROMISED) } else if !promise && (level == 0 || whole && __word(cell) == __PROMISED) {
+            if __and(__word(cell), 1) == 1 { __frameBack(__and(__word(cell), __PAGE_BITS)) }
+            __store(cell, 0)
+        } else if promise || __word(cell) != 0 {
+            if __and(__word(cell), 1) == 0 { __store(cell, __newTable(__word(cell))) }
+            let child = __and(__word(cell), __PAGE_BITS)
+            if child == 0 || !__bareWalk(child, level - 1, at, next, promise) { return false }
+            if !promise && (whole || __isEmpty(child)) {
+                __frameBack(child)
+                __store(cell, 0)
+            }
+        }
+        at = next
+    }
+    return true
+}
+
+fn __isEmpty(table: Int) -> Bool {
+    for i in 0..512 { if __word(__BARE_MEMORY + table + 8 * i) != 0 { return false } }
+    return true
+}
+
+// The end of the first part between two addresses that somebody has, or 0
+fn __bareBusy(table: Int, level: Int, from: Int, to: Int) -> Int {
+    let span = __shiftLeft(4096, 9 * level)
+    var at = from
+    while at < to {
+        let entry = __word(__BARE_MEMORY + table + 8 * (at / span % 512))
+        let next = at - at % span + span
+        if entry != 0 {
+            if level == 0 || entry == __PROMISED { return next }
+            let found = __bareBusy(__and(entry, __PAGE_BITS), level - 1, at, __min(to, next))
+            if found != 0 { return found }
+        }
+        at = next
+    }
+    return 0
+}
+
+// The entry of the page with this address. With `make` the tables in between that are missing come first. 0 when there
+// is none.
+fn __bareCell(root: Int, address: Int, make: Bool, bits: Int) -> Int {
+    var table = root
+    for i in 0..3 {
+        let cell = __BARE_MEMORY + table + 8 * (__shiftRight(address, 39 - 9 * i) % 512)
+        if __and(__word(cell), 1) == 0 {
+            if !make { return 0 }
+            let more = __newTable(__word(cell))
+            if more == 0 { return 0 }
+            __store(cell, __or(more, bits))
+        }
+        table = __and(__word(cell), __PAGE_BITS)
+    }
+    return __BARE_MEMORY + table + 8 * (address / 4096 % 512)
+}
+
+fn __forgetPages(from: Int, size: Int) {
+    if size > 131072 { __machine(__FORGET, 0, 0, 0) } else { for i in 0..(size + 4095) / 4096 { __machine(__FORGET, from + 4096 * i, 0, 0) } }
+}
+
+// ---- The system for the runtime ----
+
+// The functions of Linux that the runtime of such a program can need, with the same numbers
+fn __bareSystem(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int) -> Int {
+    if n == 9 && e == -1 { return __bareMap(a, (b + 4095) / 4096 * 4096, d) }
+    if n == 11 {
+        let size = (b + 4095) / 4096 * 4096
+        if !__bareWalk(__BARE_ROOT, 3, a, a + size, false) { return -12 }
+        __forgetPages(a, size)
+        return 0
+    }
+    if n == 25 { return __bareMove(a, b, (c + 4095) / 4096 * 4096) }
+    // Advice about memory. Only number 9 would have to do something, and then the caller does it itself.
+    if n == 28 { return if c == 9 { -22 } else { 0 } }
+    if n == 1 && (a == 1 || a == 2) {
+        __bareWrite(b, c)
+        return c
+    }
+    if n == 7 && (b == 0 || c == 0) {
+        __bareSleep(1000000 * c)
+        return 0
+    }
+    if n == 35 {
+        __bareSleep(1000000000 * __word(a) + __word(a + 8))
+        return 0
+    }
+    if n == 228 {
+        let now = __bareNanos()
+        __store(b, now / 1000000000 + if a == 0 { __word(__START_TIME) } else { 0 })
+        __store(b + 8, now % 1000000000)
+        return 0
+    }
+    if n == 318 {
+        if __word(__HAS_RANDOM) == 0 || __machine(__RANDOM, __POLL, 0, 0) == 0 { return -5 }
+        __copy(a, __POLL, __min(b, 8))
+        return __min(b, 8)
+    }
+    // It has the usual stack.
+    if n == 97 { return -38 }
+    if n == 60 { __bareEnd(if a == 0 { "The program has ended.\n" } else { "The program has ended with an error.\n" }) }
+    __bareSay("this needs function ")
+    __bareNumber(n, 10)
+    __bareEnd(" of an operating system, and there is none\n")
+    return -38
+}
+
+fn __bareMap(address: Int, size: Int, flags: Int) -> Int {
+    var at = address
+    if __and(flags, 0x100010) == 0 { at = __barePlace(size) } else if address == 268435456 {
+        // The start has made the first 256 KiB.
+        if size > 262144 && !__bareWalk(__BARE_ROOT, 3, address + 262144, address + size, true) { return -12 }
+        return at
+    } else {
+        __bareWalk(__BARE_ROOT, 3, at, at + size, false)
+        __machine(__FORGET, 0, 0, 0)
+    }
+    if at == 0 || !__bareWalk(__BARE_ROOT, 3, at, at + size, true) { return -12 }
+    return at
+}
+
+// Free addresses behind those of the last time, and from the start again at the end
+fn __barePlace(size: Int) -> Int {
+    var at = __word(__NEXT_PLACE)
+    var again = false
+    while true {
+        if at + size > __BARE_STACK - 1073741824 {
+            if again { return 0 }
+            again = true
+            at = __BARE_HEAP
+        }
+        let next = __bareBusy(__BARE_ROOT, 3, at, at + size)
+        if next == 0 {
+            __store(__NEXT_PLACE, at + size)
+            return at
+        }
+        at = next
+    }
+}
+
+// The pages go to a larger place without a copy.
+fn __bareMove(from: Int, held: Int, size: Int) -> Int {
+    let to = __bareMap(0, size, 0)
+    if to <= 0 { return to }
+    for i in 0..held / 4096 {
+        let old = __bareCell(__BARE_ROOT, from + 4096 * i, false, 0)
+        if old != 0 && __and(__word(old), 1) == 1 {
+            let cell = __bareCell(__BARE_ROOT, to + 4096 * i, true, 0)
+            if cell == 0 { __bareEnd("the machine has no memory left\n") }
+            __store(cell, __word(old))
+            __store(old, __PROMISED)
+        }
+    }
+    __bareWalk(__BARE_ROOT, 3, from, from + held, false)
+    __machine(__FORGET, 0, 0, 0)
+    return to
+}
+
+// A fault of the processor in the program. The first use of a promised page is one.
+fn __bareFault(number: Int, code: Int, address: Int, place: Int) {
+    if number == 14 && __and(code, 1) == 0 && address > 0 && __bareBusy(__BARE_ROOT, 3, address / 4096 * 4096, address / 4096 * 4096 + 4096) != 0 {
+        let cell = __bareCell(__BARE_ROOT, address, true, 0)
+        let page = if cell == 0 { 0 } else { __bareFrame() }
+        if page == 0 { __bareEnd("the machine has no memory left\n") }
+        __store(cell, __or(page + 3, __shiftLeft(1, 63)))
+        return
+    }
+    // Without new memory, because that could be a fault in the fault
+    __bareSay("fault ")
+    __bareNumber(number, 10)
+    __bareSay(" of the processor at 0x")
+    __bareNumber(place, 16)
+    __bareSay(if number == 14 { " for the address 0x" } else { " with the code 0x" })
+    __bareNumber(if number == 14 { address } else { code }, 16)
+    __bareEnd("\n")
+}
+
+fn __bareSay(text: Int) { __bareWrite(__start(text), __word(text)) }
+
+fn __bareNumber(n: Int, base: Int) {
+    let rest = if base == 16 { __shiftRight(n, 4) } else { n / 10 }
+    if rest != 0 { __bareNumber(rest, base) }
+    __bareWrite(__start("0123456789abcdef") + if base == 16 { __and(n, 15) } else { n % 10 }, 1)
+}
+
+fn __bareEnd(text: Int) {
+    __bareSay(text)
+    __machine(__STOP, 0, 0, 0)
+}
+
+// ---- The serial port and the screen ----
+
+fn __screenStart() {
+    // 115,200 bits in a second, 8 in a byte
+    __machine(__PORT_OUT, 0x3F9, 1, 0)
+    __machine(__PORT_OUT, 0x3FB, 1, 128)
+    __machine(__PORT_OUT, 0x3F8, 1, 1)
+    __machine(__PORT_OUT, 0x3F9, 1, 0)
+    __machine(__PORT_OUT, 0x3FB, 1, 3)
+    __machine(__PORT_OUT, 0x3FC, 1, 11)
+    __store(__HAS_SERIAL, if __machine(__PORT_IN, 0x3FD, 1, 0) == 255 { 0 } else { 1 })
+    for i in 0..2000 { __cellOut(i, 32) }
+}
+
+// A character in light grey on black
+fn __cellOut(at: Int, c: Int) { __machine(__MEMORY_OUT, __BARE_MEMORY + 0xB8000 + 2 * at, 2, 1792 + c) }
+
+fn __bareWrite(p: Int, n: Int) {
+    for i in p..p + n {
+        let c = __byte(i)
+        if c == 10 { __serialOut(13) }
+        __serialOut(c)
+        __screenOut(c)
+    }
+    let at = __word(__BARE_CURSOR)
+    __machine(__PORT_OUT, 0x3D4, 2, 14 + at / 256 * 256)
+    __machine(__PORT_OUT, 0x3D4, 2, 15 + at % 256 * 256)
+}
+
+fn __serialOut(c: Int) {
+    if __word(__HAS_SERIAL) == 0 { return }
+    var left = 100000
+    while left > 0 && __and(__machine(__PORT_IN, 0x3FD, 1, 0), 32) == 0 { left -= 1 }
+    __machine(__PORT_OUT, 0x3F8, 1, c)
+}
+
+// The screen has 25 lines of 80 characters, and a question mark for each one that it does not know.
+fn __screenOut(c: Int) {
+    var at = __word(__BARE_CURSOR)
+    if c == 10 { at = at - at % 80 + 80 } else if c == 13 { at -= at % 80 } else if c == 9 { at = at - at % 8 + 8 } else if c == 8 { at -= if at > 0 { 1 } else { 0 } } else if c >= 32 && (c < 127 || c > 191) {
+        __cellOut(at, if c < 127 { c } else { 63 })
+        at += 1
+    }
+    if at >= 2000 {
+        let screen = __BARE_MEMORY + 0xB8000
+        for i in 0..480 { __store(screen + 8 * i, __word(screen + 160 + 8 * i)) }
+        for i in 1920..2000 { __cellOut(i, 32) }
+        at -= 80
+    }
+    __store(__BARE_CURSOR, at)
+}
+
+// ---- Interrupts and the clock ----
+
+// The two controllers give numbers from 32 on. The first line is the clock, 1,000 times in a second.
+fn __linesStart() {
+    for i in 0..2 {
+        let port = 0x20 + 128 * i
+        __machine(__PORT_OUT, port, 1, 17)
+        __machine(__PORT_OUT, port + 1, 1, 32 + 8 * i)
+        __machine(__PORT_OUT, port + 1, 1, 4 - 2 * i)
+        __machine(__PORT_OUT, port + 1, 1, 1)
+    }
+    __linesMask()
+    __machine(__PORT_OUT, 0x43, 1, 0x34)
+    __machine(__PORT_OUT, 0x40, 1, 1193 % 256)
+    __machine(__PORT_OUT, 0x40, 1, 1193 / 256)
+}
+
+// The lines that the program wants may come, but for those that it has not taken yet.
+fn __linesMask() {
+    let on = __word(__LINES_ON)
+    let silent = 65535 - __or(5, on - __and(on, __or(__word(__WAITING_LINES), __word(__LINES))))
+    __machine(__PORT_OUT, 0x21, 1, silent % 256)
+    __machine(__PORT_OUT, 0xA1, 1, silent / 256)
+}
+
+// How fast the counter of the processor is, and the time of the clock on the board
+fn __clockStart() {
+    var first = 0
+    for i in 0..21 {
+        __machine(__REST, 0, 0, 0)
+        if i == 0 { first = __machine(__CYCLES, 0, 0, 0) }
+    }
+    __store(__CYCLES_EACH, (__machine(__CYCLES, 0, 0, 0) - first) * 1193182 / 23860)
+    __store(__START_CYCLES, __machine(__CYCLES, 0, 0, 0))
+    // A machine without this clock answers 255, and its time begins in 1970.
+    if __boardClock(10) == 255 { return }
+    while __boardClock(10) >= 128 {}
+    let isPlain = __and(__boardClock(11), 4) != 0
+    let second = __boardNumber(0, isPlain)
+    let days = __daysBefore(2000 + __boardNumber(9, isPlain), __boardNumber(8, isPlain)) + __boardNumber(7, isPlain) - 1
+    var hour = __boardNumber(4, isPlain)
+    if __and(__boardClock(11), 2) == 0 {
+        let isLate = __boardClock(4) >= 128
+        hour = (if isLate { hour - if isPlain { 128 } else { 80 } } else { hour }) % 12 + if isLate { 12 } else { 0 }
+    }
+    __store(__START_TIME, 86400 * days + 3600 * hour + 60 * __boardNumber(2, isPlain) + second)
+    __store(__START_CYCLES, __machine(__CYCLES, 0, 0, 0))
+}
+
+fn __boardClock(at: Int) -> Int {
+    __machine(__PORT_OUT, 0x70, 1, at)
+    return __machine(__PORT_IN, 0x71, 1, 0)
+}
+
+fn __boardNumber(at: Int, isPlain: Bool) -> Int {
+    let value = __boardClock(at)
+    return if isPlain { value } else { value / 16 * 10 + value % 16 }
+}
+
+// Days from 1970 to the first of a month
+fn __daysBefore(year: Int, month: Int) -> Int {
+    let y = if month < 3 { year - 1 } else { year }
+    return 365 * y + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 - 719468
+}
+
+fn __bareNanos() -> Int {
+    let passed = __machine(__CYCLES, 0, 0, 0) - __word(__START_CYCLES)
+    let each = __word(__CYCLES_EACH)
+    return passed / each * 1000000000 + passed % each * 1000000000 / each
+}
+
+fn __bareSleep(nanos: Int) {
+    let end = __bareNanos() + nanos
+    while __bareNanos() < end { __machine(__REST, 0, 0, 0) }
+}
+
+// ---- What a program can ask for ----
+
+fn __portSize(size: Int) { if size != 1 && size != 2 && size != 4 { __end(__found("a port has 1, 2 or 4 bytes", size)) } }
+fn __portAt(port: Int) { if port < 0 || port > 65535 { __end(__found("expected a port from 0 to 65535", port)) } }
+
+fn __portRead(port: Int, size: Int) -> Int {
+    __portAt(port)
+    __portSize(size)
+    return __machine(__PORT_IN, port, size, 0)
+}
+
+fn __portWrite(port: Int, size: Int, value: Int) {
+    __portAt(port)
+    __portSize(size)
+    __machine(__PORT_OUT, port, size, value)
+}
+
+// Where memory of a device stands. Nobody writes into that of the program.
+fn __deviceAt(address: Int, size: Int, write: Bool) -> Int {
+    if address < 0 || size < 0 || size > __BARE_LIMIT || address > __BARE_LIMIT - size { __end(__found("expected an address below 512 GiB", address)) }
+    if write { for i in 0..__word(__REGION_COUNT) { if address < __word(__REGIONS + 16 * i + 8) && address + size > __word(__REGIONS + 16 * i) { __end(__found("this is no memory of a device", address)) } } }
+    for part in address / 1073741824..(address + size + 1073741823) / 1073741824 { __reachMemory(part, 0x9B) }
+    return __BARE_MEMORY + address
+}
+
+fn __deviceSize(size: Int) { if size != 1 && size != 2 && size != 4 && size != 8 { __end(__found("expected 1, 2, 4 or 8 bytes", size)) } }
+
+fn __deviceRead(address: Int, size: Int) -> Int {
+    __deviceSize(size)
+    return __machine(__MEMORY_IN, __deviceAt(address, size, false), size, 0)
+}
+
+fn __deviceWrite(address: Int, size: Int, value: Int) {
+    __deviceSize(size)
+    __machine(__MEMORY_OUT, __deviceAt(address, size, true), size, value)
+}
+
+fn __deviceBytes(address: Int, count: Int) -> Int { return __span(__deviceAt(address, count, false), count) }
+
+fn __devicePut(address: Int, data: Int) {
+    __flatten(__deviceAt(address, __word(data), true), data)
+    __drop(data)
+}
+
+fn __controlRegister(number: Int) -> Int {
+    if number != 0 && number != 3 && number != 4 { __end(__found("expected register 0, 3 or 4", number)) }
+    return __machine(__CONTROL_IN, number, 0, 0)
+}
+
+// The bits that the program itself needs stay.
+fn __setControlRegister(number: Int, value: Int) {
+    if number != 0 && number != 4 { __end(__found("expected register 0 or 4", number)) }
+    __machine(__CONTROL_OUT, number, __or(value, if number == 0 { 0x80010033 } else { 0x620 }), 0)
+}
+
+fn __modelRegister(number: Int) -> Int { return __machine(__MODEL_IN, number, 0, 0) }
+
+fn __setModelRegister(number: Int, value: Int) {
+    if number >= 0xC0000080 && number <= 0xC0000084 { __end(__found("the program needs this register itself", number)) }
+    __machine(__MODEL_OUT, number, value, 0)
+}
+
+fn __processorFacts(leaf: Int) -> Int {
+    __cpuid(leaf, __POLL)
+    return __wordList(4, __number32(__POLL), __number32(__POLL + 4), __number32(__POLL + 8), __number32(__POLL + 12))
+}
+
+fn __wordList(n: Int, a: Int, b: Int, c: Int, d: Int) -> Int {
+    let list = __packed(4)
+    __store(list, n)
+    __store(list + 32, a)
+    __store(list + 40, b)
+    __store(list + 48, c)
+    __store(list + 56, d)
+    return list
+}
+
+fn __machineMemory() -> Int { return __wordList(2, __word(__ALL_MEMORY), __word(__ALL_MEMORY) - __word(__USED_MEMORY), 0, 0) }
+
+fn __bootLine() -> Int {
+    let start = __word(__BOOT_LINE)
+    if start == 0 { return __success("", 1) }
+    var end = start
+    while __byte(end) != 0 { end += 1 }
+    return __tryText(__span(start, end - start))
+}
+
+fn __bootFiles() -> Int { return __word(__BOOT_FILES) }
+
+fn __bootFile(i: Int) -> Int {
+    if i < 0 || i >= __word(__BOOT_FILES) { __noItem(i, __word(__BOOT_FILES)) }
+    let at = __word(__FILES_AT + 32 + 16 * i)
+    return __span(__BARE_MEMORY + at, __word(__FILES_AT + 40 + 16 * i) - at)
+}
+
+fn __interruptLine(line: Int, on: Bool) {
+    if line < 1 || line > 15 || line == 2 { __end(__found("expected an interrupt from 1 to 15 without 2", line)) }
+    let bit = __shiftLeft(1, line)
+    let rest = __word(__LINES_ON) - __and(__word(__LINES_ON), bit)
+    __store(__LINES_ON, if on { rest + bit } else { rest })
+    __linesMask()
+}
+
+// The next interrupt that the program wants, or -1 when the time is over. The line of the last one is silent until this
+// function asks again, so a device can wait until the program has looked after it.
+fn __nextInterrupt(millis: Int) -> Int {
+    if millis < 0 || millis > 86400000 { __tooSmallOrLarge("expected a time of 0 to 86400000 ms", millis) }
+    let end = __nanos() + 1000000 * millis
+    if __word(__GIVEN_LINE) != 0 {
+        __store(__GIVEN_LINE, 0)
+        __linesMask()
+    }
+    while true {
+        let lines = __and(__or(__word(__WAITING_LINES), __machine(__TAKE_LINES, 0, 0, 0)), __word(__LINES_ON))
+        for line in 1..16 {
+            if __and(__shiftRight(lines, line), 1) == 1 {
+                __store(__WAITING_LINES, lines - __shiftLeft(1, line))
+                __store(__GIVEN_LINE, line + 1)
+                return line
+            }
+        }
+        if __nanos() >= end { return -1 }
+        if __word(__FIBER) != 0 { __awaits(0, 0, 1) } else { __machine(__REST, 1, 0, 0) }
+    }
+}
+
+// ---- Programs of users ----
+
+// A user has a page for its state: the table of its memory, the next user, and from +128 and +512 on the registers as
+// in scripts/bare.s. The number of a user is the address of this page.
+fn __userAt(user: Int) -> Int {
+    var at = __word(__USERS)
+    while at != 0 && at != user { at = __word(__BARE_MEMORY + at + 8) }
+    if at == 0 { __end(__found("there is no such user", user)) }
+    return __BARE_MEMORY + at
+}
+
+fn __userOpen() -> Int {
+    let user = __bareFrame()
+    let root = if user == 0 { 0 } else { __bareFrame() }
+    if root == 0 {
+        if user != 0 { __frameBack(user) }
+        return __error("the machine has no memory left")
+    }
+    __store(__BARE_MEMORY + root + 8 * 255, __word(__BARE_MEMORY + __BARE_ROOT + 8 * 255))
+    __store(__BARE_MEMORY + user, root)
+    __store(__BARE_MEMORY + user + 8, __word(__USERS))
+    __store(__BARE_MEMORY + user + 512, 0x37F)
+    __store(__BARE_MEMORY + user + 536, 0x1F80)
+    __store(__USERS, user)
+    return __success(user, 0)
+}
+
+fn __userClose(user: Int) {
+    let state = __userAt(user)
+    var cell = __USERS
+    while __word(cell) != user { cell = __BARE_MEMORY + __word(cell) + 8 }
+    __store(cell, __word(state + 8))
+    __bareWalk(__word(state), 3, 0, __BARE_GATE, false)
+    __frameBack(__word(state))
+    __frameBack(user)
+}
+
+fn __userRange(address: Int, size: Int) -> Bool { return address >= 4096 && size >= 0 && address <= __BARE_GATE && size <= __BARE_GATE - address }
+
+// Rights: 1 the user may write, 2 it may run what stands there
+fn __userMap(user: Int, address: Int, size: Int, rights: Int) -> Int {
+    let root = __word(__userAt(user))
+    if !__userRange(address, size) || size < 1 { return __error("a user has no such addresses") }
+    let from = address - address % 4096
+    let to = (address + size + 4095) / 4096 * 4096
+    if rights < 0 || rights > 3 { return __error("the rights are 1 to write and 2 to run") }
+    if __bareBusy(root, 3, from, to) != 0 { return __error("there is memory already") }
+    if to - from > __word(__ALL_MEMORY) - __word(__USED_MEMORY) { return __error("the machine has no memory left") }
+    let bits = __or(5 + 2 * __and(rights, 1), if rights < 2 { __shiftLeft(1, 63) } else { 0 })
+    for i in 0..(to - from) / 4096 {
+        let cell = __bareCell(root, from + 4096 * i, true, 4)
+        let page = if cell == 0 { 0 } else { __bareFrame() }
+        if page == 0 {
+            __bareWalk(root, 3, from, to, false)
+            return __error("the machine has no memory left")
+        }
+        __store(cell, __or(page, bits))
+    }
+    return __success(1, 0)
+}
+
+fn __userUnmap(user: Int, address: Int, size: Int) {
+    let root = __word(__userAt(user))
+    if __userRange(address, size) { __bareWalk(root, 3, address - address % 4096, (address + size + 4095) / 4096 * 4096, false) }
+}
+
+// Where a byte of a user stands for the kernel, or 0
+fn __userByte(root: Int, address: Int) -> Int {
+    let cell = __bareCell(root, address, false, 0)
+    if cell == 0 || __and(__word(cell), 1) == 0 { return 0 }
+    return __BARE_MEMORY + __and(__word(cell), __PAGE_BITS) + address % 4096
+}
+
+fn __userHas(root: Int, address: Int, size: Int) -> Bool {
+    if !__userRange(address, size) { return false }
+    for page in address / 4096..(address + size + 4095) / 4096 { if __userByte(root, 4096 * page) == 0 { return false } }
+    return true
+}
+
+fn __userRead(user: Int, address: Int, count: Int) -> Int {
+    let root = __word(__userAt(user))
+    if !__userHas(root, address, count) { return __error("the user has no memory there") }
+    let data = __bytes(count, 0)
+    var at = 0
+    while at < count {
+        let part = __min(count - at, 4096 - (address + at) % 4096)
+        __copy(__addr(data, at), __userByte(root, address + at), part)
+        at += part
+    }
+    return __success(data, 1)
+}
+
+fn __userWrite(user: Int, address: Int, data: Int) -> Int {
+    let root = __word(__userAt(user))
+    let count = __word(data)
+    let isThere = __userHas(root, address, count)
+    var at = 0
+    while isThere && at < count {
+        let part = __min(__chunk(data, at), 4096 - (address + at) % 4096)
+        __copy(__userByte(root, address + at), __addr(data, at), part)
+        at += part
+    }
+    __drop(data)
+    return if isThere { __success(1, 0) } else { __error("the user has no memory there") }
+}
+
+fn __userWordAt(user: Int, number: Int) -> Int {
+    if number < 0 || number > 17 { __end(__found("expected a register from 0 to 17", number)) }
+    return __userAt(user) + 128 + 8 * number
+}
+fn __userRegister(user: Int, number: Int) -> Int { return __word(__userWordAt(user, number)) }
+fn __setUserRegister(user: Int, number: Int, value: Int) { __store(__userWordAt(user, number), value) }
+
+// Let it run until it calls the system, makes a fault, the time is over or an interrupt waits for the program.
+fn __userRun(user: Int, millis: Int) -> Int {
+    let state = __userAt(user)
+    if millis < 0 || millis > 86400000 { __tooSmallOrLarge("expected a time of 0 to 86400000 ms", millis) }
+    let place = __word(state + 256)
+    if place < 0 || place >= __BARE_GATE { return __wordList(3, 2, 13, place, 0) }
+    let end = __nanos() + 1000000 * millis
+    __copy(__USER_STATE, state + 128, 144)
+    __copy(__USER_NUMBERS, state + 512, 512)
+    __store(__USER_SPACE, __word(state))
+    var event = __machine(__ENTER, 0, 0, 0)
+    while event >= 32 && event < 256 && __and(__word(__LINES), __word(__LINES_ON)) == 0 && __nanos() < end { event = __machine(__ENTER, 0, 0, 0) }
+    __copy(state + 128, __USER_STATE, 144)
+    __copy(state + 512, __USER_NUMBERS, 512)
+    if event == 256 { return __wordList(3, 1, __word(state + 128), 0, 0) }
+    if event < 32 { return __wordList(3, 2, event, if event == 14 { __word(__EVENT_PLACE) } else { __word(__EVENT_CODE) }, 0) }
+    return __wordList(3, 0, 0, 0, 0)
+}

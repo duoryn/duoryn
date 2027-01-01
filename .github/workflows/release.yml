@@ -199,4 +199,4 @@ jobs:
 
           [Compiler source](https://github.com/$GH_REPO/tree/$SOURCE) · [Portable source and instructions](https://github.com/$GH_REPO/tree/$GITHUB_SHA/portable) · [Build and platform tests](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
           EOF
-          gh release create "$TAG" --draft --prerelease --verify-tag --title "Duoryn $version · experimental" --notes-file notes.md packages/*
+          gh release create "$TAG" --draft --verify-tag --title "Duoryn $version · experimental" --notes-file notes.md packages/*

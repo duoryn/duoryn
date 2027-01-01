@@ -39,10 +39,20 @@ fn primary() -> Int uses workspace, console {
             workSet(2, cursor() - 1)
             unknownName("E210 unknown record", id)
         }
+        let used = wantedUse(rec, cursor() - 1)
         advance()
-        return recordLiteral(rec)
+        return recordLiteral(used)
     }
-    if p == 0 && enumNamed(id) != 0 { return variantValue(enumNamed(id)) }
+    // No comparison goes on as Queue<Int> { or Tree<Int>. do, so a variable with the name of the type is not meant.
+    let typed = current() == 60 && typesOpen(cursor()) && !typesHere(cursor())
+    if (p == 0 && current() == 60 || typed) && typeNames(trueName(id)) != 0 {
+        let used = usedType(if enumNamed(id) != 0 { enumNamed(id) } else { typeOf(3, trueName(id)) })
+        if kind(used) == 8 { return variantValue(used) }
+        if !eat(123) { stop("E205 " + describeType(used) + " is a record, a value is written " + describeType(used) + " { " + fieldsOf(used) + " }") }
+        return recordLiteral(used)
+    }
+    if p == 0 && typed { noTypesFor(trueName(id)) }
+    if p == 0 && enumNamed(id) != 0 { return variantValue(wantedUse(enumNamed(id), cursor() - 1)) }
     if p == 0 { noVariable(id) }
     let t = workGet(p + 1)
     // A question of the language server needs only the types.
@@ -302,7 +312,7 @@ fn behindValue(t: Int, first: Int) -> Int uses workspace, console {
         return callArgs(entry, receiver, argumentIR(first, receiver, cursor() - 2))
     }
     workSet(16, -1)
-    return project(t, name)
+    return project(t, plainName(name))
 }
 
 // list[i] or bytes[i], with the cursor behind the bracket.
@@ -623,7 +633,13 @@ fn loopBody(floor: Int) -> Int uses workspace, console {
 
 fn loopRange() uses workspace, console {
     let first = locals()
-    let id = identifier()
+    var id = identifier()
+    // The first one of two names stands for the position.
+    var place = 0
+    if eat(44) {
+        place = id
+        id = identifier()
+    }
     if !keyword("in") {
         expected("E100 expected in behind the name " + spelling(id))
     }
@@ -640,12 +656,16 @@ fn loopRange() uses workspace, console {
             }
         }
         blame(lo)
-        eachItem(first, id, iterable)
+        eachItem(first, place, id, iterable)
         // Up to here the loop holds the buffer, see directBuffer.
         if held != 0 { workSet(held + 4, cursor()) }
         return
     }
     checkType(iterable, 1)
+    if place != 0 {
+        workSet(2, lo)
+        stop("E206 two names in front of in are the position and the item of a list, a range needs one, such as for " + spelling(id) + " in 0..10 { }")
+    }
     want(46 * 257)
     waits(false)
     typed(1, 1)
@@ -751,7 +771,8 @@ fn newVariable(floor: Int) uses workspace, console {
 fn returnValue(before: Int) uses workspace, console {
     // Behind => the first return can settle the type.
     let asked = resultAsked(active())
-    var formal = if isUnsettled(asked) { 0 } else { asked }
+    let open = unnamed(active()) && isUnsettled(asked)
+    var formal = if open { 0 } else { asked }
     var result = 0
     let around = startReturn()
     if current() != 125 && current() != 59 && line(cursor()) == line(before) {
@@ -759,7 +780,7 @@ fn returnValue(before: Int) uses workspace, console {
         result = expression(1)
     }
     blockLeaves(BY_RETURN, before)
-    if isUnsettled(asked) {
+    if open {
         if result == 0 {
             workSet(2, before)
             stop("E206 this return needs a value behind it")

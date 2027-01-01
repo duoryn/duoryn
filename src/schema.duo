@@ -142,7 +142,7 @@ fn typesWithin(root: Int, whole: Bool) -> List<Int> uses workspace {
 }
 
 // The functions that make the default values of all fields in these types.
-fn makersOf(types: List<Int>) -> List<Int> uses workspace {
+fn makersOf(types: List<Int>) -> List<Int> uses workspace, console {
     var makers = emptyList<Int>()
     for t in types {
         if jsonShape(t) == 8 { for i in 0..workGet(t + 2) { if defaultOf(t, i) != 0 { makers = makers.push(defaultOf(t, i)) } } }
@@ -155,9 +155,9 @@ fn makersOf(types: List<Int>) -> List<Int> uses workspace {
 fn fieldsSize(n: Int, before: Int) -> Int { return 32 * n + 8 * fieldGroups(before + n) }
 
 // The node of a record or of the values of a variant, which stand behind the number of
-// the variant. Its n fields, name and type of each, are at p, and the default values of
-// a record at more. Returns the names so far with the new ones.
-fn describeFields(p: Int, n: Int, before: Int, more: Int, start: Int, node: Int, size: Int, known: Text, places: Map<Int, Int>, makers: Map<Int, Int>, only: Bool, what: Text, whole: Bool) -> Text uses workspace, console {
+// the variant. Its n fields, name and type of each, are at p, and t is the record
+// whose default values they can have, or 0. Returns the names so far with the new ones.
+fn describeFields(p: Int, n: Int, before: Int, t: Int, start: Int, node: Int, size: Int, known: Text, places: Map<Int, Int>, makers: Map<Int, Int>, only: Bool, what: Text, whole: Bool) -> Text uses workspace, console {
     let own = jsonNames(p, n, start, what, whole)
     var names = known
     bits(8, 8)
@@ -167,7 +167,7 @@ fn describeFields(p: Int, n: Int, before: Int, more: Int, start: Int, node: Int,
         var flags = 0
         if kind(field) == 5 { flags = 2 }
         if only { flags += 4 }
-        if more != 0 && workGet(more + i) != 0 { flags += 8 + 16 * makers[workGet(more + i)] }
+        if t != 0 && defaultOf(t, i) != 0 { flags += 8 + 16 * makers[defaultOf(t, i)] }
         bits(places[field] - node, 8)
         bits(flags, 8)
         bits(size + names.len - node, 8)
@@ -249,7 +249,7 @@ fn jsonSchema(root: Int, whole: Bool) -> List<Int> uses workspace, console {
     for t in types {
         let shape = if whole { wholeShape(t) } else { jsonShape(t) }
         if shape == 8 {
-            names = describeFields(workGet(t + 3), workGet(t + 2), 0, workGet(t + 3) + 2 * workGet(t + 2), workGet(workGet(t + 3) - 1), places[t], size, names, places, numbers, transparentRecord(t), describeType(t), whole)
+            names = describeFields(workGet(t + 3), workGet(t + 2), 0, t, workGet(workGet(t + 3) - 1), places[t], size, names, places, numbers, transparentRecord(t), describeType(t), whole)
         } else if shape == 11 || shape == 12 || shape == 15 {
             names = describeVariants(t, places[t], size, names, places, whole)
         } else {

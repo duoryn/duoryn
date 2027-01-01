@@ -314,6 +314,15 @@ fn localMillis(zone: Zone, local: Moment) -> Result<Int> {
     return Ok(result)
 }
 
+/// Read a time as people in a zone write it, such as 2026-07-01T14:00 from a form, or a
+/// date alone for its first moment there. localMillis() tells what happens to a time that
+/// occurs twice or never. A text with Z or an offset says by itself where it holds.
+fn parseLocal(zone: Zone, value: Text) -> Result<Int> {
+    let isDate = value.asBytes().len == 10
+    match parseTime(value) { Ok(millis) { if !isDate { return Ok(millis) } } Err(_) { } }
+    return match parseTime(if isDate { value } else { value + "Z" }) { Ok(shown) { localMillis(zone, moment(shown)) } Err(_) { Err("expected a local time that exists, such as 2026-12-22T16:34, found " + quoted(value)) } }
+}
+
 /// The local time with its offset, such as 2026-07-01T14:00:00.000+02:00. Where the
 /// local year would be 0 or 10000, it is the time in UTC with +00:00.
 fn localTime(zone: Zone, millis: Int) -> Text {

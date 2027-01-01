@@ -118,6 +118,16 @@ fn timeCall(id: Int, sig: Int) -> Int uses workspace, console {
         if workGet(17) == 1 { runtime("__testSleep") } else { runtime("__sleepMillis") }
         return 0
     }
+    if named(id, "waitForOthers") && sig == 1 {
+        effect(2048)
+        runtime("__waitForOthers")
+        return 2
+    }
+    if named(id, "wakeOthers") && sig == 0 {
+        effect(2048)
+        runtime("__wakeOthers")
+        return 0
+    }
     if named(id, "timeLimit") && sig == 1 {
         effect(2048)
         runtime("__timeLimit")

@@ -1,0 +1,235 @@
+/// A window that shows what the computer does: processor, memory, network and disk, and
+/// all programs that run, with a search and a way to end one. For Linux.
+///
+///     duoryn build examples/monitor.duo -o monitor && ./monitor
+use draw
+use process
+use ui
+use window
+
+record Task { id: Int, name: Text, owner: Int, ticks: Int, memory: Int, threads: Int, share: Float = 0.0 }
+
+// One look at the system. The counters only grow, so two looks give a speed.
+record Sample { time: Int = 0, busy: Int = 0, all: Int = 0, total: Int = 1, free: Int = 0, came: Int = 0, went: Int = 0, tasks: List<Task> = [] }
+
+const HISTORY = 90
+const MOON = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"
+const SUN = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8z M12 2v2 M12 20v2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 M2 12h2 M20 12h2 M4.9 19.1l1.4-1.4 M17.7 6.3l1.4-1.4"
+
+fn numbers(line: Text) -> List<Int> {
+    return line.split(" ").filter(w => w != "").map(w => parseInt(w).getOr(0))
+}
+
+fn look(mine: Map<Int, Int>) -> Sample uses clock, files {
+    var out = Sample { time: monotonicNanos() }
+    let cpu = numbers(readText("/proc/stat").getOr("cpu 0 0 0 0 0").split("\n")[0])
+    for i in 1..cpu.len { if i < 9 { out.all += cpu[i] } }
+    out.busy = out.all - cpu[4] - cpu[5]
+    for line in readText("/proc/meminfo").getOr("").split("\n") {
+        let parts = line.split(":")
+        if parts[0] == "MemTotal" { out.total = numbers(parts[1])[0] * 1024 }
+        if parts[0] == "MemAvailable" { out.free = numbers(parts[1])[0] * 1024 }
+    }
+    for line in readText("/proc/net/dev").getOr("").split("\n") {
+        let parts = line.split(":")
+        if parts.len == 2 && parts[0].trim() != "lo" {
+            let n = numbers(parts[1])
+            out.came += n[0]
+            out.went += n[8]
+        }
+    }
+    for entry in listDir("/proc").getOr([]) {
+        let id = parseInt(entry).getOr(0)
+        if id == 0 { continue }
+        // The name stands in brackets and may have blanks and brackets itself.
+        let text = readText("/proc/" + entry + "/stat", 4096).getOr("")
+        let open = text.indexOf("(")
+        var close = text.len
+        for i in open..text.len { if text.asBytes()[i] == 41 { close = i } }
+        if close == text.len { continue }
+        let n = numbers(text.slice(close + 2))
+        let owner = if mine.has(id) { mine[id] } else { fileInfo("/proc/" + entry).getOr([0, 0, 0, 0])[3] }
+        out.tasks.push(Task { id: id, name: text.slice(open + 1, close), owner: owner, ticks: n[11] + n[12], memory: n[21] * 4096, threads: n[17] })
+    }
+    return out
+}
+
+fn amount(bytes: Float) -> Text {
+    var n = bytes
+    var unit = 0
+    while n >= 1000.0 && unit < 4 {
+        n = n / 1000.0
+        unit += 1
+    }
+    let tenths = (n * 10.0).round().toInt()
+    return (if unit == 0 || tenths >= 1000 { intText(n.round().toInt()) } else { intText(tenths / 10) + "." + intText(tenths % 10) }) + [" B", " kB", " MB", " GB", " TB"][unit]
+}
+
+fn percent(part: Float) -> Text {
+    let tenths = (part * 10.0).round().toInt()
+    return intText(tenths / 10) + "." + intText(tenths % 10) + " %"
+}
+
+// The last values as a line with a shade below it, the newest one at the right edge.
+fn chart(values: List<Float>, most: Float, width: Float, height: Float, color: Int) -> List<Shape> {
+    if values.len < 2 { return [] }
+    let step = width / toFloat(HISTORY - 1)
+    var line = ""
+    var x = width - step * toFloat(values.len - 1)
+    let start = x
+    for v in values {
+        let y = (height - 10.0) * (1.0 - min(1.0, v / most)) + 8.0
+        line = line + (if line == "" { "M" } else { " L" }) + floatText((x * 10.0).round() / 10.0) + " " + floatText((y * 10.0).round() / 10.0)
+        x += step
+    }
+    let below = line + " L" + floatText(width) + " " + floatText(height) + " L" + floatText(start) + " " + floatText(height) + " Z"
+    return [Shape { path: below, color: faded(color, 0.15) }, Shape { path: line, line: 1.8, lineColor: color }]
+}
+
+fn meter(name: Text, value: Text, more: Text, values: List<Float>, most: Float, width: Float, color: Int) uses workspace {
+    let t = theme()
+    card(Look { grow: 1.0, gap: 2.0 })
+    words(name, Type { color: t.colors.soft, size: 13.0 })
+    words(value, Type { size: 24.0, bold: true })
+    words(more, Type { color: t.colors.soft, size: 12.0 })
+    drawing(width, 56.0, chart(values, most, width, 56.0, color))
+    end()
+}
+
+fn kept(values: List<Float>, new: Float) -> List<Float> {
+    var out = values
+    out.push(new)
+    if out.len > HISTORY { out.remove(0) }
+    return out
+}
+
+fn highest(values: List<Float>, least: Float) -> Float {
+    var out = least
+    for v in values { out = max(out, v) }
+    return out
+}
+
+fn main() uses clock, connect, console, env, files, process, workspace {
+    openUi(WindowOptions { title: "Monitor", width: 1040, height: 720, leastWidth: 720, leastHeight: 480 })?
+    let sign = paint(Painter { width: 64, height: 64 }, [Shape { width: 64.0, height: 64.0, color: rgb(40, 90, 230), until: rgb(90, 60, 210) }, Shape { x: 8.0, y: 8.0, zoom: 2.0, path: "M2 13h4l3-9 5 16 3-7h5", line: 5.0, lineColor: rgb(255, 255, 255) }])
+    setIcon(uiWindow(), 64, sign.pixels)?
+    let host = readText("/proc/sys/kernel/hostname").getOr("").trim()
+    let user = fileInfo("/proc/self").getOr([0, 0, 0, 0])[3]
+    var last = look(emptyMap())
+    var processor = emptyList<Float>()
+    var memory = emptyList<Float>()
+    var down = emptyList<Float>()
+    var up = emptyList<Float>()
+    var tasks = last.tasks
+    var next = monotonicNanos() + 300000000
+    var search = ""
+    var order = 0
+    var own = true
+    var chosen = 0
+    var asks = false
+    var fault = ""
+    while picture()? {
+        // Once a second there is something new.
+        if monotonicNanos() >= next {
+            var before = emptyMap<Int, Int>()
+            var owners = emptyMap<Int, Int>()
+            for task in last.tasks {
+                before.put(task.id, task.ticks)
+                owners.put(task.id, task.owner)
+            }
+            let new = look(owners)
+            let all = toFloat(max(1, new.all - last.all))
+            let seconds = toFloat(new.time - last.time) / 1000000000.0
+            processor = kept(processor, 100.0 * toFloat(new.busy - last.busy) / all)
+            memory = kept(memory, 100.0 * toFloat(new.total - new.free) / toFloat(new.total))
+            down = kept(down, toFloat(new.came - last.came) / seconds)
+            up = kept(up, toFloat(new.went - last.went) / seconds)
+            tasks = new.tasks
+            for i in 0..tasks.len { tasks[i].share = 100.0 * toFloat(max(0, tasks[i].ticks - before.getOr(tasks[i].id, tasks[i].ticks))) / all }
+            last = new
+            next = new.time + 1000000000
+        }
+        wakeAfter((next - monotonicNanos()) / 1000000 + 1)
+        let t = theme()
+        let size = uiSize()
+
+        column(Look { grow: 1.0, pad: 20.0, gap: 14.0 })
+        row(Look { gap: 10.0 })
+        heading("Monitor")
+        words(host, Type { color: t.colors.soft, grow: 1.0 })
+        if buttonWith("", Push { quiet: true, icon: if t.dark { SUN } else { MOON } }) { useTheme(plainTheme(!t.dark)) }
+        end()
+
+        // Four panels share the width with three gaps.
+        let wide = ((size.width - 40.0 - 42.0) / 4.0 - 32.0).floor()
+        let disk = diskSpace("/").getOr([1, 0])
+        let taken = toFloat(disk[0] - disk[1])
+        row(Look { gap: 14.0 })
+        meter("Processor", percent(processor.tryGet(processor.len - 1).getOr(0.0)), intText(tasks.len) + " programs", processor, 100.0, wide, t.colors.accent.strong)
+        meter("Memory", percent(memory.tryGet(memory.len - 1).getOr(0.0)), amount(toFloat(last.total - last.free)) + " of " + amount(toFloat(last.total)), memory, 100.0, wide, rgb(150, 90, 230))
+        meter("Network", amount(down.tryGet(down.len - 1).getOr(0.0)) + "/s", amount(up.tryGet(up.len - 1).getOr(0.0)) + "/s sent", down, highest(down, 10000.0), wide, rgb(20, 160, 120))
+        card(Look { grow: 1.0, gap: 2.0 })
+        words("Disk", Type { color: t.colors.soft, size: 13.0 })
+        words(percent(100.0 * taken / toFloat(max(1, disk[0]))), Type { size: 24.0, bold: true })
+        words(amount(toFloat(disk[1])) + " free", Type { color: t.colors.soft, size: 12.0 })
+        space(1.0)
+        drawing(wide, 10.0, [Shape { width: wide, height: 10.0, radius: 5.0, color: t.colors.hover }, Shape { width: wide * taken / toFloat(max(1, disk[0])), height: 10.0, radius: 5.0, color: rgb(240, 150, 50) }])
+        end()
+        end()
+
+        card(Look { grow: 1.0, pad: 14.0, gap: 10.0 })
+        row(Look { gap: 14.0 })
+        search = field("search", search, Entry { hint: "Search by name or number", width: 260.0 })
+        own = tick("Only mine", own)
+        space(1.0)
+        order = choice(["Processor", "Memory", "Name"], order)
+        end()
+        let wanted = search.lower()
+        var shown = tasks.filter(task => (!own || task.owner == user) && (wanted == "" || task.name.lower().contains(wanted) || intText(task.id).startsWith(wanted)))
+        if order == 0 { shown = shown.sortedBy(task => -task.ticks).sortedBy(task => -task.share) }
+        if order == 1 { shown = shown.sortedBy(task => -task.memory) }
+        if order == 2 { shown = shown.sortedBy(task => task.name.lower()) }
+        row(Look { pad: 20.0, padY: 0.0 })
+        words("Name", Type { color: t.colors.soft, size: 12.0, grow: 1.0 })
+        for name in ["Number", "Threads", "Memory", "Processor"] { words(name, Type { color: t.colors.soft, size: 12.0, width: 90.0, align: Align.Right }) }
+        end()
+        divider()
+        for i in rows("tasks", shown.len, 32.0, Look { grow: 1.0 }) {
+            let task = shown[i]
+            let on = task.id == chosen
+            if rowButton(intText(task.id), Look { height: 32.0, pad: 20.0, padY: 0.0, radius: 6.0, color: if on { blended(t.colors.panel, t.colors.accent.strong, 0.18) } else { 0 } }) { chosen = if on { 0 } else { task.id } }
+            words(task.name, Type { grow: 1.0 })
+            words(intText(task.id), Type { code: true, color: t.colors.soft, width: 90.0, align: Align.Right })
+            words(intText(task.threads), Type { code: true, color: t.colors.soft, width: 90.0, align: Align.Right })
+            words(amount(toFloat(task.memory)), Type { code: true, width: 90.0, align: Align.Right })
+            words(percent(task.share), Type { code: true, width: 90.0, align: Align.Right, color: if task.share > 10.0 { t.colors.danger.strong } else { 0 } })
+            end()
+        }
+        end()
+        let found = tasks.filter(task => task.id == chosen)
+        row(Look { gap: 10.0 })
+        words(intText(shown.len) + " of " + intText(tasks.len) + " programs" + (if fault == "" { "" } else { ", " + fault }), Type { color: t.colors.soft, size: 12.0, grow: 1.0 })
+        if buttonWith("End program", Push { off: found.len == 0 }) { asks = true }
+        end()
+        end()
+        end()
+
+        if pressed("Control+f") { focusField("search") }
+        if asks && found.len > 0 {
+            dialog(Look { width: 380.0, pad: 22.0, gap: 14.0 })
+            heading("End " + found[0].name + "?")
+            words("The program gets the request to end. What is not saved in it may be lost.", Type { color: t.colors.soft, wrap: true })
+            row(Look { align: Align.Right, gap: 10.0 })
+            if button("Cancel") || pressed("Escape") { asks = false }
+            if buttonWith("End program", Push { danger: true }) {
+                asks = false
+                fault = match runCommand(Command { program: "kill", arguments: [intText(chosen)] }) {
+                    Ok(done) { if done.status == 0 { "" } else { "the system does not allow to end " + found[0].name } }
+                    Err(reason) { reason }
+                }
+            }
+            end()
+            end()
+        }
+    }
+}

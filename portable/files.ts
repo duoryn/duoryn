@@ -237,7 +237,7 @@ export class Files {
 	}
 	// What one of the calls gives back, or undefined for one that is not about files
 	call(op: number, a: number, b: number, c: number, d: number, e: number): number | undefined {
-		const known = [0, 1, 2, 3, 4, 5, 6, 8, 17, 18, 21, 39, 72, 73, 74, 75, 77, 79, 82, 83, 84, 87, 90, 91, 93, 95, 137, 217, 285];
+		const known = [0, 1, 2, 3, 4, 5, 6, 8, 17, 18, 21, 39, 72, 73, 74, 75, 77, 79, 82, 83, 84, 87, 88, 89, 90, 91, 93, 95, 137, 217, 285];
 		return known.includes(op) ? this.answer(() => this.does(op, a, b, c, d, e)) : undefined;
 	}
 	private does(op: number, a: number, b: number, c: number, d: number, e: number): number {
@@ -328,6 +328,20 @@ export class Files {
 			if (!one.writes) return -9;
 			if (one.size() < c + d) one.disk.resize(one.file, c + d);
 			return 0;
+		}
+		if (op === 88) {
+			const { disk, path } = this.where(b), all = this.bytes().subarray(this.room.low(a), this.room.low(a) + 4097);
+			disk.link(path, decoder.decode(all.slice(0, all.indexOf(0))));
+			return 0;
+		}
+		if (op === 89) {
+			const { disk, path } = this.where(a);
+			// The program itself is no file here.
+			if (path === "/proc/self/exe") return -38;
+			const target = encoder.encode(disk.target(path));
+			if (target.length > c) return -36;
+			this.bytes().set(target, this.room.low(b));
+			return target.length;
 		}
 		const { disk, path } = this.where(a);
 		if (op === 83) disk.createDir(path, b);

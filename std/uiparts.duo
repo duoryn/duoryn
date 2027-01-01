@@ -1,0 +1,316 @@
+use draw
+use time
+use ui
+
+/// More controls for windows of the module `ui`: tabs, panes with a bar between them, sliders,
+/// progress, badges, and fields for numbers and dates. They are made of its public
+/// functions, so they also show how to build controls of your own.
+
+/// A row of tabs. It gives the number of the chosen one: `page = tabs("pages", ["One", "Two"], page)`.
+/// The left and the right arrow go from one to the next.
+fn tabs(name: Text, names: List<Text>, chosen: Int) -> Int uses clock, connect, workspace { return tabsWith(name, names, Tabs { at: chosen }).at }
+
+/// Tabs that the user can close, as the program keeps them between two rounds.
+record Tabs {
+    at: Int = 0
+    /// Each tab has a cross, and the one whose cross was just pressed has this number, or -1.
+    closes: Bool = false
+    closed: Int = -1
+}
+
+/// The same with a cross in each tab. The program takes the closed one out of its list.
+fn tabsWith(name: Text, names: List<Text>, before: Tabs) -> Tabs uses clock, connect, workspace {
+    var now = before
+    now.closed = -1
+    let t = theme()
+    column(Look { gap: 0.0 })
+    row(Look { gap: 0.0 })
+    for i in 0..names.len {
+        let on = before.at == i
+        let tab = control(name + " " + intText(i), Look { height: t.sizes.control, pad: t.sizes.controlPad, padY: 0.0 })
+        says(Says { role: "tab", name: names[i], on: on, at: i + 1, of: names.len })
+        if tab.clicked { now.at = i }
+        let to = match tab.key.name { "Left" { i - 1 } "Right" { i + 1 } "Home" { 0 } "End" { names.len - 1 } else { i } }
+        if to != i && to >= 0 && to < names.len {
+            now.at = to
+            focusControl(name + " " + intText(to))
+            useKey()
+        }
+        words(names[i], Type { bold: on, color: if on || tab.hot { t.colors.text } else { t.colors.soft } })
+        if before.closes {
+            let cross = zone(name + " close " + intText(i), Look { width: t.sizes.icon, height: t.sizes.icon, radius: t.sizes.radiusSmall, align: Align.Center })
+            paintBox(if cross.hot { t.colors.press } else { 0 })
+            sign("M7 7l10 10 M17 7L7 17", t.sizes.small, t.colors.soft)
+            end()
+            if cross.clicked || tab.key.name == "Delete" { now.closed = i }
+        }
+        end()
+    }
+    end()
+    // The line below all, and the thick one below the chosen tab.
+    row(Look { gap: 0.0, height: 2.0 })
+    for i in 0..names.len {
+        row(Look { width: lastSize(name + " " + intText(i)).width, height: 2.0, color: if now.at == i { t.colors.accent.strong } else { t.colors.line } })
+        end()
+    }
+    row(Look { grow: 1.0, height: 2.0, color: t.colors.line })
+    end()
+    end()
+    end()
+    return now
+}
+
+private fn sign(path: Text, size: Float, color: Int) uses workspace { drawing(size, size, [Shape { path: path, zoom: size / 24.0, line: theme().sizes.iconLine, lineColor: color }]) }
+
+/// How a bar between two panes works.
+record Bar {
+    least: Float = 60.0
+    most: Float = 100000.0
+    /// The bar lies between two parts that stand below each other.
+    lies: Bool = false
+    /// The size is that of the pane behind the bar instead of the one before it.
+    behind: Bool = false
+}
+
+// The size of a pane when its bar was pressed.
+private var partSize: Float = 0.0
+
+/// A bar between two panes that the user can drag, or move with the arrow keys. It gives the
+/// new size of one of them:
+///
+///     row(Look { grow: 1.0, gap: 0.0 })
+///     column(Look { width: wide })
+///     end()
+///     wide = paneBar("side", wide, Bar { least: 120.0 })
+///     column(Look { grow: 1.0 })
+///     end()
+///     end()
+fn paneBar(name: Text, size: Float, bar: Bar) -> Float uses workspace {
+    let t = theme()
+    let wide = t.sizes.gap - 1.0
+    let touch = control(name, if bar.lies { Look { height: wide } } else { Look { width: wide, align: Align.Center } })
+    says(Says { role: "bar", name: name, value: intText(size.round().toInt()) })
+    pointer(if bar.lies { "high" } else { "wide" })
+    let strong = eased(name, touch.hot || touch.held)
+    let color = blended(t.colors.line, t.colors.accent.strong, strong)
+    let thick = t.sizes.border + strong
+    let long = lastSize(name)
+    if bar.lies { drawing(long.width, thick, [Shape { width: long.width, height: thick, color: color }]) } else { drawing(thick, long.height, [Shape { width: thick, height: long.height, color: color }]) }
+    end()
+    if !touch.held { partSize = size }
+    let moved = if touch.held { if bar.lies { touch.goneY } else if t.fromRight { -touch.goneX } else { touch.goneX } } else { match touch.key.name { "Left", "Up" { -16.0 } "Right", "Down" { 16.0 } else { 0.0 } } }
+    return max(bar.least, min(bar.most, (if touch.held { partSize } else { size }) + (if bar.behind { -moved } else { moved })))
+}
+
+/// The numbers from which a slider or a field chooses.
+record Range {
+    from: Float = 0.0
+    to: Float = 100.0
+    step: Float = 1.0
+    width: Float = 0.0
+    grow: Float = 0.0
+    off: Bool = false
+}
+
+private fn stepped(value: Float, range: Range) -> Float {
+    let near = if range.step > 0.0 { range.from + ((value - range.from) / range.step).round() * range.step } else { value }
+    return max(range.from, min(range.to, near))
+}
+
+/// A slider. It gives the new number: `loud = slider("Volume", loud, Range {})`. The arrow
+/// keys go one step, and PageUp and PageDown a tenth of the way.
+fn slider(name: Text, value: Float, range: Range) -> Float uses workspace {
+    let t = theme()
+    let knob = t.sizes.tick
+    let touch = control(name, Look { width: if range.width == 0.0 && range.grow == 0.0 { 200.0 } else { range.width }, grow: range.grow, height: t.sizes.item, radius: t.sizes.radiusSmall })
+    says(Says { role: "slider", name: name, value: shortFloat(value), off: range.off })
+    var now = value
+    let way = max(1.0, touch.width - knob)
+    if !range.off {
+        if touch.held { now = range.from + (range.to - range.from) * max(0.0, min(1.0, ((if t.fromRight { touch.width - touch.x } else { touch.x }) - knob / 2.0) / way)) }
+        let tenth = (range.to - range.from) / 10.0
+        now = match touch.key.name { "Left", "Down" { now - range.step } "Right", "Up" { now + range.step } "PageDown" { now - tenth } "PageUp" { now + tenth } "Home" { range.from } "End" { range.to } else { now } }
+        if now != value { now = stepped(now, range) }
+    }
+    let part = if range.to > range.from { max(0.0, min(1.0, (now - range.from) / (range.to - range.from))) } else { 0.0 }
+    let much = if range.off { t.colors.offPart } else { 1.0 }
+    let middle = t.sizes.item / 2.0
+    let ring = eased(name, (touch.hot || touch.held) && !range.off)
+    let shade = t.shadows.knob.tryGet(0).getOr(Shade { blur: 0.0 })
+    drawing(touch.width, t.sizes.item, mirrored(touch.width, [
+        Shape { x: 2.0, y: middle - 2.0, width: max(0.0, touch.width - 4.0), height: 4.0, radius: 2.0, color: faded(t.colors.track, much) },
+        Shape { x: 2.0, y: middle - 2.0, width: way * part + knob / 2.0 - 2.0, height: 4.0, radius: 2.0, color: faded(t.colors.accent.strong, much) },
+        Shape { x: way * part - 4.0 * ring, y: middle - knob / 2.0 - 4.0 * ring, width: knob + 8.0 * ring, height: knob + 8.0 * ring, radius: knob / 2.0 + 4.0 * ring, color: faded(t.colors.accent.strong, 0.2 * ring) },
+        Shape { x: way * part, y: middle - knob / 2.0, width: knob, height: knob, radius: knob / 2.0, color: t.colors.knob, line: 1.0 + t.sizes.border, lineColor: faded(t.colors.accent.strong, much), shadow: shade.blur, drop: shade.y, side: shade.x, shadowColor: shade.color }
+    ]))
+    end()
+    return now
+}
+
+// A number without zeros that say nothing.
+private fn shortFloat(value: Float) -> Text {
+    let whole = value.round()
+    return if (value - whole).abs() < 0.0000001 && whole.abs() < 1000000000000000.0 { intText(whole.toInt()) } else { floatText(value) }
+}
+
+/// How far some work has come, from 0.0 to 1.0. Below 0 nobody knows, and a part moves from
+/// one side to the other. It takes the whole width.
+fn progress(part: Float) uses workspace {
+    let t = theme()
+    let tall = t.sizes.bar
+    row(Look { height: tall, radius: tall / 2.0, color: t.colors.track, gap: 0.0, grow: 1.0 })
+    says(Says { role: "progress", busy: part < 0.0, value: if part < 0.0 { "" } else { intText((part * 100.0).round().toInt()) } })
+    if part < 0.0 && uiMoves() { wakeAfter(16) }
+    let way = toFloat(uiMillis() % 1600) / 1600.0
+    let from = if part >= 0.0 { 0.0 } else if uiMoves() { max(0.0, 1.3 * way - 0.3) } else { 0.35 }
+    let to = if part >= 0.0 { min(1.0, part) } else if uiMoves() { min(1.0, 1.3 * way) } else { 0.65 }
+    if from > 0.0 { space(from) }
+    if to > from {
+        row(Look { grow: to - from, height: tall, radius: tall / 2.0, color: t.colors.accent.strong })
+        end()
+    }
+    if to < 1.0 { space(1.0 - to) }
+    end()
+}
+
+/// A short text on a soft color, such as `badge("New", theme().colors.good)`.
+fn badge(text: Text, tone: Tone) uses workspace {
+    let t = theme()
+    let tall = t.sizes.small * t.sizes.line + 4.0
+    row(Look { height: tall, pad: t.sizes.gap, padY: 0.0, radius: tall / 2.0, color: tone.fill })
+    words(text, Type { size: t.sizes.small, color: tone.text })
+    end()
+}
+
+// What the user is writing in the fields for numbers and dates until it is one, and the day
+// that is marked in the open calendar.
+private var partDrafts: Map<Text, Text> = emptyMap()
+private var partDay: Int = 0
+
+private fn draft(name: Text, usual: Text) -> Text uses workspace { return if isFocused(name) { partDrafts.getOr(name, usual) } else { usual } }
+
+private fn keepDraft(name: Text, text: Text, usual: Text) uses workspace {
+    var all = exchange(partDrafts, emptyMap())
+    if isFocused(name) && text != usual { all.put(name, text) } else { all.remove(name) }
+    partDrafts = all
+}
+
+/// A field for a number with two small buttons. It gives the new number as soon as there is
+/// one in the range. The arrow keys up and down go one step.
+fn numberField(name: Text, value: Float, range: Range) -> Float uses clock, connect, workspace {
+    let t = theme()
+    let usual = shortFloat(value)
+    row(Look { width: if range.width == 0.0 && range.grow == 0.0 { 130.0 } else { range.width }, grow: range.grow, gap: 2.0 })
+    let old = draft(name, usual)
+    let text = field(name, old, Entry { grow: 1.0, fixed: range.off, wrong: numberIn(old, range) == None })
+    var now = match numberIn(text, range) { Some(number) { if text == usual { value } else { number } } None { value } }
+    var stepsTo = 0.0
+    match keyIn(name).name { "Up" { stepsTo = 1.0 } "Down" { stepsTo = -1.0 } else {} }
+    column(Look { width: t.sizes.icon, gap: 0.0 })
+    for up in [true, false] {
+        let half = zone(name + (if up { " more" } else { " less" }), Look { height: t.sizes.control / 2.0, radius: t.sizes.radiusSmall, align: Align.Center })
+        paintBox(if half.hot && !range.off { t.colors.hover } else { 0 })
+        sign(if up { "M6 15l6-6 6 6" } else { "M6 9l6 6 6-6" }, t.sizes.small, t.colors.soft)
+        end()
+        if half.clicked { stepsTo = if up { 1.0 } else { -1.0 } }
+    }
+    end()
+    end()
+    if stepsTo != 0.0 && !range.off {
+        now = stepped(now + stepsTo * range.step, range)
+        keepDraft(name, "", "")
+    } else { keepDraft(name, text, shortFloat(now)) }
+    return now
+}
+
+private fn numberIn(text: Text, range: Range) -> Option<Float> {
+    return match parseFloat(text.trim().replace(",", ".")) { Ok(number) { if number >= range.from && number <= range.to { Some(number) } else { None } } Err(_reason) { None } }
+}
+
+/// Which days a `dateField` takes, both as 2027-01-31 or empty, and how its weeks begin.
+record Days {
+    from: Text = ""
+    to: Text = ""
+    monday: Bool = true
+    width: Float = 0.0
+    hint: Text = "2027-01-31"
+    off: Bool = false
+}
+
+private const DAY = 86400000
+private const MONTHS: List<Text> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+private const WEEKDAYS: List<Text> = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+
+private fn dayIn(text: Text) -> Option<Int> {
+    if text.len != 10 { return None }
+    return match parseTime(text) { Ok(day) { Some(day) } Err(_reason) { None } }
+}
+
+private fn allowed(day: Int, days: Days) -> Bool {
+    let text = isoDate(day)
+    return (days.from == "" || text >= days.from) && (days.to == "" || text <= days.to)
+}
+
+/// A field for a day as a text such as 2027-01-31, or an empty one. The button beside it or
+/// the arrow key down opens a calendar, in which all arrow keys work.
+fn dateField(name: Text, value: Text, days: Days) -> Text uses clock, connect, workspace {
+    let t = theme()
+    var now = value
+    row(Look { width: if days.width > 0.0 { days.width } else { 170.0 }, gap: 4.0 })
+    let old = draft(name, value)
+    let text = field(name, old, Entry { grow: 1.0, hint: days.hint, fixed: days.off, wrong: old != "" && !dayIn(old).map(day => allowed(day, days)).getOr(false) })
+    if text == "" || dayIn(text).map(day => allowed(day, days)).getOr(false) { now = text }
+    keepDraft(name, text, now)
+    let opens = buttonWith("", Push { icon: "M4 6h16v14H4z M4 10h16 M8 3v5 M16 3v5", off: days.off })
+    end()
+    if (opens || keyIn(name).name == "Down") && !days.off {
+        partDay = dayIn(now).getOr(unixMillis() / DAY * DAY)
+        openPopup("date " + name)
+        focusControl("days " + name)
+    }
+    if !popup("date " + name, Look { gap: 4.0 }) { return now }
+    let shown = moment(partDay)
+    let cell = t.sizes.item + 2.0
+    row(Look { width: 7.0 * cell })
+    words(term(MONTHS[shown.month - 1]) + " " + intText(shown.year), Type { bold: true, grow: 1.0 })
+    if buttonWith("", Push { quiet: true, icon: if t.fromRight { "M9 6l6 6-6 6" } else { "M15 6l-6 6 6 6" } }) { partDay = addMonths(partDay, -1) }
+    if buttonWith("", Push { quiet: true, icon: if t.fromRight { "M15 6l-6 6 6 6" } else { "M9 6l6 6-6 6" } }) { partDay = addMonths(partDay, 1) }
+    end()
+    let grid = control("days " + name, Look { radius: t.sizes.radiusSmall })
+    says(Says { role: "calendar", name: name, value: isoDate(partDay) })
+    partDay = match grid.key.name { "Left" { partDay - DAY } "Right" { partDay + DAY } "Up" { partDay - 7 * DAY } "Down" { partDay + 7 * DAY } "PageUp" { addMonths(partDay, -1) } "PageDown" { addMonths(partDay, 1) } "Home" { partDay - (shown.day - 1) * DAY } "End" { partDay + (daysInMonth(shown.year, shown.month) - shown.day) * DAY } else { partDay } }
+    var done = if grid.clicked && !grid.hot { partDay } else { -1 }
+    column(Look { gap: 0.0 })
+    row(Look { gap: 0.0 })
+    let begin = if days.monday { 1 } else { 0 }
+    for i in 0..7 { words(term(WEEKDAYS[(i + begin) % 7]), Type { width: cell, align: Align.Center, size: t.sizes.small, color: t.colors.soft }) }
+    end()
+    let month = moment(partDay)
+    let first = partDay - (month.day - 1) * DAY
+    let start = first - (weekday(first) + 7 - begin) % 7 * DAY
+    let today = unixMillis() / DAY * DAY
+    for week in 0..6 {
+        row(Look { gap: 0.0 })
+        for i in 0..7 {
+            let day = start + (7 * week + i) * DAY
+            let marked = day == partDay
+            let fits = allowed(day, days)
+            let box = zone(name + " " + isoDate(day), Look { width: cell, height: cell, radius: cell / 2.0, align: Align.Center, line: if day == today { t.sizes.border } else { 0.0 }, lineColor: t.colors.accent.strong })
+            says(Says { role: "day", name: isoDate(day), on: marked, off: !fits })
+            paintBox(if marked { t.colors.accent.strong } else if box.hot && fits { t.colors.hover } else { 0 })
+            let ink = if marked { t.colors.accent.on } else { t.colors.text }
+            words(intText(moment(day).day), Type { color: if moment(day).month != month.month && !marked || !fits { faded(ink, t.colors.offPart) } else { ink } })
+            end()
+            if box.clicked { done = day }
+        }
+        end()
+    }
+    end()
+    end()
+    end()
+    if done >= 0 && allowed(done, days) {
+        now = isoDate(done)
+        closePopup()
+    }
+    return now
+}

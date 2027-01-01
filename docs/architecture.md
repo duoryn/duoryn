@@ -33,7 +33,8 @@ The Duoryn compiler is self-hosted. It reads source, checks types and contracts,
 | [hints.duo](../src/hints.duo) | Advice in error messages for names and forms of other languages |
 | [guide.duo](../src/guide.duo) and [manual.duo](../src/manual.duo) | `duoryn guide`, with the page for AI assistants and the [reference](reference.md) as embedded texts |
 | [numbers.duo](../src/numbers.duo) | Operations of Int and Float such as `min`, `sqrt` and rounding |
-| [aggregates.duo](../src/aggregates.duo) | Records, lists, specialization and float lowering |
+| [generics.duo](../src/generics.duo) | Type parameters: a version of a generic function for each choice of types, and a type of its own for each use of a record or an enum such as `Queue<Int>` |
+| [aggregates.duo](../src/aggregates.duo) | Records, lists and float lowering |
 | [choices.duo](../src/choices.duo) | `if` and `match` as statements and as values, and parts that leave |
 | [assertions.duo](../src/assertions.duo) | `assert`, and the values in its message |
 | [builtins.duo](../src/builtins.duo) | Which operation of the language a call means, for its name and the types of its arguments |
@@ -71,6 +72,13 @@ A source distribution includes the native compiler executable as its seed. A mac
 ./duoryn bootstrap src/compiler.duo src/core -o duoryn.next
 ./duoryn.next build src/compiler.duo -o duoryn.check
 cmp duoryn.next duoryn.check
+```
+
+A compiler knows which files the runtime had when it was built. When `src/runtime.duo` names other ones by now, for example after you have taken over a newer state of the sources, the first step needs all of them in one file:
+
+```sh
+python3 scripts/runtime.py build/core.duo
+./duoryn bootstrap src/compiler.duo build/core.duo -o duoryn.next
 ```
 
 Use output paths in an existing directory. Rebuilding a marked executable stages an atomic replacement. The `bootstrap` command reads trusted core source explicitly, from the folder or from one file with all of it. The following build uses the core embedded in the new compiler. On a release build the resulting files match byte for byte, including the installed `duoryn`. If a change affects the emitted machine code, iterate the build with the latest compiler and compare consecutive outputs.

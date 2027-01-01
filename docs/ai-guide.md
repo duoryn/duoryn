@@ -5,7 +5,7 @@ This page is for AI assistants and for people in a hurry. The tests compile ever
 ## Commands
 
 ```sh
-duoryn check app.duo --json        # the first error with code, file, line, column and message
+duoryn check app.duo --json        # the first error with code, file, line, column and message, or {"ok":true}
 duoryn check app.duo --all --json  # every error of the program at once, one line for each
 duoryn check app.duo --fix         # writes all missing permissions behind uses, so nobody has to
 duoryn lint app.duo                # also finds private functions that nothing calls
@@ -67,7 +67,7 @@ test "a price needs a number" {
 }
 ```
 
-`match` needs an arm for every case: `Ok(value)` and `Err(reason)` for a `Result<T>`, `Some(value)` and `None` for an `Option<T>`, every variant for an enum. A variable that nothing reads does not compile, also when other lines still change it, unless its name starts with an underscore, such as `_line`.
+`match` needs an arm for every case: `Ok(value)` and `Err(reason)` for a `Result<T>`, `Some(value)` and `None` for an `Option<T>`, every variant for an enum. A variable of `let` or `var` that nothing reads does not compile, also when other lines still change it, unless its name starts with an underscore, such as `_line`.
 
 ## What can fail
 
@@ -100,7 +100,7 @@ fn main() uses args, files, database, console {
 | `let _ = deleteFile(path)` | A failure that does not matter. A `Result` that nothing looks at does not compile. |
 | `match found { Some(x) { x } None { return Err("no such key") } }` | A missing value becomes a failure |
 
-A mistake in the program stops it: an overflow, a division by zero, an index outside of a list, a missing key in `m[key]`. The message names the file, the line, the values and the calls that led there. In a server that ends only the current request. For input that you do not control use the operations with `try` in front, such as `items.tryGet(i)`, `tryAdd(a, b)` and `tryText(bytes)`, which return a `Result`.
+A mistake in the program stops it: an overflow, a division by zero, an index outside of a list, a missing key in `m[key]`. The message names the file, the line, the values and the calls that led there. In a server that ends only the current request. For input that you do not control use the operations with `try` in front, such as `items.tryGet(i)`, `tryArg(i)`, `tryAdd(a, b)`, `tryDiv(a, b)` and `tryText(bytes)`, which return a `Result`. Also `slice(from, to)` stops behind the end and in the middle of a character, `take(n)` does not. A program that ends with a failure of its own calls `exitProgram(1)`.
 
 ## One of several cases
 
@@ -125,10 +125,10 @@ fn cost(payment: Payment, price: Int) -> Int {
 }
 
 fn meaning(status: Int) -> Text {
-    match status {
-        200, 201 { return "fine" }
-        404 { return "missing" }
-        else { return "status " + intText(status) }
+    return match status {
+        200, 201 { "fine" }
+        404 { "missing" }
+        else { "status " + intText(status) }
     }
 }
 
@@ -140,7 +140,9 @@ fn main() {
 }
 ```
 
-This prints 12, `[{"type":"Cash"},{"type":"coupon","code":"FREE"}]`, false and `status 500`. Always write `Payment.Cash` with the name of the enum, except in an arm. `value.name` gives the variant as a Text. A missing arm is an error, `else { }` takes the rest. An Int or a Text needs an `else` arm.
+This prints 12, `[{"type":"Cash"},{"type":"coupon","code":"FREE"}]`, false and `status 500`. Always write `Payment.Cash` with the name of the enum, except in an arm. `value.name` gives the variant as a Text. An enum without values also has `Size.from("Small")`, an `Option<Size>`, and `Size.all`, the list of all variants. A missing arm is an error, `else { }` takes the rest. An Int or a Text needs an `else` arm.
+
+Use an enum for every fixed set of names, such as the modes, keys and states of a program, and not a `Text`. A misspelled `"Scientifc"` compiles and is simply never equal, a misspelled `Mode.Scientifc` is an error, and after adding a variant the compiler names every `match` without an arm for it. `for i, size in Size.all { print(i, size.name) }` makes a menu of it, and `toJson` and `fromJson` store it as its name.
 
 The reason in a `Result` is always a `Text`. When a caller has to tell several errors apart, return an enum:
 
@@ -185,7 +187,9 @@ fn main() {
 | `JSON.stringify(x)`, `JSON.parse(text)` | `toJson(x)`, `fromJson<Item>(text)` gives a `Result<Item>` |
 | `text[0]`, `text.length` | `text.asBytes()[0]`, `text.len`. Both count bytes. |
 | `list[-1]`, `data[2:5]`, `[...a, ...b]` | `list[list.len - 1]`, `data.slice(2, 5)`, `data.slice(2)` up to the end, `a + b` |
-| `x & 1`, `1 << 3`, `0xff` | `bitAnd(x, 1)`, `shiftLeft(1, 3)`, `255` |
+| `x & 1`, `1 << 3` | `bitAnd(x, 1)`, `shiftLeft(1, 3)` |
+| `0xff8800`, `1_000_000`, `0b101` | The first two are the same here. There are no binary numbers, write `5` or `0x5`. |
+| `for i, x in enumerate(items)`, `items.forEach((x, i) => ...)` | `for i, x in items { }`, also for Bytes and `text.split(",")`. For a map `for key in m.keys() { }` and `m[key]`. |
 | `(x) => x.price`, `x => { ... }` | `x => x.price`, without parentheses for one name, in the operations of a list and as the argument of a function with a parameter such as `price: fn(Item) -> Int`. It can use all variables around it, and change those with `var`. Several steps stand in braces, and the last line is the value: `x => { let net = x.price * 80 net / 100 }`. An earlier `return value` leaves only the function behind `=>`. |
 | `items.reduce(...)`, `items.forEach(...)` | `items.sum(x => x.price)` or a `for` loop |
 | A callback as a parameter | `fn retry<T>(times: Int, body: fn() -> Result<T>) -> Result<T>`, called as `retry(3, () => load(id))` or with a name. `?` in it ends only the function behind `=>`. Write `fn(Text) uses files` when it needs more than `console`. |
@@ -195,6 +199,7 @@ fn main() {
 | `Buffer.from(text)`, `text.encode()` | Nothing. A `Text` can stand wherever `Bytes` are wanted, without a copy. The way back is `tryText(bytes)?`. |
 | `load::<User>(x)`, `load[User](x)` | `load<User>(x)` for `fn load<T>(x: Text) -> Result<T>` |
 | Methods inside a type | Functions. `a.f(b)` calls `f(a, b)`. |
+| `class Stack<T>`, `struct Node[T]` | `record Stack<T> { items: List<T> = [] }`, `enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }`, and functions such as `fn push<T>(stack: Stack<T>, value: T) -> Stack<T>`. The first value needs its type, `Stack<Int> {}` or `Tree<Int>.Leaf`, unless the fields or the place tell it. |
 | Exceptions, `try { }`, `null` | `Result<T>` with `?`, `Option<T>` |
 | `and`, `or`, `not` | `&&`, `\|\|`, `!` |
 | Tuples, type aliases, a set | Records. A set is a `Map<Text, Bool>`. |
@@ -307,12 +312,12 @@ A function declares what it and the functions it calls may do, for example `fn l
 | Permission | Operations |
 | --- | --- |
 | `console` | `print(value)`, `eprint(text)` |
-| `args`, `env`, `input` | `arg(i)`, `argCount()`, `environment(name)`, `readLine()` |
+| `args`, `env`, `input` | `arg(i)`, `argCount()`, `environment(name)`, `readLine()?`, which gives an `Option<Text>` with `None` at the end |
 | `clock`, `random` | `unixMillis()`, `sleepMillis(n)`, `timeLimit(n)`, `randomBytes(n)` |
-| `files` | `readText(path)`, `readFile(path)` for bytes, `writeFile(path, data)`, `createFile(path, data)` for a new file only, `appendFile(path, data)`, `renameFile(from, to)`, `deleteFile(path)`, `createDir(path)`, `listDir(path)`, `fileInfo(path)`, `lockFile(path, write)`, `unlockFile()`. A relative path starts in the folder where the program was started. |
+| `files` | `readText(path)`, `readFile(path)` for bytes, `writeFile(path, data)`, `createFile(path, data)` for a new file only, `appendFile(path, data)`, `renameFile(from, to)`, `linkTarget(path)` tells what a symbolic link says (`None` for no link), `deleteFile(path)`, `createDir(path)`, `listDir(path)`, `fileInfo(path)`, `lockFile(path, write)`, `unlockFile()`. A relative path starts in the folder where the program was started. |
 | `database` | `dbGet(path, key)` gives a `Result<Option<Text>>`, `dbPut(path, key, text)`, `dbKeys(path, prefix, after, limit)`, `dbReplace(path, key, old, new)`, `dbBatch(path, keys, texts)`, `dbDelete(path, key)`, `dbChange(path, key, expected, keys, values)` for several puts (`Some(text)`) and deletions (`None`) as long as `key` holds `expected`, an `Option<Text>`. A list of keys and one of expected texts make several conditions, `dbChange(path, [from, to], [Some(a), Some(b)], keys, values)`. `Ok(false)` means that the key is missing, or for `dbReplace` and `dbChange` that it holds something else. |
-| `net` | `listen(port)`, `serveHttp(handler, workers)`, `runEvery(millis, job)`, `requestHeader(name)`, `responseHeader(name, value)` |
-| `connect` | `fetch(request)`, `fetchAll(requests)`, `pgSelect<T>(db, sql, values)`, `pgQuery(db, sql, values)`, `pgQueryAll(db, statements)`. All also need `files, clock, random`. |
+| `net` | `listen(port)`, `serveHttp(handler, workers)`, `runEvery(millis, job)`, `requestHeader(name)`, `responseHeader(name, value)`. WebSockets: `openSocket(request, tag)` with `use web`, then `serveHttp(handle, 8, 30, received)` with `fn received(message: Message) uses net`, `sockets(tag)`, `sendSocket(id, text)`, see `duoryn guide WebSocket` |
+| `connect` | `fetch(request)`, `fetchAll(requests)`, `pgSelect<T>(db, sql, values)`, `pgQuery(db, sql, values)`, `pgQueryAll(db, statements)`. All also need `files, clock, random`. TCP without HTTP: `openListener(host, port)` with `net`, `dial(host, port, name, end)`, `sendData`, `receiveData`, see `duoryn guide tcp` |
 | `process` | `outputOf("git", ["status"])`, `runCommand(Command { program: "git", arguments: ["status"], folder: folder })` with `use process`. No shell takes part. |
 
 ## A web service
@@ -478,12 +483,12 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | `http` | `Request { method, path, body }`, `Response { status: 404, contentType: "text/html", body: text }`, where every field has a default and the body can be a Text or Bytes, `jsonResponse(status, text)` |
 | `web` | `queryValue(name)`, `formFields(text)`, `formParts(request)?` for forms with files, `urlEncode(text)`, `urlDecode(text)`, `escapeHtml(text)` for every text that you put into HTML, `cookie(name)`, `setCookie(name, value, seconds)`, where -1 deletes it, `sendCookie(Cookie { name: "theme", value: "dark", httpOnly: false })`, `staticFile(folder, request)`, `compressed(response)`, `openSocket(request, tag)` for [WebSockets](language.md#websocket-connections-from-browsers), `lossyText(bytes)` |
 | `csv` | `csvMaps(text, ",")?` for a `List<Map<Text, Text>>` with the names from the first row, `csvRows(text, ",")?` for lists of fields, `csvText(rows, ",")`, `csvLine(fields, ",")` |
-| `unicode` | `plainLetters(text)` takes the accents away, so `Émile` becomes `Emile` |
+| `unicode` | `plainLetters(text)` takes the accents away, so `Émile` becomes `Emile`, `letterStarts(text)` tells where the letters begin as readers count them |
 | `utf16` | Only for positions that come from JavaScript, Java or an editor: `utf16Length(text)`, `utf16Slice(text, from, to)`, `utf16Compare(a, b)`, and `utf16Key(text)` for `sortedBy`. Duoryn itself counts bytes. |
 | `json` | Only for JSON of unknown form: `fromJson<Json>(text)?.jsonAt("/users/0/name")?.jsonText()?`, and `Json.List([Json.Int(5), Json.Null])` to build some. Take a record when the form is known. |
 | `cron` | `parseCron("0 2 * * *")?` for a `Cron`, `nextRun(cron, zone, after)` for the next time as an `Option<Int>` |
 | `metrics` | `observeRequest(method, route, status, started)`, `logRequest(request, status, started, proxied)`, `observe(name, labels, started)`, `metricLabel(value)`, `metricsText()` |
-| `time` | `isoTime(millis)`, `parseTime(text)?`, `moment(millis)`, `momentMillis(Moment { year: 2026, month: 12, day: 24 })?`, `daysInMonth(year, month)`, `addMonths(millis, n)`, `weekday(millis)`, `isoDate(millis)`, all in UTC. With `timeZone("Europe/Berlin")?`, best in a constant: `localTime(zone, millis)`, `localMoment(zone, millis)`, `localMillis(zone, moment)?`, `addLocalDays(zone, millis, n)`, `addLocalMonths(zone, millis, n)`, `zoneOffset(zone, millis)`. Never add 24 hours to get the next local day. |
+| `time` | `isoTime(millis)`, `parseTime(text)?`, `moment(millis)`, `momentMillis(Moment { year: 2026, month: 12, day: 24 })?`, `daysInMonth(year, month)`, `addMonths(millis, n)`, `weekday(millis)`, `isoDate(millis)`, all in UTC. With `timeZone("Europe/Berlin")?`, best in a constant: `localTime(zone, millis)`, `localMoment(zone, millis)`, `localMillis(zone, moment)?`, `parseLocal(zone, "2026-12-22T16:34")?`, `addLocalDays(zone, millis, n)`, `addLocalMonths(zone, millis, n)`, `zoneOffset(zone, millis)`. Never add 24 hours to get the next local day. |
 | `client` | `FetchRequest { url: url }`, `fetchRequest(method, url, body)`, `fetch(request)?`, `fetchAll(requests)`, `fetchedHeader(response, name)`, and `http2: true` in a request for many to one server over one connection |
 | `postgres` | `postgresAt(url)?`, `pgSelect<T>(db, sql, values)?`, `pgQuery(db, sql, values)?`, `pgValue(rows, row, column)`, `pgQueryAll(db, [pgStatement(sql, values)])`, `pgRecords<T>(answer)?`, `pgBegin(db)?`, `pgSelectOn<T>(id, db, sql, values)?`, `pgQueryOn(id, db, sql, values)?`, `pgFinish(id, db)` |
 | `mysql` | The same for MySQL and MariaDB, with `?` for each value: `mysqlAt("mysql://user:password@host:3306/database")?`, `mysqlSelect<T>(db, sql, values)?`, `mysqlQuery(db, sql, values)?` with `rows`, `affected` and `lastId`, `mysqlValue(rows, row, column)`, `mysqlBegin(db)?`, `mysqlSelectOn<T>(id, db, sql, values)?`, `mysqlQueryOn(id, db, sql, values)?`, `mysqlFinish(id, db)`. Integers fit `Int`, and `Bool` when they are 0 or 1, `decimal` fits `Decimal`, dates are a `Text` in UTC, and bytes are Base64. TLS is on for every host but this machine. |
@@ -497,15 +502,25 @@ The `?` behind a call shows that it can fail, so it gives a `Result`. `duoryn gu
 | `http2` | `useHttp2(2)` before `serveHttp`: clients may speak HTTP/2, and handlers stay as they are |
 | `grpc`, `protobuf` | `duoryn proto shop.proto` writes `shop.duo` with a record for each message, functions such as `itemBytes` and `itemFrom` between records and bytes, one such as `shopGetItem` for each call, and constants such as `SHOP_GET_ITEM` for the paths. The caller has a `GrpcService { url: url }`, and `grpcCode(reason)` names an error. The server speaks HTTP/2 with the module `http2` and gives for each path `grpcAnswer(result)` with `grpcMessage(req)?` as the message and errors such as "NOT_FOUND: no such item". Streams: `grpcOpen(service, path)?`, `grpcSend(call, message)?`, `grpcFinish(call)?`, `grpcNext(call, millis)?`, and on the server `grpcStart()`, `grpcReply(message)`, `grpcReceive(most, millis)?`, `grpcEnd(result)` |
 | `udp` | `openUdp(host, port)?`, then `nextPacket(id, millis)?` gives a Packet with `sender` and `data`, or `None` when the time is over. `sendPacket(id, address, data)?` with `packet.sender` answers it, and `packetPlace(address)` is for a log |
+| `ui` | A window: `openUi(WindowOptions { title: t })?`, then `while picture()? { ... }` describes all of it in every round. `row(Look {})`, `column`, `card`, `scroll(name, look)` and `dialog` go up to `end()`. `if button("Save") { ... }`, `text = field("name", text, Entry {})`, `on = tick("On", on)`, `n = choice(names, n)`, `label(text)`, `words(text, Type { bold: true, grow: 1.0 })`, `for i in rows("list", items.len, 32.0, Look { grow: 1.0 }) { ... } end()`, `pressed("Control+s")`, `wakeAfter(millis)`, `useTheme(plainTheme(true))`. Long work goes beside it: `["window", "work"].togetherMap(part => ...)` with a module variable for the result, `parallelMap` inside the work, `waitForOthers` where the work has nothing to do and `wakeOthers` after each change for the other side |
+| `ui` | Menus: `menuBar()`, `menu("File")`, `itemWith("Save", Item { key: "Control+s" })`, `contextMenu()` behind a row, all up to `end()`. A finger on a touch screen clicks, scrolls and opens it with a long press by itself, and `longPressed(name)` tells of that. `menuBox(name, Item {})` with contents up to `end()`, then `menuPanel(Look {})`, is a menu that looks as you want it. `openPopup("more")` and `if popup("more", Look {}) { ... end() }`, a menu with all its keys when `item` stands in it. `notice("Copied")`, `hint("Why")` behind a control, `n = dropDown(names, n, Drop {})`, `tree("files", look)` with `branch(name)` and `leaf(name)`, `otherWindow(name, options)?`. A design is a value: `var t = plainTheme(true)`, then `t.sizes.radius = 2.0` and `useTheme(t)`. Own controls: `control(name, look)` gives a `Touch`, and `restyle(look)` then changes its colors. `t.fromRight = true` is for Arabic and Hebrew windows |
+| `ui` | Looks: `Look { paints: [Paint { colors: [a, b, c], angle: 90.0 }], corners: [8.0, 8.0, 0.0, 0.0], solid: 0.5, mostWidth: 400.0, padLeft: 4.0, stand: Stand.Baseline }`, `Type { weight: 500, spacing: 0.02, line: 1.4, lines: 2 }`. `grid([Track { width: 80.0 }, Track { grow: 1.0 }], Look {})` up to `end()`, with `span(2, 1)` after what fills two columns. `field(name, text, Entry { bare: true })` has no frame |
+| `ui` | Tests without a display: `openUnseen(Unseen { width: 400, height: 300 })?`, `act([Act.Click("Save"), Act.Type("Ann"), Act.Press("Control+s"), Act.Wait(500)])`, also `Act.Hold`, `Act.LetGo`, `Act.Wheel(name, 1)` and `Act.Clipboard(text)`, then the usual `while picture()? { ... }`, which ends by itself. After it `described()` has the controls and `lastPicture()` the pixels |
+| `uiparts` | `n = tabs(name, names, n)`, `wide = paneBar(name, wide, Bar {})`, `v = slider(name, v, Range {})`, `v = numberField(name, v, Range {})`, `day = dateField(name, day, Days {})`, `progress(0.5)`, `badge("New", theme().colors.good)` |
+| `uitable` | `t = table("files", t, count, look, cell)` with `cell` as `(item, column) => label(...)`; when `t.sorted`, give the order with `t = inOrder(t, numbers)`. `pickedItems(t)`, `pickItem(t, item)` |
+| `uifiles`, `png` | `askFile("open", Ask { endings: [".png"] })?` opens the dialog, and `chosenFile("open")` in every round shows it and gives the path once. `readPng(data, most)?` gives a picture for `image` in `ui`, `writePng(image)` the bytes of a file |
+| `window`, `draw`, `font` | Below `ui`: `openWindow(options)?`, `nextEvents(w, millis)?` for a list of `Event`, `showPixels(w, pixels, width, areas)?`, and `painter = paint(painter, shapes)` with `Shape { x: 1.0, y: 1.0, width: 9.0, height: 9.0, color: rgb(200, 0, 0) }` |
 | `websocket` | A client: `var s = connectSocket(SocketRequest { url: url })?`, then in a loop `s = nextMessage(s, millis)?` and a `match` on `s.event`, which is Quiet, Message(text), Binary(data) or Closed(code, reason). `sendMessage(s, text)?`, `sendBinary(s, bytes)?`, `pingServer(s)?`, `endSocket(s, 1000, "")?` |
 | `mail` | `mailServer("smtps://user:password@host:465")?`, `sendMail(server, MailMessage { from: a, to: [b], subject: s, text: t })?` gives `answer` and `rejected`. A message also has `html`, `cc`, `bcc`, `replyTo`, `headers`, an `id` against second copies and `files` with `MailFile { name: n, data: bytes }`. `mailUnclear(reason)` |
 | `s3` | `S3Bucket { endpoint: url, region: r, name: n, keyId: k, secret: s }`, `s3Put(bucket, key, bytes, headers)?`, `s3Get(bucket, key)?` as an `Option<S3Object>` with `data`, for files of any size `s3PutFile(bucket, key, path, headers)?` and `s3GetFile(bucket, key, path)?`, `s3GetRange(bucket, key, from, to)?`, `s3Head(bucket, key)?`, `s3Delete(bucket, key)?`, `s3List(bucket, prefix, after)?` with `objects` and `next`, `s3Link(bucket, "GET", key, seconds, unixMillis())?` |
 | `quantum` | `mlkemKey(secret)?` with 64 random bytes, `mlkemWrap(theirs, noise)?` with 32 random bytes gives `sent` and `shared`, `mlkemOpen(secret, sent)?` gives the same `shared`. ML-KEM-768. For signatures ML-DSA-65: `mldsaKey(secret)?` with 32 random bytes, `mldsaSign(secret, bytes)?`, `mldsaSigned(key, bytes, seal)`. The strongest level, ML-KEM-1024 and ML-DSA-87, with the same parameters: `mlkem1024Key`, `mlkem1024Wrap`, `mlkem1024Open`, `mldsa87Key`, `mldsa87Sign`, `mldsa87Signed` |
 | `process` | `outputOf(program, arguments)?` gives the output as a Text, `runCommand(command)?` a result with `status`, `output` and `errors`. A `Command` has the fields `program`, `arguments`, `input`, `folder`, `variables`, `onlyVariables`, `timeoutMillis` and `maxBytes`. |
-| `compress` | `compress("gzip", bytes)` or `compress("br", bytes)`, `decompress("gzip", bytes, 10000000)?` with the most bytes that the result may have, `crc32(bytes)` |
+| `binary` | `bytesOf([0x89, 0x50])`, `data.highNumberAt(0, 4)` and `data = data.putHighNumber(0, 4, n)` for numbers with the highest byte first |
+| `compress` | `compress("gzip", bytes)`, also `"br"`, `"deflate"` as in PNG and `"raw"` as in ZIP, `decompress("gzip", bytes, 10000000)?` with the most bytes that the result may have, `crc32(bytes)` |
 | `pattern` | `pattern("\\d+")` for a pattern in the program, prepared once, `tryPattern(text)?` for one from outside, `matches(p, text)`, `firstMatch(p, text)` as an `Option` with `start`, `end` and `groups`, `allMatches(p, text)`, `replaceMatches(p, text, "$1")`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. The usual syntax without look around and `\\1`. Every search takes linear time. |
-| `decimal` | Exact numbers for money: `let price: Decimal = 12.50`. A number in the source is exact wherever a `Decimal` is expected. `+`, `-`, `*`, `==` and `<` work between two of them, as in `price * 0.19` or `total > 0`. An `Int` becomes one by itself, as in `price * count`. `decimal(value)?` reads a Text or a Float. With an Int nothing can fail there, so leave the `?` out. There is no `/`: `a.dividedBy(b, 2, Rounding.HalfEven)`, `a.rounded(2, Rounding.HalfUp)`. `print` shows it, a text needs `a.decimalText()`, `a.decimalFixed(2, Rounding.HalfEven)`, `amount.shares([1, 1, 1], 2)`. Never use a `Float` for money. In JSON it is a number with all its digits. |
-| `math` | `exp`, `ln`, `log2`, `log10`, `pow(x, y)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pi()`, `mean(list)`, `clamp(x, low, high)`, `dot(a, b)`, `argmax(list)`, `randomInt(low, high)` with both ends included |
+| `decimal` | Exact numbers for money: `let price: Decimal = 12.50`. A number in the source is exact wherever a `Decimal` is expected. `+`, `-`, `*`, `==` and `<` work between two of them, as in `price * 0.19` or `total > 0`. An `Int` becomes one by itself, as in `price * count`. `decimal(value)?` reads a Text or a Float. With an Int nothing can fail there, so leave the `?` out. There is no `/`: `a.dividedBy(b, 2, Rounding.HalfEven)`, or `a.tryDividedBy(b, 2, Rounding.HalfEven)?` when `b` can be zero, `a.rounded(2, Rounding.HalfUp)`. `print` shows it, a text needs `a.decimalText()`, `a.decimalFixed(2, Rounding.HalfEven)`, `amount.shares([1, 1, 1], 2)`. Never use a `Float` for money. In JSON it is a number with all its digits. |
+| `math` | `exp`, `ln`, `log2`, `log10`, `pow(x, y)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pi()`, `mean(list)`, `clamp(x, low, high)`, `dot(a, b)`, `argmax(list)`, `randomInt(low, high)` with both ends included, `seededInt(seed, step, low, high)` for games and simulations that come out the same each time, `shuffled(items, seed)`, `bitCount(n)` |
+| `atomic` | `dbUpdate("app.db", "visits", 0, n => Ok(n + 1))?` reads a value, changes it and stores it as JSON, safe when others do the same at the same time |
 
 Available without `use`: everything above, `intText`, `parseInt`, `floatText`, `parseFloat`, `toFloat`, `x.toInt()`, `jsonQuote(text)`, `bytes(n)`, `filledList(n, value)`, `items.parallelMap(work)`. The [reference](reference.md) lists all operations with their types.
 

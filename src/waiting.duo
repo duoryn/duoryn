@@ -68,7 +68,8 @@ fn dropWaiting(first: Int) uses workspace, console {
 fn passFailure(t: Int) -> Int uses workspace, console {
     let f = active()
     let result = workGet(f + 4)
-    let ends = f == workGet(8) || workGet(f + 48) == 1
+    // The main of a file that another one loads runs never, but it stays as it is.
+    let ends = f == workGet(8) || workGet(f + 48) == 1 || named(workGet(f), "main") && result == 0
     if kind(t) != 2 && kind(t) != 5 || kind(t) != kind(result) && !(ends && kind(t) == 2) {
         workSet(2, cursor() - 1)
         stop("E209 " + cannotPass(t, result, ends))
@@ -86,6 +87,9 @@ fn passFailure(t: Int) -> Int uses workspace, console {
     return workGet(t + 1)
 }
 
+// Whether a value begins here, as behind the ? of other languages.
+fn startsValue(at: Int) -> Bool uses workspace { return line(at) == line(at - 1) && (token(at) >= 128 && token(at) <= 130 || token(at) >= 1120000 || token(at) == 40) }
+
 fn cannotPass(t: Int, result: Int, ends: Bool) -> Text uses workspace {
     if unnamed(active()) && (kind(t) == 2 || kind(t) == 5) {
         let gives = if result == 0 { "gives nothing" } else { "gives " + oneOf(result) }
@@ -93,7 +97,7 @@ fn cannotPass(t: Int, result: Int, ends: Bool) -> Text uses workspace {
     }
     if t == 2 { return "? stands behind a Result or an Option, a choice between two values is written if ready { a } else { b }" }
     if isExact(t) { return "? stands behind a Result or an Option, but this is a Decimal already, so leave the ? out" }
-    if kind(t) != 2 && kind(t) != 5 { return "? stands behind a Result or an Option, got " + describeType(t) + ", a choice between two values is written if n == 1 { a } else { b }" }
+    if kind(t) != 2 && kind(t) != 5 { return "? stands behind a Result or an Option, got " + describeType(t) + if startsValue(cursor() + 1) { ", a choice between two values is written if n == 1 { a } else { b }" } else { ", which cannot fail, so leave the ? out" } }
     if kind(t) == 5 {
         if ends || kind(result) != 2 { return "? behind an Option needs a function that returns an Option, write getOr(value) for a missing one or take it apart with match" }
         return "? behind an Option needs a function that returns an Option, give the reason with match value { Some(x) { x } None { return Err(\"...\") } }"

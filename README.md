@@ -1,4 +1,4 @@
-# Duoryn 0.21.0
+# Duoryn 0.22.0
 
 [Website](https://www.duoryn.com/) · [Get started](https://www.duoryn.com/get-started) · [Learn](https://www.duoryn.com/learn) · [Documentation](https://www.duoryn.com/docs) · [Playground](https://www.duoryn.com/playground) · [Duoryn, C, C++, Rust and Zig](docs/comparison.md) · [For AI assistants](docs/ai-guide.md)
 
@@ -39,7 +39,7 @@ test "an item without a count counts once" {
 
 The compiler, its code generator, the runtime and the standard library are written in Duoryn. The compiler builds itself in less than a second.
 
-**0.21.0 is an experimental release.** Use it for internal services, tools and experiments. It is not ready for payments or personal data, because nobody outside of the project has reviewed it yet. [Production readiness](docs/production-readiness.md) says what has been tested, and [the open points](PENDING.md) say what is missing.
+**0.22.0 is an experimental release.** Use it for internal services, tools and experiments. It is not ready for payments or personal data, because nobody outside of the project has reviewed it yet. [Production readiness](docs/production-readiness.md) says what has been tested, and [the open points](PENDING.md) say what is missing.
 
 ## Why Duoryn
 
@@ -54,36 +54,36 @@ Duoryn is for programs that should be safe, fast, small and easy to check, wheth
 | From a change to a finished program | 0.02 s | 7.1 s | 1.8 s | 20.2 s |
 | Size of the program | 0.21 MB | 0.15 MB and 25 MB of libraries | 0.87 MB | 0.58 MB |
 
-For now, programs for hardware, native programs for other systems than Linux and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
+For now, programs for hardware, servers on other systems than Linux, programs for macOS and programs that need many libraries are better off with C, C++, Rust or Zig. [Duoryn, C, C++, Rust and Zig](docs/comparison.md) has all measurements and says when to choose which.
 
 ## Download
 
-[Duoryn 0.21.0 on GitHub Releases](https://github.com/duoryn/duoryn/releases/tag/v0.21.0) · [Checksums](https://github.com/duoryn/duoryn/releases/download/v0.21.0/SHA256SUMS) · [What is new](CHANGELOG.md)
+[Duoryn 0.22.0 on GitHub Releases](https://github.com/duoryn/duoryn/releases/tag/v0.22.0) · [Checksums](https://github.com/duoryn/duoryn/releases/download/v0.22.0/SHA256SUMS) · [What is new](CHANGELOG.md)
 
 | Operating system | CPU | Edition | Console programs, files, libraries for JavaScript | Servers, databases, native programs |
 | --- | --- | --- | --- | --- |
-| Linux | x86-64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-x86_64.tar.gz) | yes | yes |
-| Linux | ARM64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-arm64.tar.gz) | yes | yes |
-| macOS | Apple silicon | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-macos-arm64.tar.gz) | yes | no |
-| macOS | Intel | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-macos-x86_64.tar.gz) | yes | no |
-| Windows | x64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-windows-x86_64.zip) | yes | no |
-| Windows | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-windows-arm64.zip) | yes | no |
+| Linux | x86-64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-linux-x86_64.tar.gz) | yes | yes |
+| Linux | ARM64, 4 KiB pages | [Native compiler and runtime](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-linux-arm64.tar.gz) | yes | yes |
+| macOS | Apple silicon | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-macos-arm64.tar.gz) | yes | no |
+| macOS | Intel | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-macos-x86_64.tar.gz) | yes | no |
+| Windows | x64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-windows-x86_64.zip) | yes | no |
+| Windows | ARM64 | [Portable](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-windows-arm64.zip) | yes | no |
 
-The native editions for Linux also run in WSL and in containers, and each makes programs for both processors. The [portable edition](portable/README.md) brings its own Node.js runtime and runs console programs through WebAssembly. It also builds native programs for Linux, and [libraries that JavaScript can call](docs/language.md#calls-from-javascript) in browsers, at the edge and on servers. With Node.js 24 the [single module](https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-portable.mjs) is enough.
+The native editions for Linux also run in WSL and in containers, and each makes programs for both processors, and [programs with and without windows for Windows](docs/language.md#programs-for-windows). The [portable edition](portable/README.md) brings its own Node.js runtime and runs console programs through WebAssembly. It also builds native programs for Linux, and [libraries that JavaScript can call](docs/language.md#calls-from-javascript) in browsers, at the edge and on servers. With Node.js 24 the [single module](https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-portable.mjs) is enough.
 
 ```sh
-curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.21.0/duoryn-0.21.0-linux-x86_64.tar.gz.sha256
-sha256sum -c duoryn-0.21.0-linux-x86_64.tar.gz.sha256
-tar -xzf duoryn-0.21.0-linux-x86_64.tar.gz
-cd duoryn-0.21.0-linux-x86_64
+curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/duoryn/duoryn/releases/download/v0.22.0/duoryn-0.22.0-linux-x86_64.tar.gz.sha256
+sha256sum -c duoryn-0.22.0-linux-x86_64.tar.gz.sha256
+tar -xzf duoryn-0.22.0-linux-x86_64.tar.gz
+cd duoryn-0.22.0-linux-x86_64
 ./duoryn run examples/hello.duo
 ./duoryn install "$HOME/.duoryn"
 ```
 
 The last line copies the compiler to `$HOME/.duoryn/current`. Add this folder to your `PATH`. Every file of a release has an [attestation](docs/releases.md#verify-the-release-identity) that tells which revision and which workflow built it. Use trusted programs only.
 
-VS Code gets errors, completion, renaming and more from the [extension](editors/vscode/README.md), which is `duoryn-0.21.0.vsix` in the release. Other editors use the same [language server](docs/language.md#using-tools-from-an-editor-or-ai-agent), `duoryn lsp`.
+VS Code gets errors, completion, renaming and more from the [extension](editors/vscode/README.md), which is `duoryn-0.22.0.vsix` in the release. Other editors use the same [language server](docs/language.md#using-tools-from-an-editor-or-ai-agent), `duoryn lsp`.
 
 ## Start a project
 
@@ -124,6 +124,8 @@ The program starts in `demo/src/main.duo`. The compiler carries the [standard mo
 | `./duoryn test examples/parallel.duo` | Failure and cancellation in parallel work |
 | `./duoryn run examples/blocks.duo` | Copies that share memory until one of them changes |
 | `./duoryn run examples/ai.duo` | A dot product and a ReLU activation |
+| `./duoryn run examples/gallery.duo` | A window with every button, list, menu and table of the library |
+| `./duoryn run examples/notebook.duo -- notes` | Notes in a window, kept as files of a folder |
 | `./duoryn explain examples/future.duo --memory` | What the compiler knows about the memory of a program |
 
 ## A 64 MiB value with two live bytes

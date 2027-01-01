@@ -98,7 +98,8 @@ fn noticed(path: Text, row: Int, start: Int, where: Int, code: Text, detail: Tex
     if code == "E204" { note(FAILED, 0) }
     // What a statement that was left out has done is unknown.
     if noted(LEFT_OUT) > 0 && workGet(59) == 0 && (aboutForm(code) || code == "E204" || doubtful(cursor())) { return false }
-    if detail.startsWith("unknown ") && (noted(GAPS) == 1 || wasDropped(current())) { return false }
+    // A declaration that only a missing bracket hides is not unknown.
+    if detail.startsWith("unknown ") && (noted(GAPS) == 1 || wasDropped(current()) || noted(ERRORS) > 0 && declares(token(cursor() - 1)) > 0) { return false }
     if workGet(59) == 0 {
         if knownPlace(where) || aboutForm(code) && knownLine(start, where) { return false }
         // The function around a missing brace does not end at this place.

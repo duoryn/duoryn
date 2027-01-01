@@ -52,6 +52,15 @@ jobs:
           name: candidate-cli
           path: build/portable/duoryn.mjs
           retention-days: 2
+      - name: Make programs for Windows, and keep what the same ones say on Linux
+        run: |
+          python3 -B tests/windows_calls.py
+          python3 -B tests/on_windows.py make ./duoryn build/for-windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: for-windows
+          path: build/for-windows
+          retention-days: 2
       - name: Check the embedded standard library and machine routines
         run: |
           python3 scripts/embed_std.py --check
@@ -265,6 +274,49 @@ jobs:
           sudo apt-get update --quiet
           sudo apt-get install --yes --no-install-recommends gdb qemu-user
           python3 -B tests/${{ matrix.change }}.py --seconds $((120 * TIMES)) --seed "$SEED"
+
+  native-windows:
+    needs: linux-x86-64
+    strategy:
+      fail-fast: false
+      matrix:
+        # The one for ARM64 runs programs for x86-64 too.
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: for-windows
+          path: for-windows
+      - name: Run native programs, use a window like a person, and install a program
+        run: python -B tests/on_windows.py run for-windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screen-${{ matrix.os }}
+          path: for-windows/window.png
+          retention-days: 2
+
+  windows-and-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use windows like a person, on a display in memory
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends xvfb fonts-dejavu-core qemu-system-x86
+          python3 -B tests/windows.py ./duoryn
+          python3 -B tests/controls.py ./duoryn
+          python3 -B tests/pictures.py ./duoryn
+      - name: Start programs without an operating system
+        run: python3 -B tests/kernel_checks.py
 
   portable-console:
     needs: linux-x86-64

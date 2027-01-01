@@ -29,7 +29,7 @@ The entry point is `fn main()`. A function without an arrow returns no value. Pu
 
 A small function costs no call. The compiler puts the body of `fn isOpen(order: Order) -> Bool { return order.state == 1 }` in the place of each call. This works for functions that only calculate: about 50 words and signs at most, no loop, no `var`, no `?`, and a result such as `Int`, `Float` or `Bool`. So give your calculations names. When something fails inside, the message still shows the line in the function and every line that called it.
 
-Names use ASCII letters, digits and underscores and start with a letter or underscore. A text stands between double quotes, contains UTF-8 and uses JSON escapes such as `\n`. Local types are inferred. Use `let limit: Int = 10` when an explicit type helps. A `let` binding never changes. A `var` binding can change with `=`, `+=`, `-=`, `*=`, `/=` and `%=`. See [changing values](#changing-values). A variable that no later line of its block uses is error `E501`, because its line does nothing or another line uses the wrong name. Delete the line, or start the name with an underscore when only the work matters, such as `let _started = unixMillis()`. No variable hides another one. A name belongs to one variable up to the end of its block, and a parameter counts as well. So `let name = name.trim()` needs another name on the left.
+Names use ASCII letters, digits and underscores and start with a letter or underscore. A text stands between double quotes, contains UTF-8 and uses JSON escapes such as `\n`. A whole number can also stand in hexadecimal, `0xff8800`, and underscores can separate digits, `1_000_000`. Local types are inferred. Use `let limit: Int = 10` when an explicit type helps. A `let` binding never changes. A `var` binding can change with `=`, `+=`, `-=`, `*=`, `/=` and `%=`. See [changing values](#changing-values). A variable that no later line of its block uses is error `E501`, because its line does nothing or another line uses the wrong name. Delete the line, or start the name with an underscore when only the work matters, such as `let _started = unixMillis()`. No variable hides another one. A name belongs to one variable up to the end of its block, and a parameter counts as well. So `let name = name.trim()` needs another name on the left.
 
 | Type | Semantics |
 | --- | --- |
@@ -164,6 +164,8 @@ fn firstPowerAbove(limit: Int) -> Int {
 
 An `if` can also give a value, for example `let word = if n == 1 { "file" } else { "files" }`. It needs an `else` then. The last line of each part is its value, and other statements can stand before it. All parts have the same type. More parts can follow with `else if`. Put parentheses around it to go on with a dot.
 
+`for item in items { }` goes through a list or Bytes, and `for i, item in items { }` also names the position, which begins with 0. The parts of a text work the same way: `for i, line in text.lines() { }`.
+
 Ranges exclude the upper bound. A `break` exits the innermost loop. A `continue` starts its next iteration. Both release managed values leaving scope. `while condition { ... }` repeats while a Boolean is true. A loop `while true` without a `break` never ends by itself, so a function may end with it. A loop over a mutable buffer or list reads a snapshot of the value as it was when the loop started.
 
 ### Records and generics
@@ -234,6 +236,42 @@ fn main() {
 }
 ```
 
+Records and enums take type parameters as well, so a queue, a cache or a tree is written once for all types:
+
+```duoryn
+record Queue<T> {
+    items: List<T> = []
+    most: Int
+}
+
+record Pair<A, B> { first: A, second: B }
+
+fn push<T>(queue: Queue<T>, value: T) -> Queue<T> {
+    var next = queue
+    if next.items.len < next.most { next.items.push(value) }
+    return next
+}
+
+fn swapped<A, B>(pair: Pair<A, B>) -> Pair<B, A> {
+    return Pair { first: pair.second, second: pair.first }
+}
+
+fn main() {
+    var numbers = Queue<Int> { most: 2 }
+    numbers = numbers.push(5).push(6).push(7)
+    numbers.items[0] += 1
+    print(toJson(numbers))
+    let names: Queue<Text> = Queue { most: 10 }
+    print(names.push("Ada").items[0])
+    print(swapped(Pair { first: 1, second: "one" }).first)
+    print(fromJson<Queue<Int>>("{\"most\":3}")?.items.len)
+}
+```
+
+This prints `{"items":[6,6],"most":2}`, `Ada`, `one` and 0. `Queue<Int>` and `Queue<Text>` are two types, each with its own fields. The program has no cost for it at run time, because it holds the same as with two records written by hand. Where a type is written, the types behind the name are always needed: `queue: Queue<Int>`, never `queue: Queue`. A value can leave them out when its place wants a type, as behind `let names: Queue<Text> =`, or when its fields settle them, as in `Pair { first: 1, second: "one" }`. `Queue { most: 2 }` alone tells nobody what `T` is, and the compiler reports `E212`.
+
+A record or an enum has at most 8 type parameters. They can stand in every part of it, also in a field such as `before: fn(T, T) -> Bool`, in a default value and in the type itself: `record Link<T> { value: T, next: Option<Link<T>> }`. A type that needs itself with another type inside, such as `next: Option<Link<List<T>>>`, would never end, so this is `E212` too. Types of a module have its name in front as usual: `shapes.Queue<Int>`.
+
 `emptyList<T>()` creates a typed empty list and `filledList(n, value)` a list of `n` equal values. Where the type is already known, `[]`, `None` and `emptyMap()` are enough: behind `return`, in a field, as an argument, in an assignment and after `let items: List<Text> =`. Use `items.tryGet(i)` to return `Result<T>` when the index may be outside the list. Direct indexing requires a valid index. A list has at most 134,217,728 elements.
 
 ### Enums
@@ -279,9 +317,46 @@ fn main() {
 
 A value of an enum is exactly one of its variants. Write the name of the enum in front of the variant to create one. The names of the values are optional there: `Shape.Circle(2.0)` and `Shape.Circle(radius: 2.0)` are the same. An enum may contain itself directly or in a list, so it describes trees and expressions.
 
+An enum can have [type parameters](#records-and-generics) like a record:
+
+```duoryn
+enum Tree<T> {
+    Leaf
+    Node(left: Tree<T>, value: T, right: Tree<T>)
+}
+
+fn insert<T>(tree: Tree<T>, value: T, before: fn(T, T) -> Bool) -> Tree<T> {
+    return match tree {
+        Leaf { Tree.Node(Tree.Leaf, value, Tree.Leaf) }
+        Node(left, own, right) {
+            if before(value, own) {
+                Tree.Node(insert(left, value, before), own, right)
+            } else {
+                Tree.Node(left, own, insert(right, value, before))
+            }
+        }
+    }
+}
+
+fn sorted<T>(tree: Tree<T>) -> List<T> {
+    return match tree {
+        Leaf { [] }
+        Node(left, own, right) { sorted(left) + [own] + sorted(right) }
+    }
+}
+
+fn main() {
+    var tree = Tree<Int>.Leaf
+    for n in [5, 2, 9] { tree = tree.insert(n, (a, b) => a < b) }
+    print(toJson(tree.sorted()))
+}
+```
+
+This prints `[2,5,9]`. `Tree.Leaf` is enough where the type is known, such as behind `return`. Elsewhere it is `Tree<Int>.Leaf`. The arms of a `match` never need the types.
+
 `match` takes a value apart. Each arm names a variant and gives its values names of your choice, with `_` for a value that it does not need. The arms can stand in any order. Several variants without named values share an arm: `Red, Green { }`. The compiler reports `E214` when a variant has no arm, so after adding a variant it finds every place that has to change. An `else { }` arm takes all remaining variants.
 
-`value.name` is the name of the variant as a Text. Enums without values are as cheap as a number. `Color.from("Red")` returns an `Option<Color>`.
+`value.name` is the name of the variant as a Text. Enums without values are as cheap as a number. `Color.from("Red")` returns an `Option<Color>`, and `Color.all` is the list of all variants in the order of the declaration, for example for a menu.
 
 `match` also chooses between constants of an Int or a Text and needs an `else` arm then:
 
@@ -651,7 +726,7 @@ fn main() uses database, console { print(owner("shops.db", "tea house").getOr("u
 
 A mistake in the program itself stops it: an index outside of a list, a sum beyond 64 bits, a missing key in `map[key]`, a failed `assert`. The message has the form `prices.duo:12: list index 3 outside range, the list has 2 items`, followed by a line `called from shop.duo:40` for each of the last calls. A failed `assert(total == 20)` shows both values: `assertion failed: 19 == 20`. In a server only the current request ends that way.
 
-A program that expects such a case uses the operation with `try` in front, which returns a `Result` with the same message: `items.tryGet(i)`, `data.tryByte(i)`, `data.trySlice(from, to)`, `tryAdd`, `trySub`, `tryMul`, `tryDiv`, `tryRem`, `tryArg(i)`, `tryBytes(n)`, `tryToInt(x)` and `tryText(data)`, which checks bytes from outside for UTF-8. Running out of memory always ends the process. See the [application tests](../tests/applications.duo).
+A program that expects such a case uses the operation with `try` in front, which returns a `Result` with the same message: `items.tryGet(i)`, `data.tryByte(i)`, `data.trySlice(from, to)`, `tryAdd`, `trySub`, `tryMul`, `tryDiv`, `tryRem`, `tryArg(i)`, `tryBytes(n)`, `tryToInt(x)`, `tryDividedBy` for a [Decimal](#money-and-other-exact-numbers) and `tryText(data)`, which checks bytes from outside for UTF-8. Running out of memory always ends the process. See the [application tests](../tests/applications.duo).
 
 ## Contracts
 
@@ -737,7 +812,7 @@ fn main() uses clock, console {
 
 `togetherMap` hands every item to one function. The results may have any type, and all have the same one. A `Result` stays a `Result`, so one failure does not end the others.
 
-The functions run in the same process, one at a time. Another one gets its turn only where a function waits: in `sleepMillis`, for the answer of a server and for a free connection. So work without waiting is not faster this way, `parallelMap` is for that. At most 32 functions are at work at the same time, and `together(functions, 100)` allows 100. Each of them has a stack of its own. A function may call `together` itself. When one ends the program with a failure, all of them end.
+The functions run in the same process, one at a time. Another one gets its turn only where a function waits: in `sleepMillis`, for the answer of a server, for a free connection, and for the end of `parallelMap` or `runProgram`. In a request handler these two still wait alone. So work without waiting is not faster this way, `parallelMap` is for that. At most 32 functions are at work at the same time, and `together(functions, 100)` allows 100. Each of them has a stack of its own. A function may call `together` itself. When one ends the program with a failure, all of them end.
 
 ## Files and names
 
@@ -772,7 +847,7 @@ The compiler carries these modules. Load one with `use NAME`.
 | `https` | `useCertificate(chain, key)` before `serveHttp` lets a server answer `https` and `wss` requests itself, see [a server with https](#a-server-with-https) |
 | `certificates` | `selfSignedCertificate(names, days)`, `newAuthority(name, days)`, `signedCertificate(authority, names, days)` and `certificateRequest(names, key)`, see [certificates of your own](#certificates-of-your-own) |
 | `csv` | `csvRows(text, separator)`, `csvMaps(text, separator)`, `csvText(rows, separator)`, `csvLine(fields, separator)`. See [CSV files](#csv-files). |
-| `unicode` | `plainLetters(text)` for a text without accents. Two words that differ only in capitals and accents have the same `plainLetters(text.lower())`, which is what a search needs. `nfc(text)` gives the usual form of a text whose accents are characters of their own, `nfd`, `nfkc` and `nfkd` the other three forms of Unicode. Compare names of users and keys in one of these forms. |
+| `unicode` | `plainLetters(text)` for a text without accents. Two words that differ only in capitals and accents have the same `plainLetters(text.lower())`, which is what a search needs. `nfc(text)` gives the usual form of a text whose accents are characters of their own, `nfd`, `nfkc` and `nfkd` the other three forms of Unicode. Compare names of users and keys in one of these forms. `letterStarts(text)` tells where the letters begin as readers count them, with their accents and signs. |
 | `utf16` | Positions, lengths and order of texts as JavaScript, Java and editors count them: `utf16Length(text)`, `utf16Slice(text, from, to)`, `tryUtf16Slice(text, from, to)`, `utf16At(text, at)`, `utf16Position(text, place)`, `utf16Units(text)`, `utf16Text(units)` and `utf16Compare(a, b)`. `names.sortedBy(name => utf16Key(name))` sorts like JavaScript. |
 | `json` | The type `Json` for [JSON](#json) whose form nobody knows before, `jsonAt(value, place)`, `jsonText`, `jsonInt`, `jsonFloat` and `jsonBool`. `toJson` and `fromJson` need no module. |
 | `cron` | `parseCron(text)` and `nextRun(cron, zone, after)` tell when a cron expression comes up next. For work at such times see [schedules](#schedules). |
@@ -787,17 +862,26 @@ The compiler carries these modules. Load one with `use NAME`.
 | `kafka` | Records of topics in Kafka: `kafkaSend(server, records)`, `kafkaListen(server, group, topics)`, `kafkaNext(reader, millis)`, see [Kafka](#kafka) |
 | `proxy` | Let another server answer a request: `passOn(request, PassTo { server: "127.0.0.1:3000" })`, see [passing requests on](#passing-requests-on) |
 | `udp` | Packets over UDP: `openUdp(host, port)`, `nextPacket(id, millis)`, `sendPacket(id, address, data)`, `packetPlace(address)`, see [UDP packets](#udp-packets) |
+| `ui` | Programs with windows: `openUi(options)`, `picture()`, `row`, `column`, `label`, `button`, `field`, `tick`, `dropDown`, `rows` for long lists, `tree`, `menu`, `popup`, `notice`, `dialog`, `plainTheme(dark)`, see [windows on the desktop](#windows-on-the-desktop) |
+| `uiparts` | More controls: `tabs(name, names, chosen)`, `paneBar`, `slider`, `progress`, `badge`, `numberField`, `dateField`, see [all controls](#all-controls) |
+| `uitable` | Tables of any length: `table(name, table, count, look, cell)`, `inOrder(table, order)`, `pickedItems(table)`, see [tables and trees](#tables-and-trees) |
+| `uifiles` | A dialog for files and folders: `askFile(name, ask)`, `chosenFile(name)`, see [files and pictures](#files-and-pictures) |
+| `png` | Pictures from PNG files and into them: `readPng(data, most)`, `writePng(image)`, see [files and pictures](#files-and-pictures) |
+| `window` | One window with pixels of your own: `openWindow(options)`, `nextEvents(window, millis)`, `showPixels(window, pixels, width, areas)`, see [windows on the desktop](#windows-on-the-desktop) |
+| `draw`, `font` | Pictures from shapes, paths and texts: `paint(painter, shapes)`, `rgb(red, green, blue)`, `textWidth`, `openFont(path, weight)`, `systemFonts()`, see [drawing](#drawing), and `textLine`, `caretAt` and `byteAt` for [texts in all scripts](#texts-in-all-scripts) |
 | `websocket` | A client: `connectSocket(SocketRequest { url: url })`, `nextMessage(socket, millis)`, `sendMessage(socket, text)`, see [WebSocket connections to others](#websocket-connections-to-others) |
 | `mail` | `mailServer(url)` and `sendMail(server, message)`, see [sending mail](#sending-mail) |
 | `s3` | `s3Put`, `s3Get`, `s3PutFile`, `s3GetFile`, `s3List`, `s3Link` and more for stores that speak the S3 protocol, see [files in an object store](#files-in-an-object-store) |
 | `quantum` | [Keys and signatures](#keys-and-signatures) that withstand quantum computers too: `mlkemKey`, `mlkemWrap`, `mlkemOpen`, `mldsaKey`, `mldsaSign` and `mldsaSigned`, and the strongest level with `mlkem1024Key`, `mlkem1024Wrap`, `mlkem1024Open`, `mldsa87Key`, `mldsa87Sign` and `mldsa87Signed` |
 | `crypto` | `passwordHash(password)`, `passwordMatches(password, stored)`, `passwordOutdated(stored)`, `sha256`, `sha384`, `sha512`, `hmacSha256`, `hmacSha384`, `hmacSha512`, `blake2b`, `argon2id`, `pbkdf2Sha256`, `sameSecret`, `hexText`, `fromHex`, `base64`, `base64Url`, `fromBase64`, `fromBase64Url`, `signToken`, `tokenPayload` and `verifyToken` for [signed tokens](#signed-tokens), and [keys and signatures](#keys-and-signatures) of every usual kind. `sha1` and `md5` exist for old formats and protocols only: neither is secure. |
-| `compress` | `compress(encoding, bytes)` for `"gzip"` and `"br"`, `decompress(encoding, bytes, most)` for `"gzip"`, `"br"`, `"deflate"` and `"raw"`, where more than `most` bytes are an error, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `encodingFor(accept)` |
+| `binary` | `bytesOf([0x89, 0x50])` for bytes from numbers, `data.highNumberAt(at, size)` and `data.putHighNumber(at, size, n)` for numbers with the highest byte first, as most file formats and protocols have them |
+| `compress` | `compress(encoding, bytes)` and `decompress(encoding, bytes, most)` for `"gzip"`, `"br"`, `"deflate"` with the frame of zlib and `"raw"` without a frame, where more than `most` bytes are an error, `compressStart`, `compressPart` and `compressEnd` for streams, `crc32`, `adler32`, `encodingFor(accept)` |
 | `unpack` | `unpackZstd(data, most)`, `unpackLz4(data, most)` and `unpackSnappy(data, most)` for what other programs have packed, and the digests `xxh64` and `xxh32` that find faults |
 | `pattern` | Regular expressions in linear time: `pattern(text)`, `tryPattern(text)`, `matches(p, text)`, `firstMatch(p, text)`, `matchFrom(p, text, start)`, `allMatches(p, text)`, `replaceMatches(p, text, new)`, `splitMatches(p, text)`, `namedGroup(p, found, name)`, `patternQuote(text)`. See [text patterns](#text-patterns). |
 | `process` | `Command { program: "git", arguments: ["status"] }`, `runCommand(command)` for the exit status, the output and the errors, and `outputOf(program, arguments)` for the output as text. `startCommand(command)` lets a program run beside this one, `statusOf(id)` and `stopCommand(id, millis)` look after it |
 | `decimal` | Exact decimal numbers of any size, such as `let price: Decimal = 0.1`, with `+`, `-`, `*` and comparisons, `decimal(value)`, `dividedBy`, `rounded`, `decimalFixed`, `shares` and more. See [money and other exact numbers](#money-and-other-exact-numbers). |
-| `math` | `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` and `pi`, `clamp`, `mean`, `argmax`, `dot`, `relu`, `randomInt(low, high)`. The results are within one unit of the last digit of the exact value, those of `tan`, `asin`, `acos` and `atan2` within three. |
+| `atomic` | `dbUpdate(path, key, first, change)` reads a value of the store, changes it and stores it, also when others change it at the same time |
+| `math` | `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` and `pi`, `clamp`, `mean`, `argmax`, `dot`, `relu`, `randomInt(low, high)`, `seededInt(seed, step, low, high)` and `shuffled(items, seed)` for numbers and an order that come out the same each time, `bitCount(n)`. The results are within one unit of the last digit of the exact value, those of `tan`, `asin`, `acos` and `atan2` within three. |
 
 `staticFile` serves what its folder contains and follows symbolic links in it, as nginx does. Keep the folder out of reach for programs and people that you do not trust. A file goes to the client straight from the disk and takes no memory, so a slow download of 2 GB costs as little as a small page. `fileBytes(path)` does the same for a file of your own: `Response { contentType: "video/mp4", body: fileBytes(path)? }`.
 
@@ -1300,6 +1384,120 @@ $ duoryn build app.duo -o app-x86 --target x86-64
 
 Without `--target` the program is for the processor of the machine on which you build. Everything works the same on both, servers, stores, `profile` and `--debug` included. Both need pages of 4 KiB, and Linux on ARM64 needs addresses of 48 bits, which servers have. Some small boards come with 39 bits or larger pages.
 
+### Programs for Windows
+
+With `--target windows` the same compiler makes a program for 64-bit Windows, as one file without anything to install:
+
+```text
+$ duoryn build app.duo --target windows
+build/app.exe
+$ duoryn test app.duo --target windows -o tests.exe
+```
+
+The second one writes the tests as a program, which runs them and tells what failed.
+
+Computing, printing, arguments, files and folders, the clock, random values, `together`, `fetch`, `connect`, `listen` and UDP work as on Linux. A path may have `/` or `\`. A file keeps no rights, owner or group of Linux, because Windows has others. Servers with `serveHttp`, the database, `parallelMap` and other programs do not work there yet. The compiler refuses a program that needs them with [E308](errors.md#e308-something-does-not-work-on-windows), so nothing fails only when it runs.
+
+The module `ui` makes [windows](#windows-on-the-desktop) there from the same source as on Linux, and `window` gives one with pixels of your own. The [reference](reference.md#windows-of-a-program-for-windows) has the operations below them. A program with a window does not open a console, and what it prints then goes nowhere unless a file takes it. When it fails, its message stands in a small window.
+
+### A file that installs your program
+
+`duoryn package` makes one file that your users install. It needs no other tools, and the same sources always give the same bytes:
+
+| Command | Result |
+| --- | --- |
+| `duoryn package app.duo --deb` | A `.deb` for Debian, Ubuntu and their relatives, for ARM64 with `--target arm64` |
+| `duoryn package app.duo --rpm` | The same for Fedora, openSUSE and their relatives |
+| `duoryn package app.duo --tar` | A `.tar.gz` for every other Linux. Its `install.sh` installs the program for the user, or for all with `sudo`, and `--prefix FOLDER` takes another place. It tells how to remove it again. |
+| `duoryn package app.duo --zip` | A ZIP for Windows with the `.exe`, which has its icon and version inside. Nothing has to be installed. |
+| `duoryn package app.duo --setup` | One `.exe` for Windows that installs the program for the user who starts it, with an entry in the menu and in the list of programs, where Windows also removes it. `--quiet` behind it opens no window and ends with status 1 when something fails. |
+
+This is for people who use a program. `duoryn pack` is for people who write one: it makes a file of a [module in source](#packages-of-others).
+
+`duoryn.toml` beside the program or its folder `src` says the rest:
+
+```toml
+[package]
+name = "my-notes"
+version = "1.2.0"
+title = "My Notes"
+summary = "Notes as files of your own"
+maintainer = "Ada Example <ada@example.org>"
+icon = ["icon.svg", "icon.png"]
+categories = ["Office"]
+
+[files]
+"data/words.txt" = "words.txt"
+"help" = "help"
+"my-notes.1" = "/usr/share/man/man1/my-notes.1"
+
+[opens]
+".note" = ["Note", "text/x-note"]
+".txt" = "text/plain"
+links = ["my-notes"]
+```
+
+- **Only `maintainer` has to be there, and only for a `.deb`.** Without the others the name comes from the file or the folder, the version is 0.1.0, and the title is the name.
+- **`[files]` has a file or a whole folder and its place.** Most places are relative and stand beside the program, in the same way on every system, so the program finds them with `appDirectory() + "/words.txt"`. A `.deb` or `.rpm` also takes places of the system. What goes to `/etc` keeps the changes of the user when a new version comes.
+- **An entry in the menu** comes with every program that uses the module `window` or `ui`, and with every other one that has a `title`. `terminal = true` is for programs that need a terminal. Give the window the same title as the package, so the desktop knows that they belong together.
+- **`[opens]` has the files and links that the program opens.** A kind of file of your own has an ending, a name and a type, and one that every system knows only its type. `links = ["my-notes"]` stands for links such as `my-notes://today`. The program starts with the path of the file or with the link as its argument, `arg(0)`, one at a time. A program that has opened such files so far stays the usual one on Windows, and a ZIP cannot tell any of this to the system.
+- **Everybody can write a link.** It comes from a page or a message of a stranger, so look at it like at any other input, and never do something that cannot be undone because a link says so. On Windows a link with a quotation mark can even become several arguments.
+- `icon` is a square PNG, or an SVG for Linux, or both. The sizes for Windows are made from the PNG.
+- `license` is a file, or a name such as `"MIT"`. Without it a file `LICENSE` beside `duoryn.toml` is taken. The licence of Duoryn itself, whose runtime is in every program, comes along by itself.
+- `depends` has packages of Debian that the program needs, such as `["git", "ffmpeg (>= 6)"]`, `requires` those of systems with `.rpm` files, such as `["git", "ffmpeg >= 6"]`, and `homepage` is an address.
+- A version such as `1.2.0-beta.1` sorts in front of `1.2.0` in a `.deb` and an `.rpm`, too.
+
+The files have no signature. Windows warns about a program without one, and Debian and Fedora only trust a signed source of packages.
+
+### Programs without a system
+
+A program can also run directly on a machine, with no operating system under it. That is how you write a kernel of your own, or a machine that does a single thing:
+
+```text
+$ duoryn build app.duo -o app --target kernel
+$ qemu-system-x86_64 -kernel app -serial stdio
+```
+
+`print` then goes to the serial port and to the screen. Lists, maps, texts, `together`, the clock, random numbers and failures with their line work as always. When the program ends, it says so and the machine stands still. Files, connections, arguments and other processes belong to a system, so a program that uses them does not build and the message names the place.
+
+The file is for x86-64 and for loaders that start PVH kernels, such as QEMU. It does not start from a disk or with UEFI, and it uses one processor.
+
+What only a kernel may do has the permission `machine`: ports, the memory of devices, interrupts and the programs of users. [The reference](reference.md#the-machine-itself) has all of it. This program tells which keys go down:
+
+```duoryn
+fn main() uses console, machine {
+    interruptLine(1, true)
+    while true {
+        if nextInterrupt(1000) == 1 {
+            let key = portRead(0x60, 1)
+            if key < 128 { print("key", key) }
+        }
+    }
+}
+```
+
+No function of your program is ever interrupted in the middle. An interrupt waits until the program asks for it with `nextInterrupt`, so there is nothing to lock. Several tasks of a kernel run with `together` and take turns where they wait.
+
+A program of a user is different: it has a memory of its own, and the clock interrupts it. `userRun` lets it work and comes back when it asks for something, makes a fault, or its time is over. It can neither see nor change the memory of the kernel or of others, and what it asks for is only a number that the kernel looks at:
+
+```duoryn
+use crypto
+
+fn main() uses console, machine {
+    let user = userOpen()?
+    // mov eax, 7; syscall
+    let code = fromHex("b8070000000f05")?
+    let _ = userMap(user, 0x10000, code.len, 2)?
+    let _ = userWrite(user, 0x10000, code)?
+    setUserRegister(user, 16, 0x10000)
+    let event = userRun(user, 10)
+    print("it stopped for reason", event[0], "with", event[1])
+    userClose(user)
+}
+```
+
+The folder `examples/kernel` has a small kernel with a keyboard, a command line and programs that take turns.
+
 ### Tests with random values
 
 A test can have parameters. Then it says something that holds for all values, and `duoryn test` runs it 100 times with different ones:
@@ -1381,7 +1579,7 @@ language-servers = ["duoryn"]
 
 `lint FILE [--json]` finds the same errors as `check`, and also private functions that nothing calls and unused variables in generic functions that no code uses yet. `doc FILE --json` lists the public functions of a file with their parameters, results, permissions and every record and enum in them, as other programs need them. Use `build FILE --symbols` to add function names for `perf` and `gdb`. Use `profile FILE --json` to execute a program and record `elapsed_ns` and memory counters on standard error. Elapsed time includes application I/O and excludes compilation.
 
-Use `check --json` and `explain --json` for structured output. On failure the error includes a stable code, file, one-based line and column in characters, and a message. [Errors of the compiler](errors.md) explains every code, and `duoryn guide E204` prints the chapter about one. The message names the Duoryn way for many names and forms from other languages, such as `unknown function: println, Duoryn has print`, and asks `did you mean total?` for a misspelled name. On success the compiler reports each concrete function, permissions, possible allocations, retention bounds and completion events. A null bound means the analysis could not establish a finite limit. Diagnostic locations refer to the corresponding source file. The completion-event report is limited to 1,470 events per compilation.
+Use `check --json` and `explain --json` for structured output. Without an error `check` prints `{"ok":true}`, and `explain` every function with its permissions, its line and what it calls. On failure the error includes a stable code, file, one-based line and column in characters, and a message. [Errors of the compiler](errors.md) explains every code, and `duoryn guide E204` prints the chapter about one. The message names the Duoryn way for many names and forms from other languages, such as `unknown function: println, Duoryn has print`, and asks `did you mean total?` for a misspelled name. On success the compiler reports each concrete function, permissions, possible allocations, retention bounds and completion events. A null bound means the analysis could not establish a finite limit. Diagnostic locations refer to the corresponding source file. The completion-event report is limited to 1,470 events per compilation.
 
 `explain --memory --json` adds per-binding future reads, field names, retained byte counts and fallback reasons. Negative positions measure distance from the end of a buffer. `simulate --json` runs the program and sends allocation statistics to standard error. The [memory guide](memory.md) defines the fields.
 
@@ -1484,6 +1682,7 @@ This prints `to pay: 70.33` and `33.34 33.33 33.33`.
 | `a.raised(n)` | The exact power for `n` from 0. It has up to `n` times as many digits, so round it. |
 | `a.dividedBy(b, places, rounding)`, `a.squareRoot(places, rounding)` | The exact result rounded once |
 | `a.remainder(b)` | What is left after the whole part of `a / b`, with the sign of `a` like `%` |
+| `a.tryDividedBy(...)`, `a.tryRemainder(b)`, `a.trySquareRoot(...)`, `a.tryRaised(n)` | The same as a `Result`, with an error where the others stop the program, such as for a division by zero |
 | `a.rounded(places, rounding)` | To so many digits behind the point. With `-3` it is a multiple of 1000. |
 | `a < b`, `a == b`, `a.compared(b)` | By the value: `1.5` and `1.50` are the same number. `compared` gives -1, 0 or 1. |
 | `prices.sorted()`, `items.sortedBy(item => item.price)` | In the order of the numbers. `item => -item.price` begins with the largest. |
@@ -1524,6 +1723,7 @@ fn main() uses files, clock, console { print(isoTime(tomorrow(unixMillis())?)) }
 | `timeZone(name)` | A `Zone` such as `Europe/Berlin` |
 | `localTime(zone, millis)` | `2026-07-01T14:00:00.000+02:00` |
 | `localMoment(zone, millis)`, `localMillis(zone, moment)` | What the clocks there show, and back |
+| `parseLocal(zone, text)` | The moment of a local time such as `2026-12-22T16:34`, as a field of a form gives it, or of a date alone |
 | `addLocalDays(zone, millis, n)`, `addLocalMonths(zone, millis, n)` | The same local time on another day |
 | `zoneOffset(zone, millis)` | How far the clocks are ahead of UTC, in milliseconds. `isoDate` and `weekday` of `millis + zoneOffset(zone, millis)` tell the local day. |
 | `zoneChange(zone, millis)` | The next moment at which the clocks are set, as an `Option<Int>` |
@@ -2440,6 +2640,552 @@ fn main() uses net, connect, console {
 - Anybody can send packets to an open port and write another sender on them. Never act on a packet only because of its sender, and never answer a stranger with much more than what came in. Otherwise others use your server to flood somebody.
 - A sender can write any address on a packet, also one that nothing can go to. So look at the result of `sendPacket` as above. With a `?` behind it a stranger could end the server.
 - Up to about 1,200 bytes fit through every network. Larger packets, up to 65,507 bytes, get through only if all their parts do.
+
+## Windows on the desktop
+
+The module `ui` makes programs with a window for Linux and, with `--target windows`, for Windows from the same source. Everything is in the program itself, which needs neither a library on the computer nor a browser. A program says in each round of its loop what the window shows, and learns at the same place what the user has done:
+
+```duoryn
+use ui
+use window
+
+fn main() uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Guests", width: 420, height: 480 })?
+    var guests = ["Ada", "Bo"]
+    var name = ""
+    var dark = false
+    while picture()? {
+        column(Look { pad: 20.0, gap: 12.0, grow: 1.0 })
+        heading("Guests")
+        row(Look {})
+        name = field("name", name, Entry { hint: "Another name", grow: 1.0 })
+        if (buttonWith("Add", Push { main: true }) || entered("name")) && name != "" {
+            guests.push(name)
+            name = ""
+        }
+        end()
+        var gone = -1
+        for i in rows("guests", guests.len, 32.0, Look { grow: 1.0 }) {
+            row(Look { height: 32.0 })
+            words(guests[i], Type { grow: 1.0 })
+            if buttonWith("Remove", Push { quiet: true }) { gone = i }
+            end()
+        }
+        end()
+        if gone >= 0 { guests.remove(gone) }
+        let now = tick("Dark", dark)
+        if now != dark { useTheme(plainTheme(now)) }
+        dark = now
+        end()
+    }
+}
+```
+
+`picture()` shows what the round before has described, waits until something happens and gives `false` when the user closes the window. No part of the program remembers a button or has to keep the window in step with the data: the next round simply describes what is there now. Only the places that look different are drawn and sent, so a window in which nothing happens costs nothing.
+
+- `row`, `column`, `card`, `scroll`, `rows` and `dialog` hold what follows up to their `end()`. A `break` or `continue` must not jump over it, and `picture()` gives an error when one is missing. `Look` has their size, colors and distances. With `grow` several share the room that is left.
+- `rows` is for lists of any length. It gives the numbers of the rows that can be seen, and the program describes only those.
+- `field` has a name, by which it stays the same field while others come and go. It can move and select with keys and the mouse, copy, cut, paste, undo and redo, and with `lines: 5` it takes longer texts.
+- The Tab key goes from one control to the next, Enter and the space bar press it. `pressed("Control+s")` tells of every key that no field has used.
+- `wakeAfter(1000)` begins the next round after a second at the latest, for a clock or values that change by themselves.
+- Work that takes longer runs [beside the window](#work-beside-a-window).
+- `drawing(width, height, shapes)` puts [shapes](#drawing) of your own into the window, such as a chart. `theme()` has the colors, and `useTheme` takes others.
+
+Sizes are points. On a screen with more pixels everything gets larger and sharper, as the user has set it for the desktop. [The example](https://github.com/duoryn/duoryn/blob/main/examples/monitor.duo) is a whole program with charts, a long list, a search and a question before it ends something.
+
+[Another example](https://github.com/duoryn/duoryn/blob/main/examples/notebook.duo) keeps notes as files and runs on both systems. `systemName()` tells which one a program is for, when paths differ.
+
+### A program that runs once
+
+Somebody opens a second file while the program runs already. Then the file belongs into the window that is there. `firstStart` hands the arguments of a later start over to the first one, which finds them as the event `Start` while its window comes to the front:
+
+```duoryn
+use ui
+use window
+
+fn main() uses args, clock, connect, env, files, workspace {
+    if !firstStart("my-notes", 10000)? { return }
+    var path = if argCount() > 0 { arg(0) } else { "" }
+    openUi(WindowOptions { title: "My Notes" })?
+    while picture()? {
+        match uiEvent() {
+            Some(event) {
+                match event {
+                    Start(words, folder) { if words.len > 0 { path = words[0] } }
+                    else {}
+                }
+            }
+            None {}
+        }
+        label(if path == "" { "No file" } else { path })
+    }
+}
+```
+
+- The name belongs to the program, so choose one that no other takes, such as that of its package. `folder` is where the later start was made, for a path that does not begin at the root.
+- Only programs on the screen of the same user reach each other. They meet there and not in a file, so one that has crashed leaves nothing behind that could block the next start. When the first one hangs and takes nothing for the 10,000 milliseconds, the later one goes on with a window of its own.
+- [A package](#a-file-that-installs-your-program) says which files and links open the program.
+
+### Work beside a window
+
+A request, a long calculation or another program must not stop the window. `togetherMap` runs the window and the work as two functions of one program. The window goes on whenever the work waits, and both share the variables of the module:
+
+```duoryn
+use ui
+use window
+
+var wanted: Bool = false
+var found: Option<Int> = None
+var closed: Bool = false
+
+fn main() uses clock, connect, env, files, workspace, console {
+    for problem in ["window", "work"].togetherMap(part => if part == "window" { window() } else { work() }) {
+        if problem != "" { print(problem) }
+    }
+}
+
+fn window() -> Text uses clock, connect, env, files, workspace {
+    let end = show()
+    closed = true
+    wakeOthers()
+    return match end { Ok(_) { "" } Err(reason) { reason } }
+}
+
+fn show() -> Result<Bool> uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Primes", width: 360, height: 160 })?
+    while picture()? {
+        if wanted { label("Counting") } else if button("Count the primes below 10 million") {
+            wanted = true
+            wakeOthers()
+        }
+        match found { Some(n) { label(intText(n)) } None {} }
+    }
+    return Ok(true)
+}
+
+fn work() -> Text uses clock, workspace {
+    while !closed {
+        if wanted {
+            // One part for each of ten processes, so the window has its turn.
+            let parts = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].parallelMap(part => primes(part * 1000000, 1000000))
+            found = match parts { Ok(counts) { Some(counts.sum()) } Err(_) { None } }
+            wanted = false
+            wakeOthers()
+        } else { waitForOthers(-1) }
+    }
+    return ""
+}
+
+fn primes(from: Int, count: Int) -> Int {
+    var all = 0
+    for n in max(from, 2)..from + count {
+        var d = 2
+        while d * d <= n && n % d != 0 { d += 1 }
+        if d * d > n { all += 1 }
+    }
+    return all
+}
+```
+
+`waitForOthers(-1)` sleeps until another function calls `wakeOthers()`, and with a number at most so many milliseconds. A window wakes as well and begins a new round, so the result is there at once. A program that only stands open does nothing at all.
+
+Instead of `parallelMap` the work can be a `fetch`, a query or `runProgram`. A calculation in `work` itself would stop the window, because only one of the two runs at a time. A program for Windows has no `parallelMap` yet, so there a long loop calls `sleepMillis(1)` now and then.
+
+### All controls
+
+[The gallery](https://github.com/duoryn/duoryn/blob/main/examples/gallery.duo) shows each of them on a page, and its source how to use them.
+
+| What | How |
+| --- | --- |
+| Buttons | `if button("Save") { ... }`, `buttonWith("Delete", Push { danger: true, icon: path })` |
+| Yes or no | `on = tick("Done", on)`, `on = toggle("Sound", on)` |
+| One of several | `n = choice(["Small", "Large"], n)`, and `n = dropDown(names, n, Drop {})` for many of them, with a field to search in long lists |
+| Texts | `text = field("note", text, Entry { lines: 6 })` |
+| Source of a program | `Entry { lines: 20, code: true, numbers: true, colors: inks }`, where `inks(text, from, to)` gives the colors of a part as a `List<Ink>` |
+| Numbers and days | `n = numberField("price", n, Range { to: 1000.0, step: 0.25 })`, `day = dateField("day", day, Days {})`, `n = slider("Volume", n, Range {})` |
+| Parts of a window | `n = tabs("pages", names, n)`, `wide = paneBar("side", wide, Bar {})` |
+| What happens | `progress(0.4)`, `badge("New", theme().colors.good)`, `notice("Copied")` |
+| Explanations | `hint("Saves the file")` behind a control |
+
+`uiparts` has `tabs`, `paneBar`, `slider`, `progress`, `badge`, `numberField` and `dateField`, and `ui` the others. All of them work with the keyboard: the Tab key goes to them, and the arrow keys move within tabs, sliders, lists, trees, tables and calendars. `selectIn("code", from, to)` selects a part of a field, for a search or an error, and `selectedIn("code")` tells what the user has selected, `cursorIn("code")` where the cursor stands. A control that goes, or that the program switches off with `off`, hands the keys on to its neighbour. `Push { busy: true }` is for a button whose work is not done yet: it does nothing, but the keys stay there.
+
+### Menus, popups and notices
+
+```duoryn
+use ui
+use window
+
+fn main() uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Results" })?
+    var results = ["42", "7"]
+    var before = results
+    var sorted = false
+    while picture()? {
+        menuBar()
+        menu("File")
+        if itemWith("Quit", Item { key: "Control+q" }) { break }
+        end()
+        menu("View")
+        if itemWith("Sorted", Item { on: sorted, stays: true }) { sorted = !sorted }
+        end()
+        end()
+        var gone = -1
+        for i in 0..results.len {
+            let _ = rowButton(intText(i), Look { pad: 8.0 })
+            words(results[i], Type { grow: 1.0 })
+            end()
+            contextMenu()
+            if item("Copy") { copyText(uiWindow(), results[i])? }
+            if itemWith("Remove", Item { danger: true, key: "Delete", off: results.len == 1 }) { gone = i }
+            end()
+        }
+        if gone >= 0 {
+            before = results
+            results.remove(gone)
+            noticeWith("Removed", Notice { action: "Undo" })
+        }
+        if noticeUsed("Undo") { results = before }
+        if button("About") { openPopup("about") }
+        if popup("about", Look { width: 220.0 }) {
+            words("Keeps the last results.", Type { wrap: true })
+            if button("Close") { closePopup() }
+            end()
+        }
+    }
+}
+```
+
+- A `menu` holds entries and further menus up to its `end()`. Its entries are described in every round, so their keys work while it is closed. An `Item` can have a picture, a tick or a dot, and be switched off. `itemBox` takes contents of your own. For a menu inside a menu `menuBox(name, look)` does the same, up to its `end()`, and then `menuPanel(look)` begins what it opens. `menuWith(text, look)` is a `menu` whose panel has a look of its own.
+- `contextMenu` belongs to what was described just before it and opens with the right button of the mouse or the key for menus. The keys of its entries work while that has the focus. One menu can serve a whole list: `menuTarget()` is the name of the row on which it was opened.
+- A `popup` stands beside the control before it, or at the side that `popupWith` names, and always inside the window. The Tab key stays in it, a click beside it or Escape closes it, and the focus goes back. With `item`, `itemBox` and `menu` in it, it is a menu: the arrow keys, letters, Enter and Escape work as in every other one, also below a control of your own, and a field beside the entries still gets its letters.
+- A notice goes away after some seconds, but not while the pointer is on it. Several stand below each other.
+
+### Tables and trees
+
+```duoryn
+use draw
+use ui
+use uitable
+use window
+
+fn main() uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Numbers" })?
+    var numbers = emptyList<Int>()
+    for i in 0..100000 { numbers.push(i) }
+    var big = Table { columns: [Column { title: "Number", align: Align.Right }, Column { title: "Square", grow: 1.0, align: Align.Right }, Column { title: "Last digit" }] }
+    while picture()? {
+        big = table("big", big, numbers.len, Look { grow: 1.0 }, (i, column) => label(intText(match column { 0 { i } 1 { i * i } else { i % 10 } })))
+        if big.sorted { big = inOrder(big, if big.sort == 2 { numbers.sortedBy(i => i % 10) } else { numbers }) }
+        label(intText(pickedItems(big).len) + " chosen")
+    }
+}
+```
+
+The program keeps the `Table`, and the function gets back what the user has changed: the widths of the columns, the chosen rows, and in `opened` the row of a double click. Items have numbers that stay the same when the order changes. After a click on a title `sorted` is true, and the program gives the new order, which it alone knows. Only the rows that can be seen are described, so 100,000 of them cost no more than 30.
+
+A tree is described as it is open at the moment: `tree("files", look)`, then `if branch("src") { ... end() }` and `if leaf("main.duo") { ... }`, and `end()`. A program that reads folders does so only for open branches. `treeAt("files")` is the path of the chosen row.
+
+### Files and pictures
+
+```duoryn
+use draw
+use png
+use ui
+use uifiles
+use window
+
+fn main() uses clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Pictures" })?
+    var photo = imageOf(1, 1, bytes(4, 255))?
+    while picture()? {
+        if button("Open") { askFile("open", Ask { endings: [".png"] })? }
+        let path = chosenFile("open")
+        if path != "" {
+            match readPng(readFile(path, 50000000)?, 40000000) {
+                Ok(found) { photo = found }
+                Err(reason) { notice(reason) }
+            }
+        }
+        image(photo, 300.0, 200.0, 12.0)
+    }
+}
+```
+
+`chosenFile` shows the dialog while it is open and gives the path once. `Ask` also has `wish: Wish.Save`, which asks before it replaces a file, and `Wish.Folder`. `readPng` reads every kind of PNG file. Its second number is the most pixels that a picture may have, because a small file can stand for very many.
+
+### A design of your own
+
+`useTheme` takes a `Theme`, which decides everything that the controls do not: `colors`, `sizes`, `shadows`, `motion` and `notices`. Nothing of it is fixed in a control, so a package can bring a design as one value:
+
+```duoryn
+use draw
+use ui
+
+fn forest(dark: Bool) -> Theme {
+    var t = plainTheme(dark)
+    t.colors.accent = toneOf(rgb(20, 130, 90), dark)
+    t.colors.picked = rgb(20, 130, 90)
+    t.sizes.radius = 2.0
+    t.sizes.control = 30.0
+    t.shadows.float = [Shade { blur: 0.0, spread: 1.0, color: faded(rgb(0, 0, 0), 0.1) }, Shade { y: 8.0, blur: 24.0 }]
+    t.motion.open = 220
+    return t
+}
+
+fn main() { print(enlarged(forest(false), 1.5).sizes.control) }
+```
+
+This prints `45.0`. `motion.on = false` switches all movements off. They cost something only while something moves. Somebody who has asked the system for less motion gets none, unless the theme has `motion.always`, and `uiMoves()` tells that to movements of your own. `motion.curve = [0.2, 0.0, 0.0, 1.0]` sets the speed of what opens and closes with the four numbers that CSS has in `cubic-bezier`, `curved(part, numbers)` does the same for any value, and `easedFor(name, on, millis)` goes from 0.0 to 1.0 in a time of its own. `terms` has other words for those that the library writes itself, such as "Search" and "January", and `useFonts` takes other fonts.
+
+A control of your own begins with `control(name, look)`, holds what it shows and ends with `end()`. The `Touch` that it gives tells whether it was clicked, where the pointer is and which key was pressed. `zone` is the same for a part of it that the Tab key goes past, `eased` moves a value softly, and `says` tells what it is: with `Says { role: "button", name: text, busy: true }` and, where they fit, `wrong`, `fixed`, `partly`, `opens` and `open`, `at: 3, of: 12`, `level: 2` for a heading and `about` for more words. All controls of `uiparts` and `uitable` are made this way.
+
+`restyle(look)` gives the open box another look once its `Touch` is known: colors, line, corners and shadows. Its size stays, so nothing jumps. `Touch.byKeys` is true while the user works with keys, for a ring that a click should not show. `Look { ring: false }` leaves out the ring of the theme:
+
+```duoryn
+use draw
+use ui
+
+fn flat(text: Text) -> Bool uses workspace {
+    let plain = Look { pad: 12.0, padY: 7.0, radius: 6.0, color: rgb(236, 238, 244), ring: false }
+    var look = plain
+    let touch = control(text, plain)
+    if touch.hot { look.color = rgb(220, 224, 236) }
+    if touch.held { look.color = rgb(200, 206, 222) }
+    if touch.byKeys { look.shadows = [Shade { blur: 0.0, spread: 3.0, color: faded(rgb(60, 110, 240), 0.4) }] }
+    restyle(look)
+    says(Says { role: "button", name: text })
+    label(text)
+    end()
+    return touch.clicked
+}
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Flat" })?
+    while picture()? {
+        column(Look { pad: 20.0 })
+        if flat("Save") { notice("Saved") }
+        end()
+    }
+}
+```
+
+A box can have more than one color. `paints` are layers over `color`, each with any number of colors in any direction, `round: true` lets them go outwards from a place, `corners` has a radius for each corner, and `solid` lets everything in the box cover only a part of what lies below:
+
+```duoryn
+use draw
+use ui
+
+fn sunset() uses workspace {
+    let sky = Paint { colors: [rgb(40, 30, 90), rgb(220, 90, 90), rgb(250, 190, 90)], at: [0.0, 0.7, 1.0], angle: 170.0 }
+    let sun = Paint { colors: [faded(rgb(255, 240, 200), 0.9), 0], round: true, x: 0.3, y: 0.8, wide: 0.3, high: 0.5 }
+    column(Look { height: 160.0, pad: 16.0, paints: [sky, sun], corners: [16.0, 16.0, 0.0, 0.0], solid: 0.9 })
+    words("Evening", Type { color: rgb(255, 255, 255), bold: true })
+    end()
+}
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Evening" })?
+    while picture()? { sunset() }
+}
+```
+
+A text has any thickness with `Type { weight: 500 }`, as long as the font file has every thickness, and otherwise the closest one of the usual and the bold font. `spacing` and `line` are parts of the size: more room between the letters and from one line to the next. `lines: 2` lets a text go on below and ends it with three dots after the second line.
+
+A form fits into a `grid`, whose columns have a width, a share of the room or the size of their contents. `span(columns, rows)` lets one thing fill several of them. Every box can have a `leastWidth`, `mostWidth`, `leastHeight` and `mostHeight`, and `padLeft`, `padRight`, `padTop` and `padBottom` for one side. In a row `stand` puts everything at the top, in the middle, at the bottom or on one line of text:
+
+```duoryn
+use ui
+
+record Person { name: Text = "", about: Text = "" }
+
+fn form(before: Person) -> Person uses clock, connect, workspace {
+    var person = before
+    grid([Track {}, Track { grow: 1.0, least: 120.0 }], Look { pad: 20.0, gap: 10.0, mostWidth: 480.0 })
+    row(Look { stand: Stand.Baseline })
+    words("Person", Type { size: 22.0, weight: 500, spacing: -0.01 })
+    words("All of it can be changed later", Type { size: 12.0, color: theme().colors.soft })
+    end()
+    span(2, 1)
+    label("Name")
+    person.name = field("name", person.name, Entry { grow: 1.0 })
+    label("About")
+    person.about = field("about", person.about, Entry { lines: 3, grow: 1.0 })
+    end()
+    return person
+}
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Person" })?
+    var person = Person {}
+    while picture()? { person = form(person) }
+}
+```
+
+`Entry { bare: true }` makes a `field` without a frame, a ground and room around the text. The program draws the surroundings, and the field keeps the cursor, what is selected, undo and its menu:
+
+```duoryn
+use draw
+use ui
+
+fn search(before: Text) -> Text uses clock, connect, workspace {
+    let round = Look { pad: 14.0, padY: 8.0, radius: 18.0, grow: 1.0, line: 1.0, lineColor: theme().colors.line }
+    let around = zone("search around", round)
+    if around.clicked { focusField("search") }
+    if isFocused("search") {
+        var bright = round
+        bright.lineColor = theme().colors.accent.strong
+        restyle(bright)
+    }
+    let words = field("search", before, Entry { bare: true, hint: "Search", size: 16.0, grow: 1.0 })
+    end()
+    return words
+}
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Search" })?
+    var words = ""
+    while picture()? {
+        row(Look { pad: 20.0 })
+        words = search(words)
+        end()
+    }
+}
+```
+
+### Other scripts, and windows from right to left
+
+Arabic, Hebrew, Indian and Thai texts work in every control. The fonts of the system for them are opened when a text needs one. In a field the arrow keys go where they point, also where Arabic and English meet, the Backspace key takes a letter with all its signs, and what is selected may be two parts on the screen. A paragraph of `words(text, Type { wrap: true })` begins on the side of its first letter.
+
+`fromRight` in the theme turns the whole window: rows begin on the right, menus open to the left, a slider grows to the left, and the arrow keys change places.
+
+```duoryn
+use ui
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "ملاحظات", width: 420, height: 200 })?
+    var look = plainTheme(false)
+    look.fromRight = true
+    useTheme(look)
+    var name = "سلام"
+    while picture()? {
+        column(Look { pad: 16.0 })
+        label("الاسم")
+        name = field("name", name, Entry {})
+        row(Look {})
+        if button("حفظ") { notice("تم الحفظ") }
+        end()
+        end()
+    }
+}
+```
+
+Places in a `Touch` and in a `drawing` still count from the left. `mirrored(width, shapes)` turns the shapes of a drawing where the window is turned.
+
+### Tests without a display
+
+`openUnseen` takes the place of `openUi` in a test. Nobody sees the window, and no display is needed. `act` tells what the user does, and the loop of the program runs as usual until all of it is done:
+
+```duoryn
+use ui
+
+fn counter(before: Int) -> Int uses clock, connect, workspace {
+    var count = before
+    column(Look { pad: 20.0 })
+    label("Clicked " + intText(count) + " times")
+    if button("Once more") { count += 1 }
+    end()
+    return count
+}
+
+fn counted(acts: List<Act>) -> Result<Int> uses clock, connect, workspace {
+    var count = 0
+    act(acts)
+    while picture()? { count = counter(count) }
+    return Ok(count)
+}
+
+test "a click and a key count" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 300, height: 200 })?
+    assert(counted([Act.Click("Once more"), Act.Press("Enter"), Act.Press("Tab")])? == 2)
+    let found = described().filter(one => one.role == "button")
+    assert(found.len == 1 && found[0].name == "Once more")
+}
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Counter" })?
+    var count = 0
+    while picture()? { count = counter(count) }
+}
+```
+
+`Act` has `Click`, `RightClick`, `Over` and `Drag` with the name of a control, `Type` for letters, `Press` for a key, `Hold` and `LetGo` for its two halves, `Wheel` for the wheel, `Clipboard` for what the clipboard holds, `Wait` for milliseconds and `Happen` for any other `Event`. Two controls with one name differ by their kind, as in `"button Save"`. The clock stands still except for `Wait`, and movements are over at once without `Unseen { moves: true }`, so every run gives the same picture. `described()` lists every control of the last picture with its kind, its name, its state and its place, and whether it has the keys, shows a ring, is under the pointer or pressed, `lastTexts()` has the texts, and `lastPicture()` the pixels. `writePng(lastPicture())` of the module `png` makes a file of them. Letters look a little different with other fonts, so a test that compares pixels gives its own in `Unseen { fonts: fonts }`.
+
+### Fingers on a touch screen
+
+Every control works with a finger, and the program has nothing to do for it. A finger that goes up at its place is a click, and two quick ones are a double click. A list follows the finger and rolls on when it was quick, and a slider goes to the side with it. A finger that stays for half a second opens the `contextMenu` and shows the `tip`, and `longPressed("Save")` is true once. `sizes.slip` and `motion.longPress` of the theme say how far it may move and how long it has to stay. On Windows the system makes clicks of the mouse from the fingers, so a list does not follow them there.
+
+`uiEvent()` gives each finger as `Event.Finger(number, x, y, step)`, also the second one, for a drawing that gets larger between two of them. `openWindow` of the module `window` gives them with `fingers: true`.
+
+### Several windows
+
+`if otherWindow("settings", WindowOptions { title: "Settings" })? { ... end() }` describes another window in the same loop. It is there as long as each round describes it, and `false` tells that the user has closed it. All windows share the values of the program, so there is nothing to send between them.
+
+### What is missing
+
+On Linux the program speaks the protocol X11, which desktops with Wayland understand through Xwayland. There is no input of Chinese, Japanese and Korean through a program of the system (a `field` is ready for it: it shows what `Event.Compose` brings, but no window sends that yet), no gestures with two fingers in the controls of `ui`, and nothing that screen readers can use.
+
+### Only a window
+
+The module `window` below it has only the window: `nextEvents(w, millis)` gives keys, moves and clicks as a list of `Event`, and `showPixels` shows parts of your own memory. That is enough for a game or a viewer.
+
+### Drawing
+
+The module `draw` makes pictures, with a window or without:
+
+```duoryn
+use draw
+use font
+
+fn main() uses console, env, files {
+    let usual = firstFont(systemFonts(), ["DejaVuSans", "LiberationSans-Regular", "FreeSans"])?
+    var painter = Painter { width: 400, height: 200, fonts: [openFont(usual, 400)?] }
+    painter = paint(painter, [
+        Shape { width: 400.0, height: 200.0, color: rgb(240, 244, 255) },
+        Shape { x: 20.0, y: 20.0, width: 160.0, height: 60.0, radius: 12.0, color: rgb(50, 100, 240), until: rgb(30, 60, 180), shadow: 16.0, drop: 4.0, text: "Hello", ink: rgb(255, 255, 255), align: Align.Center },
+        Shape { x: 220.0, y: 30.0, zoom: 2.0, path: "M4 12 L10 18 L20 6", line: 2.0, lineColor: rgb(20, 160, 90) }
+    ])
+    print(painter.pixels.len, painter.changed.len)
+}
+```
+
+Each `Shape` is a box, a path, a line of text or a group of other `shapes`, and a later one lies on top. `painter.pixels` holds four bytes for each pixel: blue, green, red and 255. Call `paint` again with other shapes, and it draws only the squares of 64 pixels that differ, which then stand in `painter.changed`. Fonts are TrueType files with outlines. One file with every thickness works too: `openFont(path, 700)` takes the bold letters from it.
+
+### Texts in all scripts
+
+Arabic letters join their neighbours, Hindi has signs that stand in front of the letter after which they are written, and Hebrew runs from right to left, with its numbers from left to right. `Shape { text: text }` and all functions for texts do this alone, also with several scripts and directions in one line:
+
+```duoryn
+use draw
+use font
+
+fn main() uses console, env, files {
+    let found = systemFonts()
+    let usual = firstFont(found, ["DejaVuSans", "LiberationSans-Regular", "FreeSans"])?
+    var painter = Painter { width: 400, height: 200, fonts: [openFont(usual, 400)?] }
+    for path in scriptFonts(found) { painter.spare.push(openFont(path, 400)?) }
+    let text = "a नमस्ते b سلام"
+    painter = paint(painter, [Shape { width: 400.0, height: 40.0, text: text, size: 20.0 }])
+    let line = textLine(painter, 0, 20.0, text, Flow.ByText)
+    print(line.cells.len, caretAt(line, 2).round(), byteAt(line, 0.0))
+}
+```
+
+- A word goes to the first font that has all its letters: the one of the shape and then the `spare` ones in their order. `scriptFonts` finds fonts of the system for Arabic, Hebrew, Hindi, Bengali, Tamil, Telugu and Thai. Gujarati, Punjabi, Kannada, Malayalam, Odia, Lao, N'Ko and Thaana work with a font for them.
+- The rules come from the font itself. Other scripts that need rules, such as Khmer, Burmese, Sinhala and Tibetan, still show one sign after the other.
+- A line begins on the side of its first letter. A paragraph in several lines needs the direction of the whole: give each line the `flow` that `flowOf(paragraph)` finds, and for `Flow.ToLeft` also `align: Align.Right`.
+- `textLine` is for a field in which somebody writes. Its `cells` are the letters as readers count them, so a letter with its signs is one. `caretAt(line, at)` is the place of the caret in front of a byte of the text, `byteAt(line, x)` the place in the text for a click, and `markedParts(line, from, to)` what to color for a selection, which may be several parts when both directions meet.
+- `wrapText` and `lineStarts` break at blanks. Thai has few of them, and the sign U+200B tells where a word ends. Where a word is longer than the line, it breaks between two letters, never inside of one.
+- `letterStarts(text)` and `directionLevels(codes, base)` of the module `unicode` are the rules of Unicode below all this, for programs that show texts in another way.
 
 ## Your own data files
 

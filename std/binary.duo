@@ -1,0 +1,26 @@
+/// Numbers with the highest byte first, as most file formats and network protocols have
+/// them, and bytes from a list. `data.numberAt` and `data.putNumber` of the language have
+/// the lowest byte first.
+
+/// Bytes from numbers of 0 to 255, such as bytesOf([0x89, 0x50, 0x4e, 0x47]).
+fn bytesOf(numbers: List<Int>) -> Bytes {
+    var out = bytes(numbers.len)
+    for i in 0..numbers.len { out[i] = numbers[i] }
+    return out
+}
+
+/// The number of 1 to 7 bytes at this position, its highest byte first.
+fn highNumberAt(data: Bytes, at: Int, size: Int) -> Int { return turned(data.numberAt(at, size), size) }
+
+/// The bytes with a number of 1 to 7 bytes at this position, its highest byte first. Write
+/// `data = data.putHighNumber(0, 4, n)`, which changes them without a copy.
+fn putHighNumber(data: Bytes, at: Int, size: Int, value: Int) -> Bytes {
+    assert(size >= 1 && size <= 7, "expected 1 to 7 bytes for a number, found " + intText(size))
+    assert(value >= 0 && shiftRight(value, 8 * size) == 0, intText(value) + " does not fit into " + intText(size) + if size == 1 { " byte" } else { " bytes" })
+    var out = data
+    out.putNumber(at, size, turned(value, size))
+    return out
+}
+
+// The same bytes in the other order.
+private fn turned(value: Int, size: Int) -> Int { return shiftRight(swapBytes(value), 64 - 8 * size) }

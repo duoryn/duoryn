@@ -46,6 +46,8 @@ fn otherWord(name: Text) -> Text {
         "rmdir removeDir rmtree deleteFolder removeFolder: deleteDir",
         "readdir readDir listFiles list_dir scandir ReadDir: listDir",
         "exists fileExists file_exists isFile isDir stat: fileInfo",
+        "readlink readLink lstat isSymlink islink is_symlink: linkTarget",
+        "symlink symlinkSync create_symlink: createLink",
         "statfs statvfs freeSpace diskFree disk_usage df: diskSpace",
         "cpuCount cpu_count cpus nproc cores availableParallelism: processors",
         "setAffinity sched_setaffinity taskset cpuAffinity: useProcessors",
@@ -310,7 +312,7 @@ fn adviceHere(message: Text) -> Text uses workspace {
         ])
     }
     if code == "E100" && startsAt(message.asBytes(), 0, "E100 expected in ") {
-        if c == 44 { return "a loop has one name, write for i in 0..items.len { } and read items[i]" }
+        if c == 44 { return "a loop has one name for the item, or two for the position and the item, such as for i, item in items { }" }
         return "a loop is written for item in items { } or for i in 0..n { }"
     }
     if code == "E100" {

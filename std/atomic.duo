@@ -1,0 +1,13 @@
+/// Changes of one value in a store that several requests or programs work with.
+
+/// Read the value of a key, change it and store it, without losing what somebody else stores at
+/// the same time: then the change runs again with the new value. `first` stands for a key that is
+/// not there yet. The values are JSON texts, and the result is what is stored now. An Err of the
+/// change stores nothing: `dbUpdate("app.db", "visits", 0, n => Ok(n + 1))?`.
+fn dbUpdate<T>(path: Text, key: Text, first: T, change: fn(T) -> Result<T> uses none) -> Result<T> uses database {
+    while true {
+        let old = dbGet(path, key)?
+        let next = change(match old { Some(text) { fromJson<T>(text)? } None { first } })?
+        if dbChange(path, key, old, [key], [Some(toJson(next))])? { return Ok(next) }
+    }
+}

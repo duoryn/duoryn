@@ -47,11 +47,14 @@ fn reservedType(id: Int) -> Bool uses workspace {
     return fixedName(id) || named(id, "Int") || named(id, "Text") || named(id, "Bool") || named(id, "Bytes") || named(id, "Float") || named(id, "List") || named(id, "Result") || named(id, "Option") || named(id, "Map")
 }
 
-// The token with the name of a record or an enum that the program declares.
+// The token with the name of a record or an enum that the program declares, or 0.
 fn typeDeclared(id: Int) -> Int uses workspace {
     var at = 1
-    while token(at) != id || !named(token(at - 1), "record") && !named(token(at - 1), "enum") { at += 1 }
-    return at
+    while token(at) != 0 {
+        if token(at) == id && (named(token(at - 1), "record") || named(token(at - 1), "enum")) { return at }
+        at += 1
+    }
+    return 0
 }
 
 // The name of a record or an enum at a token is taken in the same file.
@@ -74,8 +77,9 @@ fn typeTaken(at: Int) uses workspace, console {
 fn recordBody() uses workspace, console {
     let id = identifier()
     let t = typeOf(3, id)
-    if current() == 60 { noTypesFor(spelling(id)) }
     if workGet(t + 3) != 0 || workGet(id + 4) != 0 || reservedType(id) || enumNamed(id) != 0 { typeTaken(cursor() - 1) }
+    workSet(TYPE_NAMES, typeNames(id))
+    if current() == 60 { workSet(2, closing(cursor(), 60, 62)) }
     let start = cursor()
     want(123)
     var names = emptyList<Int>()
@@ -106,10 +110,15 @@ fn recordBody() uses workspace, console {
     }
     workSet(t + 2, n)
     workSet(t + 3, layout)
+    workSet(TYPE_NAMES, 0)
 }
 
-// The entry for the default value of a field, or 0.
-fn defaultOf(t: Int, i: Int) -> Int uses workspace { return workGet(workGet(t + 3) + 2 * workGet(t + 2) + i) }
+// The entry for the default value of a field, or 0. For a type such as Queue<Int> it is the
+// version for its types.
+fn defaultOf(t: Int, i: Int) -> Int uses workspace, console {
+    let f = workGet(workGet(t + 3) + 2 * workGet(t + 2) + i)
+    return if f == 0 || useOf(t) == 0 { f } else { versionFor(f, useOf(t) + 2) }
+}
 
 // The types of a call as text.
 fn typeList(args: Int, count: Int) -> Text uses workspace {
@@ -194,7 +203,7 @@ fn moduleWith(name: Text) -> Text {
         let source = standardModule(module).asBytes()
         var first = true
         for at in 0..source.len {
-            if first && (startsAt(source, at, "fn " + name + "(") || startsAt(source, at, "fn " + name + "<") || startsAt(source, at, "record " + name + " ")) { return module }
+            if first && (startsAt(source, at, "fn " + name + "(") || startsAt(source, at, "fn " + name + "<") || startsAt(source, at, "record " + name + " ") || startsAt(source, at, "record " + name + "<")) { return module }
             first = source[at] == 10
         }
     }
@@ -203,24 +212,23 @@ fn moduleWith(name: Text) -> Text {
 
 // The first fields of a record, as they stand in a new value.
 fn fieldsOf(t: Int) -> Text uses workspace {
-    var out = ""
-    for i in 0..workGet(t + 2) {
-        if i == 4 { return out + ", ..." }
-        if i > 0 { out = out + ", " }
-        out = out + spelling(workGet(workGet(t + 3) + 2 * i)) + ": " + describeType(workGet(workGet(t + 3) + 2 * i + 1))
-    }
-    return out
+    let around = describeAs(t)
+    var out = emptyList<Text>()
+    for i in 0..min(workGet(t + 2), 4) { out.push(spelling(workGet(workGet(t + 3) + 2 * i)) + ": " + describeType(workGet(workGet(t + 3) + 2 * i + 1))) }
+    workSet(TYPE_NAMES, around)
+    return out.join(", ") + if workGet(t + 2) > 4 { ", ..." } else { "" }
 }
 
 fn unknownName(what: Text, id: Int) uses workspace, console {
     let name = spelling(id)
     let clash = sharedText(what, id)
     if clash != "" { stop(clash) }
-    if what == "E210 unknown type" && name.len == 1 { stop(what + ": " + name + ", only a function has type parameters, and they stand behind its name, such as fn first<T>(items: List<T>) -> Option<T>") }
+    if what == "E210 unknown type" && name.len == 1 { stop(what + ": " + name + ", a type parameter stands behind the name of its function, record or enum, such as fn first<T>(items: List<T>) -> Option<T> or record Page<T> { items: List<T> }") }
     let shape = knownType(3, trueName(id))
     if shape != 0 && workGet(shape + 3) != 0 {
-        if what == "E205 unknown function" { stop("E205 " + name + " is a record and no function, write " + name + " { " + fieldsOf(shape) + " }") }
-        if what == "E205 unknown variable" { stop("E205 " + name + " is a record, a value is written " + name + " { " + fieldsOf(shape) + " }") }
+        if name == "Decimal" { stop("E205 a Decimal is written let price: Decimal = 12.50, or decimal(n) for another value") }
+        if what == "E205 unknown function" { stop("E205 " + name + " is a record and no function, write " + name + ownNames(shape) + " { " + fieldsOf(shape) + " }") }
+        if what == "E205 unknown variable" { stop("E205 " + name + " is a record, a value is written " + name + ownNames(shape) + " { " + fieldsOf(shape) + " }") }
     }
     let module = moduleWith(name)
     var word = otherWord(name)
@@ -251,136 +259,6 @@ fn unknownCall(id: Int, args: Int, count: Int) uses workspace, console {
     unknownName("E205 unknown function", id)
 }
 
-// False means that the argument has another type.
-fn infer(formal: Int, actual: Int, bindings: Int) -> Bool uses workspace, console {
-    let k = kind(formal)
-    if k == 4 {
-        let slot = bindings + workGet(formal + 1)
-        if workGet(slot) != 0 && workGet(slot) != actual {
-            stop("E212 one type parameter stands for " + describeType(workGet(slot)) + " and for " + describeType(actual))
-        }
-        workSet(slot, actual)
-        return true
-    }
-    if wraps(k) && kind(actual) == k { return infer(workGet(formal + 1), workGet(actual + 1), bindings) }
-    if k == 10 && kind(actual) == 10 {
-        if partCount(formal) != partCount(actual) || (resultOf(formal) == 0) != (resultOf(actual) == 0) { return false }
-        for i in 0..partCount(formal) { if !infer(partType(formal, i), partType(actual, i), bindings) { return false } }
-        return resultOf(formal) == 0 || infer(resultOf(formal), resultOf(actual), bindings)
-    }
-    return actual == formal
-}
-
-fn substitute(t: Int, bindings: Int) -> Int uses workspace, console {
-    let k = kind(t)
-    if k == 4 {
-        return workGet(bindings + workGet(t + 1))
-    }
-    if wraps(k) {
-        return typeOf(k, substitute(workGet(t + 1), bindings))
-    }
-    if k == 10 {
-        var parts = emptyList<Int>()
-        for i in 0..partCount(t) { parts.push(substitute(partType(t, i), bindings)) }
-        return functionTypeOf(parts, substitute(resultOf(t), bindings), allowedBy(t))
-    }
-    return t
-}
-
-// The same as far as the types are known. A parameter without a type yet can
-// stand in the result, for which the place of the call wants a type. The
-// result is 0 when something stays open.
-fn settledType(t: Int, bindings: Int, result: Int, wanted: Int) -> Int uses workspace, console {
-    let k = kind(t)
-    if k == 4 {
-        let known = workGet(bindings + workGet(t + 1))
-        if known != 0 || wanted == 0 { return known }
-        return partOf(result, wanted, t)
-    }
-    if wraps(k) {
-        let inner = settledType(workGet(t + 1), bindings, result, wanted)
-        if inner == 0 { return 0 }
-        return typeOf(k, inner)
-    }
-    return t
-}
-
-// What the second type has at the place of a parameter in the first one.
-fn partOf(formal: Int, actual: Int, parameter: Int) -> Int uses workspace {
-    if formal == parameter { return actual }
-    let k = kind(formal)
-    if k != kind(actual) || !wraps(k) { return 0 }
-    return partOf(workGet(formal + 1), workGet(actual + 1), parameter)
-}
-
-// How many types stand in each other, such as 2 in List<Option<Int>>.
-fn typeDepth(t: Int) -> Int uses workspace {
-    var inner = t
-    var n = 0
-    while wraps(kind(inner)) {
-        inner = workGet(inner + 1)
-        n += 1
-    }
-    return n
-}
-
-// One generic function has at most this many versions. One that calls itself with two
-// other types each time would never come to an end.
-const MOST_VERSIONS = 5000
-
-fn endlessTypes(f: Int) uses workspace, console { stop("E212 endless versions of " + fullName(workGet(f)) + ", it calls itself with another type each time") }
-
-// The version of a generic function for these arguments. Types that the call
-// names already stand behind them. The place of the call can want a type. For the
-// functions among the arguments see given.duo.
-fn specialize(f: Int, args: Int, n: Int, wanted: Int, given: List<Int>) -> Int uses workspace, console {
-    if n != openParameters(f) { wrongArguments(f, args, n) }
-    let bindings = args + 16
-    for i in 0..n {
-        if suits(workGet(args + i), workGet(f + 17 + 2 * i)) { workSet(args + i, workGet(f + 17 + 2 * i)) }
-        if !infer(workGet(f + 17 + 2 * i), workGet(args + i), bindings) { wrongArguments(f, args, n) }
-    }
-    // What stands behind => knows the types of the function around it, and has them already.
-    if unnamed(f) || workGet(f + 50) == 0 && !takesFunctions(f) { return f }
-    for i in 0..workGet(f + 50) {
-        if workGet(bindings + i) == 0 && (wanted == 0 || !infer(workGet(f + 4), wanted, bindings) || workGet(bindings + i) == 0) {
-            workSet(2, workGet(81))
-            stop("E212 nothing tells the type " + spelling(workGet(f + 51 + i)) + " of " + fullName(workGet(f)) + ", write " + fullName(workGet(f)) + "<Type>(...)")
-        }
-    }
-    if takesFunctions(f) { return versionWith(f, bindings, given) }
-    var variant = workGet(f + 60)
-    var versions = 0
-    while variant != 0 {
-        versions += 1
-        var same = true
-        for i in 0..n {
-            if workGet(variant + 17 + i * 2) != workGet(args + i) {
-                same = false
-            }
-        }
-        // A type that only the result or the body uses tells versions apart.
-        for i in 0..workGet(f + 50) { if workGet(variant + 51 + i) != workGet(bindings + i) { same = false } }
-        if same {
-            return variant
-        }
-        variant = workGet(variant + 60)
-    }
-    for i in 0..workGet(f + 50) {
-        if versions == MOST_VERSIONS || typeDepth(workGet(bindings + i)) > 40 { endlessTypes(f) }
-    }
-    let p = newFunction()
-    for i in 0..64 { workSet(p + i, workGet(f + i)) }
-    workSet(f + 60, p)
-    workSet(p + 59, f)
-    workSet(p + 4, substitute(workGet(f + 4), bindings))
-    for i in 0..n {
-        workSet(p + 17 + 2 * i, workGet(args + i))
-    }
-    for i in 0..workGet(f + 50) { workSet(p + 51 + i, workGet(bindings + i)) }
-    return p
-}
-
 // An immutable one-field record with a managed child has exactly the
 // same lifetime and aliasing rules as the child. Erase only the wrapper.
 fn transparentRecord(t: Int) -> Bool uses workspace {
@@ -398,12 +276,15 @@ fn withPart(bound: Int, t: Int) -> Int uses workspace {
 }
 
 // The fields of a record behind its opening brace, in any order. Their values
-// wait on the stack until the record exists.
+// wait on the stack until the record exists. Without types for the type parameters of a record the
+// fields settle them.
 fn recordLiteral(t: Int) -> Int uses workspace, console {
     effect(64)
+    let start = cursor() - 2
     let n = workGet(t + 2)
     let layout = workGet(t + 3)
-    let transparent = transparentRecord(t)
+    let bindings = openBindings(t)
+    var transparent = transparentRecord(t)
     var given = emptyList<Int>()
     var bound = 0
     while current() != 125 {
@@ -417,51 +298,51 @@ fn recordLiteral(t: Int) -> Int uses workspace, console {
         if position(given, i) >= 0 { stop("E210 the field " + spelling(current()) + " stands twice") }
         advance()
         want(58)
-        let item = workGet(layout + 2 * i + 1)
-        expect(item)
-        let field = expression(1)
-        if field == 0 { givesNothing() }
-        checkType(field, item)
+        var item = workGet(layout + 2 * i + 1)
+        if bindings == 0 {
+            expect(item)
+            let field = expression(1)
+            if field == 0 { givesNothing() }
+            checkType(field, item)
+        } else {
+            item = openPart(t, item, bindings, start)
+            transparent = n == 1 && managed(item)
+        }
         bound = withPart(bound, item)
         if !transparent { waits(managed(item)) }
-        given = given.push(i)
+        given.push(i)
         if !eat(44) && current() != 125 { expected("E100 expected a comma or } behind the value of a field") }
     }
     advance()
-    var missing = ""
-    var word = "field "
+    var missing = emptyList<Text>()
+    for i in 0..n { if position(given, i) < 0 && defaultOf(t, i) == 0 { missing.push(spelling(workGet(layout + 2 * i))) } }
+    if missing.len > 0 {
+        workSet(2, cursor() - 1)
+        stop("E210 missing " + if missing.len == 1 { "field " } else { "fields " } + missing.join(", ") + " of " + describeType(t))
+    }
+    let whole = settledUse(t, bindings, start)
+    let types = workGet(whole + 3)
+    if bindings != 0 { transparent = transparentRecord(whole) }
     for i in 0..n {
         if position(given, i) < 0 {
-            let f = defaultOf(t, i)
-            if f == 0 {
-                if missing != "" {
-                    missing = missing + ", "
-                    word = "fields "
-                }
-                missing = missing + spelling(workGet(layout + 2 * i))
-            } else {
-                defaultValue(f)
-                bound = withPart(bound, workGet(layout + 2 * i + 1))
-                if !transparent { waits(managed(workGet(layout + 2 * i + 1))) }
-                given = given.push(i)
-            }
+            defaultValue(defaultOf(whole, i))
+            let item = workGet(types + 2 * i + 1)
+            bound = withPart(bound, item)
+            if !transparent { waits(managed(item)) }
+            given.push(i)
         }
-    }
-    if missing != "" {
-        workSet(2, cursor() - 1)
-        stop("E210 missing " + word + missing + " of " + describeType(t))
     }
     if !transparent {
         arrived(n)
         var slots = emptyList<Int>()
         for i in 0..n {
             slots.push(position(given, i))
-            slots.push(if managed(workGet(layout + 2 * i + 1)) { 1 } else { 0 })
+            slots.push(if managed(workGet(types + 2 * i + 1)) { 1 } else { 0 })
         }
         makeRecord(n, slots)
     }
     workSet(16, bound)
-    return t
+    return whole
 }
 
 // The items of a list behind its opening bracket. They go into the list one
@@ -599,9 +480,15 @@ fn nextPart() -> Text uses workspace, console {
     return ""
 }
 
-fn eachPart(first: Int, id: Int, t: Int, next: Text) uses workspace, console {
+fn eachPart(first: Int, place: Int, id: Int, t: Int, next: Text) uses workspace, console {
     let parts = declare(0, t, false)
     save(parts)
+    var index = 0
+    if place != 0 {
+        immediate(0)
+        index = declare(place, 1, false)
+        save(index)
+    }
     let again = label()
     load(parts)
     emit("50")
@@ -614,6 +501,7 @@ fn eachPart(first: Int, id: Int, t: Int, next: Text) uses workspace, console {
     workSet(element + 2, 2)
     save(element)
     let finish = loopBody(floor)
+    if index != 0 { incrementIndex(index) }
     back(again)
     bind(done)
     if finish != 0 { bind(finish) }
@@ -621,15 +509,16 @@ fn eachPart(first: Int, id: Int, t: Int, next: Text) uses workspace, console {
     workSet(13, first)
 }
 
-fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
+// The loop over the items, with a name for the position unless place is 0.
+fn eachItem(first: Int, place: Int, id: Int, t: Int) uses workspace, console {
     if t != 4 && kind(t) != 1 {
-        if isMap(t) { stop("E206 for needs a List, Bytes or a range, map.keys() and map.values() make lists") }
+        if isMap(t) { stop("E206 for needs a List, Bytes or a range, " + if place != 0 { "write for " + spelling(place) + " in map.keys() { } and read map[" + spelling(place) + "]" } else { "map.keys() and map.values() make lists" }) }
         if t == 3 { stop("E206 for needs a List, Bytes or a range, text.asBytes() makes Bytes") }
         stop("E206 for needs a List, Bytes or a range, got " + describeType(t) + if t == 1 { ", such as for i in 0..n { }" } else { openForItems(t) })
     }
     let next = nextPart()
     if next != "" {
-        eachPart(first, id, t, next)
+        eachPart(first, place, id, t, next)
         return
     }
     let collection = declare(0, t, false)
@@ -638,7 +527,7 @@ fn eachItem(first: Int, id: Int, t: Int) uses workspace, console {
     let limit = declare(0, 1, false)
     save(limit)
     immediate(0)
-    let index = declare(0, 1, false)
+    let index = declare(place, 1, false)
     save(index)
     load(index)
     compareLimit(limit)

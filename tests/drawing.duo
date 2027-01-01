@@ -1,0 +1,128 @@
+/// What the modules `draw` and `font` put into pixels.
+use draw
+use font
+
+fn pixel(p: Painter, x: Int, y: Int) -> List<Int> {
+    let at = 4 * (y * p.width + x)
+    return [p.pixels[at + 2], p.pixels[at + 1], p.pixels[at]]
+}
+
+test "a box fills whole pixels and shares those at its edge" {
+    let p = paint(Painter { width: 100, height: 80 }, [Shape { x: 10.0, y: 10.5, width: 20.0, height: 10.0, color: rgb(200, 0, 100) }])
+    assert(pixel(p, 9, 15) == [255, 255, 255])
+    assert(pixel(p, 10, 15) == [200, 0, 100])
+    assert(pixel(p, 29, 15) == [200, 0, 100])
+    assert(pixel(p, 30, 15) == [255, 255, 255])
+    let edge = pixel(p, 15, 10)
+    assert(edge[0] > 225 && edge[0] < 229 && edge[1] > 125 && edge[1] < 130)
+}
+
+test "half a color lets the one below through" {
+    for width in [1.0, 2.0, 7.0, 64.0] {
+        let p = paint(Painter { width: 100, height: 20 }, [Shape { width: 100.0, height: 20.0, color: rgb(100, 200, 50) }, Shape { width: width, height: 20.0, color: faded(rgb(200, 100, 250), 0.5) }])
+        for x in 0..width.toInt() {
+            let found = pixel(p, x, 5)
+            assert(abs(found[0] - 150) < 3 && abs(found[1] - 150) < 3 && abs(found[2] - 150) < 3)
+        }
+        assert(pixel(p, width.toInt(), 5) == [100, 200, 50])
+    }
+}
+
+test "a border leaves the inside alone" {
+    let p = paint(Painter { width: 100, height: 100 }, [Shape { x: 10.0, y: 10.0, width: 80.0, height: 80.0, radius: 12.0, line: 3.0, lineColor: rgb(0, 0, 0) }])
+    for at in [[11, 50], [88, 50], [50, 11], [50, 88]] { assert(pixel(p, at[0], at[1]) == [0, 0, 0]) }
+    for at in [[50, 50], [14, 50], [50, 14], [10, 10], [5, 5]] { assert(pixel(p, at[0], at[1]) == [255, 255, 255]) }
+}
+
+test "only what differs is drawn again" {
+    var shapes = emptyList<Shape>()
+    for i in 0..100 { shapes.push(Shape { x: toFloat(i % 10) * 64.0 + 4.0, y: toFloat(i / 10) * 64.0 + 4.0, width: 50.0, height: 50.0, color: rgb(i, 0, 0) }) }
+    var p = paint(Painter { width: 640, height: 640 }, shapes)
+    assert(p.changed == [Area { x: 0, y: 0, width: 640, height: 640 }])
+    p = paint(p, shapes)
+    assert(p.changed.len == 0)
+    shapes[55].color = rgb(0, 255, 0)
+    p = paint(p, shapes)
+    assert(p.changed == [Area { x: 320, y: 320, width: 64, height: 64 }])
+    shapes.remove(7)
+    p = paint(p, shapes)
+    assert(p.changed == [Area { x: 448, y: 0, width: 64, height: 64 }])
+    // Only where nothing is left the color of the background comes back.
+    assert(pixel(p, 460, 10) == [255, 255, 255])
+    // The same picture comes out as when all of it is new.
+    assert(p.pixels == paint(Painter { width: 640, height: 640 }, shapes).pixels)
+}
+
+test "paths of every kind cover what they should" {
+    // The area of each, in pixels: a square, a circle of two arcs, and one of four curves.
+    for form in [["M10 10h40v40H10z", "1600"], ["M30 10a20 20 0 1 0 0 40a20 20 0 1 0 0-40z", "1256"], ["M30 10C41 10 50 19 50 30S41 50 30 50 10 41 10 30 19 10 30 10Z", "1254"], ["m10 10 l40 0 l0 40 Z", "800"], ["M0 0Q30 60 60 0z", "1200"]] {
+        let mask = outlineMask(pathPieces(form[0], 1.0))
+        var sum = 0
+        for i in 0..mask.cover.len { sum += mask.cover[i] }
+        assert(abs(sum / 255 - parseInt(form[1])?) < 8)
+    }
+}
+
+test "a stroke is as wide as it says" {
+    let mask = outlineMask(strokePieces(pathPieces("M10 10H110", 1.0), 4.0))
+    var sum = 0
+    for i in 0..mask.cover.len { sum += mask.cover[i] }
+    assert(abs(sum / 255 - 412) < 4)
+}
+
+test "texts have a width, break and get shorter" uses env, files {
+    let p = Painter { width: 400, height: 100, fonts: [openFont(firstFont(systemFonts(), ["UbuntuSans", "DejaVuSans", "LiberationSans-Regular", "FreeSans"])?, 400)?] }
+    let wide = textWidth(p, 0, 16.0, "Hello World")
+    assert(wide > 70.0 && wide < 110.0)
+    assert(abs(textWidth(p, 0, 32.0, "Hello World") - 2.0 * wide) < 0.01)
+    assert(wrapText(p, 0, 16.0, "Hello World again", wide + 1.0) == ["Hello World", "again"])
+    assert(wrapText(p, 0, 16.0, "a\n\nb", 100.0) == ["a", "", "b"])
+    assert(wrapText(p, 0, 16.0, "", 100.0) == [""])
+    assert(wrapText(p, 0, 16.0, "Donaudampfschiff", 60.0).join("") == "Donaudampfschiff")
+    assert(shortened(p, 0, 16.0, "Hello World", wide + 1.0) == "Hello World")
+    assert(shortened(p, 0, 16.0, "Hello World", wide - 10.0).endsWith("…"))
+    let drawn = paint(p, [Shape { x: 10.0, y: 10.0, width: 300.0, height: 40.0, text: "Hill", size: 30.0 }])
+    var dark = 0
+    for x in 0..400 { for y in 0..100 { if pixel(drawn, x, y)[0] < 60 { dark += 1 } } }
+    assert(dark > 100 && dark < 600)
+}
+
+test "a broken font gives a reason" {
+    assert(readFont("no font", 400).isErr())
+    assert(readFont(bytes(200), 400).isErr())
+}
+
+test "a gradient has any angle and any number of colors" {
+    let colors = [rgb(200, 0, 0), rgb(0, 200, 0), rgb(0, 0, 200)]
+    let right = paint(Painter { width: 100, height: 40 }, [Shape { width: 100.0, height: 40.0, paints: [Paint { colors: colors, angle: 90.0 }] }])
+    assert(pixel(right, 0, 20)[0] > 195 && pixel(right, 50, 20)[1] > 195 && pixel(right, 99, 20)[2] > 195)
+    assert(pixel(right, 30, 0) == pixel(right, 30, 39))
+    let down = paint(Painter { width: 40, height: 100 }, [Shape { width: 40.0, height: 100.0, paints: [Paint { colors: colors, at: [0.0, 0.1, 1.0] }] }])
+    assert(pixel(down, 5, 10)[1] > 195 && pixel(down, 5, 99)[2] > 195)
+    // In the corners of a square, and a hard edge between two colors at one place.
+    let slant = paint(Painter { width: 60, height: 60 }, [Shape { width: 60.0, height: 60.0, paints: [Paint { colors: [colors[0], colors[0], colors[2], colors[2]], at: [0.0, 0.5, 0.5, 1.0], angle: 135.0 }] }])
+    assert(pixel(slant, 1, 1) == [200, 0, 0] && pixel(slant, 28, 28) == [200, 0, 0] && pixel(slant, 32, 32) == [0, 0, 200])
+    let round = paint(Painter { width: 60, height: 60 }, [Shape { width: 60.0, height: 60.0, paints: [Paint { colors: [colors[0], colors[2]], round: true, wide: 0.5, high: 0.5 }] }])
+    assert(pixel(round, 30, 30)[0] > 190 && pixel(round, 0, 0) == [0, 0, 200] && pixel(round, 30, 0)[2] > 190)
+}
+
+test "each corner has a radius of its own" {
+    let p = paint(Painter { width: 60, height: 60 }, [Shape { width: 60.0, height: 60.0, corners: [20.0, 0.0, 10.0, 0.0], color: rgb(0, 0, 0) }])
+    assert(pixel(p, 3, 3) == [255, 255, 255] && pixel(p, 59, 0) == [0, 0, 0] && pixel(p, 0, 59) == [0, 0, 0])
+    assert(pixel(p, 59, 59) == [255, 255, 255] && pixel(p, 55, 55) == [0, 0, 0] && pixel(p, 30, 30) == [0, 0, 0])
+}
+
+test "several shapes together let as much through as one" {
+    let two = [Shape { width: 40.0, height: 40.0, color: rgb(0, 0, 0) }, Shape { x: 20.0, width: 40.0, height: 40.0, color: rgb(200, 0, 0) }]
+    var p = paint(Painter { width: 80, height: 40 }, [Shape { shapes: two, solid: 0.5 }])
+    let half = pixel(p, 30, 20)
+    assert(pixel(p, 10, 20) == [127, 127, 127] && half[0] == 227 && half[1] == 127 && pixel(p, 70, 20) == [255, 255, 255])
+    // Only that part is new when they become lighter, and nothing of the picture before stays.
+    p = paint(p, [Shape { shapes: two, solid: 0.0 }])
+    assert(pixel(p, 30, 20) == [255, 255, 255])
+}
+
+test "a clear box does not show its own shadow" {
+    let p = paint(Painter { width: 60, height: 60 }, [Shape { x: 20.0, y: 20.0, width: 20.0, height: 20.0, spread: 5.0, shadowColor: rgb(0, 0, 255) }])
+    assert(pixel(p, 30, 30) == [255, 255, 255] && pixel(p, 17, 30) == [0, 0, 255] && pixel(p, 10, 30) == [255, 255, 255])
+}

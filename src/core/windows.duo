@@ -1,0 +1,1213 @@
+// The system on Windows. Everything else in the runtime asks for the functions of Linux by their
+// numbers, and here each of them is answered with the functions that Windows offers. They come from
+// its own libraries, because nothing else there stays the same from version to version.
+// src/windows.duo of the compiler makes the file, the start of a program and the way from a system
+// call to __winSys.
+
+// The words of this file stand in 1 MiB in front of those in globals.duo. Linux has no memory there.
+const __IMPORTS = 267386880 // where the addresses of the functions of Windows stand
+const __FILES = 267386888 // the table of open files, 64 bytes for each number
+const __FILES_END = 267386896 // the end of it
+const __TICKS = 267386904 // steps of the clock in a second
+const __CALL = 267386944 // up to 16 arguments for a function of Windows
+const __PLACE = 267387136 // a place in a file, as Windows wants it
+const __COUNT = 267387168 // how many bytes a function has read or written
+const __ABOUT = 267387200 // what Windows says about a file, memory or time
+const __LAZY = 267387392 // start and end of two parts that get memory when somebody uses them
+const __TEST_TURN = 267387424 // how many tests are over
+const __TEST_OWN = 267387432 // the only test that this process runs, counted from 1, or 0 for all
+const __TEST_SHARED = 267387440 // memory that the process of a test shares with the one that waits for it
+const __TEST_HANDLE = 267387448
+const __UNSEEN = 267390344 // errors that nobody sees, because the program has no console: their size and then the text
+const __STARTING = 267387456 // how a program starts, and what Windows says about it
+const __LOADED = 267387648 // the addresses of the functions from 100 on
+const __WIDE = 267390976 // a path in UTF-16, 64 KiB
+const __WIDE_MORE = 267456512 // another one
+const __WIDE_END = 267522048
+
+// The places of the functions of Windows, in the order of src/windows.duo
+const __ExitProcess = 0
+const __GetStdHandle = 1
+const __WriteFile = 2
+const __VirtualAlloc = 3
+const __VirtualFree = 4
+const __VirtualQuery = 5
+const __VirtualProtect = 6
+const __AddVectoredExceptionHandler = 7
+const __GetLastError = 8
+const __GetCommandLineW = 9
+const __GetEnvironmentStringsW = 10
+const __GetModuleFileNameW = 11
+const __MultiByteToWideChar = 12
+const __WideCharToMultiByte = 13
+const __GetFileType = 14
+const __GetConsoleMode = 15
+const __WriteConsoleW = 16
+const __ReadConsoleW = 17
+const __ReadFile = 18
+const __CreateFileW = 19
+const __CloseHandle = 20
+const __GetFileInformationByHandle = 21
+const __GetFileInformationByHandleEx = 22
+const __SetFileInformationByHandle = 23
+const __FlushFileBuffers = 24
+const __LockFileEx = 25
+const __UnlockFileEx = 26
+const __DuplicateHandle = 27
+const __GetCurrentProcess = 28
+const __GetCurrentProcessId = 29
+const __GetFullPathNameW = 30
+const __GetCurrentDirectoryW = 31
+const __GetFileAttributesW = 32
+const __SetFileAttributesW = 33
+const __CreateDirectoryW = 34
+const __RemoveDirectoryW = 35
+const __DeleteFileW = 36
+const __MoveFileExW = 37
+const __CreateHardLinkW = 38
+const __GetDiskFreeSpaceExW = 39
+const __GetSystemTimePreciseAsFileTime = 40
+const __QueryPerformanceCounter = 41
+const __QueryPerformanceFrequency = 42
+const __Sleep = 43
+const __GetSystemDirectoryW = 44
+const __SetErrorMode = 45
+const __CreateProcessW = 46
+const __WaitForSingleObject = 47
+const __GetExitCodeProcess = 48
+const __TerminateProcess = 49
+const __CreateFileMappingW = 50
+const __MapViewOfFile = 51
+const __SetEnvironmentVariableW = 52
+const __GetEnvironmentVariableW = 53
+const __GetTempPathW = 54
+const __GetFinalPathNameByHandleW = 55
+const __LoadLibraryExW = 56
+const __GetProcAddress = 57
+const __PeekNamedPipe = 58
+const __SystemFunction036 = 60
+
+// Call a function of Windows with up to four arguments, or with those from __CALL on.
+fn __win(function: Int, a: Int, b: Int, c: Int, d: Int) -> Int {
+    __store(__CALL, a)
+    __store(__CALL + 8, b)
+    __store(__CALL + 16, c)
+    __store(__CALL + 24, d)
+    return __winMore(function, 4)
+}
+fn __winMore(function: Int, count: Int) -> Int { return __callWindows(__word(if function < 100 { __word(__IMPORTS) + 8 * function } else { __LOADED + 8 * (function - 100) }), __CALL, count) }
+
+// Load a library of Windows with these functions, which get their numbers in a row. Only the folder of the
+// system itself counts, so nobody can slip in another one.
+fn __winLibrary(name: Int, first: Int, functions: Int) {
+    if __word(__LOADED + 8 * (first - 100)) != 0 { return }
+    __wideText(name, __WIDE)
+    let library = __win(__LoadLibraryExW, __WIDE, 0, 2048, 0)
+    var place = __LOADED + 8 * (first - 100)
+    var from = functions + 24
+    let end = from + __word(functions)
+    while from < end {
+        let next = __find(from, end, 32)
+        __copy(__WIDE, from, next - from)
+        __writeByte(__WIDE + next - from, 0)
+        let address = if library == 0 { 0 } else { __win(__GetProcAddress, library, __WIDE, 0, 0) }
+        if address == 0 { __end(__join(__join(__join("this Windows is too old, it lacks ", __span(from, next - from)), " in "), name)) }
+        __store(place, address)
+        place += 8
+        from = next + 1
+    }
+}
+
+const __GetModuleHandleW = 177
+const __MessageBoxW = 182
+
+// A program with a window has no console. What it says about its failure waits here, up to 4,000 bytes.
+fn __winKeep(p: Int, n: Int) {
+    if __word(__UNSEEN) == 0 {
+        let room = __winMemory(0, 65536)
+        if room < 0 { return }
+        __store(__UNSEEN, room)
+    }
+    let room = __word(__UNSEEN)
+    let size = __min(n, 4000 - __word(room))
+    __copy(room + 8 + __word(room), p, size)
+    __store(room, __word(room) + size)
+}
+
+// Show it in a small window before the program ends. A program for the console stays silent: it may be a service, and
+// then nobody could close the window.
+fn __winTell() {
+    let room = __word(__UNSEEN)
+    __store(__UNSEEN, 0)
+    __winLibrary("kernel32.dll", __GetModuleHandleW, "GetModuleHandleW")
+    // The kind of a program stands in its head, 2 for one with windows.
+    if __number16(__win(__GetModuleHandleW, 0, 0, 0, 0) + 220) != 2 { return }
+    __winLibrary("user32.dll", __MessageBoxW, "MessageBoxW")
+    let units = __utf16Of(room + 8, __word(room), room + 8192, 16000)
+    __writeByte(room + 8192 + 2 * units, 0)
+    __writeByte(room + 8193 + 2 * units, 0)
+    // The title is the name of the program without its folder and its ending.
+    var end = __win(__GetModuleFileNameW, 0, __WIDE, 16000, 0)
+    var from = end
+    while from > 0 && __number16(__WIDE + 2 * from - 2) != 92 { from -= 1 }
+    if end > from + 4 { end -= 4 }
+    __writeByte(__WIDE + 2 * end, 0)
+    __writeByte(__WIDE + 2 * end + 1, 0)
+    __win(__MessageBoxW, 0, room + 8192, __WIDE + 2 * from, 16)
+}
+
+// Many functions answer with 32 bits and leave anything above them.
+fn __low(n: Int) -> Int { return __and(n, 4294967295) }
+fn __works(answer: Int) -> Bool { return __low(answer) != 0 }
+
+// The start of a program: its memory on demand, its arguments and its first three files
+fn __windowsStart(handler: Int) {
+    __win(__AddVectoredExceptionHandler, 1, handler, 0, 0)
+    // No window about a missing disk or a crash, the exit status says it.
+    __win(__SetErrorMode, 32771, 0, 0, 0)
+    __win(__QueryPerformanceFrequency, __TICKS, 0, 0, 0)
+    __moreFiles()
+    for i in 0..3 {
+        // -10 is the input, -11 the output and -12 the place for errors.
+        let handle = __win(__GetStdHandle, -10 - i, 0, 0, 0)
+        // Several of them can be the same file, also of another program. So the place in it stays with Windows.
+        if handle != 0 && handle != -1 { __store(__word(__FILES) + 64 * __newFile(i, handle, 0) + 16, -1) } else { __store(__word(__FILES) + 64 * i, 7) }
+    }
+    __windowsGiven()
+}
+
+// The arguments and the environment in the form in which Linux leaves them on the stack.
+fn __windowsGiven() {
+    let line = __win(__GetCommandLineW, 0, 0, 0, 0)
+    let names = __win(__GetEnvironmentStringsW, 0, 0, 0, 0)
+    var units = 0
+    while __number16(line + 2 * units) != 0 { units += 1 }
+    var more = 0
+    while __number16(names + 2 * more) != 0 || __number16(names + 2 * more + 2) != 0 { more += 1 }
+    // No argument is shorter than a unit, and no text has more than three bytes for one of them.
+    let block = __winMemory(0, 64 + 20 * (units + 2 * more + 4))
+    let text = block + 32 + 12 * (units + 2 * more + 4)
+    let end = text + __utf8Of(line, units, text, 3 * units + 1)
+    __writeByte(end, 0)
+    __store(__TEST_ARGS, block)
+    // The name of the program comes first and knows no escapes.
+    var from = text
+    var to = text
+    var count = 1
+    __store(block + 8, to)
+    let quoted = __byte(from) == 34
+    if quoted { from += 1 }
+    while from < end && (if quoted { __byte(from) != 34 } else { __byte(from) > 32 }) {
+        __writeByte(to, __byte(from))
+        from += 1
+        to += 1
+    }
+    if quoted && from < end { from += 1 }
+    while from < end {
+        let blank = from
+        while from < end && (__byte(from) == 32 || __byte(from) == 9) { from += 1 }
+        __writeByte(to, 0)
+        if from < end {
+            to += 1
+            count += 1
+            __store(block + 8 * count, to)
+            var inside = false
+            while from < end && (inside || __byte(from) != 32 && __byte(from) != 9) {
+                var slashes = 0
+                while __byte(from) == 92 {
+                    slashes += 1
+                    from += 1
+                }
+                // Backslashes only count in front of a quotation mark.
+                let mark = __byte(from) == 34
+                for _ in 0..(if mark { slashes / 2 } else { slashes }) {
+                    __writeByte(to, 92)
+                    to += 1
+                }
+                if mark && slashes % 2 == 0 {
+                    from += 1
+                    if inside && __byte(from) == 34 {
+                        __writeByte(to, 34)
+                        to += 1
+                        from += 1
+                    } else { inside = !inside }
+                } else if from < end && (mark || inside || __byte(from) != 32 && __byte(from) != 9) {
+                    __writeByte(to, __byte(from))
+                    to += 1
+                    from += 1
+                }
+            }
+        }
+        if from == blank { from += 1 }
+    }
+    __writeByte(to, 0)
+    __store(block, count)
+    __windowsNames(names, block + 8 * count + 16, end + 1)
+}
+
+// Each name of the environment as it is, and in capital letters when it has others: Windows makes no
+// difference between Path and PATH.
+fn __windowsNames(names: Int, cells: Int, text: Int) {
+    var at = names
+    var cell = cells
+    var to = text
+    while __number16(at) != 0 {
+        var units = 0
+        while __number16(at + 2 * units) != 0 { units += 1 }
+        let n = __utf8Of(at, units, to, 3 * units + 1)
+        __writeByte(to + n, 0)
+        // Those that begin with = are notes of the command line to itself, and one is ours.
+        if __byte(to) != 61 && __differ(to, "DUORYN_TEST=" + 24, 12) < 12 {
+            __store(cell, to)
+            cell += 8
+            __copy(to + n + 1, to, n + 1)
+            var other = false
+            var p = to + n + 1
+            while __byte(p) != 61 && __byte(p) != 0 {
+                if __byte(p) > 96 && __byte(p) < 123 {
+                    __writeByte(p, __byte(p) - 32)
+                    other = true
+                }
+                p += 1
+            }
+            if other {
+                __store(cell, to + n + 1)
+                cell += 8
+                to += n + 1
+            }
+            to += n + 1
+        }
+        at += 2 * units + 2
+    }
+}
+
+fn __number16(at: Int) -> Int { return __byte(at) + 256 * __byte(at + 1) }
+
+// Text between UTF-16 and UTF-8. The answer is how many bytes or units came out.
+fn __utf8Of(from: Int, units: Int, to: Int, room: Int) -> Int {
+    if units == 0 { return 0 }
+    __store(__CALL + 32, to)
+    __store(__CALL + 40, room)
+    __store(__CALL + 48, 0)
+    __store(__CALL + 56, 0)
+    return __winFour(__WideCharToMultiByte, 65001, 0, from, units, 8)
+}
+fn __utf16Of(from: Int, count: Int, to: Int, room: Int) -> Int {
+    __store(__CALL + 32, to)
+    __store(__CALL + 40, room)
+    return __winFour(__MultiByteToWideChar, 65001, 0, from, count, 6)
+}
+fn __winFour(function: Int, a: Int, b: Int, c: Int, d: Int, count: Int) -> Int {
+    __store(__CALL, a)
+    __store(__CALL + 8, b)
+    __store(__CALL + 16, c)
+    __store(__CALL + 24, d)
+    return __low(__winMore(function, count))
+}
+
+// A path as Windows wants it, at one of the two places for them. False for one that is no text or too long.
+fn __winPath(path: Int, to: Int) -> Bool {
+    var n = 0
+    while __byte(path + n) != 0 { n += 1 }
+    // Without the 8 a wrong byte would silently become another name.
+    __store(__CALL + 32, to)
+    __store(__CALL + 40, 32000)
+    var units = __winFour(__MultiByteToWideChar, 65001, 8, path, n + 1, 6)
+    if units == 0 { return false }
+    if units < 240 { return true }
+    // Windows only takes a longer path when it is complete and says so in front.
+    units = __low(__win(__GetFullPathNameW, to, 32000, __WIDE_END, 0))
+    if units == 0 || units >= 32000 { return false }
+    let marked = __number16(__WIDE_END) == 92 && __number16(__WIDE_END + 2) == 92
+    if !marked { __utf16Of("\\\\?\\" + 24, 4, to, 4) }
+    __copy(if marked { to } else { to + 8 }, __WIDE_END, 2 * units + 2)
+    return true
+}
+
+// The last failure of Windows as an error of Linux
+fn __winError() -> Int { return __winReason(__low(__win(__GetLastError, 0, 0, 0, 0))) }
+
+fn __winReason(code: Int) -> Int {
+    if code == 0 { return 0 }
+    if code == 2 || code == 3 || code == 15 || code == 53 || code == 67 || code == 126 { return -2 }
+    if code == 4 { return -24 }
+    if code == 5 || code == 1314 { return -13 }
+    if code == 6 { return -9 }
+    if code == 8 || code == 14 || code == 1455 { return -12 }
+    if code == 17 { return -18 }
+    if code == 19 { return -30 }
+    if code == 32 || code == 33 { return -16 }
+    if code == 39 || code == 112 { return -28 }
+    if code == 80 || code == 183 { return -17 }
+    if code == 87 || code == 123 || code == 161 || code == 1113 { return -22 }
+    if code == 109 || code == 232 || code == 233 { return -32 }
+    if code == 145 { return -39 }
+    if code == 206 { return -36 }
+    if code == 267 { return -20 }
+    if code == 1142 { return -31 }
+    if code == 10013 { return -13 }
+    if code == 10022 { return -22 }
+    if code == 10024 { return -24 }
+    if code == 10035 { return -11 }
+    // From here on both have them in the same order.
+    if code > 10037 && code < 10062 { return 9950 - code }
+    if code == 10065 { return -113 }
+    return -5
+}
+
+fn __done(answer: Int) -> Int { return if __works(answer) { 0 } else { __winError() } }
+
+// What a program asks of the system, by the numbers of Linux on x86-64
+fn __winSys(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
+    if n == 228 { return __winClock(a, b) }
+    if n == 0 { return __winRead(a, b, c, -1) }
+    if n == 1 { return __winWrite(a, b, c, -1) }
+    if n == 17 { return __winRead(a, b, c, d) }
+    if n == 18 { return __winWrite(a, b, c, d) }
+    if n == 9 { return __winMap(a, b, c, d) }
+    if n == 11 { return __winUnmap(a, b) }
+    if n == 10 { return __done(__win(__VirtualProtect, a, b, if c == 1 { 2 } else { 4 }, __ABOUT)) }
+    // Memory cannot grow in its place, and the system needs no hints about it.
+    if n == 25 { return -12 }
+    if n == 28 { return 0 }
+    if n == 2 { return __winOpen(a, b) }
+    if n == 3 { return __winClose(a) }
+    if n == 4 || n == 6 { return __winStat(a, b, n == 6) }
+    if n == 5 { return __winAbout(a, b) }
+    if n == 7 { return __winPoll(a, b, c) }
+    if n == 8 { return __winSeek(a, b, c) }
+    if n == 21 { return __winAccess(a, b) }
+    if n == 35 { return __winPause(a) }
+    if n == 39 { return __low(__win(__GetCurrentProcessId, 0, 0, 0, 0)) }
+    if n == 60 {
+        if a != 0 && __word(__UNSEEN) != 0 { __winTell() }
+        __win(__ExitProcess, a, 0, 0, 0)
+    }
+    if n == 72 { return __winControl(a, b, c) }
+    if n == 73 { return __winLock(a, b) }
+    if n == 74 || n == 75 { return __winSync(a) }
+    if n == 77 { return __winResize(a, b) }
+    if n == 285 { return __winReserve(a, c + d) }
+    if n == 79 { return __winFolder(a, b) }
+    if n == 82 || n == 86 { return __winRename(n, a, b) }
+    if n == 83 { return __winNamed(__CreateDirectoryW, a) }
+    if n == 84 { return __winNamed(__RemoveDirectoryW, a) }
+    if n == 87 { return __winDelete(a) }
+    if n == 88 { return -1 } // Windows lets only an administrator make one.
+    if n == 89 { return if __isNamed(a, "/proc/self/exe") { __winProgram(b, c) } else { __winLink(a, b, c) } }
+    if n == 90 { return __winRights(a, b) }
+    // Who may use a new file follows from its folder there.
+    if n == 91 || n == 93 { return 0 }
+    if n == 95 { return 18 }
+    if n == 97 {
+        __store(b, if a == 3 { 7864320 } else { 1048576 })
+        __store(b + 8, __word(b))
+        return 0
+    }
+    if n == 137 { return __winSpace(a, b) }
+    if n == 217 { return __winList(a, b, c) }
+    if n == 257 { return if __winInside(a, b) { __winOpenWide(c) } else { -2 } }
+    if n == 263 {
+        if !__winInside(a, b) { return -2 }
+        return if c == 0 { __winDeleteWide() } else { __done(__win(__RemoveDirectoryW, __WIDE, 0, 0, 0)) }
+    }
+    if n == 33 { return __winSame(a, b) }
+    // Only threads and programs with common memory could wake each other, and there are none yet.
+    if n == 202 {
+        if c % 128 != 0 { return 0 }
+        if __number32(a) != d { return -11 }
+        if e == 0 { __end("nobody can wake this program any more") }
+        __winPause(e)
+        return -110
+    }
+    if n == 41 { return __winSocket(a, b) }
+    if n == 42 || n == 48 || n == 49 || n == 50 || n == 51 || n == 54 || n == 55 || n == 288 || n == 16 { return __winNet(n, a, b, c, d, e, f) }
+    if n == 44 { return __winSend(a, b, c, d, e, f) }
+    if n == 45 { return __winTake(a, b, c, d, e, f) }
+    if n == 291 { return __winQueue() }
+    if n == 233 { return __winWatch(a, b, c, d) }
+    if n == 232 { return __winWatched(a, b, c, d) }
+    // There is no limit to change, see 97.
+    if n == 160 { return 0 }
+    if n == 318 { return if __and(__win(__SystemFunction036, a, b, 0, 0), 255) != 0 { b } else { -5 } }
+    // src/windows.duo refuses programs that would need more, so this is a fault of Duoryn.
+    __store(__PEAK_LIMIT, 0)
+    __end(__join("this does not work on Windows yet, please report the system call ", __intText(n)))
+    return -38
+}
+
+fn __winPause(time: Int) -> Int {
+    __win(__Sleep, __word(time) * 1000 + (__word(time + 8) + 999999) / 1000000, 0, 0, 0)
+    return 0
+}
+
+// Steps of 100 ns since the year 1601, and a clock that never goes back
+fn __winClock(kind: Int, to: Int) -> Int {
+    if kind == 0 {
+        __win(__GetSystemTimePreciseAsFileTime, to, 0, 0, 0)
+        __winTime(to, to)
+        return 0
+    }
+    __win(__QueryPerformanceCounter, to, 0, 0, 0)
+    let steps = __word(to)
+    let second = __word(__TICKS)
+    __store(to, steps / second)
+    __store(to + 8, steps % second * 1000000000 / second)
+    return 0
+}
+
+fn __winTime(from: Int, to: Int) {
+    let steps = __word(from) - 116444736000000000
+    __store(to, steps / 10000000)
+    __store(to + 8, steps % 10000000 * 100)
+}
+
+// ---- Memory ----
+
+fn __winMemory(place: Int, size: Int) -> Int {
+    let p = __win(__VirtualAlloc, place, size, 12288, 4)
+    return if p == 0 { -12 } else { p }
+}
+
+// A large part at a fixed address is for whoever needs only some of it. It gets its memory in
+// steps of 64 KiB, when somebody uses them, see the handler in src/windows.duo.
+fn __winMap(place: Int, size: Int, rights: Int, kind: Int) -> Int {
+    if __and(kind, 32) == 0 { return -38 }
+    if place == 0 || size < 16777216 { return __winMemory(place, size) }
+    let whole = (size + 65535) / 65536 * 65536
+    let p = __win(__VirtualAlloc, place, whole, 8192, 4)
+    if p == 0 { return -12 }
+    let part = if __word(__LAZY) == 0 { __LAZY } else { __LAZY + 16 }
+    __store(part, p)
+    __store(part + 8, p + whole)
+    return p
+}
+
+// Windows takes back a part of a block, but its addresses only as a whole. So the last part that
+// goes takes the block along.
+fn __winUnmap(start: Int, size: Int) -> Int {
+    let end = start + (size + 4095) / 4096 * 4096
+    var p = start
+    while p < end {
+        if __win(__VirtualQuery, p, __ABOUT, 48, 0) == 0 { return -22 }
+        let block = __word(__ABOUT + 8)
+        let to = __min(end, __word(__ABOUT) + __word(__ABOUT + 24))
+        if __number32(__ABOUT + 32) == 4096 && !__works(__win(__VirtualFree, p, to - p, 16384, 0)) { return -22 }
+        __win(__VirtualQuery, block, __ABOUT, 48, 0)
+        // The first part that is not there any more reaches to the next block.
+        let behind = block + __word(__ABOUT + 24)
+        if __number32(__ABOUT + 32) == 8192 && (__win(__VirtualQuery, behind, __ABOUT, 48, 0) == 0 || __word(__ABOUT + 8) != block || __number32(__ABOUT + 32) == 65536) { __win(__VirtualFree, block, 0, 32768, 0) }
+        p = to
+    }
+    return 0
+}
+
+// A function of Windows does not ask the handler for memory, so somebody has to touch it before.
+fn __touch(p: Int, n: Int) {
+    for i in 0..2 {
+        if p >= __word(__LAZY + 16 * i) && p < __word(__LAZY + 16 * i + 8) {
+            var at = p
+            while at < p + n {
+                __store(at, __word(at))
+                at += 65536
+            }
+            if n > 0 { __writeByte(p + n - 1, __byte(p + n - 1)) }
+        }
+    }
+}
+
+// ---- Open files ----
+
+// What stands behind a number: 0 nothing, 1 a file, 2 a console, 3 a pipe or a device, 5 a folder, 6 a
+// text in memory and 7 nowhere. Then the handle, the place in the file, how it was opened, and for a console or
+// a text what waits there and how much of it.
+fn __fileAt(fd: Int) -> Int {
+    if fd < 0 || fd >= (__word(__FILES_END) - __word(__FILES)) / 64 { return 0 }
+    let entry = __word(__FILES) + 64 * fd
+    return if __word(entry) == 0 { 0 } else { entry }
+}
+
+fn __moreFiles() {
+    let old = __word(__FILES)
+    let size = __word(__FILES_END) - old
+    let more = __max(65536, 2 * size)
+    let table = __winMemory(0, more)
+    if table < 0 { __fail("out of memory\n") }
+    if size > 0 {
+        __copy(table, old, size)
+        __winUnmap(old, size)
+    }
+    __store(__FILES, table)
+    __store(__FILES_END, table + more)
+}
+
+fn __freeFile() -> Int {
+    var fd = 0
+    let count = (__word(__FILES_END) - __word(__FILES)) / 64
+    while fd < count && __word(__word(__FILES) + 64 * fd) != 0 { fd += 1 }
+    if fd == count { __moreFiles() }
+    return fd
+}
+
+fn __newFile(fd: Int, handle: Int, flags: Int) -> Int {
+    let entry = __word(__FILES) + 64 * fd
+    var kind = 3
+    if __low(__win(__GetFileType, handle, 0, 0, 0)) == 1 { kind = 1 } else if __works(__win(__GetConsoleMode, handle, __ABOUT, 0, 0)) { kind = 2 }
+    __store(entry, kind)
+    __store(entry + 8, handle)
+    __store(entry + 24, flags)
+    return fd
+}
+
+fn __winOpen(path: Int, flags: Int) -> Int {
+    if __isNamed(path, "/dev/null") {
+        let fd = __freeFile()
+        __store(__word(__FILES) + 64 * fd, 7)
+        return fd
+    }
+    if flags % 4 == 0 && __byte(path) == 47 && __byte(path + 1) == 101 {
+        let known = __winKnown(path)
+        if known != -2 { return known }
+    }
+    if __isNamed(path, "/proc/self/exe") {
+        __win(__GetModuleFileNameW, 0, __WIDE, 32000, 0)
+        return __winOpenWide(flags)
+    }
+    return if __winPath(path, __WIDE) { __winOpenWide(flags) } else { -22 }
+}
+
+fn __winOpenWide(flags: Int) -> Int {
+    let way = flags % 4
+    var rights = if way == 0 { 2147483648 } else if way == 1 { 1073741824 } else { 3221225472 }
+    if __and(flags, 2097152) != 0 { rights = 0 }
+    let made = __and(flags, 64) != 0
+    let new = if made && __and(flags, 128) != 0 { 1 } else if __and(flags, 512) != 0 { if made { 2 } else { 5 } } else if made { 4 } else { 3 }
+    // Others can read, write, rename and remove it meanwhile, as on Linux. A folder needs 33554432.
+    __store(__CALL + 32, new)
+    __store(__CALL + 40, 33554432 + 128 + if __and(flags, 131072) != 0 { 2097152 } else { 0 })
+    __store(__CALL + 48, 0)
+    __store(__CALL, __WIDE)
+    __store(__CALL + 8, rights)
+    __store(__CALL + 16, 7)
+    __store(__CALL + 24, 0)
+    let handle = __winMore(__CreateFileW, 7)
+    if handle == -1 {
+        let code = __winError()
+        let kind = __low(__win(__GetFileAttributesW, __WIDE, 0, 0, 0))
+        if kind != 4294967295 && __and(kind, 16) != 0 {
+            if code == -13 && way != 0 { return -21 }
+            if code == -17 || code == -2 { return -17 }
+        }
+        return code
+    }
+    let fd = __newFile(__freeFile(), handle, flags)
+    let entry = __word(__FILES) + 64 * fd
+    if __word(entry) != 1 { return fd }
+    if !__works(__win(__GetFileInformationByHandle, handle, __ABOUT, 0, 0)) { return __refusedFile(fd, __winError()) }
+    let kind = __number32(__ABOUT)
+    if __and(kind, 1024) != 0 && __and(flags, 131072) != 0 { return __refusedFile(fd, -40) }
+    if __and(kind, 16) != 0 && way != 0 { return __refusedFile(fd, -21) }
+    if __and(kind, 16) != 0 { __store(entry, 5) } else if __and(flags, 65536) != 0 { return __refusedFile(fd, -20) }
+    return fd
+}
+
+fn __refusedFile(fd: Int, code: Int) -> Int {
+    __winClose(fd)
+    return code
+}
+
+fn __isNamed(path: Int, name: Int) -> Bool {
+    let n = __word(name)
+    return __differ(path, name + 24, n) == n && __byte(path + n) == 0
+}
+
+fn __winClose(fd: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    let handle = __word(entry + 8)
+    let kind = __word(entry)
+    if kind == 4 && __word(entry + 40) != 0 { __winWatch(__word(entry + 40) - 1, 2, fd, 0) }
+    if __word(entry + 32) != 0 { __winUnmap(__word(entry + 32), __word(entry + 48)) }
+    for i in 0..8 { __store(entry + 8 * i, 0) }
+    return if handle == 0 { 0 } else if kind == 4 { __winLeave(handle) } else { __done(__win(__CloseHandle, handle, 0, 0, 0)) }
+}
+
+// A file is read and written at a place that we keep ourselves, so reading elsewhere does not move it.
+fn __winPlace(place: Int) -> Int {
+    __store(__PLACE, 0)
+    __store(__PLACE + 8, 0)
+    __store(__PLACE + 16, place)
+    __store(__PLACE + 24, 0)
+    return __PLACE
+}
+
+fn __winRead(fd: Int, p: Int, n: Int, place: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    let kind = __word(entry)
+    if kind == 7 { return 0 }
+    if kind == 5 { return -21 }
+    if kind == 4 { return __winTake(fd, p, n, 0, 0, 0) }
+    if kind == 6 {
+        let at = if place >= 0 { place } else { __word(entry + 16) }
+        let size = __max(0, __min(n, __word(entry + 40) - at))
+        __copy(p, __word(entry + 32) + at, size)
+        if place < 0 { __store(entry + 16, at + size) }
+        return size
+    }
+    if kind != 1 && place >= 0 { return -29 }
+    if kind == 2 { return __winLine(entry, p, n) }
+    let size = __min(n, 1073741824)
+    __touch(p, size)
+    let from = if place >= 0 { place } else { __word(entry + 16) }
+    __store(__COUNT, 0)
+    __store(__CALL + 32, if kind == 1 && from >= 0 { __winPlace(from) } else { 0 })
+    if __winFour(__ReadFile, __word(entry + 8), p, size, __COUNT, 5) == 0 {
+        // The end of a file, or of a pipe whose other end is closed
+        let code = __low(__win(__GetLastError, 0, 0, 0, 0))
+        return if code == 38 || code == 109 { 0 } else if code == 5 { -9 } else { __winError() }
+    }
+    let got = __number32(__COUNT)
+    if kind == 1 && place < 0 && from >= 0 { __store(entry + 16, from + got) }
+    return got
+}
+
+fn __winWrite(fd: Int, p: Int, n: Int, place: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    let kind = __word(entry)
+    if kind == 7 {
+        if fd == 2 { __winKeep(p, n) }
+        return n
+    }
+    if kind == 5 || kind == 6 { return -9 }
+    if kind == 4 { return __winSend(fd, p, n, 0, 0, 0) }
+    if kind != 1 && place >= 0 { return -29 }
+    if kind == 2 { return __winShow(__word(entry + 8), p, n) }
+    let size = __min(n, 1073741824)
+    __touch(p, size)
+    // The place -1 is the end of the file, whoever else writes there.
+    let adds = __and(__word(entry + 24), 1024) != 0
+    let from = if adds { -1 } else if place >= 0 { place } else { __word(entry + 16) }
+    __store(__COUNT, 0)
+    __store(__CALL + 32, if kind == 1 && (adds || from >= 0) { __winPlace(from) } else { 0 })
+    if __winFour(__WriteFile, __word(entry + 8), p, size, __COUNT, 5) == 0 {
+        let code = __winError()
+        return if code == -13 { -9 } else { code }
+    }
+    let done = __number32(__COUNT)
+    if kind == 1 && place < 0 && from >= 0 { __store(entry + 16, from + done) }
+    return done
+}
+
+// A console takes UTF-16. So nothing depends on which characters it is set to.
+fn __winShow(handle: Int, p: Int, n: Int) -> Int {
+    var size = __min(n, 16384)
+    // Not in the middle of a character
+    if size < n { while size > 1 && __byte(p + size) / 64 == 2 { size -= 1 } }
+    let units = __utf16Of(p, size, __WIDE, 32000)
+    __store(__CALL + 32, 0)
+    var done = 0
+    while done < units {
+        __store(__COUNT, 0)
+        __store(__CALL + 32, 0)
+        if __winFour(__WriteConsoleW, handle, __WIDE + 2 * done, units - done, __COUNT, 5) == 0 { return __winError() }
+        done += __max(1, __number32(__COUNT))
+    }
+    return size
+}
+
+// A line that somebody has typed waits with the console until all of it is read.
+fn __winLine(entry: Int, p: Int, n: Int) -> Int {
+    if __word(entry + 32) == 0 {
+        __store(entry + 48, 65536)
+        __store(entry + 32, __winMemory(0, 65536))
+        __store(entry + 40, 0)
+        __store(entry + 16, 0)
+    }
+    let text = __word(entry + 32)
+    if __word(entry + 16) == __word(entry + 40) {
+        __store(__COUNT, 0)
+        __store(__CALL + 32, 0)
+        if __winFour(__ReadConsoleW, __word(entry + 8), __WIDE, 16384, __COUNT, 5) == 0 { return __winError() }
+        __store(entry + 40, __utf8Of(__WIDE, __number32(__COUNT), text, 65536))
+        __store(entry + 16, 0)
+        // Ctrl and Z at the start of a line are the end of the input.
+        if __word(entry + 40) > 0 && __byte(text) == 26 { __store(entry + 40, 0) }
+    }
+    let size = __min(n, __word(entry + 40) - __word(entry + 16))
+    __copy(p, text + __word(entry + 16), size)
+    __store(entry + 16, __word(entry + 16) + size)
+    return size
+}
+
+fn __winSize(entry: Int) -> Int {
+    if __word(entry) == 6 { return __word(entry + 40) }
+    if !__works(__win(__GetFileInformationByHandle, __word(entry + 8), __ABOUT, 0, 0)) { return -1 }
+    return 4294967296 * __number32(__ABOUT + 32) + __number32(__ABOUT + 36)
+}
+
+fn __winSeek(fd: Int, place: Int, from: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    if __word(entry) != 1 && __word(entry) != 6 || __word(entry + 16) < 0 { return -29 }
+    let to = place + if from == 1 { __word(entry + 16) } else if from == 2 { __winSize(entry) } else { 0 }
+    if to < 0 { return -22 }
+    __store(entry + 16, to)
+    return to
+}
+
+// What Linux says about a file, in its form
+fn __winAbout(fd: Int, to: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    for i in 0..18 { __store(to + 8 * i, 0) }
+    let kind = __word(entry)
+    __store(to + 16, 1)
+    __store(to + 24, if kind == 3 { 4480 } else if kind == 4 { 49536 } else if kind == 6 { 33060 } else { 8576 })
+    if kind == 6 { __store(to + 48, __word(entry + 40)) }
+    if kind != 1 && kind != 5 { return 0 }
+    if !__works(__win(__GetFileInformationByHandle, __word(entry + 8), __ABOUT, 0, 0)) { return __winError() }
+    let about = __number32(__ABOUT)
+    __store(to, __number32(__ABOUT + 28) + 1)
+    __store(to + 8, 4294967296 * __number32(__ABOUT + 44) + __number32(__ABOUT + 48))
+    __store(to + 16, __number32(__ABOUT + 40))
+    let rights = if __and(about, 1) != 0 { 292 } else { 420 }
+    __store(to + 24, if __and(about, 1024) != 0 && __and(__word(entry + 24), 131072) != 0 { 41471 } else if __and(about, 16) != 0 { 16877 } else { 32768 + rights })
+    __store(to + 48, 4294967296 * __number32(__ABOUT + 32) + __number32(__ABOUT + 36))
+    __store(to + 56, 4096)
+    __winTime(__ABOUT + 12, to + 72)
+    __winTime(__ABOUT + 20, to + 88)
+    __winTime(__ABOUT + 20, to + 104)
+    return 0
+}
+
+fn __winStat(path: Int, to: Int, itself: Bool) -> Int {
+    // Without any right to its contents
+    let fd = __winOpenedFor(path, itself)
+    if fd < 0 { return fd }
+    let code = __winAbout(fd, to)
+    __winClose(fd)
+    return code
+}
+
+fn __winOpenedFor(path: Int, itself: Bool) -> Int {
+    if !__winPath(path, __WIDE) { return -22 }
+    __store(__CALL + 32, 3)
+    __store(__CALL + 40, 33554432 + if itself { 2097152 } else { 0 })
+    __store(__CALL + 48, 0)
+    __store(__CALL, __WIDE)
+    __store(__CALL + 8, 128)
+    __store(__CALL + 16, 7)
+    __store(__CALL + 24, 0)
+    let handle = __winMore(__CreateFileW, 7)
+    if handle == -1 { return __winError() }
+    return __newFile(__freeFile(), handle, if itself { 131072 } else { 0 })
+}
+
+fn __winControl(fd: Int, what: Int, value: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    if what == 4 { __store(entry + 24, __word(entry + 24) - __and(__word(entry + 24), 2048) + __and(value, 2048)) }
+    if what != 0 && what != 1030 { return 0 }
+    return __winCopy(fd, __freeFile())
+}
+
+// The same file under this number, too, in the place of what had it before
+fn __winSame(fd: Int, to: Int) -> Int {
+    if fd == to { return to }
+    if __fileAt(to) != 0 { __winClose(to) }
+    return __winCopy(fd, to)
+}
+
+fn __winCopy(fd: Int, next: Int) -> Int {
+    let from = __word(__FILES) + 64 * fd
+    let own = __win(__GetCurrentProcess, 0, 0, 0, 0)
+    __store(__CALL + 32, 0)
+    __store(__CALL + 40, 0)
+    __store(__CALL + 48, 2)
+    if __winFour(__DuplicateHandle, own, __word(from + 8), own, __COUNT, 7) == 0 { return __winError() }
+    let to = __word(__FILES) + 64 * next
+    __store(to, __word(from))
+    __store(to + 8, __word(__COUNT))
+    __store(to + 16, __word(from + 16))
+    __store(to + 24, __word(from + 24))
+    return next
+}
+
+// A lock of Windows keeps others from reading what it covers. So it covers a byte where no file reaches.
+fn __winLock(fd: Int, kind: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    let place = __winPlace(4611686018427387904)
+    if kind % 8 >= 4 && kind / 8 == 1 || kind == 8 {
+        __store(__CALL + 32, place)
+        __winFour(__UnlockFileEx, __word(entry + 8), 0, 1, 0, 5)
+        return 0
+    }
+    __store(__CALL + 32, 0)
+    __store(__CALL + 40, place)
+    if __winFour(__LockFileEx, __word(entry + 8), (if kind % 4 == 2 { 2 } else { 0 }) + if kind >= 4 { 1 } else { 0 }, 0, 1, 6) != 0 { return 0 }
+    return if __low(__win(__GetLastError, 0, 0, 0, 0)) == 33 { -11 } else { __winError() }
+}
+
+// A folder needs none of this there, and a file that is only read has nothing to bring to the disk.
+fn __winSync(fd: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    if __word(entry) != 1 || __word(entry + 24) % 4 == 0 { return 0 }
+    return __done(__win(__FlushFileBuffers, __word(entry + 8), 0, 0, 0))
+}
+
+fn __winResize(fd: Int, size: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    if __word(entry + 24) % 4 == 0 { return -22 }
+    __store(__ABOUT, size)
+    return __done(__win(__SetFileInformationByHandle, __word(entry + 8), 6, __ABOUT, 8))
+}
+
+fn __winReserve(fd: Int, size: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    return if __winSize(entry) >= size { 0 } else { __winResize(fd, size) }
+}
+
+// ---- Names ----
+
+fn __winNamed(function: Int, path: Int) -> Int {
+    if !__winPath(path, __WIDE) { return -22 }
+    return __done(__win(function, __WIDE, 0, 0, 0))
+}
+
+fn __winRename(n: Int, from: Int, to: Int) -> Int {
+    if !__winPath(from, __WIDE_MORE) || !__winPath(to, __WIDE) { return -22 }
+    if n == 86 { return __done(__win(__CreateHardLinkW, __WIDE, __WIDE_MORE, 0, 0)) }
+    let units = __low(__win(__GetFullPathNameW, __WIDE, 32000, __WIDE_END + 20, 0))
+    __store(__WIDE_END + 8, 0)
+    __store32(__WIDE_END + 16, 2 * units)
+    let code = __winChange(__WIDE_MORE, 22, 3, 22 + 2 * units)
+    return if code == -95 { __done(__win(__MoveFileExW, __WIDE_MORE, __WIDE, 9, 0)) } else { code }
+}
+
+fn __winDelete(path: Int) -> Int { return if __winPath(path, __WIDE) { __winDeleteWide() } else { -22 } }
+
+fn __winDeleteWide() -> Int {
+    let about = __low(__win(__GetFileAttributesW, __WIDE, 0, 0, 0))
+    if about != 4294967295 && __and(about, 1040) == 16 { return -21 }
+    let code = __winChange(__WIDE, 21, 19, 4)
+    return if code == -95 { __done(__win(__DeleteFileW, __WIDE, 0, 0, 0)) } else { code }
+}
+
+// Change the name of a file while others have it open, as on Linux: they keep the old file, and its name is
+// free at once. Disks with another form than that of Windows itself answer with -95.
+fn __winChange(path: Int, what: Int, flags: Int, size: Int) -> Int {
+    __store(__CALL + 32, 3)
+    __store(__CALL + 40, 35651584)
+    __store(__CALL + 48, 0)
+    __store(__CALL, path)
+    __store(__CALL + 8, 65536)
+    __store(__CALL + 16, 7)
+    __store(__CALL + 24, 0)
+    let handle = __winMore(__CreateFileW, 7)
+    if handle == -1 { return __winError() }
+    __store32(__WIDE_END, flags)
+    var code = 0
+    if !__works(__win(__SetFileInformationByHandle, handle, what, __WIDE_END, size)) {
+        let reason = __low(__win(__GetLastError, 0, 0, 0, 0))
+        code = if reason == 1 || reason == 50 || reason == 87 || reason == 120 { -95 } else { __winError() }
+    }
+    __win(__CloseHandle, handle, 0, 0, 0)
+    return code
+}
+
+fn __store32(at: Int, value: Int) {
+    var rest = value
+    for i in 0..4 {
+        __writeByte(at + i, rest % 256)
+        rest = rest / 256
+    }
+}
+
+fn __winAccess(path: Int, what: Int) -> Int {
+    if !__winPath(path, __WIDE) { return -22 }
+    let about = __low(__win(__GetFileAttributesW, __WIDE, 0, 0, 0))
+    if about == 4294967295 { return __winError() }
+    return if what == 2 && __and(about, 17) == 1 { -13 } else { 0 }
+}
+
+// The only right that a file itself has there is that it can be changed.
+fn __winRights(path: Int, mode: Int) -> Int {
+    if !__winPath(path, __WIDE) { return -22 }
+    let about = __low(__win(__GetFileAttributesW, __WIDE, 0, 0, 0))
+    if about == 4294967295 { return __winError() }
+    if __and(about, 16) != 0 { return 0 }
+    return __done(__win(__SetFileAttributesW, __WIDE, about - __and(about, 1) + if __and(mode, 128) == 0 { 1 } else { 0 }, 0, 0))
+}
+
+// Where the program itself stands
+fn __winProgram(to: Int, room: Int) -> Int {
+    let units = __low(__win(__GetModuleFileNameW, 0, __WIDE, 32000, 0))
+    return __winSlashes(to, __utf8Of(__WIDE, units, to, room))
+}
+
+// Where a link leads, as a whole path. Junctions are links, too.
+fn __winLink(path: Int, to: Int, room: Int) -> Int {
+    if !__winPath(path, __WIDE) { return -22 }
+    let about = __low(__win(__GetFileAttributesW, __WIDE, 0, 0, 0))
+    if about == 4294967295 { return __winError() }
+    if __and(about, 1024) == 0 { return -22 }
+    let fd = __winOpenedFor(path, false)
+    if fd < 0 { return fd }
+    let units = __low(__win(__GetFinalPathNameByHandleW, __word(__fileAt(fd) + 8), __WIDE, 32000, 0))
+    __winClose(fd)
+    // In front of the path stand four characters that only Windows needs.
+    return if units < 5 || units >= 32000 { -2 } else { __winSlashes(to, __utf8Of(__WIDE + 8, units - 4, to, room)) }
+}
+
+fn __winFolder(to: Int, room: Int) -> Int {
+    let units = __low(__win(__GetCurrentDirectoryW, 32000, __WIDE, 0, 0))
+    let n = __winSlashes(to, __utf8Of(__WIDE, units, to, room - 1))
+    __writeByte(to + n, 0)
+    return n + 1
+}
+
+fn __winSlashes(at: Int, n: Int) -> Int {
+    for i in 0..n { if __byte(at + i) == 92 { __writeByte(at + i, 47) } }
+    return n
+}
+
+fn __winSpace(path: Int, to: Int) -> Int {
+    if !__winPath(path, __WIDE) { return -22 }
+    // A file stands for its folder.
+    let about = __low(__win(__GetFileAttributesW, __WIDE, 0, 0, 0))
+    if about == 4294967295 { return __winError() }
+    if __and(about, 16) == 0 {
+        var end = __WIDE
+        var last = __WIDE
+        while __number16(end) != 0 {
+            if __number16(end) == 92 || __number16(end) == 47 { last = end }
+            end += 2
+        }
+        if last == __WIDE { __writeByte(last, 46) }
+        __writeByte(last + 2, 0)
+        __writeByte(last + 3, 0)
+    }
+    if !__works(__win(__GetDiskFreeSpaceExW, __WIDE, __ABOUT, __ABOUT + 8, __ABOUT + 16)) { return __winError() }
+    __store(to + 8, 1)
+    __store(to + 16, __word(__ABOUT + 8))
+    __store(to + 24, __word(__ABOUT + 16))
+    __store(to + 32, __word(__ABOUT))
+    __store(to + 72, 1)
+    return 0
+}
+
+// The path of a name in an open folder
+fn __winInside(fd: Int, name: Int) -> Bool {
+    let entry = __fileAt(fd)
+    if entry == 0 { return false }
+    let units = __low(__win(__GetFinalPathNameByHandleW, __word(entry + 8), __WIDE, 32000, 0))
+    var n = 0
+    while __byte(name + n) != 0 { n += 1 }
+    __writeByte(__WIDE + 2 * units, 92)
+    __writeByte(__WIDE + 2 * units + 1, 0)
+    return units > 0 && units < 32000 && __utf16Of(name, n + 1, __WIDE + 2 * units + 2, 600) > 0
+}
+
+// The next names of a folder, as Linux gives them. A name can be longer in UTF-8, so Windows gets less room.
+fn __winList(fd: Int, to: Int, room: Int) -> Int {
+    let entry = __fileAt(fd)
+    if entry == 0 { return -9 }
+    if __word(entry) != 5 { return -20 }
+    if !__works(__win(__GetFileInformationByHandleEx, __word(entry + 8), 14, __WIDE, __min(65536, room / 3 * 2))) {
+        return if __low(__win(__GetLastError, 0, 0, 0, 0)) == 18 { 0 } else { __winError() }
+    }
+    var from = __WIDE
+    var at = to
+    var more = true
+    while more {
+        let n = __utf8Of(from + 68, __number32(from + 60) / 2, at + 19, to + room - at - 20)
+        let size = n + 20
+        __store(at, 0)
+        __store(at + 8, 0)
+        __writeByte(at + 16, size % 256)
+        __writeByte(at + 17, size / 256)
+        __writeByte(at + 18, if __and(__number32(from + 56), 16) != 0 { 4 } else { 8 })
+        __writeByte(at + 19 + n, 0)
+        at += size
+        let step = __number32(from)
+        more = step != 0
+        from += step
+    }
+    return at - to
+}
+
+// ---- Tests ----
+
+// No process can split in two there. So a test runs in the same program started once more, which finds the
+// number of its test in a variable. Both have some memory in common, first the page of __TEST_MARK and then
+// the numbers of __RUN_NUMBERS.
+fn __winForkTest(seconds: Int, quiet: Bool) -> Int {
+    let size = 64 + 8 * __mostNumbers()
+    let row = __word(__RUN_NUMBERS)
+    if __word(__TEST_SHARED) == 0 { __winShareTest(4096 + size) }
+    let page = __word(__TEST_SHARED)
+    let turn = __word(__TEST_TURN) + 1
+    __store(__TEST_MARK, page)
+    if __word(__TEST_OWN) == turn {
+        __store(__RUN_NUMBERS, page + 4096)
+        return -1
+    }
+    if __word(__TEST_OWN) != 0 { return 0 }
+    for i in 0..512 { __store(page + 8 * i, 0) }
+    if row != 0 { __copy(page + 4096, row, size) }
+    let line = __join(__join(__intText(turn), " "), __intText(__word(__TEST_HANDLE)))
+    __wideText("DUORYN_TEST", __WIDE)
+    __wideText(line, __WIDE_MORE)
+    // Without it the other process would start one more, and so on.
+    if !__works(__win(__SetEnvironmentVariableW, __WIDE, __WIDE_MORE, 0, 0)) { __fail("cannot start another process\n") }
+    __win(__GetModuleFileNameW, 0, __WIDE, 32000, 0)
+    let nowhere = if quiet { __winNowhere() } else { 0 }
+    let result = __winRun(__win(__GetCommandLineW, 0, 0, 0, 0), nowhere, seconds * 1000)
+    if quiet { __win(__CloseHandle, nowhere, 0, 0, 0) }
+    if row != 0 { __copy(row, page + 4096, size) }
+    if __byte(page + 64) != 0 { __removeFolder(page + 64) }
+    return if result == 0 && __word(page) != 1 { 256 } else { result }
+}
+
+// Everything written there is gone. The 1 lets other processes have it.
+fn __winNowhere() -> Int {
+    __wideText("NUL", __WIDE_MORE)
+    __store(__ABOUT, 24)
+    __store(__ABOUT + 8, 0)
+    __store(__ABOUT + 16, 1)
+    __store(__CALL + 32, 3)
+    __store(__CALL + 40, 0)
+    __store(__CALL + 48, 0)
+    __store(__CALL, __WIDE_MORE)
+    __store(__CALL + 8, 3221225472)
+    __store(__CALL + 16, 3)
+    __store(__CALL + 24, __ABOUT)
+    return __winMore(__CreateFileW, 7)
+}
+
+// Start the program at __WIDE and wait for its end, with this file as its input, output and for its errors when it is
+// not 0. The result is that of Linux: 256 times the status, or a signal.
+fn __winRun(line: Int, file: Int, millis: Int) -> Int {
+    for i in 0..13 { __store(__STARTING + 8 * i, if i < 10 { 0 } else { file }) }
+    __store(__STARTING, 104)
+    if file != 0 { __store32(__STARTING + 60, 256) }
+    for i in 5..8 { __store(__CALL + 8 * i, 0) }
+    __store(__CALL + 32, 1)
+    __store(__CALL + 64, __STARTING)
+    __store(__CALL + 72, __STARTING + 112)
+    if __winFour(__CreateProcessW, __WIDE, line, 0, 0, 10) == 0 { __fail("cannot start another process\n") }
+    let process = __word(__STARTING + 112)
+    let ended = __low(__win(__WaitForSingleObject, process, millis, 0, 0)) == 0
+    if !ended {
+        __win(__TerminateProcess, process, 1, 0, 0)
+        __win(__WaitForSingleObject, process, 4294967295, 0, 0)
+    }
+    __win(__GetExitCodeProcess, process, __COUNT, 0, 0)
+    __win(__CloseHandle, process, 0, 0, 0)
+    __win(__CloseHandle, __word(__STARTING + 120), 0, 0, 0)
+    let status = __number32(__COUNT)
+    return if !ended { 14 } else if status > 255 { 11 } else { 256 * status }
+}
+
+// Memory in common with the processes of the tests. They get its handle behind the number of their test.
+fn __winShareTest(size: Int) {
+    __wideText("DUORYN_TEST", __WIDE)
+    let units = __low(__win(__GetEnvironmentVariableW, __WIDE, __WIDE_MORE, 100, 0))
+    var number = 0
+    for i in 0..units {
+        let digit = __number16(__WIDE_MORE + 2 * i)
+        if digit == 32 {
+            __store(__TEST_OWN, number)
+            number = 0
+        } else { number = 10 * number + digit - 48 }
+    }
+    if units == 0 {
+        // The 1 lets other processes have the handle.
+        __store(__ABOUT, 24)
+        __store(__ABOUT + 8, 0)
+        __store(__ABOUT + 16, 1)
+        __store(__CALL + 32, size)
+        __store(__CALL + 40, 0)
+        number = __winFour(__CreateFileMappingW, -1, __ABOUT, 4, 0, 6)
+    }
+    __store(__TEST_HANDLE, number)
+    __store(__CALL + 32, 0)
+    __store(__CALL, number)
+    __store(__CALL + 8, 2)
+    __store(__CALL + 16, 0)
+    __store(__CALL + 24, 0)
+    let page = __winMore(__MapViewOfFile, 5)
+    if page == 0 { __fail("cannot allocate test state\n") }
+    __store(__TEST_SHARED, page)
+}
+
+fn __wideText(text: Int, to: Int) {
+    let n = __utf16Of(__addr(text, 0), __word(text), to, 16000)
+    __writeByte(to + 2 * n, 0)
+    __writeByte(to + 2 * n + 1, 0)
+}
+
+fn __winTellTest(name: Int, status: Int) {
+    __store(__TEST_TURN, __word(__TEST_TURN) + 1)
+    __store(__RUN_NUMBERS, 0)
+    if __word(__TEST_OWN) == 0 { __tellTest(name, status) }
+}
+
+// ---- Starting the program that the compiler has just built ----
+
+fn __winLaunch(image: Int, skip: Int) {
+    let status = __winImage(image, skip)
+    __quit(if status % 256 == 0 { status / 256 } else { 128 + status })
+}
+
+fn __winTestImage(image: Int) -> Int { return __winImage(image, __argc()) }
+
+// Run it from the folder for temporary files, with the arguments from there on, and delete it again.
+fn __winImage(image: Int, skip: Int) -> Int {
+    let units = __low(__win(__GetTempPathW, 32000, __WIDE, 0, 0))
+    __wideText(__join(__join("duoryn-", __intText(__winSys(39, 0, 0, 0, 0, 0, 0))), ".exe"), __WIDE + 2 * units)
+    let fd = __winOpenWide(577)
+    if fd < 0 { __fail("cannot create temporary executable, use build -o\n") }
+    __writeImage(fd, image)
+    __winClose(fd)
+    var line = "duoryn-run"
+    for i in skip..__argc() { line = __join(__join(line, " "), __winQuoted(__arg(i))) }
+    let wide = __winMemory(0, 2 * __word(line) + 2)
+    let n = __utf16Of(__addr(line, 0), __word(line), wide, __word(line))
+    __writeByte(wide + 2 * n, 0)
+    let status = __winRun(wide, 0, 4294967295)
+    __winDeleteWide()
+    return status
+}
+
+// An argument in the form that __windowsGiven takes apart again
+fn __winQuoted(text: Int) -> Int {
+    let n = __word(text)
+    let out = __bytes(2 * n + 2, 34)
+    var at = 1
+    var slashes = 0
+    for i in 0..n {
+        let b = __byte(__addr(text, i))
+        // Each backslash in front of a quotation mark counts twice, and the mark gets one more.
+        if b == 34 {
+            for _ in 0..slashes + 1 {
+                __writeByte(__addr(out, at), 92)
+                at += 1
+            }
+        }
+        slashes = if b == 92 { slashes + 1 } else { 0 }
+        __writeByte(__addr(out, at), b)
+        at += 1
+    }
+    for _ in 0..slashes {
+        __writeByte(__addr(out, at), 92)
+        at += 1
+    }
+    return __take(out, at + 1)
+}

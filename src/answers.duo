@@ -289,7 +289,7 @@ fn leftOut(start: Int) -> Bool uses workspace, console {
     }
     let open = blockAround(start, last)
     if open > 0 {
-        if named(token(start), "for") { unknownVariable(token(start + 1)) }
+        if named(token(start), "for") { namesOfLoop(start) }
         unknownParts(open)
         workSet(2, open)
         let _ = block(locals())
@@ -357,7 +357,7 @@ fn onlyBlocks(start: Int, last: Int) uses workspace, console {
     workSet(slot, first)
     workSet(slot + 1, label())
     workSet(slot + 2, label())
-    if named(token(start), "for") { unknownVariable(token(start + 1)) }
+    if named(token(start), "for") { namesOfLoop(start) }
     workSet(2, open)
     let _ = block(locals())
     workSet(60, workGet(60) - 1)
@@ -382,6 +382,12 @@ fn blockAround(start: Int, last: Int) -> Int uses workspace {
 // A type that nobody knows is a record without fields. No record of a program
 // can have its name.
 fn nameless() -> Int uses workspace { return symbol("fn") }
+
+// The one or two names behind a for.
+fn namesOfLoop(start: Int) uses workspace, console {
+    unknownVariable(token(start + 1))
+    if token(start + 2) == 44 { unknownVariable(token(start + 3)) }
+}
 
 fn unknownVariable(id: Int) uses workspace, console {
     if id >= 1120000 && lookup(id) == 0 {
@@ -443,7 +449,7 @@ fn meantBy(what: Int, t: Int, id: Int, at: Int) -> Int uses workspace {
             return variantOf(e, id)
         }
         MEMBER {
-            if !callAt(at) || fieldWithFunction(t, id) { return fieldOf(t, id) }
+            if !callAt(at) || fieldWithFunction(t, id) { return fieldOf(t, plainName(id)) }
             if holdsFunction(id) { return variableBefore(id, at) }
             return functionPlace(functionOf(t, id, at))
         }
@@ -933,6 +939,7 @@ fn offerOperations(family: Text) uses workspace {
 fn offerVariants(e: Int) uses workspace {
     for v in 0..workGet(e + 2) { offer(spelling(variantName(e, v)), 20, variantText(e, v), 0, "") }
     if workGet(e) == 9 { offer("from", 2, spelling(workGet(e + 1)) + ".from(text: Text) -> Option<" + spelling(workGet(e + 1)) + ">", 1, "") }
+    if workGet(e) == 9 { offer("all", 5, spelling(workGet(e + 1)) + ".all: List<" + spelling(workGet(e + 1)) + ">", 1, "") }
 }
 
 // The start of an arm.
@@ -960,7 +967,7 @@ fn offerWords(words: Text) uses workspace { for word in words.split(" ") { offer
 fn offerTypes(at: Int) uses workspace, console {
     for name in ["Int", "Bool", "Text", "Bytes", "Float", "List", "Option", "Result", "Map"] { offer(name, 7, "", 3, "") }
     let first = declarationStart(fileAt(begin(at)), at)
-    if declares(token(first)) == 1 && token(first + 2) == 60 {
+    if declares(token(first)) > 0 && token(first + 2) == 60 {
         for i in first + 3..closing(first + 2, 60, 62) - 1 { if token(i) >= 1120000 { offer(nameAt(i), 25, "", 0, "") } }
     }
     offerDeclarations(at, true)

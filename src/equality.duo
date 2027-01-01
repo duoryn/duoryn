@@ -157,7 +157,7 @@ fn emptyOperand(t: Int) -> Int uses workspace, console {
 // of a comparison, or -1. The number alone decides then. A variable can have the name of the
 // enum.
 fn bareVariant(t: Int, at: Int) -> Int uses workspace {
-    if kind(t) != 8 || token(at) < 1120000 || lookup(token(at)) != 0 || trueName(token(at)) != workGet(t + 1) || token(at + 1) != 46 { return -1 }
+    if kind(t) != 8 || token(at) < 1120000 || lookup(token(at)) != 0 || trueName(token(at)) != nameOf(t) || token(at + 1) != 46 { return -1 }
     let after = token(at + 3)
     if after == 46 || after == 91 || after == 40 || precedence(after) > 3 { return -1 }
     for v in 0..workGet(t + 2) { if variantName(t, v) == plainName(token(at + 2)) { return if workGet(variantValues(t, v)) == 0 { v } else { -1 } } }

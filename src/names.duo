@@ -102,6 +102,7 @@ fn readNames(file: Int) uses workspace, files, console {
 
 fn declareName(file: Int, at: Int, what: Int, hidden: Bool) uses workspace, console {
     let id = token(at)
+    if what > 2 && token(at + 1) == 60 { workSet(HAS_OPEN_TYPES, 1) }
     let p = noteSpace(7)
     let before = workGet(id + 6)
     workSet(p, before)
@@ -669,10 +670,10 @@ fn markVariables(first: Int, last: Int) uses workspace {
 // Whether a name can only be a type: in a header, behind let x: or among the
 // types of a call, and in front of the fields of a record.
 fn typeHere(at: Int, open: Bool) -> Bool uses workspace {
-    if !open || token(at + 3) == 123 && token(at + 5) == 58 { return true }
+    if !open || token(at + 3) == 123 && token(at + 5) == 58 || token(at + 3) == 60 && typesOpen(at + 3) { return true }
     var i = at - 1
     while token(i) >= 1120000 || token(i) == 60 || token(i) == 62 || token(i) == 44 || token(i) == 46 {
-        if token(i) == 60 && typesHere(i) { return true }
+        if token(i) == 60 && typesOpen(i) { return true }
         i -= 1
     }
     return token(i) == 58 && (named(token(i - 2), "let") || named(token(i - 2), "var"))
@@ -707,7 +708,29 @@ fn qualified(file: Int, at: Int, first: Int, open: Bool) -> Int uses workspace, 
 
 // Whether < at a token opens the types of a call, as in readAll<User>(text) or in
 // None<fn(Int) -> Text>().
-fn typesHere(at: Int) -> Bool uses workspace {
+fn typesHere(at: Int) -> Bool uses workspace { return token(behindTypes(at)) == 40 }
+
+// The same also for the types of a record or an enum, as in Queue<Int> { } and Tree<Int>.Leaf.
+fn typesOpen(at: Int) -> Bool uses workspace {
+    let next = token(behindTypes(at))
+    return next == 40 || next == 123 || next == 46
+}
+
+// The token in front of the < that belongs to > at a token.
+fn beforeTypes(at: Int) -> Int uses workspace {
+    var i = at
+    var depth = 1
+    while depth > 0 && i > 0 {
+        i -= 1
+        if token(i) == 62 { depth += 1 }
+        if token(i) == 60 { depth -= 1 }
+    }
+    return i - 1
+}
+
+// The token behind the > that belongs to < at a token, or this token itself when no types stand
+// between them.
+fn behindTypes(at: Int) -> Int uses workspace {
     var i = at + 1
     var depth = 1
     // The open parentheses of the types of functions.
@@ -719,7 +742,7 @@ fn typesHere(at: Int) -> Bool uses workspace {
         if token(i) == 62 { depth -= 1 }
         i += 1
     }
-    return depth == 0 && token(i) == 40
+    return if depth == 0 { i } else { at }
 }
 
 // The entry for a name on its own, behind a dot or before a colon. Fields and

@@ -136,7 +136,7 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `result.isOk() -> Bool`, `result.isErr() -> Bool` | Whether it went well |
 | `option.getOr(other: T) -> T`, `result.getOr(other: T) -> T` | The value, or the other one. That is worked out only when it is needed. |
 | `option.map(item => value) -> Option<V>`, `result.map(item => value) -> Result<V>` | The same with a value worked out from the one inside. `None` and an error stay as they are. |
-| `color.name -> Text` | The name of the variant. `Color.from(text)` finds a variant without values by its name and returns an `Option`. |
+| `color.name -> Text` | The name of the variant. `Color.from(text)` finds a variant without values by its name and returns an `Option`, and `Color.all` is a `List<Color>` of all variants without values. |
 
 ## JSON
 
@@ -158,6 +158,7 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `exitProgram(status: Int) uses console` | Ends the process with this status from 0 to 255. 0 says that all went well. |
 | `arg(i: Int) -> Text uses args`, `tryArg(i: Int) -> Result<Text> uses args` | An argument of the program, counted from 0 |
 | `argCount() -> Int uses args` | The number of arguments |
+| `systemName() -> Text` | The system for which the program is built: "linux" or "windows" |
 | `environment(name: Text) -> Result<Text> uses env` | A variable of the environment. A missing one is an error. |
 | `readLine() -> Result<Option<Text>> uses input`, `readLine(most: Int) -> Result<Option<Text>> uses input` | The next line without its end, up to 16 MiB or up to `most` bytes. `None` at the end of the input. |
 | `readExact(n: Int) -> Result<Bytes> uses input`, `readUpTo(n: Int) -> Result<Bytes> uses input` | The next `n` bytes, up to 16 MiB. `readUpTo` accepts fewer at the end of the input. |
@@ -175,6 +176,8 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `assert(condition: Bool)` | Stops the program when the condition is false. Tests are made of these. A comparison such as `assert(total == 20)` shows both values then. |
 | `assert(condition: Bool, reason: Text)` | The same with a reason in the message, which is worked out only then |
 | `testFolder() -> Text uses files` | A new empty folder for the running test. It disappears with everything in it when the test has ended. |
+| `waitForOthers(timeoutMillis: Int) -> Bool uses clock` | In a function of `together` or `togetherMap`: sleeps until another one calls `wakeOthers`, at most so long, or with -1 as long as it takes. `true` when it was woken. A call that came since the last wait counts, so none is missed. |
+| `wakeOthers() uses clock` | Ends the `waitForOthers`, `waitConnections` and `picture` of all other functions of `together` at their next turn. |
 | `testClock(millis: Int) uses clock` | From here on the running test has a clock of its own, which shows these milliseconds since 1970 and stands still. `sleepMillis` puts it forward and does not wait. |
 | `testRandom(seed: Int) uses random` | From here on `randomBytes` gives the running test the same bytes for the same number, also through `math` and `crypto` |
 | `testArgs(words: List<Text>) uses args` | From here on these are the arguments of the program for the running test |
@@ -196,6 +199,8 @@ What can fail for a reason outside of the program always gives a `Result`: a fil
 | `renameFile(from: Text, to: Text) -> Result<Bool> uses files` | Gives a file or a folder another name on the same file system. An existing file `to` is replaced. |
 | `deleteFile(path: Text) -> Result<Bool> uses files`, `deleteDir(path: Text) -> Result<Bool> uses files` | Deletes a file, or an empty folder |
 | `setFileMode(path: Text, mode: Int) -> Result<Bool> uses files` | Sets the rights of a file or folder: 493 for a program that everybody can run, 420 for a file that only its owner changes, 384 for one that only its owner reads. A new file has 420. |
+| `linkTarget(path: Text) -> Result<Option<Text>> uses files` | What a symbolic link says, or `None` for a file or folder that is no link. Every other function follows links, so a program that unpacks foreign files or cleans up a folder asks this first. On Windows it is the whole path to which a link or a junction leads. |
+| `createLink(path: Text, target: Text) -> Result<Bool> uses files` | Creates a symbolic link at `path` that says `target`. It never replaces anything, and the target need not be there. Windows and browsers refuse it. |
 | `writeOutputTo(path: Text) -> Result<Bool> uses console, files` | Everything that this program writes to its output and as errors goes to the end of this file from now on, also what the programs write that it starts afterwards. A program that goes on beside the others keeps its messages this way. |
 | `createDir(path: Text) -> Result<Bool> uses files` | Creates a folder together with the missing ones above it. `Ok(false)` means that it was there already. |
 | `listDir(path: Text) -> Result<List<Text>> uses files` | The names in a folder in no special order, without `.` and `..`. A name that is not valid UTF-8 is an error that shows it. |
@@ -318,6 +323,24 @@ Applications use `fetch` from the module `client`, `pgSelect` and `pgQuery` from
 | `receiveData(id: Int, max: Int, timeoutMillis: Int) -> Result<Bytes> uses connect` | The next bytes, none at the end. With a time limit of 0 only what is there already. |
 | `markConnection(id: Int, place: Int, number: Int) -> Bool uses connect`, `connectionMark(id: Int, place: Int) -> Int uses connect` | 256 numbers beside a connection for whoever borrows it next |
 
+## Windows of a program for Windows
+
+Most programs take the module `ui` or `window`, which work on every system. They stand on these operations, which work in a program that `duoryn build --target windows` makes. Anywhere else `systemWindow` gives an error.
+
+| Operation | Meaning |
+| --- | --- |
+| `systemWindow(title: Text, width: Int, height: Int) -> Result<Int> uses connect` | Opens a window whose inside has this size in pixels of the screen, and gives its number |
+| `systemEvents(id: Int, timeoutMillis: Int) -> List<Int> uses connect` | What has happened in the window, six numbers for each event. Without anything new it waits up to so many milliseconds, or as long as it takes with -1, and gives an empty list when the time is over. The first number is the kind and the others depend on it: 1 a key goes down and 2 up, with its number in Windows, 1 for Shift and 2 for Control and 4 for Alt, its place on the keyboard and the character that it writes without others, 0 for none. 3 the pointer moves to x and y. 4 it leaves. 5 a button goes down and 6 up, with x, y, 1 for the left one, 2 for the middle or 3 for the right one, and 2 for a double click. 7 the wheel turns at x and y, to the right and down, 120 for a step. 8 the inside has another width and height. 9 the window needs its picture again. 10 the keyboard belongs to it with 1, or to another one with 0. 11 the user wants to close it. 12 the user has written the character with this number in Unicode. It comes behind the key. 13 the window has come to a screen with so many pixels for 96 points. With -1 as `id` it waits for an event of any window, gives an empty list, and leaves the event for the call with that window. |
+| `systemPicture(id: Int, pixels: Bytes, width: Int, x: Int, y: Int, columns: Int, rows: Int) -> Bool uses connect` | Shows a part of a picture at the same place of the window. Its rows have `width` pixels with 4 bytes: blue, green, red and one that does not count. False when the part is not inside the picture or the window is gone. |
+| `systemChange(id: Int, what: Int, value: Int, text: Text) -> Bool uses connect` | Changes one thing: with 1 the title, with 2 the form of the pointer by its number in Windows such as 32512 for the arrow, with 3 a dark frame for the value 1, with 4 the smallest size of its inside, as the width plus 4294967296 times the height. 5 puts the text on the clipboard, 6 closes the window and 7 brings it to the front. |
+| `systemIcon(id: Int, size: Int, pixels: Bytes) -> Bool uses connect` | The picture of the window in its frame and in the bar of the desktop, a square with 4 bytes for each pixel: blue, green, red and how solid it is |
+| `systemClipboard(id: Int) -> Text uses connect` | The text on the clipboard, empty without one |
+| `systemStart(name: Text, words: Text, timeoutMillis: Int) -> Bool uses connect`, `systemStarted() -> Text uses connect` | True when no other program on the desktop of the user has asked with this name and still runs. Otherwise that one gets the words, and false means that it has them. When it does not take them in time, the answer is true. The second one gives the words of all later starts since the last call, one behind the other. They wake `systemEvents` as an event of the kind 14 for any window. |
+| `systemValue(key: Text, name: Text) -> Text uses files`, `systemValue(key: Text, name: Text, value: Text) -> Bool uses files` | A text in the registry: what the user has there, otherwise the computer, and empty without one. The other form writes one for the user. The key is a path such as `"Software\\my-notes"`, and the name `""` stands for the default of the key. |
+| `systemForget(key: Text, name: Text) -> Bool uses files` | Takes a text of the user away. A key goes with its last text when no other key is below it. |
+| `systemShortcut(path: Text, program: Text) -> Bool uses files` | Writes a file ending in `.lnk` that starts a program, such as an entry of the menu, and tells the desktop to look again at what the registry says. An empty program only does the second. Both paths are complete and have `\`. |
+| `systemScreen() -> List<Int> uses connect` | How many pixels the screen has for 96 points, its width and its height, and 1 when the user wants movements, otherwise 0 |
+
 ## Other programs and parallel work
 
 | Operation | Meaning |
@@ -363,6 +386,29 @@ The module `crypto` has easier names for these, such as `sha256`, `passwordHash`
 | `memoryUsed() -> Int` | The memory that the program has from the system now for all its values, also lists, records and maps, in whole pages. A program that takes in what others send can look at it and refuse before the memory of the machine is full. |
 | `exchange(variable, value: T) -> T uses workspace` | Gives a [variable of the process](language.md#variables-of-the-process) this value and returns the one before |
 | `memoryCopied() -> Int`, `memoryShared() -> Int` | How many bytes were copied so far, and how many slices share |
+
+## The machine itself
+
+For [programs without a system](language.md#programs-without-a-system), built with `--target kernel`. A wrong value for a register of the processor or a device can stop the machine.
+
+| Operation | Meaning |
+| --- | --- |
+| `portRead(port: Int, size: Int) -> Int uses machine`, `portWrite(port: Int, size: Int, value: Int) uses machine` | A port of the processor with 1, 2 or 4 bytes |
+| `deviceRead(address: Int, size: Int) -> Int uses machine`, `deviceWrite(address: Int, size: Int, value: Int) uses machine` | 1, 2, 4 or 8 bytes of a device at this address of the machine, in one step. Writing into the normal memory of the machine stops the program, because its own values stand there. |
+| `deviceBytes(address: Int, count: Int) -> Bytes uses machine`, `devicePut(address: Int, data: Bytes) uses machine` | The same for many bytes, such as a picture on the screen |
+| `controlRegister(number: Int) -> Int uses machine`, `setControlRegister(number: Int, value: Int) uses machine` | Control register 0, 3 or 4, and a new value for 0 or 4. The bits that the program needs itself stay set. |
+| `modelRegister(number: Int) -> Int uses machine`, `setModelRegister(number: Int, value: Int) uses machine` | A register that depends on the model of the processor. A number that it does not have stops the program. |
+| `processorFacts(leaf: Int) -> List<Int> uses machine` | What the instruction CPUID tells: EAX, EBX, ECX and EDX |
+| `machineMemory() -> List<Int> uses machine` | The bytes of memory that the machine has for programs, and how many of them are free |
+| `bootLine() -> Result<Text> uses machine` | The line of text that the loader gives to the program |
+| `bootFiles() -> Int uses machine`, `bootFile(i: Int) -> Bytes uses machine` | How many files the loader has put into memory, and the contents of one, from 0 on |
+| `interruptLine(line: Int, on: Bool) uses machine` | Whether the program wants the interrupts of this line, 1 to 15 without 2. At first it wants none. |
+| `nextInterrupt(millis: Int) -> Int uses machine` | The line of the next interrupt, or -1 when none comes in this time. The same line stays silent until the next call, so there is time to look after the device. In `together` the other tasks go on meanwhile. |
+| `userOpen() -> Result<Int> uses machine`, `userClose(user: Int) uses machine` | A new user with an empty memory of its own, and its end, which gives all its memory back |
+| `userMap(user: Int, address: Int, size: Int, rights: Int) -> Result<Bool> uses machine`, `userUnmap(user: Int, address: Int, size: Int) uses machine` | Gives a user memory with zeros at this address, in whole pages of 4,096 bytes, and takes it away. Rights are 0 to read only, 1 to write, 2 to run code and 3 for both. Addresses go from 4,096 up to 0x7F8000000000. |
+| `userRead(user: Int, address: Int, count: Int) -> Result<Bytes> uses machine`, `userWrite(user: Int, address: Int, data: Bytes) -> Result<Bool> uses machine` | Copies bytes out of the memory of a user or into it, also where the user itself may only read. An error when it has no memory there. |
+| `userRegister(user: Int, number: Int) -> Int uses machine`, `setUserRegister(user: Int, number: Int, value: Int) uses machine` | Its registers: 0 to 7 are RAX, RBX, RCX, RDX, RSI, RDI, RBP and RSP, 8 to 15 are R8 to R15, 16 is the address of the next instruction and 17 the flags |
+| `userRun(user: Int, millis: Int) -> List<Int> uses machine` | Lets the user go on, and gives three numbers when it stops: `[1, number, 0]` when it calls the system with SYSCALL, `[2, fault, detail]` for a fault of the processor, where the detail of fault 14 is the address, and `[0, 0, 0]` when the time is over or an interrupt waits. The next call goes on at the same place. |
 
 ## Tools for compilers
 

@@ -1,0 +1,358 @@
+/// How the controls of the module `ui` answer to keys, the pointer and the program.
+use draw
+use ui
+use window
+
+record Shown { off: Bool = false, busy: Bool = false, gone: List<Text> = [], many: Bool = false, text: Text = "", secret: Bool = false, fixed: Bool = false, lines: Int = 1, pressed: List<Text> = [] }
+
+fn screen(before: Shown) -> Shown uses clock, connect, workspace {
+    var s = before
+    column(Look { pad: 10.0, align: Align.Left })
+    if !s.gone.contains("Save") {
+        if buttonWith("Save", Push { off: s.off, busy: s.busy }) { s.pressed.push("Save") }
+        hint("Writes the file")
+    }
+    if !s.gone.contains("File") {
+        if button("File") { openPopup("file") }
+        if popup("file", Look { pad: 5.0, gap: 0.0 }) {
+            if item("Open") { s.pressed.push("Open") }
+            if !s.gone.contains("Share") {
+                menu("Share")
+                if item("Mail") { s.pressed.push("Mail") }
+                end()
+            }
+            if item("Delete") { s.pressed.push("Delete") }
+            if s.many { for i in 0..20 { if item("Row " + intText(i)) { s.pressed.push("Row") } } }
+            end()
+        }
+    }
+    s.text = field("name", s.text, Entry { width: 300.0, secret: s.secret, fixed: s.fixed, lines: s.lines })
+    if button("Last") { s.pressed.push("Last") }
+    end()
+    return s
+}
+
+fn start(first: Shown) -> Result<Shown> uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 300 })?
+    var look = plainTheme(false)
+    look.motion.menuDelay = 0
+    useTheme(look)
+    return after(first, [])
+}
+
+fn after(before: Shown, acts: List<Act>) -> Result<Shown> uses clock, connect, workspace {
+    var s = before
+    act(acts)
+    while picture()? { s = screen(s) }
+    return Ok(s)
+}
+
+fn keys() -> Text uses workspace { return described().filter(one => one.focused).map(one => one.name).join(" ") }
+fn tip() -> Bool uses workspace { return described().any(one => one.role == "tip") }
+fn says(name: Text) -> Says uses workspace { return described().filter(one => one.name == name)[0] }
+
+// The text with the cursor as | and the other end of what is selected as [.
+fn marked(s: Shown) -> Text uses workspace {
+    let at = cursorIn("name")
+    let part = selectedIn("name")
+    let middle = s.text.slice(part[0], part[1])
+    return s.text.slice(0, part[0]) + (if middle == "" { "|" } else if at == part[0] { "|" + middle + "[" } else { "[" + middle + "|" }) + s.text.slice(part[1])
+}
+
+test "the space bar presses when it goes up, and Enter when it goes down" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    s = after(s, [Act.Press("Tab"), Act.Hold("Space")])?
+    assert(s.pressed.len == 0 && says("Save").held)
+    s = after(s, [Act.LetGo("Space"), Act.Hold("Enter")])?
+    assert(s.pressed == ["Save", "Save"] && !says("Save").held)
+    // Not where the keys have gone meanwhile.
+    s = after(s, [Act.Hold("Space"), Act.Press("Shift+Tab"), Act.LetGo("Space")])?
+    assert(s.pressed.len == 2 && keys() == "Last")
+}
+
+test "a busy button keeps the keys and does nothing" uses clock, connect, env, files, workspace {
+    var s = start(Shown { busy: true })?
+    s = after(s, [Act.Press("Tab"), Act.Press("Enter"), Act.Press("Space"), Act.Click("Save")])?
+    assert(s.pressed.len == 0 && keys() == "Save" && says("Save").busy && !says("Save").hot)
+    // What was pressed before does not press afterwards.
+    s.busy = false
+    let f = says("Save").frame
+    s = after(s, [Act.Happen(Event.Down(f.x.toInt() + 9, f.y.toInt() + 9, 1, 1))])?
+    for busy in [true, false] {
+        s.busy = busy
+        s = after(s, [])?
+    }
+    assert(after(s, [Act.Happen(Event.Up(f.x.toInt() + 9, f.y.toInt() + 9, 1))])?.pressed.len == 0)
+}
+
+test "the keys go on to a neighbour when a control goes or is switched off" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    s = after(s, [Act.Press("Tab")])?
+    s.off = true
+    s = after(s, [])?
+    assert(keys() == "File")
+    s = after(s, [Act.Press("Enter"), Act.Press("s"), Act.Press("Right")])?
+    assert(keys() == "Mail")
+    s.gone = ["Share"]
+    s = after(s, [])?
+    assert(keys() == "Delete" && popupOpen("file"))
+    s.gone = ["File"]
+    s = after(s, [])?
+    assert(keys() == "name" && !popupOpen("file"))
+}
+
+test "a menu closes with the window, and Tab goes on from its button" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    for end in [Act.Happen(Event.Resize(420, 320)), Act.Happen(Event.Focus(false)), Act.Press("Escape")] {
+        s = after(s, [Act.Click("File")])?
+        assert(popupOpen("file"))
+        s = after(s, [end])?
+        assert(!popupOpen("file") && keys() == "File")
+    }
+    s = after(s, [Act.Press("Enter"), Act.Press("Tab")])?
+    assert(!popupOpen("file") && keys() == "name")
+}
+
+test "a long menu shows the marked entry, and the one under the pointer after the wheel" uses clock, connect, env, files, workspace {
+    var s = start(Shown { many: true })?
+    s = after(s, [Act.Click("File"), Act.Press("End")])?
+    assert(says("Row 19").frame.height > 20.0 && says("Open").frame.height <= 0.0 && says("Row 19").focused)
+    s = after(s, [Act.Press("Home"), Act.Over("Row 1"), Act.Wheel("Row 1", 2)])?
+    assert(!says("Row 1").hot && described().filter(one => one.hot).len == 1)
+    // Opened again it begins at its start.
+    s = after(s, [Act.Press("Escape"), Act.Click("File")])?
+    assert(says("Open").frame.height > 20.0)
+}
+
+test "words that explain stay under the pointer and go when something is done" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    s = after(s, [Act.Over("Save"), Act.Wait(349)])?
+    assert(!tip())
+    s = after(s, [Act.Wait(1)])?
+    let f = described().filter(one => one.role == "tip")[0].frame
+    s = after(s, [Act.Happen(Event.Move(f.x.toInt() + 5, f.y.toInt() + 5)), Act.Wait(2000), Act.Happen(Event.Move(390, 290)), Act.Wait(149)])?
+    assert(tip())
+    s = after(s, [Act.Wait(1)])?
+    assert(!tip())
+    s = after(s, [Act.Over("Save"), Act.Wait(400), Act.Click("Save"), Act.Wait(400)])?
+    assert(!tip() && s.pressed.len == 1)
+}
+
+test "letters are erased as readers count them" uses clock, connect, env, files, workspace {
+    var s = start(Shown { text: "ae\u0301👩‍👩‍👧🇩🇪" })?
+    focusField("name")
+    s = after(s, [Act.Press("Left"), Act.Press("Backspace")])?
+    assert(marked(s) == "ae\u0301|🇩🇪")
+    s = after(s, [Act.Press("Delete"), Act.Press("Backspace"), Act.Press("Backspace")])?
+    assert(marked(s) == "|")
+}
+
+test "typing is taken back by words, and a selection comes back selected" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    focusField("name")
+    s = after(s, [Act.Type("one two"), Act.Press("Control+z")])?
+    assert(marked(s) == "one |")
+    s = after(s, [Act.Type("ab"), Act.Wait(1001), Act.Type("cd"), Act.Press("Control+z")])?
+    assert(marked(s) == "one ab|")
+    s = after(s, [Act.Press("Control+a"), Act.Type("x"), Act.Press("Control+z")])?
+    assert(marked(s) == "[one ab|")
+    // At the end the cursor stays there when the program has another text.
+    s = after(s, [Act.Press("End")])?
+    s.text = "a longer one"
+    s = after(s, [Act.Press("Control+z")])?
+    assert(marked(s) == "a longer one|")
+}
+
+test "a pasted text leaves out what nobody can see" uses clock, connect, env, files, workspace {
+    for lines in [1, 3] {
+        var s = start(Shown { lines: lines })?
+        focusField("name")
+        s = after(s, [Act.Happen(Event.Paste("a\u202eb\ufeffc\r\nd\te\u0007👩‍👧\n"))])?
+        assert(s.text == (if lines == 1 { "abc d e👩‍👧" } else { "abc\nd\te👩‍👧\n" }))
+    }
+}
+
+test "an input method replaces its text until it is done" uses clock, connect, env, files, workspace {
+    var s = start(Shown { text: "one two" })?
+    focusField("name")
+    s = after(s, [Act.Press("Control+Shift+Left"), Act.Happen(Event.Compose("に", 3, false)), Act.Happen(Event.Compose("日本", 3, false)), Act.Press("Left"), Act.Press("x")])?
+    assert(marked(s) == "one 日|本")
+    s = after(s, [Act.Happen(Event.Compose("日本", 6, true)), Act.Type("x")])?
+    assert(marked(s) == "one 日本x|")
+    s = after(s, [Act.Press("Control+z"), Act.Press("Control+z")])?
+    assert(marked(s) == "one |two[")
+    // Given up, it leaves everything as it was.
+    s = after(s, [Act.Happen(Event.Compose("x", 1, false)), Act.Happen(Event.Compose("", 0, false))])?
+    assert(marked(s) == "one |two[")
+}
+
+test "a secret shows no words, and a text only for reading stays" uses clock, connect, env, files, workspace {
+    var s = start(Shown { text: "pass word", secret: true })?
+    focusField("name")
+    s = after(s, [Act.Press("Control+Left")])?
+    assert(marked(s) == "|pass word" && says("name").value == "")
+    s = after(s, [Act.Press("Control+a"), Act.Press("Control+x")])?
+    assert(s.text == "pass word" && clipboardText() == "")
+    s = start(Shown { text: "one", fixed: true })?
+    focusField("name")
+    s = after(s, [Act.Press("Control+a"), Act.Press("Control+c"), Act.Press("Control+x"), Act.Press("Control+v"), Act.Type("x"), Act.Happen(Event.Compose("x", 1, true))])?
+    assert(s.text == "one" && clipboardText() == "one")
+}
+
+test "a drag after a double click selects by words" uses clock, connect, env, files, workspace {
+    var s = start(Shown { text: "one two three" })?
+    let f = says("name").frame
+    let y = (f.y + 15.0).toInt()
+    let left = (f.x + 11.0).toInt()
+    let far = (f.x + 200.0).toInt()
+    s = after(s, [Act.Happen(Event.Down(left, y, 1, 1)), Act.Happen(Event.Up(left, y, 1)), Act.Happen(Event.Down(left, y, 1, 2)), Act.Happen(Event.Move(left + 32, y))])?
+    assert(marked(s) == "[one two| three")
+    s = after(s, [Act.Happen(Event.Move(far, y)), Act.Happen(Event.Up(far, y, 1))])?
+    assert(marked(s) == "[one two three|")
+}
+
+test "a letter with both keys of AltGr is written" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    focusField("name")
+    s = after(s, [Act.Happen(Event.Press(Key { name: "q", text: "@", control: true, alt: true })), Act.Press("Control+s"), Act.Press("Alt+s")])?
+    assert(s.text == "@")
+}
+
+test "a program presses a control by its name" uses clock, connect, env, files, workspace {
+    var s = start(Shown {})?
+    pressControl("button Last")
+    s = after(s, [])?
+    assert(s.pressed == ["Last"])
+    pressControl("File")
+    s = after(s, [])?
+    assert(keys() == "Open")
+}
+
+test "the arrow keys go as seen through letters of both directions" uses clock, connect, env, files, workspace {
+    var s = start(Shown { text: "ab אבג c" })?
+    focusField("name")
+    s = after(s, [Act.Press("Home")])?
+    var places = emptyList<Int>()
+    for key in ["Right", "Right", "Right", "Right", "Right", "Right", "Right", "Right", "Right", "Left", "Left"] {
+        s = after(s, [Act.Press(key)])?
+        places.push(cursorIn("name"))
+    }
+    assert(places == [1, 2, 3, 7, 5, 3, 10, 11, 11, 10, 9])
+    // What is selected is one part of the text, and may be two on the screen.
+    s = after(s, [Act.Press("Home"), Act.Hold("Shift"), Act.Press("Shift+Right"), Act.Press("Shift+Right"), Act.Press("Shift+Right"), Act.Press("Shift+Right"), Act.LetGo("Shift")])?
+    assert(selectedIn("name") == [0, 7])
+}
+
+test "a window from right to left is a mirror of the other one" uses clock, connect, env, files, workspace {
+    let wide = ["Save", "File", "name", "Last"]
+    let first = start(Shown {})?
+    let left = wide.map(name => says(name).frame)
+    var look = theme()
+    look.fromRight = true
+    useTheme(look)
+    var s = after(first, [])?
+    for i, name in wide {
+        let f = says(name).frame
+        assert((f.x - (400.0 - left[i].x - left[i].width)).abs() < 0.001 && f.y == left[i].y, name)
+    }
+    // A submenu opens on the left, with the arrow that points there.
+    s = after(s, [Act.Click("File"), Act.Press("s"), Act.Press("Right")])?
+    assert(keys() == "Share")
+    s = after(s, [Act.Press("Left")])?
+    assert(keys() == "Mail" && says("Mail").frame.x < says("Share").frame.x)
+    s = after(s, [Act.Press("Right"), Act.Press("Escape")])?
+    // The text of a field begins on the right, and a click finds its letters there.
+    s.text = "abc"
+    let f = says("name").frame
+    s = after(s, [Act.Happen(Event.Down((f.x + f.width).toInt() - 12, f.y.toInt() + 15, 1, 1)), Act.Happen(Event.Up((f.x + f.width).toInt() - 12, f.y.toInt() + 15, 1))])?
+    assert(marked(s) == "abc|")
+    s.text = "שלום עולם"
+    s = after(s, [Act.Press("Home"), Act.Press("Left"), Act.Press("Control+Left")])?
+    assert(marked(s) == "שלום| עולם")
+}
+
+test "a paragraph begins on the side of its letters" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 300, height: 120 })?
+    act([])
+    while picture()? { words("אבג\nabc", Type { wrap: true, width: 300.0, size: 30.0, line: 1.0 }) }
+    // Dark pixels of a line on its left and its right side.
+    let p = lastPicture()
+    var dark = [0, 0, 0, 0]
+    for y in 0..60 { for x in 0..300 { if colorAt(p, x, y) != theme().colors.back { dark[y / 30 * 2 + x / 150] += 1 } } }
+    assert(dark[0] == 0 && dark[1] > 20 && dark[2] > 20 && dark[3] == 0)
+}
+
+fn own(before: List<Text>) -> List<Text> uses clock, connect, workspace {
+    var done = before
+    column(Look { pad: 10.0, align: Align.Left })
+    if button("File") { openPopup("file") }
+    if popup("file", Look { pad: 5.0, gap: 0.0 }) {
+        let open = itemBox("Open", Item {})
+        words("Open", Type {})
+        end()
+        if open.clicked { done.push("Open") }
+        let share = menuBox("Share", Item {})
+        restyle(Look { color: if share.hot { rgb(200, 0, 0) } else { 0 } })
+        words("Share", Type {})
+        end()
+        menuPanel(Look { leastWidth: 180.0, pad: 9.0, color: rgb(0, 200, 0) })
+        if item("Mail") { done.push("Mail") }
+        end()
+        let _ = menuBox("Gone", Item { off: true })
+        words("Gone", Type {})
+        end()
+        menuPanel(Look {})
+        let _ = item("nobody sees this")
+        end()
+        end()
+    }
+    end()
+    return done
+}
+
+fn owned(before: List<Text>, acts: List<Act>) -> Result<List<Text>> uses clock, connect, workspace {
+    var done = before
+    act(acts)
+    while picture()? { done = own(done) }
+    return Ok(done)
+}
+
+test "a menu in a menu may have contents and a panel of its own" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 300 })?
+    var done = owned([], [Act.Press("Tab"), Act.Press("Enter"), Act.Press("Down"), Act.Press("Down")])?
+    // What is switched off is no goal of the keys.
+    assert(keys() == "Open")
+    done = owned(done, [Act.Press("s"), Act.Press("Right")])?
+    assert(keys() == "Mail" && says("Share").opens && says("Share").open && says("Share").role == "menu")
+    let mail = says("Mail").frame
+    assert(mail.width == 162.0)
+    assert(colorAt(lastPicture(), mail.x.toInt() - 4, mail.y.toInt() + 5) == rgb(0, 200, 0))
+    // Nothing stands in front of its text that it has not asked for.
+    assert(colorAt(lastPicture(), says("Share").frame.x.toInt() + 2, says("Share").frame.y.toInt() + 10) == rgb(200, 0, 0))
+    done = owned(done, [Act.Press("Left")])?
+    assert(keys() == "Share")
+    done = owned(done, [Act.Press("Enter"), Act.Press("Enter")])?
+    assert(done == ["Mail"] && keys() == "File")
+    // With the pointer it opens after a moment.
+    done = owned(done, [Act.Click("File"), Act.Over("Share"), Act.Wait(theme().motion.menuDelay - 1)])?
+    assert(!says("Share").open)
+    done = owned(done, [Act.Wait(1), Act.Click("Mail")])?
+    assert(done == ["Mail", "Mail"])
+    done = owned(done, [Act.Click("File"), Act.Click("Gone"), Act.Wait(500)])?
+    assert(!described().any(one => one.name == "nobody sees this"))
+}
+
+test "a text of several paragraphs is as wide as its widest" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 600, height: 200 })?
+    act([])
+    while picture()? {
+        column(Look { align: Align.Left })
+        for i, text in ["short\na longer line", "a longer line"] {
+            let _ = rowButton("z" + intText(i), Look {})
+            words(text, Type { wrap: true })
+            end()
+        }
+        end()
+    }
+    assert((says("z0").frame.width - says("z1").frame.width).abs() < 0.001 && says("z1").frame.width > 20.0)
+}

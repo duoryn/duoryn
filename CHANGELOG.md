@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.22.0
+
+Not released yet.
+
+Programs for 0.21.0 build as they are, with one exception that the compiler names:
+
+- `use window`, `use draw`, `use font`, `use png`, `use ui`, `use uiparts`, `use uitable`, `use uifiles`, `use atomic` and `use binary` now load modules of the standard library, also when a file of this name of your own lies beside the program. Write `use ./draw` for yours, which works in 0.21.0 too.
+
+A tool that reads the list of functions from `check --json` or `lint --json` now finds it in `explain --json`.
+
+What is new:
+
+- **Programs with windows.** The module `ui` has buttons, fields, lists, dialogs and a layout, `window` a window with pixels of your own, and `draw` and `font` make pictures of shapes and letters. Everything is in the program itself. [The guide](docs/language.md#windows-on-the-desktop) has an example.
+- **Texts in Arabic, Hebrew, Hindi, Bengali, Tamil, Telugu, Thai and related scripts** come out right in pictures and windows: letters join, signs stand where they belong, both directions work in one line, and each word takes a font that has its letters. `textLine`, `caretAt`, `byteAt` and `markedParts` are for fields in which somebody writes, and `letterStarts` of the module `unicode` tells where a letter with its signs begins. All controls of `ui` show these texts, and `fromRight` in a `Theme` turns a whole window around. [The guide](docs/language.md#texts-in-all-scripts) has an example.
+- **Controls for whole applications.** Menus in menus, popups, notices, lists with a search, text over several lines with undo, and fields for source code are in `ui`. `uiparts` adds tabs, panes, sliders and fields for numbers and days, `uitable` tables and trees with a hundred thousand rows, `uifiles` the dialog for files, and `png` reads pictures. One program can have several windows, and a `Theme` of values gives all of it another look. An entry of a menu and the panel of a menu can have contents and a look of your own. On Linux all of them work with fingers on a touch screen: lists follow them, and a long press opens the menu of a control. `examples/gallery.duo` shows every one.
+- **Records and enums take type parameters**: `record Queue<T> { items: List<T> = [], most: Int }` and `enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }`. So a queue, a cache or a tree is written once for all types. `Queue<Int>` is a type of its own with no cost at run time, and a value such as `Pair { first: 1, second: "a" }` finds its types itself. [The guide](docs/language.md#records-and-generics) has examples.
+- **A program that runs once.** With `firstStart` of the module `window` a later start hands its arguments over to the first one, whose window comes to the front. [The guide](docs/language.md#a-program-that-runs-once) has an example.
+- **Work beside a window.** While `parallelMap` or `runProgram` waits in a function of `together`, the other functions go on, so a window stays alive during a long calculation. [The guide](docs/language.md#work-beside-a-window) has a whole program. In a request handler nothing has changed.
+- **`waitForOthers` and `wakeOthers`** let functions of `together` wait for each other without looking at a clock again and again.
+- **Programs for Windows.** `duoryn build app.duo --target windows` makes an `.exe` on Linux, also with windows from the same source. Servers, the database, `parallelMap` and other programs do not work there yet, and the compiler says so with the new error E308. GitHub runs them on Windows Server 2025 and Windows 11 for ARM64. [The guide](docs/language.md#programs-for-windows) tells more.
+- **Programs without a system.** `duoryn build app.duo --target kernel` makes an image that has the machine for itself, for a kernel of your own. It starts in QEMU on x86-64, and has not been tried on a real machine yet. The new permission `machine` covers ports, device memory, interrupts and the programs of users. [The guide](docs/language.md#programs-without-a-system) has examples, and `examples/kernel` a small kernel.
+- **`duoryn package` makes a file that installs a program**: a `.deb` or `.rpm` with an entry in the menu, a `.tar.gz` with an installer, a ZIP for Windows with icon and version in the `.exe`, or a setup for Windows. The section `[opens]` of `duoryn.toml` says which files and links a program opens. It needs no other tools, and the same sources give the same bytes. [The guide](docs/language.md#a-file-that-installs-your-program) has the settings. `duoryn pack` is still there for modules in source.
+- `duoryn test -o PATH` writes the tests as a program, and `systemName()` tells for which system a program is built.
+- **`for i, item in items { }`** names the position and the item of a list, of Bytes and of the parts of a text.
+- **`Color.all`** is the list of all variants of an enum without values, for example for a menu or a check of every case.
+- **`tryDividedBy`, `tryRemainder`, `trySquareRoot` and `tryRaised`** of the module `decimal` return an error where the others stop the program.
+- `check --json` and `lint --json` print only `{"ok":true}` when nothing is wrong.
+- **The module `atomic`** has `dbUpdate`, which changes a value of the store and runs again when somebody else was faster.
+- **`linkTarget` and `createLink`** read and make symbolic links, so a program that unpacks files can stay inside its folder.
+- `parseLocal(zone, "2026-12-22T16:34")` of the module `time` reads a time as people in a zone write it.
+- The module `math` has `seededInt`, `shuffled` and `bitCount`.
+- **The module `binary`** has numbers with the highest byte first and bytes from a list of numbers.
+- `compress` also writes `"deflate"` and `"raw"`, as PNG and ZIP files need them, and there is `adler32`.
+- A file whose `main` has a `?` can be loaded by another file. This ended with E209 before.
+- `held.answer(4)` always calls the function in the field `answer`. When several files had a function with this name, one of them could be taken, and the program did not build with E206.
+- The message for a `?` behind a value that cannot fail says to leave it out, `print` of an Option of an enum shows code that compiles, and `Decimal(0)` names `decimal(n)`.
+- `duoryn guide` finds `tcp`, `socket`, `recursive` and `parameters`, and shows the paragraphs of the language guide for a word without an entry of its own.
+- `build` and `run` of a program that reads an Option five or more records deep, as `a.b.c.d.e.f.getOr(0)`, work. They ended with `owners.duo:245: assertion failed`.
+- An arm such as `else(x) { }` in a `match` of an enum gets a message. The compiler ended with a failure of its own or printed parts of its memory.
+- The language server finds all uses of a name in a generic function with `return match`, also when its first arm is `None`. A rename left some of them as they were.
+- `duoryn doc` also shows the default value of a field that is a function, such as `run: fn(Int) -> Int = x => x`.
+- `putNumber` with four bytes, such as a pixel or a field of a protocol, takes about a third less time.
+- The one page for assistants said that `0xff` has to be written as `255`. Hexadecimal numbers and `1_000_000` have always worked, and the guide now says so. The page also shows when an enum is better than a text.
+
 ## 0.21.0
 
 Released on 31 December 2026.

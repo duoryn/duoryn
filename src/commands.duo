@@ -7,14 +7,20 @@ fn describeType(t: Int) -> Text uses workspace {
     if kind(t) == 1 { return "List<" + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 2 { return "Result<" + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 5 { return "Option<" + describeType(workGet(t + 1)) + ">" }
-    if kind(t) == 3 { return fullName(workGet(t + 1)) }
+    if kind(t) == 3 || enumOf(t) != 0 { return nameOfType(t) }
     if kind(t) == 6 { return "Map<Text, " + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 11 { return "Map<Bytes, " + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 7 { return "Map<Int, " + describeType(workGet(t + 1)) + ">" }
     if kind(t) == 10 { return functionTypeText(t) }
     if kind(t) == 4 { return ownTypeParameter(workGet(t + 1)) }
-    if enumOf(t) != 0 { return fullName(workGet(enumOf(t) + 1)) }
     return "Unit"
+}
+
+// The name of a record or an enum, with its types behind it.
+fn nameOfType(t: Int) -> Text uses workspace {
+    let own = if enumOf(t) != 0 { enumOf(t) } else { t }
+    let name = fullName(nameOf(own))
+    return if useOf(own) == 0 { name } else { name + "<" + innerTypes(own).map(inner => describeType(inner)).join(", ") + ">" }
 }
 
 fn listEntry(before: Text, after: Text) -> Text {
@@ -34,6 +40,7 @@ fn effectList(mask: Int) -> Text {
     if has(mask, 32) { result = listEntry(result, "\"executable\"") }
     if has(mask, 4) { result = listEntry(result, "\"files\"") }
     if has(mask, 8) { result = listEntry(result, "\"input\"") }
+    if has(mask, 16384) { result = listEntry(result, "\"machine\"") }
     if has(mask, 128) { result = listEntry(result, "\"net\"") }
     if has(mask, 8192) { result = listEntry(result, "\"process\"") }
     if has(mask, 16) { result = listEntry(result, "\"workspace\"") }
@@ -48,12 +55,14 @@ fn exported(f: Int) -> Bool uses workspace {
 // Whether this is a generic function itself and none of its versions.
 fn generic(f: Int) -> Bool uses workspace { return workGet(f + 50) != 0 && workGet(f + 59) == 0 }
 
-// The name behind fn NAME< with this number.
-fn typeParameter(f: Int, i: Int) -> Text uses workspace { return spelling(token(workGet(f + 15) + 3 + 2 * i)) }
+// The name of a type parameter with this number.
+fn typeParameter(f: Int, i: Int) -> Text uses workspace { return spelling(workGet((if workGet(f + 59) != 0 { workGet(f + 59) } else { f }) + 51 + i)) }
 
-// The same for the function whose signature is being written, or else for the one that is
-// being compiled. A function behind => has the names of the one around it.
+// The same for the record or the enum that is being described, or for the function whose signature
+// is being written, or else for the one that is being compiled. A function behind => has the names
+// of the one around it.
 fn ownTypeParameter(i: Int) -> Text uses workspace {
+    if workGet(TYPE_NAMES) != 0 { return spelling(workGet(workGet(TYPE_NAMES) + 1 + i)) }
     var f = if workGet(NAMING) != 0 { workGet(NAMING) } else { active() }
     while f != 0 && unnamed(f) && givenOf(f) != 0 { f = workGet(givenOf(f)) }
     return if f != 0 && i < workGet(f + 50) { typeParameter(f, i) } else { "T" }
@@ -143,12 +152,12 @@ fn contract(f: Int, detail: Bool) -> Text uses workspace {
     return result + "}"
 }
 
-fn summary(detail: Bool) -> Text uses workspace {
+fn summary() -> Text uses workspace {
     var all = ""
     for i in 0..workGet(6) {
         let f = func(i)
         if exported(f) {
-            all = listEntry(all, contract(f, detail))
+            all = listEntry(all, contract(f, true))
         }
     }
     return "{\"ok\":true,\"functions\":[" + all + "]}"
@@ -166,9 +175,13 @@ fn document(f: Int) uses workspace, console {
 
 // The word record or enum of a declaration whose { is known.
 fn declarationOf(open: Int) -> Int uses workspace {
-    var at = open - 2
-    if token(at + 1) == 129 { at -= 2 }
-    return at
+    var at = open - 1
+    if token(at) == 129 { at -= 2 }
+    if token(at) == 62 {
+        while token(at) != 60 { at -= 1 }
+        at -= 1
+    }
+    return at - 1
 }
 
 // name: Type, or name: Type as "name" when JSON calls the field something else,
@@ -179,13 +192,14 @@ fn fieldText(name: Int, t: Int, start: Int) -> Text uses workspace, console {
     let own = jsonName(at)
     if own != spelling(name) { text = text + " as \"" + own + "\"" }
     at += 2
-    while token(at) != 58 && token(at) != 61 && token(at) != 125 && token(at) != 41 { at += 1 }
+    while token(at) != 58 && token(at) != 61 && token(at) != 125 && token(at) != 41 { at = if token(at) == 40 { closing(at, 40, 41) } else { at + 1 } }
     if token(at) != 61 { return text }
     return text + " = " + spanText(begin(at + 1), end(defaultEnd(at + 1) - 1))
 }
 
 fn recordFields(t: Int) -> List<Text> uses workspace, console {
     var fields = emptyList<Text>()
+    let around = describeAs(t)
     let place = workGet(t + 3)
     for i in 0..workGet(t + 2) {
         var text = fieldText(workGet(place + 2 * i), workGet(place + 1 + 2 * i), workGet(place - 1))
@@ -196,11 +210,13 @@ fn recordFields(t: Int) -> List<Text> uses workspace, console {
         }
         fields.push(text)
     }
+    workSet(TYPE_NAMES, around)
     return fields
 }
 
 fn enumVariants(e: Int) -> List<Text> uses workspace, console {
     var variants = emptyList<Text>()
+    let around = describeAs(e)
     for v in 0..workGet(e + 2) {
         let p = variantValues(e, v)
         var text = spelling(variantName(e, v))
@@ -212,13 +228,14 @@ fn enumVariants(e: Int) -> List<Text> uses workspace, console {
         if variantJsonName(e, v) != spelling(variantName(e, v)) { text = text + " as \"" + variantJsonName(e, v) + "\"" }
         variants = variants.push(text)
     }
+    workSet(TYPE_NAMES, around)
     return variants
 }
 
 // A type of the program itself, by its place in the table.
 fn declaredType(i: Int) -> Bool uses workspace {
     let t = typeAt(i)
-    return (kind(t) == 3 || kind(t) == 8 || kind(t) == 9) && workGet(t + 3) != 0 && !privateEntry(workGet(t + 1))
+    return (kind(t) == 3 || kind(t) == 8 || kind(t) == 9) && useOf(t) == 0 && workGet(t + 3) != 0 && !privateEntry(workGet(t + 1))
 }
 
 fn report(docs: Bool) uses workspace, console {
@@ -228,7 +245,7 @@ fn report(docs: Bool) uses workspace, console {
             let t = typeAt(i)
             if declaredType(i) {
                 let open = workGet(workGet(t + 3) - 1)
-                if kind(t) == 3 { print("## Record " + fullName(workGet(t + 1))) } else { print("## Enum " + fullName(workGet(t + 1))) }
+                print((if kind(t) == 3 { "## Record " } else { "## Enum " }) + fullName(workGet(t + 1)) + ownNames(t))
                 commentAbove(declarationOf(open))
                 if kind(t) == 3 { for line in recordFields(t) { print("- " + line) } } else { for line in enumVariants(t) { print("- " + line) } }
             }
@@ -239,7 +256,7 @@ fn report(docs: Bool) uses workspace, console {
         if docs && privateEntry(workGet(f)) {
             // Documentation is for other files.
         } else if docs && workGet(f + 50) != 0 {
-            if generic(f) { document(f) }
+            if generic(f) && workGet(f + 48) == 0 { document(f) }
         } else if exported(f) {
             if docs { document(f) } else { print(declaration(f)) }
             let bound = retained(f)
@@ -277,6 +294,7 @@ fn separate(i: Int) -> Bool uses workspace {
     let a = token(i - 1)
     let b = token(i)
     if a == 123 && b == 125 { return false }
+    if a == 62 && b == 123 { return true }
     if a == 128 && (named(b, "B") || named(b, "KiB") || named(b, "MiB")) { return false }
     if b == 63 || b == 41 || b == 93 || b == 44 || b == 59 || b == 58 || b == 46 || b == 46 * 257 {
         return false
@@ -503,7 +521,7 @@ fn snapshot() -> List<ApiEntry> uses workspace, console {
     var entries = emptyList<ApiEntry>()
     for i in 0..workGet(6) {
         let f = func(i)
-        if (exported(f) || generic(f)) && !unneeded(f) && !privateEntry(workGet(f)) {
+        if (exported(f) || generic(f) && workGet(f + 48) == 0) && !unneeded(f) && !privateEntry(workGet(f)) {
             let name = fullName(workGet(f))
             var key = name
             if workGet(f + 59) != 0 {
@@ -515,7 +533,7 @@ fn snapshot() -> List<ApiEntry> uses workspace, console {
     for i in 0..workGet(19) {
         let t = typeAt(i)
         if declaredType(i) {
-            let name = fullName(workGet(t + 1))
+            let name = fullName(workGet(t + 1)) + ownNames(t)
             if kind(t) == 3 {
                 let fields = recordFields(t)
                 let data = "{\"name\":" + jsonQuote(name) + ",\"fields\":" + toJson(fields) + "}"

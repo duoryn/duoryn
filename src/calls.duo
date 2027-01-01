@@ -79,7 +79,11 @@ fn partFollows(at: Int) -> Bool uses workspace {
         if token(i) == 40 { depth += 1 }
         if token(i) == 41 { depth -= 1 }
     }
-    let next = token(i + 1)
+    return goesOnBehind(i + 1)
+}
+
+fn goesOnBehind(at: Int) -> Bool uses workspace {
+    let next = token(at)
     return next == 46 || next == 91 || next == 63 || precedence(next) == 3 || precedence(next) == 4
 }
 

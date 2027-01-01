@@ -204,8 +204,9 @@ fn behindStatement(start: Int) -> Int uses workspace {
         let c = token(at)
         let before = token(at - 1)
         if whole {
-            if c == 60 && typesHere(at) {
-                at = closing(closing(at, 60, 62), 40, 41)
+            if c == 60 && typesOpen(at) {
+                at = behindTypes(at)
+                if token(at) == 40 { at = closing(at, 40, 41) }
             } else if c == 40 && (before >= 1120000 || (before == 41 || before == 93) && line(at) == line(at - 1)) { at = closing(at, 40, 41) } else if c == 91 && (before >= 1120000 || before == 41 || before == 93 || before == 63) { at = closing(at, 91, 93) } else if c == 123 && opensRecordHere(at - 1) { at = closing(at, 123, 125) } else if c == 46 { at += 2 } else if c == 63 { at += 1 } else if precedence(c) > 0 || assignment(c) {
                 whole = false
                 at += 1
@@ -241,8 +242,12 @@ fn blockAt(start: Int) -> Int uses workspace {
     return at
 }
 
-// Whether the name at a token opens a record, such as Point {} as well.
-fn opensRecordHere(at: Int) -> Bool uses workspace { return token(at) >= 1120000 && (opensRecord(at) || token(at + 2) == 125 && knownType(3, trueName(token(at))) != 0) }
+// Whether the name at a token opens a record, such as Point {} as well. Types can stand behind it,
+// and this is the last token of Queue<Int> then.
+fn opensRecordHere(at: Int) -> Bool uses workspace {
+    let name = if token(at) == 62 { beforeTypes(at) } else { at }
+    return token(name) >= 1120000 && (opensRecord(at) || token(at + 2) == 125 && knownType(3, trueName(token(name))) != 0)
+}
 
 // The body of an arm. Without a wanted type (-1) it is a block of statements,
 // and the answer is 1, or 0 when it leaves.

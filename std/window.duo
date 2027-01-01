@@ -1,0 +1,1004 @@
+use draw
+use unicode
+
+/// Windows on the screen. The module speaks the protocol X11 itself, which every usual
+/// Linux desktop understands, those with Wayland through Xwayland. In a program for
+/// Windows it asks that system. So a program needs nothing else on the computer. It draws into its own memory and shows the parts that
+/// have changed. Most programs take `ui` with buttons and texts, which is built on this.
+///
+/// What a new window looks like. Sizes count points, of which a fine screen has several
+/// pixels: a window of 800 points has 1,600 pixels with a `scale` of 2.
+record WindowOptions {
+    title: Text = "Duoryn"
+    width: Int = 960
+    height: Int = 640
+    /// The user cannot make it smaller than this.
+    leastWidth: Int = 320
+    leastHeight: Int = 200
+    /// The display such as ":0", or "" for the one of the user.
+    display: Text = ""
+    /// Pixels for each point, or 0 for what the user has chosen for the screen.
+    scale: Float = 0.0
+    /// Fingers on a touch screen come as `Event.Finger`. Without this, and always on Windows,
+    /// the first one works like the left button of a mouse.
+    fingers: Bool = false
+}
+
+/// An open window.
+record Window {
+    id: Int
+    number: Int
+    root: Int
+    /// The size at the start in pixels. Later ones come as `Event.Resize`.
+    width: Int
+    height: Int
+    scale: Float
+    /// Pixels of the whole screen.
+    screenWidth: Int
+    screenHeight: Int
+    theme: Text
+    atoms: List<Int>
+}
+
+/// A key. The name is that of its character without shift, such as "a" or "7", or one
+/// of Enter, Escape, Backspace, Delete, Insert, Tab, Space, Left, Right, Up, Down, Home,
+/// End, PageUp, PageDown, Menu, Shift, Control, Alt, Super and F1 to F12. The text is
+/// what it writes, "" for none.
+record Key {
+    name: Text
+    text: Text = ""
+    shift: Bool = false
+    control: Bool = false
+    alt: Bool = false
+}
+
+/// What has happened to a window. Places are pixels from its upper left corner.
+enum Event {
+    /// A key goes down. One that the user holds comes again and again.
+    Press(key: Key)
+    Release(key: Key)
+    Move(x: Int, y: Int)
+    /// The pointer leaves the window.
+    Leave
+    /// A button of the mouse: 1 is the left one, 2 the middle and 3 the right one. The
+    /// last number counts quick clicks at one place, 2 for a double click.
+    Down(x: Int, y: Int, button: Int, clicks: Int)
+    Up(x: Int, y: Int, button: Int)
+    /// A finger on a touch screen. Each has a number of its own as long as it stays there.
+    Finger(number: Int, x: Int, y: Int, step: FingerStep)
+    /// Steps of the wheel, down and to the right above zero.
+    Wheel(x: Int, y: Int, right: Int, down: Int)
+    Resize(width: Int, height: Int)
+    /// This part has to be shown again.
+    Expose(x: Int, y: Int, width: Int, height: Int)
+    Focus(on: Bool)
+    /// The text that `askClipboard` has asked for.
+    Paste(text: Text)
+    /// An input method is at work, as for Chinese and Japanese: its text so far, the byte of
+    /// it where the cursor stands, and whether it is the last one.
+    Compose(text: Text, at: Int, done: Bool)
+    /// The user wants to close the window. It stays open until the program ends.
+    Close
+    /// Somebody has started the program once more, with these arguments in this folder, see `firstStart`.
+    Start(words: List<Text>, folder: Text)
+}
+
+/// What a finger does. With `Gone` the system has taken it away, for a gesture of its own.
+enum FingerStep { Down Move Up Gone }
+
+private record WindowState {
+    rest: Bytes = bytes(0)
+    events: List<Event> = []
+    // Requests so far, and the one whose answer shows that the last picture has arrived.
+    sent: Int = 0
+    shown: Int = 0
+    first: Int = 8
+    width: Int = 0
+    keys: List<Int> = []
+    dead: Int = 0
+    copied: Text = ""
+    lastDown: List<Int> = [0, 0, 0, 0, 0]
+    size: Int = 0
+    cursor: Text = ""
+    // When a key went up last.
+    upAt: Int = 0
+    // What the wheel has turned on Windows without a whole step.
+    right: Int = 0
+    down: Int = 0
+    // The number of the input extension, 0 for none.
+    input: Int = 0
+}
+
+private var windowStates: Map<Int, WindowState> = emptyMap()
+
+private const ATOMS: List<Text> = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "DUORYN_PASTE", "_GTK_THEME_VARIANT", "_NET_WM_ICON", "INCR", "_NET_ACTIVE_WINDOW"]
+
+private fn windowTake(id: Int) -> Result<WindowState> uses workspace {
+    var all = exchange(windowStates, emptyMap())
+    let found = all.get(id)
+    all.remove(id)
+    windowStates = all
+    match found {
+        Some(state) { return Ok(state) }
+        None { return Err("the window is closed") }
+    }
+}
+
+private fn windowKeep(id: Int, state: WindowState) uses workspace {
+    var all = exchange(windowStates, emptyMap())
+    all.put(id, state)
+    windowStates = all
+}
+
+// A request: its kind, one byte, numbers of 32 bits and bytes at the end.
+private fn windowCall(kind: Int, detail: Int, words: List<Int>, tail: Bytes) -> Bytes {
+    let size = 1 + words.len + (tail.len + 3) / 4
+    // A length of 0 announces a longer one behind it.
+    let wide = if size > 65535 { 1 } else { 0 }
+    var out = bytes(4 * (size + wide))
+    out[0] = kind
+    out[1] = detail
+    if wide == 0 { out.putNumber(2, 2, size) } else { out.putNumber(4, 4, size + 1) }
+    for i in 0..words.len { out.putNumber(4 * (i + 1 + wide), 4, bitAnd(words[i], 4294967295)) }
+    out.put(4 * (words.len + 1 + wide), tail)
+    return out
+}
+
+private fn both(low: Int, high: Int) -> Int { return bitAnd(low, 65535) + 65536 * bitAnd(high, 65535) }
+
+// A number among the settings: each has a kind, its name, a counter and its value.
+private fn settingOf(data: Bytes, name: Text) -> Option<Int> {
+    // The other order of bytes belongs to computers that Duoryn does not run on.
+    if data.len < 12 || data[0] != 0 { return None }
+    var at = 12
+    while at + 12 <= data.len {
+        let kind = data[at]
+        let size = data.numberAt(at + 2, 2)
+        let value = at + 8 + (size + 3) / 4 * 4
+        if value + 4 > data.len { return None }
+        if kind == 0 && data.slice(at + 4, at + 4 + size) == name.asBytes() { return Some(data.numberAt(value, 4)) }
+        at = value + (if kind == 0 { 4 } else if kind == 1 { 4 + (data.numberAt(value, 4) + 3) / 4 * 4 } else { 8 })
+    }
+    return None
+}
+
+private fn signed16(data: Bytes, at: Int) -> Int {
+    let n = data.numberAt(at, 2)
+    return if n > 32767 { n - 65536 } else { n }
+}
+
+// Exactly these bytes of the beginning of a connection.
+private fn windowExactly(id: Int, count: Int) -> Result<Bytes> uses connect {
+    var out = bytes(0)
+    while out.len < count {
+        let part = receiveData(id, count - out.len, 10000)?
+        if part.len == 0 { return Err("the display has closed the connection") }
+        out = out + part
+    }
+    return Ok(out)
+}
+
+// The name and the key that let a program in. The file has high bytes first.
+private fn windowCookie(number: Text) -> List<Bytes> uses env, files {
+    let named = environment("XAUTHORITY").getOr("")
+    let data = readFile(if named == "" { environment("HOME").getOr("") + "/.Xauthority" } else { named }).getOr(bytes(0))
+    let host = readText("/proc/sys/kernel/hostname").getOr("").trim()
+    var found: List<Bytes> = [bytes(0), bytes(0)]
+    var at = 0
+    while at + 2 < data.len {
+        var parts = emptyList<Bytes>()
+        at += 2
+        for _ in 0..4 {
+            if at + 2 > data.len { return found }
+            let size = 256 * data[at] + data[at + 1]
+            if at + 2 + size > data.len { return found }
+            parts.push(data.slice(at + 2, at + 2 + size))
+            at += 2 + size
+        }
+        let same = parts[1].len == 0 || parts[1] == number.asBytes()
+        if same && parts[2] == "MIT-MAGIC-COOKIE-1".asBytes() && (found[0].len == 0 || parts[0] == host.asBytes()) { found = [parts[2], parts[3]] }
+    }
+    return found
+}
+
+private record Display { id: Int, setup: Bytes }
+
+// Where the first screen stands in what the display says at the beginning
+private fn screenIn(setup: Bytes) -> Int { return 32 + (setup.numberAt(16, 2) + 3) / 4 * 4 + 8 * setup[21] }
+
+private fn openDisplay(place: Text) -> Result<Display> uses connect, env, files {
+    if place == "" { return Err("this program needs a desktop: the variable DISPLAY is not set") }
+    let colon = place.indexOf(":")
+    if colon == place.len { return Err("expected a display such as :0, found " + quoted(place)) }
+    let number = place.slice(colon + 1).split(".")[0]
+    let host = place.slice(0, colon)
+    var address = bytes(2) + ("/tmp/.X11-unix/X" + number).asBytes() + bytes(1)
+    address[0] = 1
+    if host != "" && host != "unix" { address = numericAddress(host, 6000 + parseInt(number)?) }
+    if address.len == 0 { return Err("expected a display such as :0 or 192.0.2.7:0, found " + quoted(place)) }
+    let id = match openConnection(address, false, "display " + place, 10000) {
+        Ok(n) { n }
+        Err(reason) { return Err("no display at " + quoted(place) + ": " + reason) }
+    }
+    let cookie = windowCookie(number)
+    var hello = bytes(12 + (cookie[0].len + 3) / 4 * 4 + (cookie[1].len + 3) / 4 * 4)
+    hello[0] = 108
+    hello[2] = 11
+    hello.putNumber(6, 2, cookie[0].len)
+    hello.putNumber(8, 2, cookie[1].len)
+    hello.put(12, cookie[0])
+    hello.put(12 + (cookie[0].len + 3) / 4 * 4, cookie[1])
+    sendData(id, hello, 10000)?
+    let head = windowExactly(id, 8)?
+    let setup = windowExactly(id, 4 * head.numberAt(6, 2))?
+    if head[0] != 1 { return Err("the display does not let this program in: " + lossy(setup.take(head[1]))) }
+    return Ok(Display { id: id, setup: setup })
+}
+
+private record StartWords { words: List<Text>, folder: Text }
+
+// The connection by which later starts reach this program, its window there and the name of the text, or nothing
+private var startsAt: List<Int> = []
+
+/// Whether this is the only start of the program that the user has on the screen. Ask before the window opens:
+///
+///     if !firstStart("my-notes", 10000)? { return }
+///
+/// A later start gives its arguments to the first one and gets false. The first one finds them as `Event.Start`, and
+/// its window comes to the front. Only who can use the screen of the user reaches it, and a first one that has
+/// crashed leaves nothing behind. One that gives no answer for so many milliseconds hangs, and this start goes on alone.
+fn firstStart(name: Text, patienceMillis: Int) -> Result<Bool> uses args, clock, connect, env, files, workspace {
+    var words = emptyList<Text>()
+    for i in 0..argCount() { words.push(arg(i)) }
+    let said = toJson(StartWords { words: words, folder: workingDirectory() }) + "\n"
+    if systemName() == "windows" { return Ok(systemStart(name, said, patienceMillis)) }
+    let end = monotonicNanos() + patienceMillis * 1000000
+    while true {
+        let d = openDisplay(environment("DISPLAY").getOr(""))?
+        let text = "_DUORYN_START_" + name
+        // While one program holds the display, no other one can come in between.
+        sendData(d.id, windowCall(36, 0, [], bytes(0)) + windowCall(16, 0, [text.len], text), 10000)?
+        let named = windowAnswer(d.id, WindowState {}, 2)?
+        let atom = named.data.numberAt(8, 4)
+        sendData(d.id, windowCall(23, 0, [atom], bytes(0)), 10000)?
+        let owned = windowAnswer(d.id, named.state, 3)?
+        let first = owned.data.numberAt(8, 4)
+        if first == 0 || monotonicNanos() >= end {
+            // An own window that nobody sees belongs to the name as long as this program runs.
+            let own = d.setup.numberAt(4, 4) + 1
+            sendData(d.id, windowCall(1, 0, [own, d.setup.numberAt(screenIn(d.setup), 4), 0, both(1, 1), both(0, 2), 0, 2048, 4194304], bytes(0)) + windowCall(22, 0, [own, atom, 0], bytes(0)) + windowCall(37, 0, [], bytes(0)), 10000)?
+            var state = owned.state
+            state.sent = 6
+            windowKeep(d.id, state)
+            startsAt = [d.id, own, atom]
+            return Ok(true)
+        }
+        // The first one takes the text away when it has read it. Until then it can end, too.
+        var out = windowCall(2, 0, [first, 2048, 4194304 + 131072], bytes(0))
+        let data = said.asBytes()
+        for i in 0..(data.len + 199999) / 200000 {
+            let part = data.slice(200000 * i, min(data.len, 200000 * i + 200000))
+            out = out + windowCall(18, 2, [first, atom, 31, 8, part.len], part)
+        }
+        sendData(d.id, out + windowCall(37, 0, [], bytes(0)), 10000)?
+        var rest = owned.state.rest
+        var gone = false
+        while !gone && monotonicNanos() < end {
+            match receiveData(d.id, 65536, (end - monotonicNanos() + 999999) / 1000000) {
+                Ok(part) {
+                    if part.len == 0 { return Err("the display has closed the connection") }
+                    rest = rest + part
+                }
+                Err(reason) { if reason != "timed out" { return Err(reason) } }
+            }
+            while windowPart(rest, 0) > 0 {
+                if rest[0] == 28 && rest[16] == 1 {
+                    closeConnection(d.id)
+                    return Ok(false)
+                }
+                if rest[0] == 0 || rest[0] == 17 { gone = true }
+                rest = rest.slice(windowPart(rest, 0))
+            }
+        }
+        if !gone { sendData(d.id, windowCall(19, 0, [first, atom], bytes(0)), 10000)? }
+        closeConnection(d.id)
+    }
+}
+
+// What later starts have handed over since the last call
+private fn laterStarts() -> List<Event> uses connect, workspace {
+    var said = ""
+    if systemName() == "windows" { said = systemStarted() } else if startsAt.len > 0 {
+        let id = startsAt[0]
+        var state = windowTake(id).getOr(WindowState {})
+        match receiveData(id, 65536, 0) {
+            Ok(part) {
+                if part.len == 0 {
+                    closeConnection(id)
+                    startsAt = []
+                    return []
+                }
+                state.rest = state.rest + part
+            }
+            Err(_) {}
+        }
+        var news = false
+        while windowPart(state.rest, 0) > 0 {
+            news = news || state.rest[0] == 28 && state.rest[16] == 0
+            state.rest = state.rest.slice(windowPart(state.rest, 0))
+        }
+        if news && sendData(id, windowCall(20, 1, [startsAt[1], startsAt[2], 0, 0, 268435455], bytes(0)), 10000).isOk() {
+            state.sent += 1
+            match windowAnswer(id, state, state.sent) {
+                Ok(answer) {
+                    state = answer.state
+                    said = tryText(answer.data.slice(32, 32 + answer.data.numberAt(16, 4))).getOr("")
+                }
+                Err(_) {}
+            }
+        }
+        windowKeep(id, state)
+    }
+    var out = emptyList<Event>()
+    for line in said.split("\n") {
+        match fromJson<StartWords>(line) {
+            Ok(start) { out.push(Event.Start(start.words, start.folder)) }
+            Err(_) {}
+        }
+    }
+    return out
+}
+
+/// Open a window. Ask `nextEvents` for what the user does in it, and show pictures with
+/// `showPixels`.
+fn openWindow(options: WindowOptions) -> Result<Window> uses connect, env, files, workspace {
+    if systemName() == "windows" { return windowsWindow(options) }
+    let place = if options.display != "" { options.display } else { environment("DISPLAY").getOr("") }
+    let d = openDisplay(place)?
+    let id = d.id
+    let setup = d.setup
+    let screen = screenIn(setup)
+    if setup[screen + 38] != 24 { return Err("the display has " + intText(setup[screen + 38]) + " bits for each pixel, expected 24") }
+    let root = setup.numberAt(screen, 4)
+    let base = setup.numberAt(4, 4)
+    var state = WindowState { first: setup[26] }
+    // Longer requests, the names of things, the keys and the settings of the user.
+    state.sent = 1
+    sendData(id, windowCall(98, 0, [both(12, 0)], "BIG-REQUESTS"), 10000)?
+    let big = windowAnswer(id, state, 1)?
+    state = big.state
+    if big.data[8] == 1 {
+        state.sent += 1
+        sendData(id, windowCall(big.data[9], 0, [], bytes(0)), 10000)?
+        state = windowAnswer(id, state, state.sent)?.state
+    }
+    // Touch is part of the input extension since its version 2.2.
+    var hasTouch = false
+    if options.fingers {
+        state.sent += 1
+        sendData(id, windowCall(98, 0, [both(15, 0)], "XInputExtension"), 10000)?
+        let input = windowAnswer(id, state, state.sent)?
+        state = input.state
+        if input.data[8] == 1 {
+            state.input = input.data[9]
+            state.sent += 1
+            sendData(id, windowCall(state.input, 47, [both(2, 2)], bytes(0)), 10000)?
+            let version = windowAnswer(id, state, state.sent)?
+            state = version.state
+            hasTouch = version.data.numberAt(8, 2) == 2 && version.data.numberAt(10, 2) >= 2 || version.data.numberAt(8, 2) > 2
+        }
+    }
+    var asks = bytes(0)
+    for name in ATOMS { asks = asks + windowCall(16, 0, [name.len], name) }
+    let count = setup[27] - setup[26] + 1
+    asks = asks + windowCall(101, 0, [setup[26] + 256 * count], bytes(0)) + windowCall(20, 0, [root, 23, 31, 0, 65536], bytes(0))
+    sendData(id, asks, 10000)?
+    var atoms = emptyList<Int>()
+    for _ in ATOMS {
+        state.sent += 1
+        let answer = windowAnswer(id, state, state.sent)?
+        state = answer.state
+        atoms.push(answer.data.numberAt(8, 4))
+    }
+    state.sent += 1
+    let keys = windowAnswer(id, state, state.sent)?
+    state = withKeys(keys.state, keys.data)
+    state.sent += 1
+    let settings = windowAnswer(id, state, state.sent)?
+    state = settings.state
+    let text = lossy(settings.data.slice(32, 32 + settings.data.numberAt(16, 4)))
+    let dots = parseFloat(windowSetting(text, "Xft.dpi")).getOr(96.0)
+    let scale = if options.scale > 0.0 { options.scale } else { max(1.0, dots / 96.0) }
+    let width = (toFloat(options.width) * scale).toInt()
+    let height = (toFloat(options.height) * scale).toInt()
+    let w = Window {
+        id: id,
+        number: base + 1,
+        root: root,
+        width: width,
+        height: height,
+        scale: scale,
+        screenWidth: setup.numberAt(screen + 20, 2),
+        screenHeight: setup.numberAt(screen + 22, 2),
+        theme: windowSetting(text, "Xcursor.theme"),
+        atoms: atoms
+    }
+    state.size = both(width, height)
+    // Gravity to the upper left keeps the picture while the size changes. The events are
+    // keys, buttons, moves, leaving, exposure, size and focus.
+    let wanted = 1 + 2 + 4 + 8 + 32 + 64 + 32768 + 131072 + 2097152
+    var out = windowCall(1, 0, [w.number, root, 0, both(width, height), both(0, 1), 0, 16 + 2048, 1, wanted], bytes(0))
+    out = out + windowCall(55, 0, [base + 2, w.number, 65536, 0], bytes(0)) + windowCall(45, 0, [base + 3, 6], "cursor")
+    var limits = bytes(72)
+    limits[0] = 16
+    limits.putNumber(20, 4, (toFloat(options.leastWidth) * scale).toInt())
+    limits.putNumber(24, 4, (toFloat(options.leastHeight) * scale).toInt())
+    var ends = bytes(8)
+    ends.putNumber(0, 4, atoms[1])
+    ends.putNumber(4, 4, atoms[2])
+    let class = (options.title + "\u0000" + options.title + "\u0000").asBytes()
+    out = out + property(w, 40, 41, 32, limits) + property(w, atoms[0], 4, 32, ends) + property(w, 67, 31, 8, class) + windowCall(8, 0, [w.number], bytes(0))
+    state.sent += 7
+    if hasTouch {
+        // The kinds 18 to 20 of all pointers together: a finger comes, moves and goes.
+        out = out + windowCall(state.input, 46, [w.number, 1, both(1, 1), 1835008], bytes(0))
+        state.sent += 1
+    }
+    sendData(id, out, 10000)?
+    windowKeep(id, state)
+    setTitle(w, options.title)?
+    return Ok(w)
+}
+
+private fn lossy(data: Bytes) -> Text {
+    var out = data
+    for i in 0..out.len { if out[i] > 126 || out[i] < 32 && out[i] != 10 && out[i] != 9 { out[i] = 32 } }
+    return out.asText().trim()
+}
+
+private fn windowSetting(text: Text, name: Text) -> Text {
+    for line in text.split("\n") { if line.startsWith(name + ":") { return line.slice(name.len + 1).trim() } }
+    return ""
+}
+
+private fn property(w: Window, name: Int, type: Int, bits: Int, data: Bytes) -> Bytes {
+    return windowCall(18, 0, [w.number, name, type, bits, data.len * 8 / bits], data)
+}
+
+private fn windowSend(w: Window, requests: List<Bytes>) -> Result<Bool> uses connect, workspace {
+    var state = windowTake(w.id)?
+    state.sent += requests.len
+    for request in requests { sendData(w.id, request, 10000)? }
+    windowKeep(w.id, state)
+    return Ok(true)
+}
+
+/// Change the title.
+fn setTitle(w: Window, title: Text) -> Result<Bool> uses connect, workspace {
+    if systemName() == "windows" { return changed(systemChange(w.id, 1, 0, title)) }
+    return windowSend(w, [property(w, w.atoms[3], w.atoms[4], 8, title), property(w, 39, 31, 8, title)])
+}
+
+/// Bring the window to the front, also when it was only an entry in the bar of the desktop.
+/// A desktop can refuse that while the user works with another program.
+fn bringForward(w: Window) -> Result<Bool> uses connect, workspace {
+    if systemName() == "windows" { return changed(systemChange(w.id, 7, 0, "")) }
+    var wish = bytes(32)
+    wish[0] = 33
+    wish[1] = 32
+    wish.putNumber(4, 4, w.number)
+    wish.putNumber(8, 4, w.atoms[11])
+    // The wish of the user, and not one of the program itself, which many desktops only note
+    wish.putNumber(12, 4, 2)
+    return windowSend(w, [windowCall(8, 0, [w.number], bytes(0)), windowCall(12, 0, [w.number, 64, 0], bytes(0)), windowCall(25, 0, [w.root, 1572864], wish)])
+}
+
+/// Ask for a dark frame around the window, or for a light one.
+fn darkFrame(w: Window, dark: Bool) -> Result<Bool> uses connect, workspace {
+    // Windows before 10 has no dark frame, and nobody needs an error for that.
+    if systemName() == "windows" { return Ok(systemChange(w.id, 3, if dark { 1 } else { 0 }, "")) }
+    return windowSend(w, [property(w, w.atoms[8], w.atoms[4], 8, if dark { "dark" } else { "light" })])
+}
+
+/// Whether the user has asked the system for less motion: "Show animations" of Windows, or
+/// the setting for animations of a Linux desktop.
+fn lessMotion(w: Window) -> Bool uses connect, workspace {
+    if systemName() == "windows" { return systemScreen()[3] == 0 }
+    return settingOf(windowSettings(w).getOr(bytes(0)), "Gtk/EnableAnimations") == Some(0)
+}
+
+// The settings that the desktop has for all programs. One of them owns a name for that.
+private fn windowSettings(w: Window) -> Result<Bytes> uses connect, workspace {
+    var at = emptyList<Int>()
+    for name in ["_XSETTINGS_S0", "_XSETTINGS_SETTINGS"] { at.push(windowAsk(w, windowCall(16, 0, [name.len], name))?.numberAt(8, 4)) }
+    let owner = windowAsk(w, windowCall(23, 0, [at[0]], bytes(0)))?.numberAt(8, 4)
+    if owner == 0 { return Ok(bytes(0)) }
+    let found = windowAsk(w, windowCall(20, 0, [owner, at[1], at[1], 0, 65536], bytes(0)))?
+    return Ok(found.slice(32, 32 + found.numberAt(16, 4)))
+}
+
+// Ask the display something and wait for the answer.
+private fn windowAsk(w: Window, call: Bytes) -> Result<Bytes> uses connect, workspace {
+    var state = windowTake(w.id)?
+    state.sent += 1
+    sendData(w.id, call, 10000)?
+    let answer = windowAnswer(w.id, state, state.sent)?
+    windowKeep(w.id, answer.state)
+    return Ok(answer.data)
+}
+
+/// The picture for lists of windows, as a square with 4 bytes for each pixel: blue, green,
+/// red and how solid it is.
+fn setIcon(w: Window, size: Int, pixels: Bytes) -> Result<Bool> uses connect, workspace {
+    if size < 1 || pixels.len != 4 * size * size { return Err("expected " + intText(4 * size * size) + " bytes for an icon of this size, found " + intText(pixels.len)) }
+    if systemName() == "windows" { return changed(systemIcon(w.id, size, pixels)) }
+    var data = bytes(8 + pixels.len)
+    data.putNumber(0, 4, size)
+    data.putNumber(4, 4, size)
+    data.put(8, pixels)
+    return windowSend(w, [property(w, w.atoms[9], 6, 32, data)])
+}
+
+/// The form of the pointer: "arrow", "text", "hand", "wide" and "high" for edges that
+/// move, "cross", "move" or "wait".
+fn setPointer(w: Window, form: Text) -> Result<Bool> uses connect, workspace {
+    var state = windowTake(w.id)?
+    if state.cursor == form {
+        windowKeep(w.id, state)
+        return Ok(true)
+    }
+    state.cursor = form
+    windowKeep(w.id, state)
+    if systemName() == "windows" { return changed(systemChange(w.id, 2, match form { "text" { 32513 } "hand" { 32649 } "wide" { 32644 } "high" { 32645 } "cross" { 32515 } "move" { 32646 } "wait" { 32514 } else { 32512 } }, "")) }
+    let sign = match form { "text" { 152 } "hand" { 60 } "wide" { 108 } "high" { 116 } "cross" { 34 } "move" { 52 } "wait" { 150 } else { 0 } }
+    if sign == 0 { return windowSend(w, [windowCall(2, 0, [w.number, 16384, 0], bytes(0))]) }
+    let made = w.number + 3
+    return windowSend(w, [windowCall(94, 0, [made, w.number + 2, w.number + 2, both(sign, sign + 1), 0, both(0, 65535), both(65535, 65535)], bytes(0)), windowCall(2, 0, [w.number, 16384, made], bytes(0)), windowCall(95, 0, [made], bytes(0))])
+}
+
+/// Show parts of a picture whose rows have `width` pixels of 4 bytes: blue, green, red and
+/// one that does not count. It waits until the display has taken the picture before, so a
+/// slow one never falls behind.
+fn showPixels(w: Window, pixels: Bytes, width: Int, areas: List<Area>) -> Result<Bool> uses connect, workspace {
+    if systemName() == "windows" {
+        for area in areas { if !systemPicture(w.id, pixels, width, area.x, area.y, area.width, area.height) { return changed(false) } }
+        return Ok(true)
+    }
+    var state = windowTake(w.id)?
+    if state.shown > 0 { state = windowAnswer(w.id, state, state.shown)?.state }
+    for area in areas {
+        // Only whole rows go out without a copy.
+        var part = bytes(0)
+        if area.width == width {
+            part = pixels.slice(4 * area.y * width, 4 * (area.y + area.height) * width)
+        } else {
+            part = bytes(4 * area.width * area.height)
+            for row in 0..area.height {
+                let from = 4 * ((area.y + row) * width + area.x)
+                part.put(4 * row * area.width, pixels.slice(from, from + 4 * area.width))
+            }
+        }
+        var head = bytes(28)
+        head[0] = 72
+        head[1] = 2
+        head.putNumber(4, 4, 7 + part.len / 4)
+        head.putNumber(8, 4, w.number)
+        head.putNumber(12, 4, w.number + 1)
+        head.putNumber(16, 4, both(area.width, area.height))
+        head.putNumber(20, 4, both(area.x, area.y))
+        head.putNumber(24, 4, 24 * 256)
+        sendData(w.id, head, 10000)?
+        sendData(w.id, part, 10000)?
+        state.sent += 1
+    }
+    state.sent += 1
+    state.shown = state.sent
+    sendData(w.id, windowCall(43, 0, [], bytes(0)), 10000)?
+    windowKeep(w.id, state)
+    return Ok(true)
+}
+
+/// Give a text to the clipboard. Others can paste it as long as this program runs.
+fn copyText(w: Window, text: Text) -> Result<Bool> uses connect, workspace {
+    // Programs of Windows end a line with two signs.
+    if systemName() == "windows" { return changed(systemChange(w.id, 5, 0, text.replace("\r\n", "\n").replace("\n", "\r\n"))) }
+    var state = windowTake(w.id)?
+    state.copied = text
+    windowKeep(w.id, state)
+    return windowSend(w, [windowCall(22, 0, [w.number, w.atoms[5], 0], bytes(0))])
+}
+
+/// Ask for the text on the clipboard, which then comes as `Event.Paste`.
+fn askClipboard(w: Window) -> Result<Bool> uses connect, workspace {
+    if systemName() == "windows" {
+        var state = windowTake(w.id)?
+        state.events.push(Event.Paste(systemClipboard(w.id).replace("\r\n", "\n")))
+        windowKeep(w.id, state)
+        return Ok(true)
+    }
+    return windowSend(w, [windowCall(24, 0, [w.number, w.atoms[5], w.atoms[4], w.atoms[7], 0], bytes(0))])
+}
+
+/// Close the window.
+fn closeWindow(w: Window) -> Bool uses connect, workspace {
+    return windowTake(w.id).isOk() && if systemName() == "windows" { systemChange(w.id, 6, 0, "") } else { closeConnection(w.id) }
+}
+
+/// Wait until one of several windows has events for `nextEvents`, at most so many
+/// milliseconds, or as long as it takes with -1.
+fn waitWindows(windows: List<Window>, timeoutMillis: Int) uses connect, workspace {
+    if systemName() == "windows" { let _ = systemEvents(-1, timeoutMillis) } else {
+        let _ = waitConnections(windows.map(w => w.id) + startsAt.slice(0, min(1, startsAt.len)), [], if timeoutMillis < 0 { 3600000 } else { timeoutMillis })
+    }
+}
+
+/// What has happened since the last call, in its order. Without anything new it waits up
+/// to so many milliseconds, or as long as it takes with -1, and returns no events when the
+/// time is over.
+fn nextEvents(w: Window, timeoutMillis: Int) -> Result<List<Event>> uses clock, connect, workspace {
+    let end = monotonicNanos() + timeoutMillis * 1000000
+    while true {
+        let starts = laterStarts()
+        if starts.len > 0 {
+            let _ = bringForward(w)
+            return Ok(starts)
+        }
+        var state = windowTake(w.id)?
+        if systemName() == "windows" {
+            let left = if timeoutMillis < 0 { -1 } else { max(0, (end - monotonicNanos() + 999999) / 1000000) }
+            let told = systemEvents(w.id, if state.events.len > 0 { 0 } else { left })
+            for i in 0..told.len / 6 { state = windowsEvent(state, told.slice(6 * i, 6 * i + 6), monotonicNanos() / 1000000) }
+            let events = state.events
+            state.events = []
+            windowKeep(w.id, state)
+            if events.len > 0 || left == 0 { return Ok(events) }
+            continue
+        }
+        var at = 0
+        while true {
+            match windowPart(state.rest, at) {
+                0 {
+                    let more = receiveData(w.id, 65536, 0)
+                    match more {
+                        Ok(part) {
+                            if part.len == 0 { return Err("the display has closed the connection") }
+                            state.rest = state.rest.slice(at) + part
+                            at = 0
+                        }
+                        Err(reason) {
+                            if reason != "timed out" { return Err(reason) }
+                            break
+                        }
+                    }
+                }
+                else {
+                    let size = windowPart(state.rest, at)
+                    let data = state.rest.slice(at, at + size)
+                    at += size
+                    state = windowHappens(w, state, data)?
+                }
+            }
+        }
+        state.rest = state.rest.slice(at)
+        let events = state.events
+        state.events = []
+        windowKeep(w.id, state)
+        if events.len > 0 { return Ok(events) }
+        let left = if timeoutMillis < 0 { 3600000 } else { (end - monotonicNanos() + 999999) / 1000000 }
+        if left <= 0 { return Ok([]) }
+        let _ = waitConnections([w.id] + startsAt.slice(0, min(1, startsAt.len)), [], left)
+    }
+}
+
+// The size of the message that starts here, or 0 when it is not complete yet.
+private fn windowPart(data: Bytes, at: Int) -> Int {
+    if data.len - at < 32 { return 0 }
+    let size = if data[at] == 1 || data[at] == 35 { 32 + 4 * data.numberAt(at + 4, 4) } else { 32 }
+    return if data.len - at < size { 0 } else { size }
+}
+
+private record Answer { state: WindowState, data: Bytes }
+
+// The answer to the request with this number. Events that come before it wait in `rest`.
+private fn windowAnswer(id: Int, before: WindowState, number: Int) -> Result<Answer> uses connect {
+    var state = before
+    var at = 0
+    while true {
+        let size = windowPart(state.rest, at)
+        if size == 0 {
+            let part = receiveData(id, 65536, 10000)?
+            if part.len == 0 { return Err("the display has closed the connection") }
+            state.rest = state.rest + part
+        } else if state.rest[at] < 2 && state.rest.numberAt(at + 2, 2) == bitAnd(number, 65535) {
+            let data = state.rest.slice(at, at + size)
+            state.rest = state.rest.slice(0, at) + state.rest.slice(at + size)
+            if state.shown == number { state.shown = 0 }
+            if data[0] == 0 { return Err("the display refuses request " + intText(data[10]) + " with the error " + intText(data[1])) }
+            return Ok(Answer { state: state, data: data })
+        } else {
+            at += size
+        }
+    }
+}
+
+private fn withDown(before: WindowState, x: Int, y: Int, button: Int, time: Int) -> WindowState {
+    var state = before
+    let last = state.lastDown
+    let again = last[0] == button && time - last[1] < 400 && abs(x - last[2]) < 6 && abs(y - last[3]) < 6
+    let clicks = if again { last[4] + 1 } else { 1 }
+    state.lastDown = [button, time, x, y, clicks]
+    state.events.push(Event.Down(x, y, button, clicks))
+    return state
+}
+
+private fn windowsWindow(options: WindowOptions) -> Result<Window> uses connect, workspace {
+    let screen = systemScreen()
+    let scale = if options.scale > 0.0 { options.scale } else { max(1.0, toFloat(screen[0]) / 96.0) }
+    let width = (toFloat(options.width) * scale).toInt()
+    let height = (toFloat(options.height) * scale).toInt()
+    let id = systemWindow(options.title, width, height)?
+    let _ = systemChange(id, 4, (toFloat(options.leastWidth) * scale).toInt() + shiftLeft((toFloat(options.leastHeight) * scale).toInt(), 32), "")
+    windowKeep(id, WindowState { size: both(width, height) })
+    return Ok(Window { id: id, number: 0, root: 0, width: width, height: height, scale: scale, screenWidth: screen[1], screenHeight: screen[2], theme: "", atoms: [] })
+}
+
+private fn changed(done: Bool) -> Result<Bool> { return if done { Ok(true) } else { Err("the window is closed, or the system refuses this") } }
+
+// What a row of `systemEvents` means. The time is in milliseconds.
+private fn windowsEvent(before: WindowState, e: List<Int>, time: Int) -> WindowState {
+    var state = before
+    match e[0] {
+        1, 2 {
+            let control = bitAnd(e[2], 2) != 0
+            let alt = bitAnd(e[2], 4) != 0
+            let named = WINDOWS_NAMES.getOr(e[1], "")
+            let name = if named != "" { named } else if e[1] > 111 && e[1] < 124 { "F" + intText(e[1] - 111) } else if e[4] > 32 { character(e[4]).lower() } else { "" }
+            // Its text comes as an event of its own, except that of Enter.
+            let key = Key { name: name, text: if e[0] == 1 && e[1] == 13 && !control && !alt { "\n" } else { "" }, shift: bitAnd(e[2], 1) != 0, control: control, alt: alt }
+            state.events.push(if e[0] == 1 { Event.Press(key) } else { Event.Release(key) })
+        }
+        3 { state.events.push(Event.Move(e[1], e[2])) }
+        4 { state.events.push(Event.Leave) }
+        5 { state = withDown(state, e[1], e[2], e[3], time) }
+        6 { state.events.push(Event.Up(e[1], e[2], e[3])) }
+        7 {
+            state.right += e[3]
+            state.down += e[4]
+            if abs(state.right) > 119 || abs(state.down) > 119 { state.events.push(Event.Wheel(e[1], e[2], state.right / 120, state.down / 120)) }
+            state.right = state.right % 120
+            state.down = state.down % 120
+        }
+        8 {
+            let size = both(e[1], e[2])
+            if size != state.size { state.events.push(Event.Resize(e[1], e[2])) }
+            state.size = size
+        }
+        9 { state.events.push(Event.Expose(0, 0, bitAnd(state.size, 65535), shiftRight(state.size, 16))) }
+        10 { state.events.push(Event.Focus(e[1] == 1)) }
+        11 { state.events.push(Event.Close) }
+        12 {
+            // It belongs to the key in front of it. One from a list of signs or another program has none.
+            var key = Key { name: "" }
+            if state.events.len > 0 {
+                match state.events[state.events.len - 1] {
+                    Press(last) {
+                        key = last
+                        state.events.dropLast()
+                    }
+                    else {}
+                }
+            }
+            key.text += character(e[1])
+            // The key for third signs counts as Control and Alt there.
+            if key.control && key.alt {
+                key.control = false
+                key.alt = false
+            }
+            state.events.push(Event.Press(key))
+        }
+        else {}
+    }
+    return state
+}
+
+// The numbers of Windows for keys without a character of their own.
+private const WINDOWS_NAMES: Map<Int, Text> = signMap("8 Backspace 9 Tab 13 Enter 16 Shift 17 Control 18 Alt 27 Escape 32 Space 33 PageUp 34 PageDown 35 End 36 Home 37 Left 38 Up 39 Right 40 Down 45 Insert 46 Delete 91 Super 92 Super 93 Menu")
+
+private fn withKeys(before: WindowState, answer: Bytes) -> WindowState {
+    var state = before
+    state.width = answer[1]
+    state.keys = []
+    for i in 0..answer.numberAt(4, 4) { state.keys.push(answer.numberAt(32 + 4 * i, 4)) }
+    return state
+}
+
+// What a message of the display means.
+private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<WindowState> uses connect {
+    var state = before
+    let x = signed16(data, 24)
+    let y = signed16(data, 26)
+    let detail = data[1]
+    // The highest bit tells that another program has sent it.
+    match bitAnd(data[0], 127) {
+        0 { return Err("the display refuses request " + intText(data[10]) + " with the error " + intText(detail)) }
+        1 { if data.numberAt(2, 2) == bitAnd(state.shown, 65535) { state.shown = 0 } }
+        2 {
+            let sign = keySign(state, detail, data.numberAt(28, 2))
+            var key = keyOf(state, detail, data.numberAt(28, 2), sign)
+            if ACCENTS.has(sign) {
+                state.dead = sign
+            } else if state.dead != 0 && key.text != "" {
+                key.text = if key.text == " " { ACCENT_SIGNS.getOr(state.dead, "") } else { nfc(key.text + ACCENTS[state.dead]) }
+                state.dead = 0
+            }
+            // A key that the user holds goes up and down at the same time, again and again.
+            if state.upAt == data.numberAt(4, 4) && state.events.len > 0 { match state.events[state.events.len - 1] { Release(last) { if last.name == key.name { state.events.dropLast() } } else {} } }
+            state.events.push(Event.Press(key))
+        }
+        3 {
+            state.upAt = data.numberAt(4, 4)
+            state.events.push(Event.Release(keyOf(state, detail, data.numberAt(28, 2), keySign(state, detail, 0))))
+        }
+        4 {
+            if detail > 3 {
+                let right = if detail == 6 { -1 } else if detail == 7 { 1 } else { 0 }
+                let down = if detail == 4 { -1 } else if detail == 5 { 1 } else { 0 }
+                if detail < 8 { state.events.push(Event.Wheel(x, y, right, down)) }
+            } else {
+                state = withDown(state, x, y, detail, data.numberAt(4, 4))
+            }
+        }
+        5 { if detail < 4 { state.events.push(Event.Up(x, y, detail)) } }
+        6 {
+            // Only the last one of several moves counts.
+            if state.events.len > 0 && state.events[state.events.len - 1].name == "Move" { state.events.dropLast() }
+            state.events.push(Event.Move(x, y))
+        }
+        8 { state.events.push(Event.Leave) }
+        9, 10 { if detail < 5 { state.events.push(Event.Focus(data[0] == 9)) } }
+        12 { state.events.push(Event.Expose(data.numberAt(8, 2), data.numberAt(10, 2), data.numberAt(12, 2), data.numberAt(14, 2))) }
+        22 {
+            let size = data.numberAt(20, 4)
+            if size != state.size {
+                state.size = size
+                if state.events.len > 0 && state.events[state.events.len - 1].name == "Resize" { state.events.dropLast() }
+                state.events.push(Event.Resize(bitAnd(size, 65535), shiftRight(size, 16)))
+            }
+        }
+        30 {
+            // Another program pastes: first it asks for the forms, then for the text.
+            let wants = data.numberAt(20, 4)
+            let to = if data.numberAt(24, 4) == 0 { wants } else { data.numberAt(24, 4) }
+            var forms = bytes(8)
+            forms.putNumber(0, 4, w.atoms[6])
+            forms.putNumber(4, 4, w.atoms[4])
+            var notice = bytes(32)
+            notice[0] = 31
+            notice.put(4, data.slice(4, 8) + data.slice(12, 24))
+            var target = w
+            target.number = data.numberAt(12, 4)
+            if wants == w.atoms[6] || wants == w.atoms[4] {
+                notice.putNumber(20, 4, to)
+                let gives = if wants == w.atoms[6] { property(target, to, 4, 32, forms) } else { property(target, to, wants, 8, state.copied) }
+                sendData(w.id, gives, 10000)?
+                state.sent += 1
+            }
+            sendData(w.id, windowCall(25, 0, [target.number, 0], notice), 10000)?
+            state.sent += 1
+        }
+        31 {
+            if data.numberAt(20, 4) != 0 {
+                sendData(w.id, windowCall(20, 1, [w.number, w.atoms[7], 0, 0, 268435456], bytes(0)), 10000)?
+                state.sent += 1
+                let answer = windowAnswer(w.id, state, state.sent)?
+                state = answer.state
+                let text = tryText(answer.data.slice(32, 32 + answer.data.numberAt(16, 4))).getOr("")
+                if answer.data.numberAt(8, 4) != w.atoms[10] { state.events.push(Event.Paste(text)) }
+            }
+        }
+        33 {
+            if data.numberAt(12, 4) == w.atoms[1] { state.events.push(Event.Close) }
+            if data.numberAt(12, 4) == w.atoms[2] {
+                // The desktop asks whether the program still answers.
+                var back = data
+                back.putNumber(4, 4, w.root)
+                sendData(w.id, windowCall(25, 0, [w.root, 1572864], back), 10000)?
+                state.sent += 1
+            }
+        }
+        34 {
+            if detail != 2 && data[4] == 1 || data[4] == 0 {
+                sendData(w.id, windowCall(101, 0, [state.first + 256 * (state.keys.len / max(1, state.width))], bytes(0)), 10000)?
+                state.sent += 1
+                let answer = windowAnswer(w.id, state, state.sent)?
+                state = withKeys(answer.state, answer.data)
+            }
+        }
+        35 {
+            if detail == state.input && state.input > 0 {
+                let finger = data.numberAt(16, 4)
+                let place = [shiftRight(data.numberAt(40, 4), 16), shiftRight(data.numberAt(44, 4), 16)].map(n => if n > 32767 { n - 65536 } else { n })
+                match data.numberAt(8, 2) {
+                    18 { state.events.push(Event.Finger(finger, place[0], place[1], FingerStep.Down)) }
+                    19 {
+                        // Only the last one of several moves counts.
+                        if state.events.len > 0 { match state.events[state.events.len - 1] { Finger(last, _, _, step) { if last == finger && step == FingerStep.Move { state.events.dropLast() } } else {} } }
+                        state.events.push(Event.Finger(finger, place[0], place[1], FingerStep.Move))
+                    }
+                    20 { state.events.push(Event.Finger(finger, place[0], place[1], FingerStep.Up)) }
+                    else {}
+                }
+            }
+        }
+        else {}
+    }
+    return Ok(state)
+}
+
+// The sign on a key of the keyboard map: the layout has up to two groups, each with a sign
+// without and with shift, and two more with the third level.
+private fn keySign(state: WindowState, code: Int, held: Int) -> Int {
+    let at = (code - state.first) * state.width
+    if at < 0 || at + state.width > state.keys.len { return 0 }
+    let group = if bitAnd(held, 8192) != 0 && state.width > 3 { 2 } else { 0 }
+    let third = if bitAnd(held, 128) != 0 && state.width > 5 { 4 } else { group }
+    let low = state.keys[at + third]
+    let high = if third + 1 < state.width { state.keys[at + third + 1] } else { 0 }
+    // The block of numbers writes them while its lock is on.
+    if high >= 65450 && high <= 65465 { return if bitAnd(held, 16) != 0 && bitAnd(held, 1) == 0 { high } else { low } }
+    let shifted = bitAnd(held, 1) != 0
+    let capital = bitAnd(held, 2) != 0 && signText(low) != signText(low).upper()
+    let found = if shifted != capital { high } else { low }
+    return if found != 0 { found } else if low != 0 || third == 0 { low } else { state.keys[at] }
+}
+
+private fn keyOf(state: WindowState, code: Int, held: Int, sign: Int) -> Key {
+    let plain = keySign(state, code, bitAnd(held, 8192))
+    let control = bitAnd(held, 4) != 0
+    let alt = bitAnd(held, 8) != 0
+    let named = SIGN_NAMES.getOr(if sign >= 65450 && sign <= 65465 { sign } else { plain }, "")
+    let name = if named != "" { named } else if plain >= 65470 && plain <= 65481 { "F" + intText(plain - 65469) } else { signText(plain) }
+    return Key { name: name, text: if control || alt { "" } else { signText(sign) }, shift: bitAnd(held, 1) != 0, control: control, alt: alt }
+}
+
+private const SIGN_NAMES: Map<Int, Text> = signMap("65293 Enter 65421 Enter 65307 Escape 65288 Backspace 65535 Delete 65439 Delete 65379 Insert 65289 Tab 65056 Tab 32 Space 65361 Left 65363 Right 65362 Up 65364 Down 65360 Home 65367 End 65365 PageUp 65366 PageDown 65430 Left 65432 Right 65431 Up 65433 Down 65429 Home 65436 End 65434 PageUp 65435 PageDown 65383 Menu 65505 Shift 65506 Shift 65507 Control 65508 Control 65513 Alt 65514 Alt 65515 Super 65516 Super")
+
+// Keys that only change the next one, each with the accent that it puts on it, and how
+// such an accent looks alone.
+private const ACCENTS: Map<Int, Text> = signMap("65104 \u0300 65105 \u0301 65106 \u0302 65107 \u0303 65108 \u0304 65109 \u0306 65110 \u0307 65111 \u0308 65112 \u030a 65113 \u030b 65114 \u030c 65115 \u0327 65116 \u0328")
+private const ACCENT_SIGNS: Map<Int, Text> = signMap("65104 ` 65105 ´ 65106 ^ 65107 ~ 65111 \" 65112 ° 65115 ¸")
+
+// Old signs of Polish, Cyrillic, Greek and others, each block from its first number on,
+// with _ for a number without a sign.
+private const OLD_SIGNS: Map<Int, Text> = signMap("417 Ą˘Ł_ĽŚ__ŠŞŤŹ_ŽŻ_ą˛ł_ľśˇ_šşťź˝žżŔ__Ă_ĹĆ_Č_Ę_Ě__ĎĐŃŇ__Ő__ŘŮ_Ű__Ţ_ŕ__ă_ĺć_č_ę_ě__ďđńň__ő__řů_ű__ţ˙ 1697 ђѓёєѕіїјљњћќґўџ№ЂЃЁЄЅІЇЈЉЊЋЌҐЎЏюабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ 1985 ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣ_ΤΥΦΧΨΩ_______αβγδεζηθικλμνξοπρσςτυφχψω")
+
+private fn signMap(text: Text) -> Map<Int, Text> {
+    let words = text.split(" ")
+    var out = emptyMap<Int, Text>()
+    for i in 0..words.len / 2 { out.put(parseInt(words[2 * i]).getOr(0), words[2 * i + 1]) }
+    return out
+}
+
+// The character with this number of Unicode.
+private fn character(n: Int) -> Text {
+    if n < 128 { return tryText(bytes(1, n)).getOr("") }
+    let size = if n < 2048 { 2 } else if n < 65536 { 3 } else { 4 }
+    var out = bytes(size, 128)
+    for i in 1..size { out[size - i] = 128 + bitAnd(shiftRight(n, 6 * (i - 1)), 63) }
+    out[0] = bitAnd(shiftRight(65280, size), 255) + shiftRight(n, 6 * (size - 1))
+    return tryText(out).getOr("")
+}
+
+// What a sign of the keyboard map writes.
+private fn signText(sign: Int) -> Text {
+    if sign >= 32 && sign < 127 || sign >= 160 && sign < 256 { return character(sign) }
+    if sign >= 16777216 && sign < 17891328 { return character(sign - 16777216) }
+    if sign >= 65450 && sign <= 65465 { return character(sign - 65408) }
+    if sign == 65293 || sign == 65421 { return "\n" }
+    if sign == 8364 { return "€" }
+    for first in OLD_SIGNS.keys() {
+        let signs = OLD_SIGNS[first].chars()
+        if sign >= first && sign < first + signs.len { return if signs[sign - first] == "_" { "" } else { signs[sign - first] } }
+    }
+    return ""
+}

@@ -38,6 +38,15 @@ class Declaration:
         self.long = f"{name}_{module.number}"
 
 
+class Use(Declaration):
+    """A record or an enum with a type parameter, for one type."""
+    def __init__(self, base, to):
+        self.__dict__.update(base.__dict__, base=base, to=to)
+        known = lambda t: to if t == "T" else (t[0], to) if isinstance(t, tuple) and t[1] == "T" else t
+        if base.what == "record": self.fields = [(f, known(t), None) for f, t, _ in base.fields]
+        else: self.variants = [(v, [(f, known(t), None) for f, t, _ in values]) for v, values in base.variants]
+
+
 class Module:
     def __init__(self, number, path):
         self.number, self.path, self.uses, self.standard, self.declarations = number, path, [], [], []
@@ -79,7 +88,8 @@ class Program:
         rank = {"record": 0, "enum": 0, "const": 1, "fn": 2, "generic": 2}
         self.all.sort(key=lambda d: rank[d.what])
         self.code = {}
-        for i, d in enumerate(self.all): d.order, d.defaults = i, set()
+        for i, d in enumerate(self.all): d.order, d.defaults, d.open = i, set(), d.what in ("record", "enum") and r.random() < .4
+        self.made = {}
         self.constants, filled = 0, False
         for d in self.all:
             if d.what in ("fn", "generic") and not filled: self.fill(); filled = True
@@ -105,6 +115,9 @@ class Program:
 
     # A reference is written for both versions. Variables hide the constants, the enums and the modules of their names.
     def ref(self, m, d, variables, value=False, call=False):
+        if isinstance(d, Use):
+            found = self.ref(m, d.base, variables, value)
+            return found and found + f"<{d.to}>"
         ways = []
         words = [w for w, _ in m.uses] + m.standard
         # What stands before a dot means the module, unless the file itself has a constant or an enum of the name.
@@ -129,11 +142,22 @@ class Program:
                 if ref: found.append((d, ref))
         return found
 
+    def use(self, d):
+        if not d.open: return d
+        to = self.r.choice(["Int", "Text"])
+        return self.made.setdefault((d, to), Use(d, to))
+
+    def part(self, d):
+        """The type of a part of a record or an enum, often the type parameter."""
+        if d.open and self.r.random() < .5: return self.r.choice([("T", Both("T")), (("list", "T"), Both("List<T>"))])
+        return self.type(d.module, d.order)
+
     def type(self, m, before, variables=()):
         r = self.r
         found = self.usable(m, ("record", "enum"), before, variables)
         if found and r.random() < .55:
             d, ref = r.choice(found)
+            if d.open: d, ref = (used := self.use(d)), ref + f"<{used.to}>"
             if r.random() < .25: return ("list", d), Both("List<", "List<") + ref + ">"
             return d, ref
         return r.choice([("Int", Both("Int")), ("Text", Both("Text")), ("Int", Both("Int"))])
@@ -141,12 +165,14 @@ class Program:
     def declare(self, d):
         r, m = self.r, d.module
         head = Both("", "private " if d.private else "")
-        name = Both(d.long, d.name)
+        name = Both(d.long, d.name) + ("<T>" if d.open else "")
         if d.what == "record":
-            d.fields = [(f, *self.type(m, d.order)) for f in r.sample(FIELDS, r.randint(1, 4))]
+            d.fields = [(f, *self.part(d)) for f in r.sample(FIELDS, r.randint(1, 4))]
             code = head + "record " + name + " { " + join([Both(f + ": ") + ref for f, _, ref in d.fields], ", ") + " }"
         elif d.what == "enum":
-            d.variants = [(v, [(f, *self.type(m, d.order)) for f in r.sample(FIELDS, r.choice([0, 0, 1, 2]))]) for v in r.sample(VARIANTS, r.randint(1, 4))]
+            d.variants = [(v, [(f, *self.part(d)) for f in r.sample(FIELDS, r.choice([0, 0, 1, 2]))]) for v in r.sample(VARIANTS, r.randint(1, 4))]
+            # Only values need a type.
+            if d.open and not any(values for _, values in d.variants): d.variants[0][1].append(("item", "T", Both("T")))
             code = head + "enum " + name + " { " + join([Both(v) + ("(" + join([Both(f + ": ") + ref for f, _, ref in values], ", ") + ")" if values else "") for v, values in d.variants], " ") + " }"
         elif d.what == "const":
             d.type = r.choice(["Int", "Text", "Sum"])
@@ -170,10 +196,10 @@ class Program:
             self.scope, self.names, self.m, self.before = {}, {}, d.module, d.order
             parts = []
             for f, t, ref in d.fields:
-                part, value = Both(f + ": ") + ref, self.value(t, 1) if self.r.random() < .35 else None
+                part, value = Both(f + ": ") + ref, self.value(t, 1) if self.r.random() < .35 and t not in ("T", ("list", "T")) else None
                 if value is not None: d.defaults.add(f); part = part + " = " + value
                 parts.append(part)
-            self.code[d] = Both("", "private " if d.private else "") + "record " + Both(d.long, d.name) + " { " + join(parts, ", ") + " }"
+            self.code[d] = Both("", "private " if d.private else "") + "record " + Both(d.long, d.name) + ("<T>" if d.open else "") + " { " + join(parts, ", ") + " }"
         self.constants = 0
 
     def body(self, m, before, variables):
@@ -198,12 +224,12 @@ class Program:
             else:
                 enums = [d for d, _ in self.usable(m, ("enum",), before, names)]
                 if not enums: continue
-                d = r.choice(enums)
+                d = self.use(r.choice(enums))
                 value = self.value(d, 1)
                 if value is None: continue
                 code += Both("    match ") + value + " {\n"
                 for v, values in d.variants:
-                    ref = self.ref(m, d, names, True)
+                    ref = self.ref(m, d.base if d.open else d, names, True)
                     arm = (ref + "." + v) if ref and r.random() < .4 else Both(v)
                     # The variables of an arm may have any name that is free here.
                     free = [x for x in LOCALS if x not in names]
@@ -231,16 +257,18 @@ class Program:
         if isinstance(t, Declaration):
             ref = self.ref(self.m, t, self.names, value=t.what == "enum")
             if ref is None: return Both(ways[0]) if ways else fields[0] if fields else None
+            # A part that has the type settles it.
+            bare = self.ref(self.m, t.base, self.names, value=t.what == "enum") if t.open and r.random() < .5 else None
             if t.what == "record":
                 given = [(f, self.value(ft, depth - 1)) for f, ft, _ in t.fields if f not in t.defaults or r.random() < .5]
                 # In front of {} a variable, a constant or an enum goes before a type or a module of its name.
                 if not given and ref.b.split(".")[0] in set(self.names) | {x.name for x in self.m.declarations if x.what in ("const", "enum")}: given = [(f, self.value(ft, depth - 1)) for f, ft, _ in t.fields[:1]]
                 r.shuffle(given)
-                return None if any(p is None for _, p in given) else ref + " { " + join([Both(f + ": ") + p for f, p in given], ", ") + " }"
+                return None if any(p is None for _, p in given) else (bare if bare and any(x == "T" and f == g for f, x, _ in t.base.fields for g, _ in given) else ref) + " { " + join([Both(f + ": ") + p for f, p in given], ", ") + " }"
             v, values = r.choice(t.variants)
             parts = [self.value(ft, depth - 1) for _, ft, _ in values]
             if None in parts: return None
-            return ref + "." + v + ("(" + join([(Both(f + ": ") if r.random() < .3 else Both("")) + p for (f, _, _), p in zip(values, parts)], ", ") + ")" if values else "")
+            return (bare if bare and any(x == "T" for w, parts in t.base.variants if w == v for _, x, _ in parts) else ref) + "." + v + ("(" + join([(Both(f + ": ") if r.random() < .3 else Both("")) + p for (f, _, _), p in zip(values, parts)], ", ") + ")" if values else "")
         if t == "Text":
             texts = [ref for d, ref in self.usable(self.m, ("const",), self.constants or self.before, self.names, True) if d.type == "Text"]
             if texts and r.random() < .5: return r.choice(texts)

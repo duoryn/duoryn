@@ -1,0 +1,137 @@
+/// What fingers on a touch screen do in a window that nobody sees.
+use ui
+use uiparts
+use window
+
+private record Seen { clicks: List<Text> = [], loud: Float = 50.0, rows: Float = 0.0, text: Text = "one two", opened: Bool = false, long: Int = 0, rounds: Int = 0 }
+
+private fn finger(number: Int, x: Float, y: Float, step: FingerStep) -> Act { return Act.Happen(Event.Finger(number, x.toInt(), y.toInt(), step)) }
+
+private fn middle(name: Text) -> List<Float> uses workspace {
+    let f = described().filter(one => one.name == name)[0].frame
+    return [f.x + f.width / 2.0, f.y + f.height / 2.0]
+}
+
+// A list of rows with a menu of their own, a slider in it and a field below. `rows` is where the list stands.
+private fn shown(before: Seen, acts: List<Act>) -> Result<Seen> uses clock, connect, env, files, workspace {
+    var s = before
+    s.opened = false
+    s.rounds = 0
+    act(acts)
+    while picture()? {
+        s.rounds += 1
+        column(Look { pad: 10.0 })
+        scroll("list", Look { height: 200.0 })
+        for i in 1..41 {
+            let name = "Row " + intText(i)
+            if control(name, Look { height: 30.0 }).clicked { s.clicks.push(name) }
+            words(name, Type {})
+            end()
+            if longPressed(name) { s.long += 1 }
+            contextMenu()
+            if item("Delete " + intText(i)) { s.clicks.push("Delete " + intText(i)) }
+            end()
+            if i == 2 { s.loud = slider("Volume", s.loud, Range {}) }
+        }
+        end()
+        s.text = field("Name", s.text, Entry {})
+        end()
+        if described().any(one => one.role == "menu" && one.open) { s.opened = true }
+    }
+    // From a row that is seen as a whole: those before it have 30 points and the gap each.
+    for i in 3..40 {
+        let two = described().filter(one => one.name == "Row " + intText(i) || one.name == "Row " + intText(i + 1))
+        if two.len == 2 && two.all(one => one.frame.height == 30.0) {
+            s.rows = two[0].frame.y - toFloat(i) * (two[1].frame.y - two[0].frame.y)
+            break
+        }
+    }
+    return Ok(s)
+}
+
+private fn begins(moves: Bool) -> Result<Seen> uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 300, height: 300, moves: moves })?
+    return shown(Seen {}, [])
+}
+
+test "a finger clicks when it goes up, and nothing stays under it" uses clock, connect, env, files, workspace {
+    var s = begins(false)?
+    let at = middle("Row 2")
+    s = shown(s, [finger(7, at[0], at[1], FingerStep.Down)])?
+    assert(s.clicks == [] && described().any(one => one.name == "Row 2" && one.held))
+    // A little movement is still a click.
+    s = shown(s, [finger(7, at[0] + 3.0, at[1] + 4.0, FingerStep.Move), finger(7, at[0] + 3.0, at[1] + 4.0, FingerStep.Up)])?
+    assert(s.clicks == ["Row 2"] && !described().any(one => one.hot || one.held))
+}
+
+test "a list follows the finger, and no row is clicked" uses clock, connect, env, files, workspace {
+    var s = begins(false)?
+    let top = s.rows
+    let at = middle("Row 3")
+    s = shown(s, [finger(1, at[0], at[1], FingerStep.Down), finger(1, at[0], at[1] - 20.0, FingerStep.Move)])?
+    assert(s.rows == top - 20.0 && !described().any(one => one.hot))
+    // A second finger changes nothing.
+    s = shown(s, [finger(2, at[0], at[1], FingerStep.Down), finger(2, at[0], at[1] + 50.0, FingerStep.Move), finger(1, at[0], at[1] - 45.0, FingerStep.Move)])?
+    assert(s.rows == top - 45.0)
+    s = shown(s, [finger(2, at[0], at[1] + 50.0, FingerStep.Up), finger(1, at[0], at[1] - 45.0, FingerStep.Up)])?
+    assert(s.rows == top - 45.0 && s.clicks == [] && s.long == 0)
+}
+
+test "a list goes on after a quick finger, gets slower, and stands still below the next one" uses clock, connect, env, files, workspace {
+    var s = begins(true)?
+    let top = s.rows
+    let at = middle("Row 4")
+    var acts = [finger(1, at[0], at[1], FingerStep.Down)]
+    for i in 1..6 { acts = acts + [Act.Wait(16), finger(1, at[0], at[1] - 12.0 * toFloat(i), FingerStep.Move)] }
+    s = shown(s, acts + [finger(1, at[0], at[1] - 60.0, FingerStep.Up)])?
+    let first = s.rows
+    assert(first <= top - 60.0)
+    s = shown(s, [Act.Wait(100)])?
+    let second = s.rows
+    // Each step is shown before the next one.
+    assert(s.rounds < 20)
+    s = shown(s, [Act.Wait(100)])?
+    let third = s.rows
+    assert(second < first - 30.0 && third < second && first - second > second - third)
+    s = shown(s, [finger(1, at[0], at[1], FingerStep.Down)])?
+    let stopped = s.rows
+    s = shown(s, [Act.Wait(300), finger(1, at[0], at[1], FingerStep.Up), Act.Wait(300)])?
+    assert(s.rows == stopped && s.clicks == [])
+}
+
+test "a slider in a list goes to the side with the finger, and the list up and down" uses clock, connect, env, files, workspace {
+    var s = begins(false)?
+    let top = s.rows
+    let at = middle("Volume")
+    s = shown(s, [finger(1, at[0], at[1], FingerStep.Down), finger(1, at[0] + 40.0, at[1] + 2.0, FingerStep.Move), finger(1, at[0] + 60.0, at[1] + 2.0, FingerStep.Up)])?
+    assert(s.loud > 60.0 && s.rows == top)
+    let loud = s.loud
+    s = shown(s, [finger(1, at[0], at[1], FingerStep.Down), finger(1, at[0], at[1] - 30.0, FingerStep.Move), finger(1, at[0], at[1] - 30.0, FingerStep.Up)])?
+    assert(s.loud == loud && s.rows == top - 30.0)
+}
+
+test "a long press opens the menu of a row, and a finger chooses in it" uses clock, connect, env, files, workspace {
+    var s = begins(false)?
+    let at = middle("Row 1")
+    s = shown(s, [finger(1, at[0], at[1], FingerStep.Down), Act.Wait(499)])?
+    assert(s.long == 0 && !s.opened)
+    s = shown(s, [Act.Wait(1), finger(1, at[0], at[1], FingerStep.Up)])?
+    assert(s.long > 0 && s.clicks == [])
+    let on = middle("Delete 1")
+    s = shown(s, [finger(1, on[0], on[1], FingerStep.Down), finger(1, on[0], on[1], FingerStep.Up)])?
+    assert(s.clicks == ["Delete 1"] && !described().any(one => one.name == "Delete 1"))
+}
+
+test "two quick taps take a word, and what the system takes away is no click" uses clock, connect, env, files, workspace {
+    var s = begins(false)?
+    let f = described().filter(one => one.name == "Name")[0].frame
+    let x = f.x + 14.0
+    let y = f.y + f.height / 2.0
+    s = shown(s, [finger(1, x, y, FingerStep.Down), finger(1, x, y, FingerStep.Up), finger(2, x, y, FingerStep.Down), finger(2, x, y, FingerStep.Up), Act.Type("1")])?
+    assert(s.text == "1 two")
+    let at = middle("Row 1")
+    s = shown(s, [finger(3, at[0], at[1], FingerStep.Down), finger(3, at[0], at[1], FingerStep.Gone), Act.Wait(600)])?
+    assert(s.clicks == [] && s.long == 0)
+    s = shown(s, [finger(4, at[0], at[1], FingerStep.Down), finger(4, at[0], at[1], FingerStep.Up)])?
+    assert(s.clicks == ["Row 1"])
+}

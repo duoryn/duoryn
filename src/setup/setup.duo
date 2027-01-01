@@ -1,0 +1,178 @@
+/// The program that `duoryn package --setup` puts in front of the files of another one. It installs them for the user
+/// who starts it. A copy of it without the files stays beside them and takes everything away again.
+use compress
+use ui
+use window
+
+record Part { place: Text, size: Int }
+
+// Behind the program in its own file: 4 bytes with the size of this as JSON, then all files one after the other.
+record Plan {
+    name: Text
+    version: Text
+    title: Text
+    maker: Text
+    // An ending such as .note, its type and its name, and the kinds of links
+    endings: List<List<Text>>
+    links: List<Text>
+    parts: List<Part>
+    // The entry of the menu, when this is the copy that takes everything away
+    entry: Text
+}
+
+const CLASSES = "Software\\Classes\\"
+const PROGRAMS = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+
+fn main() uses args, clock, connect, console, env, files, workspace {
+    let own = readFile("/proc/self/exe")?
+    let plan = planIn(own)?
+    let removes = plan.entry != ""
+    if argCount() > 0 && arg(0) == "--quiet" {
+        // A failure of the program would open a window that waits for somebody.
+        match if removes { removed(plan) } else { installed(plan, own) } {
+            Ok(text) { print(text) }
+            Err(reason) {
+                eprint(reason)
+                exitProgram(1)
+            }
+        }
+        return
+    }
+    openUi(WindowOptions { title: plan.title, width: 480, height: 230 })?
+    var said = if removes { "Remove " + plan.title + " and its files from this computer? What you have written with it stays." } else { "Install " + plan.title + " " + plan.version + if plan.maker == "" { "" } else { " from " + plan.maker } + " for you on this computer?" }
+    var done = false
+    while picture()? {
+        column(Look { pad: 24.0, gap: 16.0, grow: 1.0 })
+        heading(plan.title)
+        column(Look { grow: 1.0 })
+        words(said, Type { wrap: true })
+        end()
+        row(Look { gap: 10.0 })
+        if !done && buttonWith(if removes { "Remove" } else { "Install" }, Push { main: true }) {
+            match if removes { removed(plan) } else { installed(plan, own) } {
+                Ok(text) {
+                    said = text
+                    done = true
+                }
+                Err(reason) { said = reason }
+            }
+        }
+        if button(if done { "Close" } else { "Cancel" }) { return }
+        end()
+        end()
+    }
+}
+
+fn planIn(own: Bytes) -> Result<Plan> {
+    let from = own.numberAt(96, 4) + 4
+    return fromJson<Plan>(own.slice(from, from + own.numberAt(from - 4, 4)).asText())
+}
+
+fn folderOf(name: Text) -> Text uses env { return environment("LOCALAPPDATA").getOr("").replace("\\", "/") + "/Programs/" + name }
+
+// A path as the registry and the menu want it
+fn native(path: Text) -> Text { return path.replace("/", "\\") }
+
+fn installed(plan: Plan, own: Bytes) -> Result<Text> uses env, files {
+    let folder = folderOf(plan.name)
+    let program = folder + "/" + plan.name + ".exe"
+    if environment("LOCALAPPDATA").getOr("") == "" { return Err("Windows does not say where the programs of this user are") }
+    let end = own.numberAt(96, 4)
+    let behind = end + 4 + own.numberAt(end, 4)
+    let data = decompress("gzip", own.slice(behind), plan.parts.map(part => part.size).sum())?
+    // What an older version has left
+    if fileInfo(folder + "/uninstall.exe").isOk() {
+        cleared(planIn(readFile(folder + "/uninstall.exe")?)?, folder)?
+    }
+    var at = 0
+    for part in plan.parts {
+        let place = folder + "/" + part.place
+        createDir(place.slice(0, place.len - part.place.split("/")[part.place.split("/").len - 1].len - 1))?
+        writeFile(place, data.slice(at, at + part.size))?
+        at += part.size
+    }
+
+    // A file name has none of these signs. Somebody else can have an entry with this title already.
+    let menu = environment("APPDATA").getOr("").replace("\\", "/") + "/Microsoft/Windows/Start Menu/Programs/"
+    var title = plan.title
+    for sign in ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"] { title = title.replace(sign, " ") }
+    var copy = plan
+    copy.entry = menu + title.trim() + ".lnk"
+    if fileInfo(copy.entry).isOk() { copy.entry = menu + plan.name + ".lnk" }
+    let about = toJson(copy).asBytes()
+    writeFile(folder + "/uninstall.exe", own.slice(0, end) + bytes(4).putNumber(0, 4, about.len) + about)?
+
+    let start = "\"" + native(program) + "\" \"%1\""
+    for known in plan.endings {
+        let kind = plan.name + known[0]
+        opens(CLASSES + kind, if known[2] == "" { plan.title } else { known[2] }, program)
+        let _ = systemValue(CLASSES + known[0] + "\\OpenWithProgids", kind, "")
+        // The user keeps the program that has opened these files so far.
+        if systemValue(CLASSES + known[0], "") == "" { let _ = systemValue(CLASSES + known[0], "", kind) }
+    }
+    var others = emptyList<Text>()
+    for word in plan.links {
+        let now = systemValue(CLASSES + word + "\\shell\\open\\command", "")
+        if now == "" || now == start {
+            opens(CLASSES + word, "URL:" + plan.title, program)
+            let _ = systemValue(CLASSES + word, "URL Protocol", "")
+        } else { others.push(word) }
+    }
+    let uninstall = "\"" + native(folder) + "\\uninstall.exe\""
+    for pair in [["DisplayName", plan.title], ["DisplayVersion", plan.version], ["Publisher", plan.maker], ["DisplayIcon", native(program)], ["InstallLocation", native(folder)], ["UninstallString", uninstall], ["QuietUninstallString", uninstall + " --quiet"]] {
+        if !systemValue(PROGRAMS + plan.name, pair[0], pair[1]) { return Err("Windows does not take the program into its list") }
+    }
+    createDir(menu)?
+    let entered = systemShortcut(native(copy.entry), native(program))
+    return Ok(plan.title + " " + plan.version + " is installed." + (if entered { " You find it in the menu." } else { " It is in " + native(folder) + "." }) + if others.len > 0 { " Another program goes on to open links of " + others.join(", ") + "." } else { "" })
+}
+
+// A kind of file or link, its icon and how the program starts for it
+fn opens(key: Text, name: Text, program: Text) uses files {
+    let _ = systemValue(key, "", name)
+    let _ = systemValue(key + "\\DefaultIcon", "", "\"" + native(program) + "\",0")
+    let _ = systemValue(key + "\\shell\\open\\command", "", "\"" + native(program) + "\" \"%1\"")
+}
+
+fn forgets(key: Text) uses files {
+    for below in ["\\shell\\open\\command", "\\shell\\open", "\\shell", "\\DefaultIcon", ""] { let _ = systemForget(key + below, "") }
+}
+
+// Take away the files and all that stands in the registry and in the menu, but not the program that does it.
+fn cleared(plan: Plan, folder: Text) -> Result<Bool> uses files {
+    let program = folder + "/" + plan.name + ".exe"
+    // Windows does not delete a program that runs, and then nothing has happened yet.
+    if fileInfo(program).isOk() && deleteFile(program).isErr() { return Err(plan.title + " is still open. Close it and try again.") }
+    let start = "\"" + native(program) + "\" \"%1\""
+    for known in plan.endings {
+        let kind = plan.name + known[0]
+        let _ = systemForget(CLASSES + known[0] + "\\OpenWithProgids", kind)
+        if systemValue(CLASSES + known[0], "") == kind { let _ = systemForget(CLASSES + known[0], "") }
+        forgets(CLASSES + kind)
+    }
+    for word in plan.links {
+        if systemValue(CLASSES + word + "\\shell\\open\\command", "") == start {
+            let _ = systemForget(CLASSES + word, "URL Protocol")
+            forgets(CLASSES + word)
+        }
+    }
+    for name in ["DisplayName", "DisplayVersion", "Publisher", "DisplayIcon", "InstallLocation", "UninstallString", "QuietUninstallString"] { let _ = systemForget(PROGRAMS + plan.name, name) }
+    for path in [plan.entry] + plan.parts.map(part => folder + "/" + part.place) { let _ = deleteFile(path) }
+    // Only folders in which nothing is left
+    for part in plan.parts {
+        var parts = part.place.split("/")
+        while parts.len > 1 {
+            parts.remove(parts.len - 1)
+            let _ = deleteDir(folder + "/" + parts.join("/"))
+        }
+    }
+    return Ok(systemShortcut("", ""))
+}
+
+fn removed(plan: Plan) -> Result<Text> uses clock, env, files {
+    let folder = folderOf(plan.name)
+    cleared(plan, folder)?
+    // A program that runs cannot delete itself, but it can go to the files that Windows clears away from time to time.
+    let _ = renameFile(folder + "/uninstall.exe", environment("TEMP").getOr("").replace("\\", "/") + "/" + plan.name + "-" + intText(monotonicNanos()) + ".exe")
+    return Ok(plan.title + " is gone." + if deleteDir(folder).isOk() { "" } else { " Files that did not come with it are still in " + native(folder) + "." })
+}

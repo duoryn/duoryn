@@ -1,0 +1,251 @@
+use draw
+use time
+use ui
+use uitable
+
+/// A dialog to choose files and folders, for windows of the module `ui`:
+///
+///     if button("Open") { askFile("open", Ask { endings: [".txt", ".md"] })? }
+///     let path = chosenFile("open")
+///     if path != "" { text = readText(path, 10000000)? }
+///
+/// It is made of the other controls and looks the same on every system.
+
+/// What to ask for.
+enum Wish { Open Save Folder }
+
+record Ask {
+    wish: Wish = Wish.Open
+    title: Text = ""
+    /// Where it begins. Empty for the folder of the last time, and then that of the user.
+    folder: Text = ""
+    /// The name that stands there first, when something is saved.
+    name: Text = ""
+    /// Only files with one of these endings, such as ".png". Empty for all.
+    endings: List<Text> = []
+    /// Several files at once. `chosenFiles` gives all of them.
+    many: Bool = false
+}
+
+private record Found { name: Text, folder: Bool, size: Int, changed: Int }
+
+private record Asking {
+    id: Text = ""
+    ask: Ask = Ask {}
+    folder: Text = ""
+    path: Text = ""
+    name: Text = ""
+    all: List<Found> = []
+    table: Table = Table { columns: [Column { title: "Name", grow: 1.0, width: 200.0 }, Column { title: "Changed", width: 150.0 }, Column { title: "Size", width: 90.0, align: Align.Right }], sort: 0 }
+    hidden: Bool = false
+    fault: Text = ""
+    // The path that is there already, and the name of a new folder.
+    sure: Text = ""
+    fresh: Text = ""
+    places: List<List<Text>> = []
+}
+
+private const NOT_ASKING: Asking = Asking {}
+private var asking: Asking = Asking {}
+
+/// Open the dialog with this name. `chosenFile` shows it and gives the result.
+fn askFile(name: Text, ask: Ask) -> Result<Bool> uses connect, env, files, workspace {
+    let last = exchange(asking, NOT_ASKING)
+    var now = Asking { id: name, ask: ask, name: ask.name, hidden: last.hidden, folder: last.folder, places: usualPlaces() }
+    now.table.single = !ask.many
+    for folder in [ask.folder, last.folder, homeFolder(), if systemName() == "windows" { "C:/" } else { "/" }] {
+        if folder == "" { continue }
+        now = entering(now, folder)
+        if now.fault == "" { break }
+    }
+    asking = now
+    if ask.wish == Wish.Save {
+        let end = ask.name.split(".")
+        focusField("name of " + name)
+        if end.len > 1 { selectIn("name of " + name, 0, ask.name.len - end[end.len - 1].len - 1) }
+    } else { focusControl("files of " + name) }
+    return Ok(true)
+}
+
+private fn homeFolder() -> Text uses env { return slashes(environment(if systemName() == "windows" { "USERPROFILE" } else { "HOME" }).getOr("")) }
+
+private fn slashes(path: Text) -> Text { return path.replace("\\", "/") }
+
+private fn isFolder(path: Text) -> Bool uses files { return match fileInfo(path) { Ok(info) { info[2] == 1 } Err(_reason) { false } } }
+
+private fn usualPlaces() -> List<List<Text>> uses env, files {
+    let home = homeFolder()
+    var out = emptyList<List<Text>>()
+    if home != "" { out.push(["Home", home]) }
+    for name in ["Desktop", "Documents", "Downloads", "Pictures"] { if home != "" && isFolder(home + "/" + name) { out.push([name, home + "/" + name]) } }
+    if systemName() != "windows" { out.push(["Computer", "/"]) } else { for i in 0..26 {
+        let drive = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(i, i + 1) + ":/"
+        if i > 1 && isFolder(drive) { out.push([drive.slice(0, 2), drive]) }
+    } }
+    return out
+}
+
+private fn joined(folder: Text, name: Text) -> Text { return if folder.endsWith("/") { folder + name } else { folder + "/" + name } }
+
+// Show another folder, or stay with a reason.
+private fn entering(before: Asking, path: Text) -> Asking uses files {
+    var now = before
+    var folder = slashes(path)
+    while folder.len > 1 && folder.endsWith("/") && !folder.endsWith(":/") { folder = folder.slice(0, folder.len - 1) }
+    now.fault = ""
+    now.sure = ""
+    match listDir(folder) {
+        Ok(names) {
+            now.folder = folder
+            now.path = folder
+            now.all = []
+            for name in names {
+                match fileInfo(joined(folder, name)) {
+                    Ok(info) { now.all.push(Found { name: name, folder: info[2] == 1, size: info[0], changed: info[1] }) }
+                    Err(_reason) {}
+                }
+            }
+            return listed(now)
+        }
+        Err(reason) { now.fault = reason }
+    }
+    return now
+}
+
+// Folders first, in the order of the chosen column, and only what was asked for.
+private fn listed(before: Asking) -> Asking {
+    var now = before
+    let all = now.all
+    var shown = emptyList<Int>()
+    for i in 0..all.len {
+        let e = all[i]
+        if !now.hidden && e.name.startsWith(".") { continue }
+        if e.folder || now.ask.wish != Wish.Folder && (now.ask.endings.len == 0 || now.ask.endings.any(end => e.name.lower().endsWith(end.lower()))) { shown.push(i) }
+    }
+    let byName = shown.sortedBy(i => all[i].name.lower())
+    let sorted = match now.table.sort { 1 { byName.sortedBy(i => all[i].changed) } 2 { byName.sortedBy(i => all[i].size) } else { byName } }
+    now.table = inOrder(now.table, sorted)
+    let ordered = now.table.order
+    now.table.order = ordered.filter(i => all[i].folder) + ordered.filter(i => !all[i].folder)
+    now.table = pickItem(now.table, -1)
+    return now
+}
+
+private fn parentOf(path: Text) -> Text {
+    let parts = path.split("/")
+    let up = parts.slice(0, parts.len - 1).join("/")
+    return if up == "" { "/" } else if up.endsWith(":") { up + "/" } else { up }
+}
+
+/// The dialog with this name while it is open, and then once the path that the user has
+/// chosen. Empty in all other rounds.
+fn chosenFile(name: Text) -> Text uses clock, connect, files, workspace { return chosenFiles(name).tryGet(0).getOr("") }
+
+/// The same for several files.
+fn chosenFiles(name: Text) -> List<Text> uses clock, connect, files, workspace {
+    if asking.id != name { return [] }
+    var now = exchange(asking, NOT_ASKING)
+    let t = theme()
+    let wish = now.ask.wish
+    var goes = ""
+    var done = false
+    dialog(Look { width: min(760.0, uiSize().width - 32.0), height: min(520.0, uiSize().height - 32.0), gap: 10.0 })
+    heading(term(if now.ask.title != "" { now.ask.title } else { match wish { Open { "Open" } Save { "Save as" } Folder { "Choose a folder" } } }))
+    row(Look {})
+    if buttonWith("", Push { icon: "M12 19V6 M6 12l6-6 6 6", off: parentOf(now.folder) == now.folder }) || pressed("Alt+Up") { goes = parentOf(now.folder) }
+    hint(term("The folder above"))
+    now.path = field("path of " + name, now.path, Entry { grow: 1.0 })
+    if entered("path of " + name) { goes = now.path }
+    if buttonWith("", Push { icon: "M3 6h6l2 2h10v11H3z M12 11v5 M9.5 13.5h5" }) { openPopup("new folder") }
+    hint(term("New folder"))
+    if popup("new folder", Look { width: 240.0 }) {
+        now.fresh = field("new folder", now.fresh, Entry { hint: term("New folder") })
+        if (buttonWith(term("Create"), Push { main: true }) || entered("new folder")) && now.fresh.trim() != "" {
+            match createDir(joined(now.folder, now.fresh.trim())) {
+                Ok(_new) { goes = joined(now.folder, now.fresh.trim()) }
+                Err(reason) { now.fault = reason }
+            }
+            now.fresh = ""
+            closePopup()
+        }
+        end()
+    }
+    end()
+    row(Look { grow: 1.0 })
+    scroll("places of " + name, Look { width: 130.0, gap: 2.0 })
+    for place in now.places {
+        if rowButton("place " + place[1], Look { height: t.sizes.item, pad: t.sizes.gap, padY: 0.0, radius: t.sizes.radiusSmall, color: if now.folder == place[1] { t.colors.chosen } else { 0 } }) { goes = place[1] }
+        words(term(place[0]), Type { grow: 1.0 })
+        end()
+    }
+    end()
+    let all = now.all
+    let was = now.table.at
+    now.table = table("files of " + name, now.table, now.table.order.len, Look { grow: 1.0, radius: t.sizes.radius }, (i, column) => match column {
+        0 {
+            drawing(16.0, 16.0, [Shape { path: if all[i].folder { "M3 6h6l2 2h10v11H3z" } else { "M6 3h8l4 4v14H6z M14 3v4h4" }, zoom: 16.0 / 24.0, line: 1.5, lineColor: if all[i].folder { theme().colors.accent.strong } else { theme().colors.soft } }])
+            words(all[i].name, Type {})
+        }
+        1 { words(isoTime(all[i].changed).slice(0, 16).replace("T", " "), Type { color: theme().colors.soft }) }
+        else { words(if all[i].folder { "" } else { sizeText(all[i].size) }, Type { color: theme().colors.soft }) }
+    })
+    end()
+    if now.table.sorted { now = listed(now) }
+    if now.table.at != was && now.table.at >= 0 && !all[now.table.at].folder { now.name = all[now.table.at].name }
+    if now.table.opened >= 0 { if all[now.table.opened].folder { goes = joined(now.folder, all[now.table.opened].name) } else { done = true } }
+    if wish == Wish.Save {
+        row(Look {})
+        words(term("Name"), Type { color: t.colors.soft })
+        let old = now.name
+        now.name = field("name of " + name, now.name, Entry { grow: 1.0 })
+        if old != now.name { now.sure = "" }
+        if entered("name of " + name) { done = true }
+        end()
+    }
+    row(Look {})
+    let hidden = tick(term("Hidden files"), now.hidden)
+    if hidden != now.hidden {
+        now.hidden = hidden
+        now = listed(now)
+    }
+    words(if now.sure != "" { term("This file is there already.") } else { now.fault }, Type { grow: 1.0, color: t.colors.danger.strong, align: Align.Right })
+    let leaves = button(term("Cancel")) || pressed("Escape")
+    let picked = pickedItems(now.table)
+    let ready = match wish { Save { now.name.trim() != "" } Folder { true } Open { picked.len > 0 } }
+    if buttonWith(term(if now.sure != "" { "Replace" } else { match wish { Open { "Open" } Save { "Save" } Folder { "Choose" } } }), Push { main: now.sure == "", danger: now.sure != "", off: !ready }) { done = true }
+    end()
+    end()
+    if leaves {
+        // The folder is remembered for the next time.
+        asking = Asking { folder: now.folder, hidden: now.hidden }
+        return []
+    }
+    var out = emptyList<Text>()
+    if done && ready && goes == "" {
+        match wish {
+            Save {
+                let path = joined(now.folder, now.name.trim())
+                if isFolder(path) { goes = path } else if now.sure != path && fileInfo(path).isOk() { now.sure = path } else { out = [path] }
+            }
+            Folder { out = [if picked.len > 0 { joined(now.folder, all[picked[0]].name) } else { now.folder }] }
+            Open { if picked.len == 1 && all[picked[0]].folder { goes = joined(now.folder, all[picked[0]].name) } else { out = now.table.order.filter(i => now.table.picked.has(i) && !all[i].folder).map(i => joined(now.folder, all[i].name)) } }
+        }
+    }
+    if out.len > 0 {
+        asking = Asking { folder: now.folder, hidden: now.hidden }
+        return out
+    }
+    if goes != "" { now = entering(now, goes) }
+    asking = now
+    return []
+}
+
+private fn sizeText(size: Int) -> Text {
+    if size < 1000 { return intText(size) + " B" }
+    var value = toFloat(size) / 1000.0
+    for unit in ["kB", "MB", "GB"] {
+        if value < 1000.0 { return fixed(value, if value < 10.0 { 1 } else { 0 }) + " " + unit }
+        value /= 1000.0
+    }
+    return fixed(value, 1) + " TB"
+}
