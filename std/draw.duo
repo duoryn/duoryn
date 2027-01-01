@@ -68,7 +68,8 @@ record Shape {
     /// A picture that fills the box. What goes beyond its form is cut on both sides, so that
     /// nothing gets distorted.
     image: Image = NO_IMAGE
-    /// Several shapes as one. Their places are those of the whole picture.
+    /// Several shapes as one. Their places are those of the whole picture, or of the
+    /// `drawing` of the module `ui`.
     shapes: List<Shape> = []
     /// How much the `image` or the `shapes` as a whole cover what lies below.
     solid: Float = 1.0

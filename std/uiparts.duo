@@ -25,9 +25,12 @@ fn tabsWith(name: Text, names: List<Text>, before: Tabs) -> Tabs uses clock, con
     let t = theme()
     column(Look { gap: 0.0 })
     row(Look { gap: 0.0 })
+    // The Tab key comes to the chosen one only, and the arrows go on from there.
+    let stop = if before.at >= 0 && before.at < names.len { before.at } else { 0 }
     for i in 0..names.len {
         let on = before.at == i
-        let tab = control(name + " " + intText(i), Look { height: t.sizes.control, pad: t.sizes.controlPad, padY: 0.0 })
+        let tab = control(name + " " + intText(i), Look { height: t.sizes.control, pad: t.sizes.controlPad, padY: 0.0, radius: t.sizes.radius })
+        if i != stop { skipTab() }
         says(Says { role: "tab", name: names[i], on: on, at: i + 1, of: names.len })
         if tab.clicked { now.at = i }
         let to = match tab.key.name { "Left" { i - 1 } "Right" { i + 1 } "Home" { 0 } "End" { names.len - 1 } else { i } }

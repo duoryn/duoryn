@@ -493,6 +493,8 @@ private record Node {
     // A control that is not wider than it has to be, or that leaves the focus where it is.
     snug: Bool = false
     quiet: Bool = false
+    // The Tab key goes past it.
+    skips: Bool = false
     main: Bool = false
     tip: Text = ""
     form: Text = ""
@@ -520,6 +522,7 @@ private record Target {
     wide: Float = 0.0
     mute: Bool = false
     focus: Bool = true
+    skips: Bool = false
     // A field, one with several lines, and one that needs the Tab key.
     words: Bool = false
     many: Bool = false
@@ -638,6 +641,8 @@ private record Ui {
     entered: Text = ""
     // Somebody has used the key, or only a field may.
     used: Bool = false
+    // And a control of the program has, with `useKey`.
+    taken: Bool = false
     typing: Bool = false
     scrolled: Map<Text, Float> = emptyMap()
     heldAt: Float = 0.0
@@ -1083,6 +1088,7 @@ private fn begun(before: Ui, now: Int) -> Result<Ui> uses connect, workspace {
     u.entered = ""
     u.longPressed = ""
     u.used = false
+    u.taken = false
     u.typing = false
     u.again = false
     // After a long wait a movement begins with its first step.
@@ -1441,7 +1447,7 @@ private fn keyed(before: Ui, key: Key) -> Ui {
             floor = layerAt(u, u.focus)
             u.menus = []
         } else if u.menus.len > 0 && !u.menus[0].startsWith("at ") && !u.menus[0].startsWith("pick ") { u.menus = [] }
-        let ids = u.targets.filter(t => t.layer >= floor && takesKeys(t)).map(t => t.id)
+        let ids = u.targets.filter(t => t.layer >= floor && takesKeys(t) && (!t.skips || t.id == u.focus)).map(t => t.id)
         let from = ids.indexOf(u.focus)
         let step = if from == ids.len { if key.shift { ids.len - 1 } else { 0 } } else { from + (if key.shift { ids.len - 1 } else { 1 }) }
         if ids.len > 0 {
@@ -1858,6 +1864,14 @@ fn pointer(form: Text) uses workspace {
     uiNow = u
 }
 
+/// Let the Tab key go past the `control` described last. It still takes the keys after a
+/// click or `focusControl`, such as tabs of which only the chosen one is a stop.
+fn skipTab() uses workspace {
+    var u = takeUi()
+    if u.off == 0 { u.nodes[u.last].skips = true }
+    uiNow = u
+}
+
 /// Let the keys go to the `control` with this name.
 fn focusControl(name: Text) uses workspace {
     var u = takeUi()
@@ -1873,7 +1887,7 @@ private fn touched(u: Ui, id: Text) -> Touch {
     if at < 0 { return Touch {} }
     let f = u.targets[at].whole
     var touch = Touch { clicked: u.clicked == id, clicks: u.clicks, right: u.righted == id, hot: u.hot == id, held: u.held == id, down: isDown(u, id), focused: u.focus == id, byKeys: u.focus == id && u.byKey, x: u.x - f.x, y: u.y - f.y, heldX: u.heldX, heldY: u.heldY, goneX: u.x - u.pressX, goneY: u.y - u.pressY, width: f.width, height: f.height }
-    if touch.focused && u.menus.all(name => name.startsWith("at ")) {
+    if touch.focused && !u.taken && u.menus.all(name => name.startsWith("at ")) {
         match u.event.getOr(Event.Leave) {
             Press(key) { if key.name != "Tab" { touch.key = onwards(u, key) } }
             else {}
@@ -1937,6 +1951,7 @@ fn pressControl(name: Text) uses workspace {
 fn useKey() uses workspace {
     var u = takeUi()
     u.used = true
+    u.taken = true
     uiNow = u
 }
 
@@ -2766,7 +2781,7 @@ private fn flowsOf(u: Ui, font: Int, size: Float, text: Text, room: Float) -> Li
 }
 
 /// Shapes of your own in a box of this size, such as a chart. Their places count from its
-/// upper left corner.
+/// upper left corner. With a width or a height of 0 nothing is shown.
 fn drawing(width: Float, height: Float, shapes: List<Shape>) uses workspace {
     var u = takeUi()
     u = added(u, Node { kind: Kind.Drawing, look: Look { width: width, height: height }, shapes: shapes })
@@ -3658,6 +3673,9 @@ record Notice {
     color: Int = 0
     /// Milliseconds until it goes. While the pointer is on the notices they all stay.
     millis: Int = 0
+    /// A path of 24 x 24 points before the text, such as "M5 12l5 5 9-10", so that good and
+    /// bad differ by more than their color.
+    sign: Text = ""
     /// A button in it, such as "Undo". `noticeUsed` tells when the user has pressed it.
     action: Text = ""
     /// The name for `noticeUsed`, when several notices have the same action.
@@ -3717,6 +3735,7 @@ private fn tellNotices(before: Ui) -> Ui {
         if !over { u = woken(u, (told.until - u.now) / 1000000 + 1) }
         u = opened(u, Node { kind: Kind.Box, look: floating(t, Look { pad: t.sizes.floatPad }), across: true, id: "notice " + intText(told.number), snug: true, quiet: true, says: Says { role: "notice", name: told.text } })
         u = added(u, Node { kind: Kind.Box, look: Look { width: 4.0, height: t.sizes.text * 1.3, radius: 2.0, color: if told.look.color == 0 { t.colors.accent.strong } else { told.look.color } } })
+        if told.look.sign != "" { u = icon(u, told.look.sign, if told.look.color == 0 { t.colors.accent.strong } else { told.look.color }, t.sizes.text * 1.3) }
         u = worded(u, told.text, Type { wrap: true, width: min(t.sizes.notice, textWidth(u.painter, 0, t.sizes.text, told.text).ceil() + 1.0) })
         if told.look.action != "" {
             let id = "act " + intText(told.number)
@@ -4036,7 +4055,7 @@ private fn arranged(before: Ui) -> Ui {
         clips.push(clip)
         let seen = cut(clip, frameOf(node))
         // What nobody can see stays a target for the Tab key, which scrolls to it.
-        if node.id != "" && !above && (!node.scrolls || node.kind == Kind.Entry || node.id.startsWith("control ")) { u.targets.push(Target { id: node.id, frame: seen, whole: frameOf(node), layer: node.layer, focus: !node.quiet && !node.says.off, words: node.kind == Kind.Entry, many: node.entry.lines > 1, tabs: node.entry.code, main: node.main && !node.says.off, tip: node.tip, form: node.form, says: node.says }) }
+        if node.id != "" && !above && (!node.scrolls || node.kind == Kind.Entry || node.id.startsWith("control ")) { u.targets.push(Target { id: node.id, frame: seen, whole: frameOf(node), layer: node.layer, focus: !node.quiet && !node.says.off, skips: node.skips, words: node.kind == Kind.Entry, many: node.entry.lines > 1, tabs: node.entry.code, main: node.main && !node.says.off, tip: node.tip, form: node.form, says: node.says }) }
         // A text or a group of controls is no control itself.
         if node.id == "" && node.says.role != "" { u.targets.push(Target { id: "says " + intText(node.key), frame: seen, whole: frameOf(node), layer: node.layer, mute: true, focus: false, tip: node.tip, says: node.says }) }
         if node.id == u.focus && node.id != "" {
@@ -4162,10 +4181,19 @@ private fn turned(u: Ui, f: Frame) -> Frame {
 /// `fromRight`, such as the knob of a slider. Boxes turn, paths only move.
 fn mirrored(width: Float, shapes: List<Shape>) -> List<Shape> uses workspace { return if uiNow.theme.fromRight { mirror(width, shapes) } else { shapes } }
 
+private fn shiftedBy(before: Shape, x: Float, y: Float) -> Shape {
+    var shape = before
+    shape.x += x
+    shape.y += y
+    if shape.shapes.len > 0 { shape.shapes = before.shapes.map(one => shiftedBy(one, x, y)) }
+    return shape
+}
+
 private fn mirror(width: Float, shapes: List<Shape>) -> List<Shape> {
     return shapes.map(before => {
         var shape = before
         shape.x = width - before.x - before.width
+        if before.shapes.len > 0 { shape.shapes = mirror(width, before.shapes) }
         return shape
     })
 }
@@ -4549,10 +4577,7 @@ private fn shapesOf(u: Ui, node: Node) -> List<Shape> {
         }
         Drawing {
             for shape in node.shapes {
-                var s = shape
-                s.x += f.x
-                s.y += f.y
-                out.push(s)
+                out.push(shiftedBy(shape, f.x, f.y))
             }
         }
         Entry {
