@@ -470,7 +470,7 @@ fn main() uses clock, connect, env, files, workspace {
                 end()
                 part("A DESIGN OF YOUR OWN")
                 row(Look {})
-                if button("Square") { design.sizes.radius = 0.0 design.sizes.radiusSmall = 0.0 design.sizes.radiusPanel = 0.0 design.sizes.radiusFloat = 0.0 useTheme(enlarged(design, times)) }
+                if button("Square") { design.sizes.radius = 0.0 design.sizes.radiusSmall = 0.0 design.sizes.radiusTick = 0.0 design.sizes.radiusPanel = 0.0 design.sizes.radiusFloat = 0.0 useTheme(enlarged(design, times)) }
                 if button("Green") { design.colors.accent = toneOf(rgb(20, 130, 90), t.dark) design.colors.picked = rgb(20, 130, 90) useTheme(enlarged(design, times)) }
                 if button("Usual") { design = plainTheme(t.dark) useTheme(enlarged(design, times)) }
                 end()

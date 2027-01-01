@@ -116,9 +116,11 @@ record Sizes {
     panelPad: Float = 16.0
     floatPad: Float = 10.0
     menuPad: Float = 5.0
-    /// Round corners: of controls, of small parts, of panels, and of what lies on top.
+    /// Round corners: of controls, of small parts such as the rows of a menu, of boxes to
+    /// tick, of panels, and of what lies on top.
     radius: Float = 8.0
     radiusSmall: Float = 5.0
+    radiusTick: Float = 5.0
     radiusPanel: Float = 12.0
     radiusFloat: Float = 9.0
     border: Float = 1.0
@@ -141,7 +143,9 @@ record Shade { x: Float = 0.0, y: Float = 0.0, blur: Float, spread: Float = 0.0,
 
 /// The shadows of a design, for each height a list of layers.
 record Shadows {
+    /// Of buttons, and of all fields, also of one that opens a list.
     control: List<Shade> = []
+    field: List<Shade> = []
     panel: List<Shade> = [Shade { y: 3.0, blur: 12.0 }]
     float: List<Shade> = [Shade { y: 6.0, blur: 20.0 }]
     dialog: List<Shade> = [Shade { y: 12.0, blur: 40.0 }]
@@ -204,6 +208,7 @@ fn enlarged(theme: Theme, times: Float) -> Theme {
         menuPad: s.menuPad * times,
         radius: s.radius * times,
         radiusSmall: s.radiusSmall * times,
+        radiusTick: s.radiusTick * times,
         radiusPanel: s.radiusPanel * times,
         radiusFloat: s.radiusFloat * times,
         border: s.border,
@@ -2504,7 +2509,7 @@ fn dropDown(names: List<Text>, chosen: Int, look: Drop) -> Int uses clock, conne
     u = ease(u, id, u.hot == id && !look.off)
     let some = chosen >= 0 && chosen < names.len
     let ink = faded(if some { t.colors.text } else { t.colors.soft }, if look.off { t.colors.offPart } else { 1.0 })
-    u = opened(u, Node { kind: Kind.Box, look: Look { width: if look.width == 0.0 && look.grow == 0.0 { t.sizes.text * 13.0 } else { look.width }, height: t.sizes.control, grow: look.grow, pad: t.sizes.fieldPad, padY: 0.0, color: blended(t.colors.panel, t.colors.hover, u.eases.getOr(id, 0.0)), radius: t.sizes.radius, line: t.sizes.border, lineColor: t.colors.lineStrong, shadows: t.shadows.control }, across: true, id: id, snug: true, says: Says { role: "list", name: look.hint, value: if some { names[chosen] } else { "" }, opens: true, open: u.menus.contains(pick), off: look.off } })
+    u = opened(u, Node { kind: Kind.Box, look: Look { width: if look.width == 0.0 && look.grow == 0.0 { t.sizes.text * 13.0 } else { look.width }, height: t.sizes.control, grow: look.grow, pad: t.sizes.fieldPad, padY: 0.0, color: blended(t.colors.panel, t.colors.hover, u.eases.getOr(id, 0.0)), radius: t.sizes.radius, line: t.sizes.border, lineColor: t.colors.lineStrong, shadows: t.shadows.field }, across: true, id: id, snug: true, says: Says { role: "list", name: look.hint, value: if some { names[chosen] } else { "" }, opens: true, open: u.menus.contains(pick), off: look.off } })
     u = worded(u, if some { names[chosen] } else { look.hint }, Type { color: ink, grow: 1.0 })
     u = icon(u, DOWN, ink, t.sizes.text + 2.0)
     u = closed(u)
@@ -2838,7 +2843,7 @@ fn tick(text: Text, on: Bool) -> Bool uses workspace {
     let edge = blended(if u.hot == id { t.colors.soft } else { t.colors.lineStrong }, t.colors.accent.strong, full)
     let size = t.sizes.tick
     return marked(u, id, Says { role: "tick", name: text, on: now }, Look { width: size, height: size }, [
-        Shape { width: size, height: size, radius: t.sizes.radiusSmall, color: blended(t.colors.panel, t.colors.accent.strong, full), line: 1.5 * t.sizes.border, lineColor: edge },
+        Shape { width: size, height: size, radius: t.sizes.radiusTick, color: blended(t.colors.panel, t.colors.accent.strong, full), line: 1.5 * t.sizes.border, lineColor: edge },
         Shape { x: size / 9.0, y: size / 9.0, path: "M3 7.2 L6 10 L11 4.4", zoom: size / 18.0, line: size / 9.0, lineColor: faded(t.colors.accent.on, full) }
     ])
 }
@@ -2980,6 +2985,7 @@ fn field(name: Text, text: Text, entry: Entry) -> Text uses clock, connect, work
         look.radius = t.sizes.radius
         look.line = t.sizes.border * (1.0 + 0.5 * u.eases.getOr(id, 0.0))
         look.lineColor = edge
+        look.shadows = t.shadows.field
     }
     u.edits.put(id, e)
     u = added(u, Node { kind: Kind.Entry, look: look, id: id, text: now, entry: entry, scrolls: entry.lines > 1, says: Says { role: "field", name: name, value: if entry.secret { "" } else { now }, fixed: entry.fixed, wrong: entry.wrong, off: entry.off } })

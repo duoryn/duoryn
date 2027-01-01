@@ -284,14 +284,20 @@ def kernel(folder):
     machine.until("run NAME")
     machine.press("Hello\n")
     machine.until("there is no command Hello")
+
+    def ends(name, number):
+        machine.until(f"{name} ends: fault ")
+        seen = int(machine.until(" at"))
+        # Emulators before version 9 take an address that cannot exist for a missing page. Processors say 13.
+        check(seen == number or (seen, number, options.kvm) == (14, 13, False), f"{name} ends with fault {number} and not {seen}")
     for name, (_, number) in HOSTILE.items():
         machine.say("run " + name)
-        machine.until(f"{name} ends: fault {number} at")
+        ends(name, number)
     for name in "cut", "parts", "size", "high", "text":
         machine.say("run " + name)
         machine.until(f"{name} does not start:")
     machine.say("run begin")
-    machine.until("begin ends: fault 13 at")
+    ends("begin", 13)
     machine.say("run calls")
     machine.until("survived", 120)
     # Two programs that never wait, and the kernel still answers and lets another one finish.

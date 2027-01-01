@@ -263,8 +263,9 @@ fn windowsProgram(code: Bytes, resources: List<Resource>) -> Bytes uses workspac
     // x86-64, the parts, no date, a program for more than 2 GiB
     file = file + "PE".asBytes() + bytes(2) + small(0x8664, 2) + small(parts, 2) + bytes(12) + small(240, 2) + small(0x22, 2)
     file = file + small(0x20b, 2) + small(14, 2) + small(codeRoom, 4) + small(importRoom + 512 + aligned(about.len, 512), 4) + bytes(4) + small(CODE_AT + FIRST_CODE, 4) + small(CODE_AT, 4)
-    // Its usual address, and Windows 10 as the oldest one
-    file = file + small(0x140000000, 8) + small(4096, 4) + small(512, 4) + small(10, 4) + bytes(4) + small(10, 4) + bytes(4)
+    // Its usual address, and the version that the tools of Windows write. With 10 the loader refuses a program without
+    // tables about its own protection.
+    file = file + small(0x140000000, 8) + small(4096, 4) + small(512, 4) + small(6, 4) + bytes(4) + small(6, 4) + bytes(4)
     // A program for the console or for the screen, at any address, whose data is never code
     let screen = workGet(workGet(symbol("__winWindow") + 4) + 12) == 1
     file = file + small(CODE_AT + aligned(code.len, 4096) + aligned(about.len, 4096), 4) + small(head, 4) + bytes(4) + small(if screen { 2 } else { 3 }, 2) + small(0x8160, 2)

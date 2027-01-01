@@ -421,6 +421,27 @@ test "a shadow without blur is a sharp edge, and one inside begins behind the li
     assert(shadedAt(into, 1.0, 10)? == rgb(0, 255, 0) && shadedAt(into, 1.0, 11)? == red && shadedAt(into, 1.0, 14)? == red && shadedAt(into, 1.0, 15)? == ground)
 }
 
+test "fields, buttons and boxes to tick have shadows and corners of their own" uses clock, connect, env, files, workspace {
+    let red = rgb(255, 0, 0)
+    for raised in [false, true] {
+        openUnseen(Unseen { width: 300, height: 160 })?
+        var design = theme()
+        design.sizes.radiusTick = 0.0
+        if raised { design.shadows.control = [Shade { y: 4.0, blur: 0.0, color: red }] } else { design.shadows.field = [Shade { y: 4.0, blur: 0.0, color: red }] }
+        useTheme(design)
+        while picture()? {
+            column(Look { pad: 10.0, gap: 12.0 })
+            let _ = button("Save")
+            let _ = field("name", "", Entry {})
+            let _ = dropDown(["One"], 0, Drop {})
+            end()
+        }
+        // Each is 34 high with 12 below it.
+        let found = [46, 92, 138].map(y => colorAt(lastPicture(), 40, y) == red)
+        assert(found == [raised, !raised, !raised])
+    }
+}
+
 test "from right to left a text stands at the right, also when it wraps" uses clock, connect, env, files, workspace {
     for wraps in [false, true] {
         openUnseen(Unseen { width: 300, height: 60 })?

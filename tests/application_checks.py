@@ -194,6 +194,7 @@ class Applications(unittest.TestCase):
         self.assertEqual((made[:2], made[at:at + 6], made[at + 24:at + 26]), (b"MZ", b"PE\0\0\x64\x86", b"\x0b\x02"))
         self.assertEqual(int.from_bytes(made[at + 92:at + 94], "little"), 3)
         self.assertEqual(int.from_bytes(made[at + 94:at + 96], "little") & 0x160, 0x160)
+        self.assertEqual((made[at + 64], made[at + 72]), (6, 6))  # Windows starts none that says 10 here
         (self.dir / "window.duo").write_text('fn main() uses connect { let _ = systemWindow("A", 10, 10) }\n')
         self.cli("build", "window.duo", "--target", "windows", "-o", "window.exe")
         made = (self.dir / "window.exe").read_bytes()
@@ -286,7 +287,7 @@ cfg = "/etc/buero/cfg"
 
         # The .rpm, read without its tool: both sums, the fields and the files
         path = made("--rpm")
-        self.assertEqual(path.name, "buero-1.2.0~beta.1-1.x86_64.rpm")
+        self.assertEqual(path.name, f"buero-1.2.0~beta.1-1.{platform.machine()}.rpm")
         rpm = path.read_bytes()
         self.assertEqual(made("--rpm").read_bytes(), rpm)
         def header(at):
@@ -302,7 +303,7 @@ cfg = "/etc/buero/cfg"
         about, body = header((end + 7) // 8 * 8)
         self.assertEqual(sums[273], [hashlib.sha256(rpm[(end + 7) // 8 * 8:body]).hexdigest()])
         self.assertEqual(about[5092], [hashlib.sha256(rpm[body:]).hexdigest()])
-        self.assertEqual([about[tag] for tag in (1000, 1001, 1002, 1004, 1014, 1015, 1022)], [["buero"], ["1.2.0~beta.1"], ["1"], ["Größer"], ["LicenseRef-buero"], ["Jörg <joerg@example.org>"], ["x86_64"]])
+        self.assertEqual([about[tag] for tag in (1000, 1001, 1002, 1004, 1014, 1015, 1022)], [["buero"], ["1.2.0~beta.1"], ["1"], ["Größer"], ["LicenseRef-buero"], ["Jörg <joerg@example.org>"], [platform.machine()]])
         names = [about[1118][i] + name for i, name in zip(about[1116], about[1117])]
         self.assertEqual(names, sorted(names))
         self.assertEqual({name for name, mode in zip(names, about[1030]) if mode & 0o40000 == 0}, {name[1:] for name, file in unpacked(parts["data.tar.gz"]).items() if file[2] is not None or file[1]})
@@ -321,10 +322,10 @@ cfg = "/etc/buero/cfg"
 
         # The archive: install it twice into a folder with a blank, start it, and take it away again.
         made("--tar")
-        subprocess.run(["tar", "-xzf", "build/buero-1.2.0-beta.1-linux-x86_64.tar.gz"], cwd=home, check=True)
+        subprocess.run(["tar", "-xzf", f"build/buero-1.2.0-beta.1-linux-{'arm64' if ARM else 'x86_64'}.tar.gz"], cwd=home, check=True)
         place = self.dir / "Pro gramme ä"
         for _ in range(2): subprocess.run([home / "buero-1.2.0-beta.1/install.sh", "--prefix", place], check=True, stdout=subprocess.DEVNULL)
-        if not ARM: self.assertEqual(subprocess.run([place / "bin/buero"], cwd="/", capture_output=True, text=True).stdout, "found\n")
+        self.assertEqual(subprocess.run([place / "bin/buero"], cwd="/", capture_output=True, text=True).stdout, "found\n")
         self.assertIn(f'Exec="{place}/bin/buero"\n', (place / "share/applications/buero.desktop").read_text())
         (place / "lib/buero/mine").write_text("x")
         subprocess.run(["sh", place / "lib/buero/uninstall.sh"], check=True, stdout=subprocess.DEVNULL)
