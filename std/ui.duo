@@ -1,5 +1,7 @@
 use draw
 use font
+use uibar
+use uireader
 use unicode
 use window
 
@@ -294,6 +296,8 @@ record Type {
     weight: Int = 0
     /// More room between the letters as a part of the size, such as 0.05, or less below 0.
     spacing: Float = 0.0
+    /// Digits of equal width, for a number that counts or stands below others.
+    even: Bool = false
     /// From one line to the next, as a part of the size. 0 is that of the theme.
     line: Float = 0.0
     color: Int = 0
@@ -336,6 +340,8 @@ record Entry {
     secret: Bool = false
     /// More than 1 line makes room for a longer text, which scrolls when it needs more.
     lines: Int = 1
+    /// The field gets higher with its text, up to so many lines, and scrolls after that.
+    most: Int = 0
     width: Float = 0.0
     grow: Float = 0.0
     /// Long lines go on below. Without it they go on to the right.
@@ -356,6 +362,11 @@ record Entry {
     /// The size and the color of the text, or 0 for those of the theme.
     size: Float = 0.0
     color: Int = 0
+    /// In a field of one line: the text in the middle, or with Align.Right at its end as for
+    /// amounts, for as long as it fits.
+    align: Align = Align.Left
+    /// Digits of equal width.
+    even: Bool = false
     /// Blanks for a step of the Tab key.
     indent: Int = 4
     /// Gives colors for a part of the text, from one byte up to another. It is asked only
@@ -411,6 +422,12 @@ record Says {
     of: Int = 0
     /// How deep a heading or the branch of a tree lies, from 1 on.
     level: Int = 0
+    /// For a number that can be changed: its range, and how far the keys Up and Down go. A
+    /// screen reader changes it with these two keys, so the control has to listen to them. All
+    /// are 0.0 for anything else, so a field with a range is one for a number.
+    least: Float = 0.0
+    most: Float = 0.0
+    step: Float = 0.0
     /// More about it, such as what is wrong. Without it, it is the text of `hint`.
     about: Text = ""
     /// Only `described` tells these: the keys go to it, and it shows that; the pointer is on
@@ -570,6 +587,16 @@ private record Edit {
 private record Told { number: Int, text: Text, look: Notice, until: Int }
 
 private record Ui {
+    active: Bool = true
+    // The notice on the desktop that the user has just used, and its button.
+    outside: List<Text> = []
+    outsideNext: List<Text> = []
+    // Whether the window takes files of other programs, those that have come, those that have just
+    // been dropped, and whether the user holds some over it.
+    takes: Int = 0
+    brought: List<Text> = []
+    dropped: List<Text> = []
+    above: Bool = false
     // The name of another window than the first one.
     name: Text = ""
     window: Window = Window { id: -1, number: 0, root: 0, width: 0, height: 0, scale: 1.0, screenWidth: 0, screenHeight: 0, theme: "", atoms: [] }
@@ -695,6 +722,12 @@ private record Ui {
     finger: Finger = Finger {}
     touched: Text = ""
     longPressed: Text = ""
+    // What `whenTaken` keeps, in the order of its calls, for the control that is held.
+    keptFor: Text = ""
+    // Where the input method knows the cursor.
+    cursor: Option<Area> = None
+    kept: List<Float> = []
+    keptAt: Int = 0
 }
 
 // The finger that counts, or the last one: what it does ("" as long as nobody knows), where
@@ -771,14 +804,15 @@ fn openUi(options: WindowOptions) -> Result<Bool> uses connect, env, files, work
     u.faces = known()
     u.files = found.spare
     uiNow = u
+    readerPlace()
     return Ok(true)
 }
 
 // The thicknesses that `systemType` opens.
 private fn known() -> Map<Text, Int> {
     var faces = emptyMap<Text, Int>()
-    faces.put(faceName(0, 400, 0), 0)
-    faces.put(faceName(0, 600, 0), 1)
+    faces.put(faceName(0, 400, 0, false), 0)
+    faces.put(faceName(0, 600, 0, false), 1)
     return faces
 }
 
@@ -793,7 +827,7 @@ private fn systemType() -> Result<Fonts> uses env, files {
     let code = firstFont(found, ["consola", "UbuntuSansMono", "DejaVuSansMono", "LiberationMono-Regular", "FreeMono"]).getOr(usual)
     // They are opened when a text needs them.
     var spare = emptyList<Bytes>()
-    for path in scriptFonts(found) + ["seguisym", "DejaVuSans", "FreeSans", "NotoSansSymbols2-Regular", "DroidSansFallbackFull", "wqy-zenhei", "msyh", "malgun"].filter(other => found.has(other)).map(other => found[other]) {
+    for path in scriptFonts(found) + ["seguisym", "DejaVuSans", "FreeSans", "NotoSansSymbols2-Regular", "DroidSansFallbackFull", "wqy-zenhei", "msyh", "malgun", "seguiemj", "NotoColorEmoji"].filter(other => found.has(other)).map(other => found[other]) {
         if path != usual {
             match readFile(path) {
                 Ok(data) { spare.push(data) }
@@ -843,6 +877,8 @@ enum Act {
     LetGo(key: Text)
     /// The wheel turns so many steps down there, or up below zero.
     Wheel(name: Text, down: Int)
+    /// Files of another program are dropped there.
+    Files(name: Text, paths: List<Text>)
     /// This is what the clipboard holds now.
     Clipboard(text: Text)
     /// So many milliseconds go by.
@@ -962,6 +998,11 @@ fn picture() -> Result<Bool> uses clock, connect, workspace {
             all[name] = shown(all[name])?
             if all[name].wake > 0 { wake = if wake == 0 { all[name].wake } else { min(wake, all[name].wake) } }
         }
+        if !tested && readerListens() {
+            var sights = [sightOf(u)]
+            for name in all.keys() { sights.push(sightOf(all[name])) }
+            readerShown(sights)
+        }
         if tested {
             // The time goes on only as far as the test wants, and from one wake to the next.
             while u.now >= u.until && goes && u.queue.len == 0 && all.values().all(other => other.queue.len == 0) {
@@ -978,7 +1019,13 @@ fn picture() -> Result<Bool> uses clock, connect, workspace {
                             match acted(u, all, next) {
                                 Ok(hit) {
                                     u.front = hit.window
-                                    if all.has(hit.window) { all[hit.window].queue = hit.events } else { u.queue = hit.events }
+                                    if all.has(hit.window) {
+                                        all[hit.window].queue = hit.events
+                                        all[hit.window].brought = hit.files
+                                    } else {
+                                        u.queue = hit.events
+                                        u.brought = hit.files
+                                    }
                                 }
                                 Err(reason) {
                                     // Another test can go on.
@@ -1002,7 +1049,12 @@ fn picture() -> Result<Bool> uses clock, connect, workspace {
                 for name in all.keys() { all[name].queue = nextEvents(all[name].window, 0)? }
                 let left = if wake == 0 { -1 } else { max(0, (wake - monotonicNanos() + 999999) / 1000000) }
                 if left == 0 || u.queue.len > 0 || all.values().any(other => other.queue.len > 0) { break }
-                waitWindows([u.window] + all.values().map(other => other.window), left)
+                let buses = readerBuses()
+                waitBeside([u.window] + all.values().map(other => other.window), buses, left)
+                let wanted = readerNews()
+                for one in wanted { if one.window == 0 { u = wished(u, one) } else if one.window <= all.len() { all[all.keys()[one.window - 1]] = wished(all[all.keys()[one.window - 1]], one) } }
+                // A reader that has just begun wants to know everything.
+                if wanted.len > 0 || readerBuses() != buses { break }
             }
         }
     }
@@ -1028,18 +1080,181 @@ fn picture() -> Result<Bool> uses clock, connect, workspace {
     return Ok(goes)
 }
 
-private record Hit { window: Text, events: List<Event> }
+// What a screen reader learns of a window.
+private fn sightOf(u: Ui) -> Sight {
+    let k = u.painter.scale
+    var pieces = emptyList<Piece>()
+    // The piece for each box, or the one around it, and how often a name has come there.
+    var owners = emptyList<Int>()
+    var counts = emptyMap<Text, Int>()
+    var clips = emptyList<Option<Frame>>()
+    for i, node in u.nodes {
+        let around = if i == 0 { -1 } else { owners[node.parent] }
+        let clip = if i == 0 || onTopOfAll(node) { None<Frame>() } else if u.nodes[node.parent].scrolls { Some(cut(clips[node.parent], frameOf(u.nodes[node.parent]))) } else { clips[node.parent] }
+        clips.push(clip)
+        owners.push(around)
+        // The texts in a control are its name already.
+        let plain = node.kind == Kind.Words && node.says.role == "" && node.text != "" && (around < 0 || pieces[around].id == "" || pieces[around].says.role == "row" || pieces[around].says.role == "popup")
+        let asks = node.id.startsWith("popup dialog")
+        if node.says.role == "" && !plain && !asks { continue }
+        var says = if plain { Says { role: "text", name: node.text } } else if asks { Says { role: "dialog" } } else { node.says }
+        let f = cut(clip, frameOf(node))
+        says.frame = Frame { x: f.x * k, y: f.y * k, width: f.width * k, height: f.height * k }
+        if says.about == "" { says.about = node.tip }
+        says.focused = node.id != "" && node.id == (if u.menus.len > 0 && !u.byHand && u.places.has(u.pick) { u.pick } else { u.focus })
+        let key = says.role + (if plain { "" } else { " " + says.name })
+        let count = counts.getOr(intText(around) + key, 0)
+        counts.put(intText(around) + key, count + 1)
+        var e = u.edits.getOr(node.id, Edit {})
+        if node.entry.secret {
+            // Only how long it is, as everybody sees it.
+            e.at = 3 * e.text.slice(0, e.at).chars().len
+            e.mark = 3 * e.text.slice(0, e.mark).chars().len
+            says.value = shownText(e.text, node.entry)
+        }
+        owners[i] = pieces.len
+        // The chosen row of a table has the keys for a reader, not the table as a whole.
+        if says.role == "row" && around >= 0 && pieces[around].says.role == "table" {
+            says.name = ""
+            if says.on && pieces[around].says.focused {
+                pieces[around].says.focused = false
+                says.focused = true
+            }
+        }
+        // A dialog has the name of its first text and tells the others with it, and a row of a
+        // table has all of them.
+        if around >= 0 && plain && pieces[around].says.role == "dialog" && pieces[around].says.name != "" { pieces[around].says.about += (if pieces[around].says.about == "" { "" } else { " " }) + says.name }
+        if around >= 0 && (plain || says.role == "heading") && (pieces[around].says.role == "dialog" && pieces[around].says.name == "" || pieces[around].says.role == "row" && inTable(pieces, pieces[around])) { pieces[around].says.name += (if pieces[around].says.name == "" { "" } else { ", " }) + says.name }
+        pieces.push(Piece { key: key + " " + intText(count), parent: around, says: spokenOf(says), id: node.id, secret: node.entry.secret, many: node.kind == Kind.Entry && !oneLine(node.entry), at: e.at, mark: e.mark })
+    }
+    return Sight { window: u.window, front: u.active, pieces: pieces }
+}
+
+/// A notice on the desktop, outside of the window.
+record Outside {
+    /// For `outsideUsed`, and a later one with the same name takes the place of this one.
+    name: Text = ""
+    /// More about it, below the title.
+    text: Text = ""
+    buttons: List<Text> = []
+    /// Stays until the user has seen it, also when nobody wants to be disturbed.
+    urgent: Bool = false
+}
+
+/// Show a notice on the desktop, which the user also sees while the window is hidden. It gives
+/// false when the desktop shows none. Windows shows no buttons, only the notice.
+///
+///     if ready && !isInFront() { noticeOutside("The film is ready", Outside { name: "film", buttons: ["Play"] })? }
+///     if outsideUsed("film") == "Play" { play() }
+fn noticeOutside(title: Text, look: Outside) -> Result<Bool> uses clock, connect, workspace {
+    if systemName() == "windows" { return windowNotice(uiWindow(), look.name, title, look.text) }
+    return desktopNotice(titleOf(uiWindow()), title, Posted { name: look.name, text: look.text, buttons: look.buttons, urgent: look.urgent })
+}
+
+/// The button that the user has just pressed in a notice from `noticeOutside`, "open" for a
+/// click on the notice itself, and an empty text when nothing has happened.
+fn outsideUsed(name: Text) -> Text uses workspace { return if uiNow.outside.len == 2 && uiNow.outside[0] == name { uiNow.outside[1] } else { "" } }
+
+/// The picture of the program in the bar of the desktop, from where it goes on without a window.
+record BarIcon {
+    /// From `readPng` or `imageOf`.
+    picture: Image
+    /// What the pointer shows there, such as "3 new messages".
+    hint: Text = ""
+    /// A menu. An empty text is a line between two parts.
+    choices: List<Text> = []
+}
+
+/// Show this picture in the bar of the desktop, change it, or take it away with None. It gives
+/// false when the desktop has no place for it, and then the window must stay.
+///
+///     let inBar = barIcon(Some(BarIcon { picture: logo, choices: ["Open", "", "Quit"] }))?
+///     while picture()? || inBar && formOf(uiWindow())? != WindowForm.Hidden { }
+fn barIcon(look: Option<BarIcon>) -> Result<Bool> uses clock, connect, workspace {
+    let w = uiWindow()
+    match look {
+        None {
+            if systemName() == "windows" { return windowBar(w, bytes(0), "", []) }
+            hideBar()
+            return Ok(true)
+        }
+        Some(bar) {
+            let pixels = iconPixels(bar.picture)
+            let hint = if bar.hint == "" { titleOf(w) } else { bar.hint }
+            return if systemName() == "windows" { windowBar(w, pixels, hint, bar.choices) } else { showBar(pixels, titleOf(w), hint, bar.choices) }
+        }
+    }
+}
+
+/// What the user has just done in the bar: "open" for a click on the picture, or a choice of its
+/// menu, and an empty text when nothing has happened.
+fn barUsed() -> Text uses workspace { return outsideUsed(BAR) }
+
+/// Whether the keys go to the window now.
+fn isInFront() -> Bool uses workspace { return uiNow.active }
+
+private fn inTable(pieces: List<Piece>, piece: Piece) -> Bool { return piece.parent >= 0 && pieces[piece.parent].says.role == "table" }
+
+// A screen reader wants something from a control.
+private fn wished(before: Ui, wanted: Wanted) -> Ui {
+    var u = before
+    let press = clickOn(wanted)
+    match wanted.wish {
+        Press {
+            if press.len > 0 { u.queue = u.queue + press } else {
+                u = focused(u, wanted.id)
+                u.queue.push(Event.Press(keyOf("Enter")))
+            }
+        }
+        Focus {
+            u = focused(u, wanted.id)
+            u.byKey = true
+        }
+        Write(text) {
+            u = focused(u, wanted.id)
+            u.queue.push(Event.Press(keyOf("Control+a")))
+            u.queue.push(if text == "" { Event.Press(keyOf("Delete")) } else { Event.Paste(text) })
+        }
+        Select(at, mark) {
+            u = focused(u, wanted.id)
+            if u.edits.has(wanted.id) { u.edits[wanted.id].asked = [mark, at] }
+        }
+        Answer(name, button) { u.outsideNext = [name, button] }
+        Keys(name, count) {
+            u = focused(u, wanted.id)
+            for _ in 0..count { u.queue.push(Event.Press(keyOf(name))) }
+        }
+    }
+    return u
+}
+
+// A click into the middle of a control that can be seen.
+private fn clickOn(wanted: Wanted) -> List<Event> {
+    let f = wanted.frame
+    if f.width <= 0.0 || f.height <= 0.0 { return [] }
+    let x = (f.x + f.width / 2.0).toInt()
+    let y = (f.y + f.height / 2.0).toInt()
+    return [Event.Move(x, y), Event.Down(x, y, 1, 1), Event.Up(x, y, 1)]
+}
+
+private fn spokenOf(s: Says) -> Spoken {
+    return Spoken { role: s.role, name: s.name, value: s.value, on: s.on, partly: s.partly, off: s.off, fixed: s.fixed, wrong: s.wrong, busy: s.busy, opens: s.opens, open: s.open, at: s.at, of: s.of, level: s.level, least: s.least, most: s.most, step: s.step, about: s.about, focused: s.focused, frame: s.frame }
+}
+
+private record Hit { window: Text, events: List<Event>, files: List<Text> = [] }
 
 // The events of something that a test does, and the window that gets them.
 private fn acted(u: Ui, all: Map<Text, Ui>, next: Act) -> Result<Hit> {
-    let name = match next { Click(name) { name } RightClick(name) { name } Over(name) { name } Drag(name, _, _) { name } Wheel(name, _) { name } else { "" } }
+    let name = match next { Click(name) { name } RightClick(name) { name } Over(name) { name } Drag(name, _, _) { name } Wheel(name, _) { name } Files(name, _) { name } else { "" } }
     if name == "" {
-        return Ok(Hit { window: u.front, events: match next {
+        return Ok(Hit { window: u.front, files: match next { Files(_, paths) { paths } else { [] } }, events: match next {
             Type(text) { text.chars().map(c => Event.Press(Key { name: match c { " " { "Space" } "\n" { "Enter" } else { c.lower() } }, text: if c == "\n" { "" } else { c } })) }
             Press(key) { [Event.Press(keyOf(key)), Event.Release(keyOf(key))] }
             Hold(key) { [Event.Press(keyOf(key))] }
             LetGo(key) { [Event.Release(keyOf(key))] }
             Happen(event) { [event] }
+            // Beside all controls
+            Files(_, _) { [Event.Leave] }
             else { [] }
         } })
     }
@@ -1048,11 +1263,11 @@ private fn acted(u: Ui, all: Map<Text, Ui>, next: Act) -> Result<Hit> {
         // What lies on top comes first.
         for i in 1..here.targets.len + 1 {
             let t = here.targets[here.targets.len - i]
-            if t.says.name != name && t.says.role + " " + t.says.name != name || t.says.role == "" || t.frame.width <= 0.0 || t.frame.height <= 0.0 { continue }
+            if t.id != "zone " + name && (t.says.name != name && t.says.role + " " + t.says.name != name || t.says.role == "") || t.frame.width <= 0.0 || t.frame.height <= 0.0 { continue }
             let k = here.painter.scale
             let x = ((t.frame.x + t.frame.width / 2.0) * k).toInt()
             let y = ((t.frame.y + t.frame.height / 2.0) * k).toInt()
-            return Ok(Hit { window: window, events: [Event.Move(x, y)] + (match next {
+            return Ok(Hit { window: window, files: match next { Files(_, paths) { paths } else { [] } }, events: [Event.Move(x, y)] + (match next {
                 Click(_) { [Event.Down(x, y, 1, 1), Event.Up(x, y, 1)] }
                 RightClick(_) { [Event.Down(x, y, 3, 1), Event.Up(x, y, 3)] }
                 Wheel(_, down) { [Event.Wheel(x, y, 0, down)] }
@@ -1067,11 +1282,21 @@ private fn acted(u: Ui, all: Map<Text, Ui>, next: Act) -> Result<Hit> {
     return Err("nothing with the name \"" + name + "\" can be seen, only " + u.targets.filter(t => t.says.role != "" && t.frame.width > 0.0 && t.frame.height > 0.0).map(t => t.says.role + " " + t.says.name).join(", "))
 }
 
-private fn shown(before: Ui) -> Result<Ui> uses connect, workspace {
+private fn shown(before: Ui) -> Result<Ui> uses clock, connect, workspace {
     var u = before
     if u.nodes.len == 0 { return Ok(u) }
     u.painter = paint(u.painter, u.shapes)
-    if u.painter.changed.len > 0 && u.window.id != UNSEEN { showPixels(u.window, u.painter.pixels, u.painter.width, u.painter.changed)? }
+    if u.window.id == UNSEEN { return Ok(u) }
+    if u.painter.changed.len > 0 { showPixels(u.window, u.painter.pixels, u.painter.width, u.painter.changed)? }
+    if u.takes == 1 {
+        takeFiles(u.window)?
+        u.takes = 2
+    }
+    let cursor = cursorArea(u)
+    if cursor != u.cursor {
+        u.cursor = cursor
+        typeAt(u.window, cursor)?
+    }
     return Ok(u)
 }
 
@@ -1085,12 +1310,17 @@ private fn begun(before: Ui, now: Int) -> Result<Ui> uses connect, workspace {
     u.left = ""
     u.acted = u.acting
     u.acting = ""
+    for told in windowOutside(u.window) { u.outsideNext = [if told[0] == "" { BAR } else { told[0] }, told[1]] }
+    u.outside = u.outsideNext
+    u.outsideNext = []
     u.entered = ""
     u.longPressed = ""
     u.used = false
     u.taken = false
     u.typing = false
     u.again = false
+    u.keptAt = 0
+    if u.keptFor != u.held { u.keptFor = "" u.kept = [] }
     // After a long wait a movement begins with its first step.
     u.passed = if u.now == 0 { 0 } else { now - u.now }
     u.eased = min(u.passed, 34000000)
@@ -1101,6 +1331,16 @@ private fn begun(before: Ui, now: Int) -> Result<Ui> uses connect, workspace {
         u.queue.remove(0)
         u.again = true
         if event == Event.Close { u.closed = true } else { u = happened(u, event)? }
+    }
+    if u.takes > 0 && u.window.id != UNSEEN {
+        u.brought = u.brought + filesDropped(u.window)
+        u.above = filesAbove(u.window)
+    }
+    // They belong to the last place of the pointer.
+    u.dropped = []
+    if u.queue.len == 0 {
+        u.dropped = u.brought
+        u.brought = []
     }
     u = withFinger(u)
     u.gone = u.were.filter(name => !u.menus.contains(name))
@@ -1115,6 +1355,7 @@ private fn begun(before: Ui, now: Int) -> Result<Ui> uses connect, workspace {
         u.painter = resized(u.painter, u.painter.width, u.painter.height)
         u.painter.fonts = u.painter.fonts.slice(0, u.plain)
         u.painter.glyphs = emptyMap()
+        u.painter.emoji = emptyMap()
         u.faces = emptyMap()
     }
     u.nodes = [Node { kind: Kind.Box, parent: -1, look: Look { gap: 0.0, padLeft: 0.0, padRight: 0.0, padTop: 0.0, padBottom: 0.0 } }]
@@ -1245,6 +1486,7 @@ private fn happened(before: Ui, event: Event) -> Result<Ui> uses connect, worksp
             if p.pixels.len == 4 * p.width * p.height && p.shown.len > 0 && x + width <= p.width && y + height <= p.height { showPixels(u.window, p.pixels, p.width, [Area { x: x, y: y, width: width, height: height }])? }
         }
         Focus(on) {
+            u.active = on
             // Somebody may have been in the settings of the system.
             if on && u.window.id != UNSEEN { u.calm = lessMotion(u.window) }
             u.shift = false
@@ -1870,6 +2112,24 @@ fn skipTab() uses workspace {
     var u = takeUi()
     if u.off == 0 { u.nodes[u.last].skips = true }
     uiNow = u
+}
+
+/// The number as it was when the user took the `control` described last, until it is let go.
+/// Otherwise the number itself. This moves an edge:
+///
+///     if touch.held { wide = whenTaken(wide) + touch.goneX }
+fn whenTaken(number: Float) -> Float uses workspace {
+    var u = takeUi()
+    let id = u.nodes[u.last].id
+    var old = number
+    if u.off == 0 && id != "" && u.held == id {
+        u.keptFor = id
+        if u.keptAt == u.kept.len { u.kept.push(number) }
+        old = u.kept[u.keptAt]
+        u.keptAt += 1
+    }
+    uiNow = u
+    return old
 }
 
 /// Let the keys go to the `control` with this name.
@@ -2685,9 +2945,9 @@ private fn worded(around: Ui, text: Text, type: Type) -> Ui {
     if type.lines > 0 { seen.wrap = true }
     if type.line == 0.0 { seen.line = before.theme.sizes.line }
     let base = if type.font > 0 { type.font } else if type.code { 2 } else if type.bold { 1 } else { 0 }
-    if type.weight == 0 && type.spacing == 0.0 { return added(before, Node { kind: Kind.Words, look: Look { width: type.width, grow: type.grow }, text: text, type: seen, font: base }) }
-    let u = faced(before, base, type.weight, (type.spacing * 1000.0).round().toInt())
-    return added(u, Node { kind: Kind.Words, look: Look { width: type.width, grow: type.grow }, text: text, type: seen, font: u.faces[faceName(base, type.weight, (type.spacing * 1000.0).round().toInt())] })
+    if type.weight == 0 && type.spacing == 0.0 && !type.even { return added(before, Node { kind: Kind.Words, look: Look { width: type.width, grow: type.grow }, text: text, type: seen, font: base }) }
+    let u = faced(before, base, type.weight, (type.spacing * 1000.0).round().toInt(), type.even)
+    return added(u, Node { kind: Kind.Words, look: Look { width: type.width, grow: type.grow }, text: text, type: seen, font: u.faces[faceName(base, type.weight, (type.spacing * 1000.0).round().toInt(), type.even)] })
 }
 
 // Opens the fonts that a text needs beside the usual one.
@@ -2697,15 +2957,18 @@ private fn withLetters(before: Ui, text: Text) -> Ui {
     for code in codesOf(text) {
         if code < 128 || u.settled.has(code) { continue }
         u.settled.put(code, true)
-        if glyphOf(u.painter.fonts[0], code) > 0 { continue }
-        for n, data in u.files {
-            if !fontHas(data, code) { continue }
+        if glyphOf(u.painter.fonts[0], code) > 0 && !isEmoji(code) { continue }
+        // The font with colored pictures is the last one.
+        for i in 0..u.files.len {
+            let n = if isEmoji(code) || code == 65039 { u.files.len - 1 - i } else { i }
+            if !fontHas(u.files[n], code) { continue }
             if !u.awake.contains(n) {
                 let at = u.awake.filter(other => other < n).len
                 u.awake.insert(at, n)
                 // A damaged file leaves its place to a font that has no letter.
-                u.painter.spare.insert(at, readFont(data, 400).getOr(u.painter.fonts[0]))
+                u.painter.spare.insert(at, readFont(u.files[n], 400).getOr(u.painter.fonts[0]))
                 u.painter.glyphs = emptyMap()
+                u.painter.emoji = emptyMap()
             }
             break
         }
@@ -2716,19 +2979,26 @@ private fn withLetters(before: Ui, text: Text) -> Ui {
 // The usual font also stands for a bold one and for one with equal widths that are not there.
 private fn threeFonts(fonts: List<Font>) -> List<Font> { return fonts + filledList(max(0, 3 - fonts.len), fonts[0]) }
 
-private fn faceName(base: Int, weight: Int, room: Int) -> Text { return [base, weight, room].map(n => intText(n)).join(" ") }
+private fn faceName(base: Int, weight: Int, room: Int, even: Bool) -> Text { return [base, weight, room, if even { 1 } else { 0 }].map(n => intText(n)).join(" ") }
 
-// A font of another thickness, or with more room between its letters, in thousandths.
-private fn faced(before: Ui, base: Int, weight: Int, room: Int) -> Ui {
-    let name = faceName(base, weight, room)
+// A font of another thickness, with more room between its letters, in thousandths, or with
+// digits of equal width.
+private fn faced(before: Ui, base: Int, weight: Int, room: Int, even: Bool) -> Ui {
+    let name = faceName(base, weight, room, even)
     if before.faces.has(name) { return before }
     var u = before
     if u.plain == 0 { u.plain = u.painter.fonts.len }
     var font = u.painter.fonts[base]
-    if room != 0 {
+    if even {
+        if weight > 0 || room != 0 {
+            u = faced(u, base, weight, room, false)
+            font = u.painter.fonts[u.faces[faceName(base, weight, room, false)]]
+        }
+        font = evenDigits(font)
+    } else if room != 0 {
         if weight > 0 {
-            u = faced(u, base, weight, 0)
-            font = u.painter.fonts[u.faces[faceName(base, weight, 0)]]
+            u = faced(u, base, weight, 0, false)
+            font = u.painter.fonts[u.faces[faceName(base, weight, 0, false)]]
         }
         let more = toFloat(room) / 1000.0 * font.units
         font.widths = font.widths.map(width => if width > 0.0 { width + more } else { width })
@@ -2740,6 +3010,7 @@ private fn faced(before: Ui, base: Int, weight: Int, room: Int) -> Ui {
     u.painter.fonts.push(font)
     // The spare ones count on from there, so their letters have other numbers now.
     u.painter.glyphs = emptyMap()
+    u.painter.emoji = emptyMap()
     return u
 }
 
@@ -2793,6 +3064,32 @@ fn drawing(width: Float, height: Float, shapes: List<Shape>) uses workspace {
 fn image(what: Image, width: Float, height: Float, radius: Float) uses workspace {
     let tall = if height > 0.0 || what.width == 0 { height } else { width * toFloat(what.height) / toFloat(what.width) }
     drawing(width, tall, [Shape { width: width, height: tall, image: what, radius: radius }])
+}
+
+/// The files that the user has just dropped on the control, zone or field with this name from
+/// another program such as the file manager, each with its whole path. The name "" stands for
+/// the whole window:
+///
+///     let box = zone("pictures", Look { line: if filesOver("pictures") { 2.0 } else { 1.0 }, pad: 20.0 })
+///     label("Drop pictures here")
+///     end()
+///     for path in droppedFiles("pictures") { add(path) }
+fn droppedFiles(name: Text) -> List<Text> uses workspace {
+    if uiNow.takes == 0 {
+        var u = takeUi()
+        u.takes = 1
+        uiNow = u
+    }
+    return if uiNow.dropped.len > 0 && isOver(uiNow, name) { uiNow.dropped } else { [] }
+}
+
+/// Whether the user holds files over it now and could let them go. On Windows this is always false.
+fn filesOver(name: Text) -> Bool uses workspace { return uiNow.above && isOver(uiNow, name) }
+
+private fn isOver(u: Ui, name: Text) -> Bool uses workspace {
+    if name == "" { return true }
+    let f = lastSize(name)
+    return f.width > 0.0 && u.x >= f.x && u.y >= f.y && u.x < f.x + f.width && u.y < f.y + f.height
 }
 
 /// How large the list, field or control with this name was in the last picture, and where,
@@ -2938,6 +3235,7 @@ fn field(name: Text, text: Text, entry: Entry) -> Text uses clock, connect, work
     }
     let id = "field " + name
     u = withLetters(withLetters(u, text), entry.hint)
+    if entry.even { u = faced(u, if entry.code { 2 } else { 0 }, 0, 0, true) }
     let t = u.theme
     var e = u.edits.getOr(id, Edit {})
     u.edits.remove(id)
@@ -2946,7 +3244,7 @@ fn field(name: Text, text: Text, entry: Entry) -> Text uses clock, connect, work
     if e.text != text {
         // The program has another text now, whose changes nobody has made here.
         // At the end the cursor stays there. A long text begins at its start.
-        let end = e.at == e.text.len && (entry.lines == 1 || e.text != "")
+        let end = e.at == e.text.len && (oneLine(entry) || e.text != "")
         e.at = if end { text.len } else { boundary(text, min(e.at, text.len)) }
         e.mark = e.at
         e.work = []
@@ -2980,8 +3278,8 @@ fn field(name: Text, text: Text, entry: Entry) -> Text uses clock, connect, work
                     }
                     if clicks > 2 && button == 1 {
                         let line = lineOf(e.starts, at)
-                        e.mark = if entry.lines == 1 { 0 } else { e.starts[line] }
-                        e.at = if entry.lines == 1 { text.len } else { e.starts[line + 1] }
+                        e.mark = if oneLine(entry) { 0 } else { e.starts[line] }
+                        e.at = if oneLine(entry) { text.len } else { e.starts[line + 1] }
                     }
                     e.wish = -1.0
                     e.typed = u.now
@@ -3015,7 +3313,7 @@ fn field(name: Text, text: Text, entry: Entry) -> Text uses clock, connect, work
     } else { e.work = [] }
     let now = e.text
     let edge = if entry.wrong { t.colors.danger.strong } else { blended(if u.hot == id && !entry.fixed && !entry.off { t.colors.soft } else { t.colors.lineStrong }, t.colors.accent.strong, u.eases.getOr(id, 0.0)) }
-    var look = Look { width: entry.width, height: if entry.lines == 1 { if entry.bare { lineTall(t, entry) } else { t.sizes.control } } else if entry.grow > 0.0 && !u.nodes[u.open[u.open.len - 1]].across && u.nodes[u.open[u.open.len - 1]].grid < 0 { 0.0 } else { lineTall(t, entry) * toFloat(entry.lines) + 2.0 * padFor(entry) }, grow: entry.grow }
+    var look = Look { width: entry.width, height: if oneLine(entry) { if entry.bare { lineTall(t, entry) } else { t.sizes.control } } else if entry.grow > 0.0 && !u.nodes[u.open[u.open.len - 1]].across && u.nodes[u.open[u.open.len - 1]].grid < 0 { 0.0 } else { lineTall(t, entry) * toFloat(linesShown(entry, e)) + 2.0 * padFor(entry) }, grow: entry.grow }
     if !entry.bare {
         look.color = t.colors.panel
         look.radius = t.sizes.radius
@@ -3024,7 +3322,7 @@ fn field(name: Text, text: Text, entry: Entry) -> Text uses clock, connect, work
         look.shadows = t.shadows.field
     }
     u.edits.put(id, e)
-    u = added(u, Node { kind: Kind.Entry, look: look, id: id, text: now, entry: entry, scrolls: entry.lines > 1, says: Says { role: "field", name: name, value: if entry.secret { "" } else { now }, fixed: entry.fixed, wrong: entry.wrong, off: entry.off } })
+    u = added(u, Node { kind: Kind.Entry, look: look, id: id, text: now, entry: entry, scrolls: !oneLine(entry), says: Says { role: "field", name: name, value: if entry.secret { "" } else { now }, fixed: entry.fixed, wrong: entry.wrong, off: entry.off } })
     uiNow = u
     // The menu of every field.
     contextOf("context field ")
@@ -3050,7 +3348,7 @@ private fn typedKey(ui: Ui, before: Edit, entry: Entry, key: Key, id: Text, box:
     let low = min(e.at, e.mark)
     let high = max(e.at, e.mark)
     let line = lineOf(e.starts, e.at)
-    let single = entry.lines == 1
+    let single = oneLine(entry)
     u.used = true
     var to = e.at
     var moves = true
@@ -3224,11 +3522,11 @@ private fn composed(u: Ui, before: Edit, entry: Entry, new: Text, at: Int, done:
 // A text from elsewhere, without signs that nobody can see. In one line its breaks are blanks.
 private fn cleaned(pasted: Text, entry: Entry) -> Text {
     var text = pasted.replace("\r\n", "\n").replace("\r", "\n")
-    if entry.lines == 1 {
+    if oneLine(entry) {
         while text.endsWith("\n") { text = text.slice(0, text.len - 1) }
         text = text.replace("\n", " ").replace("\t", " ")
     }
-    return text.chars().filter(c => !hidden(c) || c == "\u200b" && entry.lines > 1).join("")
+    return text.chars().filter(c => !hidden(c) || c == "\u200b" && !oneLine(entry)).join("")
 }
 
 // Controls, and signs that turn the direction or only mark a place.
@@ -3279,8 +3577,8 @@ private fn stepped(u: Ui, before: Edit, entry: Entry, forward: Bool) -> Edit {
 
 // Where all lines of a text begin, with its length at the end.
 private fn wholeStarts(u: Ui, text: Text, entry: Entry, width: Float) -> List<Int> {
-    if entry.lines == 1 { return [0, text.len] }
-    if entry.wrap && !entry.code && width > 0.0 { return lineStarts(u.painter, fontFor(entry), sizeFor(u.theme, entry), text, width) }
+    if oneLine(entry) { return [0, text.len] }
+    if entry.wrap && !entry.code && width > 0.0 { return lineStarts(u.painter, fontFor(u, entry), sizeFor(u.theme, entry), text, width) }
     var out = [0]
     let data = text.asBytes()
     var at = data.indexOf(10)
@@ -3292,11 +3590,20 @@ private fn wholeStarts(u: Ui, text: Text, entry: Entry, width: Float) -> List<In
     return out
 }
 
-private fn fontFor(entry: Entry) -> Int { return if entry.code { 2 } else { 0 } }
+private fn fontFor(u: Ui, entry: Entry) -> Int {
+    let base = if entry.code { 2 } else { 0 }
+    return if entry.even { u.faces.getOr(faceName(base, 0, 0, true), base) } else { base }
+}
 
 private fn lineTall(t: Theme, entry: Entry) -> Float { return if entry.code { (sizeFor(t, entry) * t.sizes.codeLine).round() } else { sizeFor(t, entry) * t.sizes.line } }
 
 private fn sizeFor(t: Theme, entry: Entry) -> Float { return if entry.size > 0.0 { entry.size } else { t.sizes.text } }
+
+// Only such a field has no room for a second line.
+private fn oneLine(entry: Entry) -> Bool { return entry.lines < 2 && entry.most < 2 }
+
+// How many lines a field shows now.
+private fn linesShown(entry: Entry, e: Edit) -> Int { return max(entry.lines, min(entry.most, e.starts.len - 1)) }
 
 // The room beside the text, and above it in a field with several lines.
 private fn sideFor(t: Theme, entry: Entry) -> Float { return if entry.bare { 0.0 } else { t.sizes.fieldPad } }
@@ -3439,11 +3746,11 @@ private const NO_ROW: Row = Row { text: "", start: 0, plain: true }
 
 private fn rowOf(u: Ui, e: Edit, entry: Entry, line: Int, room: Float, shift: Float) -> Row {
     let text = lineText(e, line)
-    let font = fontFor(entry)
+    let font = fontFor(u, entry)
     let size = sizeFor(u.theme, entry)
     var row = Row { text: text, start: e.starts[line], plain: entry.secret || !needsCells(text), secret: entry.secret }
     // Its paragraph tells where it begins, and without a letter the window does.
-    let free = !entry.code && (entry.lines == 1 || entry.wrap)
+    let free = !entry.code && (oneLine(entry) || entry.wrap)
     row.flow = if free && !entry.secret && (u.theme.fromRight || !e.text.isAscii()) { paragraphFlow(u, e, line) } else { Flow.ToRight }
     if row.plain {
         row.letters = lineLetters(u.painter, font, size, if entry.secret { shownText(text, entry) } else { text })
@@ -3452,9 +3759,12 @@ private fn rowOf(u: Ui, e: Edit, entry: Entry, line: Int, room: Float, shift: Fl
         row.cells = textLine(u.painter, font, size, text, row.flow)
         row.width = row.cells.width
     }
-    if free && (row.flow == Flow.ToLeft || entry.lines == 1 && u.theme.fromRight) { row.left = room - row.width + shift } else { row.left = -shift }
+    if free && entry.align != Align.Left && fits(entry, row.width, room) { row.left = if entry.align == Align.Center { (room - row.width) / 2.0 } else if u.theme.fromRight { 0.0 } else { room - row.width } } else if free && (row.flow == Flow.ToLeft || u.theme.fromRight) { row.left = room - row.width + shift } else { row.left = -shift }
     return row
 }
+
+// Whether a text stands where `align` says, or scrolls.
+private fn fits(entry: Entry, width: Float, room: Float) -> Bool { return oneLine(entry) && width <= room }
 
 private fn paragraphFlow(u: Ui, e: Edit, line: Int) -> Flow {
     let data = e.text.asBytes()
@@ -3516,13 +3826,16 @@ private fn nearest(letters: List<Letter>, x: Float) -> Int {
     return best
 }
 
-// The bar of a longer text stands on the left in a window that begins on the right.
-private fn barRoom(u: Ui, entry: Entry) -> Float { return if u.theme.fromRight && entry.lines > 1 && !entry.code { 8.0 } else { 0.0 } }
+// The bar of a longer text never lies on a letter. Without a frame it has nothing else between them.
+private fn barRoom(u: Ui, entry: Entry) -> Float { return if entry.bare { u.theme.sizes.bar + 9.0 } else { 8.0 } }
+
+// It stands on the left in a window that begins on the right.
+private fn barBefore(u: Ui, entry: Entry) -> Float { return if u.theme.fromRight && !oneLine(entry) && !entry.code { barRoom(u, entry) } else { 0.0 } }
 
 private fn placeIn(u: Ui, e: Edit, entry: Entry, box: Frame, id: Text) -> Int {
     let side = sideFor(u.theme, entry)
-    let x = u.x - box.x - side - gutter(u, e, entry) - barRoom(u, entry)
-    if entry.lines == 1 { return byteIn(rowOf(u, e, entry, 0, box.width - 2.0 * side, e.shift), x) }
+    let x = u.x - box.x - side - gutter(u, e, entry) - barBefore(u, entry)
+    if oneLine(entry) { return byteIn(rowOf(u, e, entry, 0, box.width - 2.0 * side, e.shift), x) }
     let line = ((u.y - box.y - padFor(entry) + u.scrolled.getOr(id, 0.0)) / lineTall(u.theme, entry)).floor().toInt()
     return byteIn(rowOf(u, e, entry, max(0, min(e.starts.len - 2, line)), e.width, e.shift), x)
 }
@@ -3539,21 +3852,22 @@ private fn fieldReady(before: Ui, node: Node) -> Ui {
     u.edits.remove(node.id)
     let entry = node.entry
     let room = node.width - 2.0 * sideFor(u.theme, entry) - gutter(u, e, entry)
-    if entry.lines == 1 {
+    if oneLine(entry) {
         let wide = node.width - 2.0 * sideFor(u.theme, entry)
         if u.focus == node.id {
             // Counted from the side where the text begins.
             let row = rowOf(u, e, entry, 0, wide, 0.0)
             let back = row.flow == Flow.ToLeft || u.theme.fromRight
-            e.shift = moved(e.shift, if back { wide - caret(row, e) } else { caret(row, e) }, 2.0, row.width + 2.0, wide)
+            e.shift = if entry.align != Align.Left && fits(entry, row.width, wide) { 0.0 } else { moved(e.shift, if back { wide - caret(row, e) } else { caret(row, e) }, 2.0, row.width + 2.0, wide) }
         } else { e.shift = 0.0 }
     } else {
-        // The bar at the right edge never lies on a letter.
-        let width = room - 8.0
+        let width = room - barRoom(u, entry)
         if e.width != width {
             e.width = width
             e.edge = -1.0
+            let shown = linesShown(entry, e)
             if entry.wrap && !entry.code { e.starts = wholeStarts(u, e.text, entry, width) }
+            if linesShown(entry, e) != shown { u.again = true }
         }
         let tall = lineTall(u.theme, entry)
         let all = tall * toFloat(e.starts.len - 1)
@@ -3577,17 +3891,17 @@ private fn fieldShapes(u: Ui, node: Node) -> List<Shape> {
     let t = u.theme
     let entry = node.entry
     let e = u.edits[node.id]
-    let font = fontFor(entry)
+    let font = fontFor(u, entry)
     let tall = lineTall(t, entry)
     let focused = u.focus == node.id
     let beside = gutter(u, e, entry)
     let ink = faded(if entry.color == 0 { t.colors.text } else { entry.color }, if entry.off { t.colors.offPart } else { 1.0 })
     let edge = if entry.bare { 0.0 } else { 2.0 }
     let inner = Frame { x: node.x + sideFor(t, entry) - 1.0 + beside, y: node.y + edge, width: node.width - 2.0 * sideFor(t, entry) + 2.0 - beside, height: node.height - 2.0 * edge }
-    let x = node.x + sideFor(t, entry) + beside + barRoom(u, entry)
-    let room = if entry.lines == 1 { node.width - 2.0 * sideFor(t, entry) } else { e.width }
-    let y = node.y + (if entry.lines == 1 { (node.height - tall) / 2.0 } else { padFor(entry) - u.scrolled.getOr(node.id, 0.0) })
-    if e.text == "" { out.push(Shape { x: x, y: y, width: if t.fromRight { room } else { inner.width }, align: if t.fromRight && !entry.code { Align.Right } else { Align.Left }, height: tall, text: entry.hint, size: sizeFor(t, entry), ink: if entry.color == 0 { faded(t.colors.soft, 0.8) } else { faded(ink, 0.55) }, within: Some(inner) }) }
+    let x = node.x + sideFor(t, entry) + beside + barBefore(u, entry)
+    let room = if oneLine(entry) { node.width - 2.0 * sideFor(t, entry) } else { e.width }
+    let y = node.y + (if oneLine(entry) { (node.height - tall) / 2.0 } else { padFor(entry) - u.scrolled.getOr(node.id, 0.0) })
+    if e.text == "" { out.push(Shape { x: x, y: y, width: if t.fromRight || entry.align != Align.Left { room } else { inner.width }, align: if entry.code { Align.Left } else if oneLine(entry) && entry.align == Align.Center { Align.Center } else if t.fromRight != (oneLine(entry) && entry.align == Align.Right) { Align.Right } else { Align.Left }, height: tall, text: entry.hint, size: sizeFor(t, entry), ink: if entry.color == 0 { faded(t.colors.soft, 0.8) } else { faded(ink, 0.55) }, within: Some(inner) }) }
     let first = max(0, ((inner.y - y) / tall).toInt())
     let last = min(e.starts.len - 1, ((inner.y + inner.height - y) / tall).ceil().toInt())
     let inks = if first < last { entry.colors(e.text, e.starts[first], e.starts[last]) } else { [] }
@@ -3650,6 +3964,25 @@ private fn fieldShapes(u: Ui, node: Node) -> List<Shape> {
         if here && (u.now - e.typed) / (max(1, t.motion.blink) * 1000000) % 2 == 0 { out.push(Shape { x: x + caret(row, e) - 0.5, y: top + 2.0, width: 1.5, height: tall - 4.0, color: ink, within: Some(inner) }) }
     }
     return out
+}
+
+// Where the cursor of the field with the keys stands in pixels, for an input method. A
+// password is nothing for one.
+private fn cursorArea(u: Ui) -> Option<Area> {
+    for node in u.nodes {
+        if node.kind != Kind.Entry || node.id != u.focus || node.entry.secret || node.entry.fixed || node.entry.off { continue }
+        let entry = node.entry
+        let e = u.edits[node.id]
+        let f = turned(u, frameOf(node))
+        let tall = lineTall(u.theme, entry)
+        let line = lineOf(e.starts, e.at)
+        let side = sideFor(u.theme, entry)
+        let x = f.x + side + gutter(u, e, entry) + barBefore(u, entry) + caret(rowOf(u, e, entry, line, if oneLine(entry) { f.width - 2.0 * side } else { e.width }, e.shift), e)
+        let y = f.y + if oneLine(entry) { (f.height - tall) / 2.0 } else { padFor(entry) - u.scrolled.getOr(node.id, 0.0) + toFloat(line) * tall }
+        let k = u.painter.scale
+        return Some(Area { x: (x * k).toInt(), y: (y * k).toInt(), width: 1, height: (tall * k).toInt() })
+    }
+    return None
 }
 
 private fn partOf(whole: Shape, row: Row, from: Int, to: Int, x: Float, ink: Int) -> Shape {
@@ -3903,7 +4236,7 @@ private fn baseOf(u: Ui, nodes: List<Node>, i: Int) -> Float {
     let node = nodes[i]
     match node.kind {
         Words { return node.type.size * node.type.line / 2.0 + halfLetter(u, node.font, node.type.size) }
-        Entry { return (if node.entry.lines == 1 { node.height / 2.0 } else { padFor(node.entry) + lineTall(u.theme, node.entry) / 2.0 }) + halfLetter(u, fontFor(node.entry), sizeFor(u.theme, node.entry)) }
+        Entry { return (if oneLine(node.entry) { node.height / 2.0 } else { padFor(node.entry) + lineTall(u.theme, node.entry) / 2.0 }) + halfLetter(u, fontFor(u, node.entry), sizeFor(u.theme, node.entry)) }
         else {}
     }
     for child in node.children {
@@ -4055,7 +4388,7 @@ private fn arranged(before: Ui) -> Ui {
         clips.push(clip)
         let seen = cut(clip, frameOf(node))
         // What nobody can see stays a target for the Tab key, which scrolls to it.
-        if node.id != "" && !above && (!node.scrolls || node.kind == Kind.Entry || node.id.startsWith("control ")) { u.targets.push(Target { id: node.id, frame: seen, whole: frameOf(node), layer: node.layer, focus: !node.quiet && !node.says.off, skips: node.skips, words: node.kind == Kind.Entry, many: node.entry.lines > 1, tabs: node.entry.code, main: node.main && !node.says.off, tip: node.tip, form: node.form, says: node.says }) }
+        if node.id != "" && !above && (!node.scrolls || node.kind == Kind.Entry || node.id.startsWith("control ")) { u.targets.push(Target { id: node.id, frame: seen, whole: frameOf(node), layer: node.layer, focus: !node.quiet && !node.says.off, skips: node.skips, words: node.kind == Kind.Entry, many: !oneLine(node.entry), tabs: node.entry.code, main: node.main && !node.says.off, tip: node.tip, form: node.form, says: node.says }) }
         // A text or a group of controls is no control itself.
         if node.id == "" && node.says.role != "" { u.targets.push(Target { id: "says " + intText(node.key), frame: seen, whole: frameOf(node), layer: node.layer, mute: true, focus: false, tip: node.tip, says: node.says }) }
         if node.id == u.focus && node.id != "" {

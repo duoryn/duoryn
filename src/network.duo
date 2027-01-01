@@ -282,6 +282,11 @@ fn serverCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__connectionLimit")
         return 0
     }
+    if named(id, "addressLimit") && sig == 1 {
+        effect(128)
+        runtime("__addressLimit")
+        return 0
+    }
     return -1
 }
 
@@ -350,6 +355,21 @@ fn screenCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "systemStarted") && sig == 0 {
         effect(4096)
         runtime("__systemStarted")
+        return 3
+    }
+    if named(id, "systemPlace") && sig == 1 {
+        effect(4096)
+        runtime("__systemPlace")
+        return typeOf(1, 1)
+    }
+    if named(id, "systemBar") && sig == 11143 {
+        effect(4096)
+        runtime("__systemBar")
+        return 1
+    }
+    if named(id, "systemDropped") && sig == 0 {
+        effect(4096)
+        runtime("__systemDropped")
         return 3
     }
     if named(id, "systemName") && sig == 0 {

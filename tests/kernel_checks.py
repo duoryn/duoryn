@@ -1,6 +1,6 @@
 """Programs that have the machine for themselves (build --target kernel), started in an emulator.
 
-Needs qemu-system-x86_64. With --kvm the processor of this machine does the work, else the emulator does.
+Needs qemu-system-x86_64, and its firmware with UEFI from the package ovmf. With --kvm the processor of this machine does the work, else the emulator does.
 """
 import argparse
 import atexit
@@ -37,7 +37,7 @@ class Machine:
         for name in "serial", "control":
             (self.folder / name).unlink(missing_ok=True)
         self.process = subprocess.Popen([
-            "qemu-system-x86_64", "-kernel", str(image), "-m", memory, "-display", "none", "-no-reboot", *processor,
+            "qemu-system-x86_64", *(["-kernel", str(image)] if image else []), "-m", memory, "-display", "none", "-no-reboot", *processor,
             "-serial", f"unix:{folder}/serial,server=on,wait=off", "-S", "-qmp", f"unix:{folder}/control,server=on,wait=off", *more])
         atexit.register(self.process.kill)
         self.serial, self.control = self.connect("serial"), self.connect("control").makefile("rw")
@@ -155,8 +155,8 @@ FAILURES = [
     ('let items = [1, 2, 3]\n    print(items[bootFiles() + 7])', "list index 7 outside range"),
     ("deviceWrite(4194304, 8, 0)", "this is no memory of a device"),
     ("deviceWrite(1048576, 8, 0)", "this is no memory of a device"),
-    ("deviceWrite(9223372036854775800, 8, 0)", "expected an address below 512 GiB"),
-    ("print(deviceRead(-1, 1))", "expected an address below 512 GiB"),
+    ("deviceWrite(9223372036854775800, 8, 0)", "expected an address below 4 PiB"),
+    ("print(deviceRead(-1, 1))", "expected an address below 4 PiB"),
     ("print(portRead(65536, 1))", "expected a port from 0 to 65535"),
     ("portWrite(128, 3, 1)", "a port has 1, 2 or 4 bytes"),
     ("interruptLine(0, true)", "expected an interrupt from 1 to 15 without 2"),
@@ -335,8 +335,107 @@ def machines(folder):
         check(int(memory) - 8 < found <= int(memory), f"{memory} MiB on {board}", seen)
 
 
+def disks(folder):
+    """A start from a disk and from a stick under UEFI, and letters drawn from points"""
+    source = """fn main() uses console, clock, machine {
+    let screen = bootScreen()
+    screenWrite(3, 78, "XYZ", 0x1F)
+    print("seen", screen.len, screen[1] >= 640, screen[3] >= screen[1], machineMemory()[0] / 1048576)
+    deviceWrite(screen[0], 4, 0x00FF8001)
+    for i in 0..30 { print("line", i) }
+    screenWrite(0, 0, " ", 0x20)
+    writeBytes("ready".asBytes())
+    sleepMillis(600000)
+}
+"""
+    stick = folder / "stick/EFI/BOOT"
+    stick.mkdir(parents=True)
+    firmware = Path("/usr/share/OVMF")
+    (folder / "one.duo").write_text(source)
+    for out in folder / "disk.img", stick / "BOOTX64.EFI", stick.parent.parent / "small.efi":
+        for times in 1, 2:
+            done = compiler("build", folder / "one.duo", "-o", out, *KERNEL)
+            check(done.returncode == 0, f"build {out.name}", done.stdout + done.stderr)
+    for drive, board, memory in (f"format=raw,file={folder}/disk.img", "pc", 256), (f"format=raw,file=fat:rw:{folder}/stick", "q35", 5000):
+        (folder / "vars.fd").write_bytes((firmware / "OVMF_VARS_4M.fd").read_bytes())
+        machine = Machine(folder, None, "-machine", board, "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE_4M.fd", "-drive", f"if=pflash,format=raw,file={folder}/vars.fd", "-drive", drive, memory=str(memory))
+        machine.until("seen ", 150)
+        seen = machine.until("\n").split()
+        check(seen[:3] == ["4", "true", "true"] and memory - 40 < int(seen[3]) <= memory, "screen and memory", " ".join(seen))
+        machine.until("ready")
+        machine.ask("screendump", filename=f"{folder}/screen.ppm")
+        machine.picture(f"disk-{board}.ppm")
+        machine.end()
+        form, size, most, points = (folder / "screen.ppm").read_bytes().split(b"\n", 3)
+        width, height = map(int, size.split())
+        scale = max(1, min(width // 480, height // 250))
+        at = 3 * ((height - 250 * scale) // 2 * width + (width - 480 * scale) // 2)
+        check(points[:3] == b"\xff\x80\x01", "a point of the screen", points[:3].hex())
+        check(points[at:at + 3] == b"\x00\xaa\x00", "a green ground", points[at:at + 3].hex())
+        check(points.count(b"\xaa\xaa\xaa") > 3000, "letters", str(points.count(b"\xaa\xaa\xaa")))
+
+
+def devices(folder):
+    """Memory for devices, and the driver of the example for keyboards and mice at USB, also where the firmware puts the controller beyond 512 GiB"""
+    for name in "pci", "usb":
+        (folder / f"{name}.duo").write_text((ROOT / f"examples/kernel/{name}.duo").read_text())
+    (folder / "two.duo").write_text("""use pci
+use usb
+
+fn main() uses console, clock, machine, workspace {
+    let before = machineMemory()[1]
+    let first = deviceMemory(1)?
+    let second = deviceMemory(3000000)?
+    print("memory", first % 4096, second % 4096, before - machineMemory()[1] >= 3000000, deviceMemory(machineMemory()[0]).isErr())
+    var same = true
+    for i in 0..3000000 / 8 { if deviceRead(second + 8 * i, 8) != 0 { same = false } }
+    devicePut(second + 2999999, bytes(1, 7))
+    deviceWrite(first, 8, -2)
+    print("values", same, deviceRead(second + 2999996, 4), deviceRead(first, 8), deviceBytes(first, 2)[0])
+    for d in devices() { if d.kind == 0x0C0330 { print("address", wake(d)) } }
+    print("controllers", usbStart()?)
+    while true {
+        for one in usbNews() { print("news", toJson(one)) }
+        sleepMillis(5)
+    }
+}
+""")
+    for out in "two", "two.img":
+        done = compiler("build", folder / "two.duo", "-o", folder / out, *KERNEL)
+        check(done.returncode == 0, f"build {out}", done.stdout + done.stderr)
+    firmware = Path("/usr/share/OVMF")
+    (folder / "vars.fd").write_bytes((firmware / "OVMF_VARS_4M.fd").read_bytes())
+    started = ["-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE_4M.fd", "-drive", f"if=pflash,format=raw,file={folder}/vars.fd", "-drive", f"format=raw,file={folder}/two.img"]
+    for image, controller, more in (folder / "two", "qemu-xhci", []), (folder / "two", "nec-usb-xhci", []), (None, "qemu-xhci", started):
+        machine = Machine(folder, image, "-machine", "q35", "-device", f"{controller},id=usb", "-device", "usb-kbd,id=keys", "-device", "usb-mouse,id=mouse", *more, memory="512")
+        machine.until("memory ", 150)
+        seen = machine.until("controllers 1")
+        check("0 0 true true\n" in seen and "values true 117440512 -2 254\n" in seen, "memory for devices", seen)
+        def key(code, down):
+            machine.ask("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": code}}}])
+            machine.until(f'news {{"type":"Key","number":{dict(shift=42, a=30, ret=28, down=80, f12=88)[code]},"down":{str(down).lower()}}}', 10)
+        for code in "shift", "a", "ret", "down", "f12": key(code, True); key(code, False)
+        # More than a ring has entries
+        presses = [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": code}}} for code in ["a"] * 5 + ["down"] for down in (True, False)]
+        for _ in range(50):
+            machine.ask("input-send-event", events=presses)
+            seen = machine.until('"number":80,"down":false', 10)
+            check(seen.count('"number":30,"down":true') == 5, "every key arrives once", seen)
+        machine.ask("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": 9}}, {"type": "rel", "data": {"axis": "y", "value": -4}}])
+        machine.until('news {"type":"Mouse","right":9,"down":-4,"buttons":0}', 10)
+        machine.ask("input-send-event", events=[{"type": "btn", "data": {"down": True, "button": "left"}}])
+        machine.until('news {"type":"Mouse","right":0,"down":0,"buttons":1}', 10)
+        # Out and in again, while the kernel runs
+        machine.ask("device_del", id="keys")
+        time.sleep(1)
+        machine.ask("device_add", driver="usb-kbd", id="more")
+        time.sleep(1)
+        key("a", True)
+        machine.end()
+
+
 if __name__ == "__main__":
-    for part in refusals, runtime, failures, machines, kernel:
+    for part in refusals, runtime, failures, machines, disks, devices, kernel:
         with tempfile.TemporaryDirectory() as folder:
             begin = time.monotonic()
             part(Path(folder))

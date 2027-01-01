@@ -1,0 +1,191 @@
+/// The picture of a program in the bar of a Linux desktop, for `barIcon` of the module `ui`.
+/// The desktop asks for it over D-Bus: KDE and most others do so by themselves, GNOME with an
+/// extension that Ubuntu brings along.
+use dbus
+use draw
+
+private record Bar {
+    address: Text = ""
+    user: Text = ""
+    bus: Option<Bus> = None
+    icon: BusValue = BusValue.List("(iiay)", [])
+    title: Text = ""
+    hint: Text = ""
+    choices: List<Text> = []
+    /// Counts the changes of the menu.
+    round: Int = 1
+    known: Bool = false
+}
+
+private var uiBar: Bar = Bar {}
+
+private const ITEM: Text = "org.kde.StatusNotifierItem"
+private const MENU: Text = "com.canonical.dbusmenu"
+private const WATCHER: Text = "org.kde.StatusNotifierWatcher"
+
+/// Keep the address of the desktop for later.
+fn barPlace(address: Text, user: Text) uses workspace { uiBar = Bar { address: address, user: user } }
+
+/// The connection whose news are for `barNews`, if there is one.
+fn barBuses() -> List<Int> uses workspace { return match uiBar.bus { Some(bus) { [bus.id] } None { [] } } }
+
+/// Show the picture, or change it. It gives false when the desktop has no place for it.
+fn showBar(pixels: Bytes, title: Text, hint: Text, choices: List<Text>) -> Result<Bool> uses clock, connect, workspace {
+    if uiBar.address == "" { return Ok(false) }
+    var b = exchange(uiBar, Bar {})
+    let said = shown(b, pixels, title, hint, choices)
+    match said {
+        Ok(now) { b = now }
+        Err(_) {}
+    }
+    uiBar = b
+    return Ok(said?.known)
+}
+
+private fn shown(before: Bar, pixels: Bytes, title: Text, hint: Text, choices: List<Text>) -> Result<Bar> uses clock, connect, workspace {
+    var b = before
+    b.icon = iconValue(pixels)
+    b.title = title
+    b.hint = hint
+    let others = b.choices != choices
+    b.choices = choices
+    match b.bus {
+        Some(bus) {
+            for name in ["NewIcon", "NewToolTip", "NewTitle"] { signalBus(bus, "/StatusNotifierItem", ITEM, name, [])? }
+            if others {
+                b.round += 1
+                signalBus(bus, "/MenuBar", MENU, "LayoutUpdated", [busWord(b.round), busInt(0)])?
+            }
+        }
+        None {
+            let bus = joinBus(b.address, b.user)?
+            b.bus = Some(bus)
+            // A desktop that starts its bar again wants to hear of everybody once more.
+            hearBus(bus, "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" + WATCHER + "'")?
+            b.known = registered(bus)
+        }
+    }
+    return Ok(b)
+}
+
+private fn registered(bus: Bus) -> Bool uses clock, connect, workspace { return askBus(bus, BusCall { to: WATCHER, path: "/StatusNotifierWatcher", of: WATCHER, name: "RegisterStatusNotifierItem", values: [busText(bus.name)] }, 2000).isOk() }
+
+/// Take it away.
+fn hideBar() uses connect, workspace {
+    match uiBar.bus { Some(bus) { closeBus(bus) } None {} }
+    uiBar = Bar { address: uiBar.address, user: uiBar.user }
+}
+
+/// A square of a picture for bars and lists, about 48 pixels wide: blue, green, red and how
+/// solid each is, with the colors as if nothing shone through.
+fn iconPixels(picture: Image) -> Bytes {
+    if picture.levels.len == 0 { return bytes(0) }
+    var level = 0
+    while level + 1 < picture.levels.len && shiftRight(picture.width, level + 1) >= 48 { level += 1 }
+    let pixels = picture.levels[level]
+    let width = shiftRight(picture.width, level)
+    let height = shiftRight(picture.height, level)
+    let size = max(width, height)
+    var out = bytes(4 * size * size)
+    for y in 0..height {
+        for x in 0..width {
+            let from = 4 * (y * width + x)
+            let to = 4 * ((y + (size - height) / 2) * size + x + (size - width) / 2)
+            let solid = pixels[from + 3]
+            out[to + 3] = solid
+            if solid > 0 { for k in 0..3 { out[to + k] = min(255, pixels[from + k] * 255 / solid) } }
+        }
+    }
+    return out
+}
+
+private fn iconValue(pixels: Bytes) -> BusValue {
+    var size = 0
+    while 4 * size * size < pixels.len { size += 1 }
+    var cells = emptyList<BusValue>()
+    for i in 0..size * size { for k in 0..4 { cells.push(BusValue.Number("y", pixels[4 * i + 3 - k])) } }
+    return BusValue.List("(iiay)", if size == 0 { [] } else { [BusValue.Group([busInt(size), busInt(size), BusValue.List("y", cells)])] })
+}
+
+/// Answer the questions of the desktop, and give what the user has chosen: "open" for a click on
+/// the picture, or a choice of its menu.
+fn barNews() -> List<Text> uses clock, connect, workspace {
+    var out = emptyList<Text>()
+    var b = exchange(uiBar, Bar {})
+    match b.bus {
+        Some(bus) {
+            match busNews(bus, 0) {
+                Ok(news) {
+                    for call in news {
+                        if call.name == "NameOwnerChanged" && call.values.len > 2 && busTextOf(call.values[2]) != "" { b.known = registered(bus) }
+                        if call.kind != BusKind.Call { continue }
+                        if call.of == ITEM && call.name == "Activate" { out.push("open") }
+                        if call.of == MENU && call.name == "Event" && call.values.len > 1 && busTextOf(call.values[1]) == "clicked" { out = out + chosen(b, busNumberOf(call.values[0])) }
+                        if call.of == MENU && call.name == "EventGroup" && call.values.len > 0 { for one in busItemsOf(call.values[0]).map(event => busItemsOf(event)) { if one.len > 1 && busTextOf(one[1]) == "clicked" { out = out + chosen(b, busNumberOf(one[0])) } } }
+                        if answerBus(bus, call, answerOf(b, call)).isErr() { break }
+                    }
+                }
+                Err(_) { b.bus = None }
+            }
+        }
+        None {}
+    }
+    uiBar = b
+    return out
+}
+
+private fn chosen(b: Bar, number: Int) -> List<Text> { return if number > 0 && number <= b.choices.len { [b.choices[number - 1]] } else { [] } }
+
+private fn pair(name: Text, value: BusValue) -> BusValue { return BusValue.Pair(busText(name), BusValue.Any(value)) }
+
+private fn answerOf(b: Bar, call: BusMessage) -> Result<List<BusValue>> {
+    let first = if call.values.len > 0 { busTextOf(call.values[0]) } else { "" }
+    let facts = if first == MENU || call.path == "/MenuBar" {
+        [pair("Version", busWord(3)), pair("TextDirection", busText("ltr")), pair("Status", busText("normal")), pair("IconThemePath", BusValue.List("s", []))]
+    } else {
+        [
+            pair("Category", busText("ApplicationStatus")), pair("Id", busText(b.title)), pair("Title", busText(b.title)), pair("Status", busText("Active")), pair("WindowId", busInt(0)),
+            pair("IconName", busText("")), pair("IconPixmap", b.icon), pair("OverlayIconName", busText("")), pair("OverlayIconPixmap", BusValue.List("(iiay)", [])), pair("AttentionIconName", busText("")),
+            pair("AttentionIconPixmap", BusValue.List("(iiay)", [])), pair("AttentionMovieName", busText("")), pair("IconThemePath", busText("")), pair("ToolTip", BusValue.Group([busText(""), BusValue.List("(iiay)", []), busText(if b.hint == "" { b.title } else { b.hint }), busText("")])),
+            pair("ItemIsMenu", BusValue.Truth(false)), pair("Menu", BusValue.Words("o", "/MenuBar")),
+        ]
+    }
+    match call.name {
+        "GetAll" { return Ok([BusValue.List("{sv}", facts)]) }
+        "Get" {
+            let name = if call.values.len > 1 { busTextOf(call.values[1]) } else { "" }
+            for fact in facts { match fact { Pair(key, value) { if busTextOf(key) == name { return Ok([value]) } } else {} } }
+            return Err("there is no " + name)
+        }
+        "Activate", "SecondaryActivate", "ContextMenu", "Scroll", "XAyatanaSecondaryActivate", "Event" { return Ok([]) }
+        "AboutToShow" { return Ok([BusValue.Truth(false)]) }
+        "AboutToShowGroup" { return Ok([BusValue.List("i", []), BusValue.List("i", [])]) }
+        "EventGroup" { return Ok([BusValue.List("i", [])]) }
+        "GetLayout" {
+            let whole = call.values.len == 0 || busNumberOf(call.values[0]) == 0
+            let below = if whole { range(b.choices.len).map(i => BusValue.Any(BusValue.Group([busInt(i + 1), BusValue.List("{sv}", lineFacts(b, i + 1)), BusValue.List("v", [])]))) } else { [] }
+            let number = if whole { 0 } else { busNumberOf(call.values[0]) }
+            return Ok([busWord(b.round), BusValue.Group([busInt(number), BusValue.List("{sv}", lineFacts(b, number)), BusValue.List("v", below)])])
+        }
+        "GetGroupProperties" {
+            let wanted = if call.values.len > 0 { busItemsOf(call.values[0]).map(n => busNumberOf(n)) } else { [] }
+            let all = if wanted.len == 0 { range(b.choices.len + 1) } else { wanted }
+            return Ok([BusValue.List("(ia{sv})", all.map(n => BusValue.Group([busInt(n), BusValue.List("{sv}", lineFacts(b, n))])))])
+        }
+        else { return Err("there is no " + call.name) }
+    }
+}
+
+private fn range(n: Int) -> List<Int> {
+    var out = emptyList<Int>()
+    for i in 0..n { out.push(i) }
+    return out
+}
+
+// What a line of the menu is. An underscore would mark the letter behind it, so each one stands twice.
+private fn lineFacts(b: Bar, number: Int) -> List<BusValue> {
+    if number == 0 { return [pair("children-display", busText("submenu"))] }
+    if number < 0 || number > b.choices.len { return [] }
+    let text = b.choices[number - 1]
+    return if text == "" { [pair("type", busText("separator"))] } else { [pair("label", busText(text.replace("_", "__"))), pair("enabled", BusValue.Truth(true)), pair("visible", BusValue.Truth(true))] }
+}

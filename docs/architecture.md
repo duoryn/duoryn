@@ -169,7 +169,7 @@ A handler that begins to wait says so in its record and adds itself to a shared 
 
 A visitor that `joinConnection` has joined with another server waits in the same queue as all others, so it holds no process. Both connections have one owner. The worker that gets an event for one of them takes both, moves up to 2 MiB and asks the queue only for what has changed. If another worker has them at that moment, it leaves a mark, and the owner looks at the marks of both once more after it has given them back. What one side does not take waits in a memory file, 64 KiB at most, and meanwhile nothing is read from the other one. When a worker dies while it moves something, nobody knows how much has arrived, so both connections end.
 
-The server knows no limits for one address or one user: it does not count connections, requests or wrong passwords of a client. A proxy does that, for example nginx with `limit_conn` and `limit_req`, and a program can count failed logins in its store.
+With `addressLimit` the server counts the connections of each address in two rows of 65,536 counters at the end of the pool. An address has one place in each row, found with a random number of the process, and the smaller of both counts, so two addresses disturb each other only when they meet in both. A word for each descriptor says where it counts, so whoever closes it takes it out once, also for a worker that has died. Requests and wrong passwords of a client are not counted. A proxy does that, for example nginx with `limit_req`, and a program can count failed logins in its store.
 
 A body from `fileBytes` or `staticFile` needs no space at all. The kernel sends it from the file with `sendfile`, 2 MiB in one turn, so one large download does not keep a worker from the others.
 
@@ -273,7 +273,7 @@ The module `pgjobs` keeps a job in one row. One statement takes the next one: it
 
 A write takes an exclusive lock on the file, appends its entries, syncs the file, writes the next commit number and the new size into the older of the two pages and syncs again. Only then does the operation return. Whatever stands behind the committed size counts for nothing, so a process that dies in the middle of a write leaves the old state. `dbBatch` and `dbChange` append all their entries before the one commit, so either all of them count or none. A deletion is an entry as well.
 
-Readers take a shared lock. They need both pages to be whole and to have consecutive numbers. Everybody who waits for the lock stands in a queue, so readers cannot keep a writer waiting. A process gives up after two seconds in which nobody has changed the store, or after 30 seconds in all.
+Readers take a shared lock. They need both pages to be whole and to have consecutive numbers. Everybody who waits for the lock stands in a queue, so readers cannot keep a writer waiting. A process gives up after ten seconds in which nobody has changed the store, or after 30 seconds in all.
 
 When the disk cannot read a part of the store, the operation is an error and writes nothing. A sync that fails can leave either state on the disk. The error says so. Read the key again before you repeat a change that must not happen twice.
 

@@ -64,10 +64,26 @@ test "paths of every kind cover what they should" {
 }
 
 test "a stroke is as wide as it says" {
-    let mask = outlineMask(strokePieces(pathPieces("M10 10H110", 1.0), 4.0))
+    let mask = strokeMask(pathPieces("M10 10H110", 1.0), 4.0)
     var sum = 0
     for i in 0..mask.cover.len { sum += mask.cover[i] }
     assert(abs(sum / 255 - 412) < 4)
+}
+
+test "the edge of a curved line is as soft as that of the same ring" {
+    let ring = outlineMask(pathPieces("M1 12a11 11 0 1 0 22 0a11 11 0 1 0-22 0M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0", 1.0))
+    let line = strokeMask(pathPieces("M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0", 1.0), 2.0)
+    for y in 0..ring.height {
+        for x in 0..ring.width {
+            let at = (y + ring.y - line.y) * line.width + x + ring.x - line.x
+            assert(abs(ring.cover[y * ring.width + x] - line.cover[at]) < 12)
+        }
+    }
+    // A line between two rows covers half of each, and one without a length is a point.
+    let thin = strokeMask([2.0, 5.0, 12.0, 5.0], 1.0)
+    assert([4, 5].map(y => thin.cover[(y - thin.y) * thin.width + 7 - thin.x]) == [128, 128])
+    let point = strokeMask([5.5, 5.5, 5.5, 5.5], 3.0)
+    assert(point.cover[(5 - point.y) * point.width + 5 - point.x] == 255)
 }
 
 test "texts have a width, break and get shorter" uses env, files {

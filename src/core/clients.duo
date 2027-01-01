@@ -153,6 +153,7 @@ fn __httpClose(fd: Int, e: Int) {
     if __outboxUsed(box) { __outboxClear(box) }
     if __isInside(fd) { __fill(__vault(fd), 0, 256) } else if __word(__TLS) != 0 { __tlsEnd(fd, e) }
     __httpDiscard(e)
+    __addressLeaves(__word(__POOL), fd)
     __store(e + 24, 0)
     __httpMark()
     __store(e, 0)

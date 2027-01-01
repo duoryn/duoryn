@@ -71,7 +71,59 @@ fn __nextLink(table: Int, from: Int) -> Int {
 // for the ends of a program that the process has started, 80 for each job, see __jobWords, and the
 // line of the requests that wait, see __holdRequests.
 fn __processesFrom(capacity: Int) -> Int { return (__tableSize(capacity) + 4095) / 4096 * 4096 }
-fn __poolSize(capacity: Int, processes: Int) -> Int { return __processesFrom(capacity) + 328 * processes + 80 * __word(__JOB_COUNT) + 8 * capacity }
+fn __poolSize(capacity: Int, processes: Int) -> Int { return __processesFrom(capacity) + 328 * processes + 80 * __word(__JOB_COUNT) + 8 * capacity + __countsSize(capacity) }
+
+// With addressLimit the last part of a pool counts the connections of each address: a word for
+// __httpSeldom, one for each descriptor with the places where it counts, and two rows of 65,536
+// counters. An address has one place in each row, and the smaller number counts. So two addresses
+// would have to meet in both rows to disturb each other, and nobody can look for such a pair,
+// because the places depend on a random number. An IPv6 address counts with its first 64 bits, as
+// one customer usually has all behind them.
+fn __countsSize(capacity: Int) -> Int { return if __addressMost() == 0 { 0 } else { 8 + 8 * capacity + 1048576 } }
+
+fn __countsAt(pool: Int) -> Int { return pool + __poolSize(__word(pool + 40), __word(pool + 1192)) - __countsSize(__word(pool + 40)) }
+
+// Count a new client, whose address stands in the table. False when its address has enough.
+fn __addressCounts(pool: Int, fd: Int) -> Bool {
+    let limit = __addressMost()
+    if limit == 0 { return true }
+    let from = pool + __visitorAddress(fd, __word(pool + 40))
+    var ip = from + 8
+    var n = 8
+    if __byte(from) == 2 {
+        ip = from + 4
+        n = 4
+    } else if __byte(from) != 10 { return true } else if __word(ip) == 0 && __number32(ip + 8) == 4294901760 {
+        ip = from + 20
+        n = 4
+    }
+    // The number of a connection that somebody has closed in another way.
+    __addressLeaves(pool, fd)
+    let counts = __countsAt(pool)
+    let rows = counts + 8 + 8 * __word(pool + 40)
+    let first = __hashCode(ip, n, __mapSeed()) % 65536
+    let second = __hashCode(ip, n, __xor(__mapSeed(), 7046029254386353131)) % 65536
+    // The note comes first. A process that ends here leaves a count that is too small, never one that is too large.
+    __store(counts + 8 + 8 * fd, 65536 * first + second + 1)
+    // Of two clients at the same moment one is the first, and the other one sees it in both rows.
+    __atomicAdd(rows + 524288 + 8 * second, 1)
+    var before = __word(rows + 8 * first)
+    while !__cas(rows + 8 * first, before, before + 1) { before = __word(rows + 8 * first) }
+    if before < limit || __word(rows + 524288 + 8 * second) <= limit { return true }
+    __addressLeaves(pool, fd)
+    if __httpSeldom(counts) { __eprint(__join(__join(__join("a client was refused, because its address ", __addressName(from)), " has as many connections as addressLimit allows: "), __intText(limit))) }
+    return false
+}
+
+fn __addressLeaves(pool: Int, fd: Int) {
+    if __addressMost() == 0 || pool == 0 { return }
+    let counts = __countsAt(pool)
+    let note = __word(counts + 8 + 8 * fd)
+    if note == 0 || !__cas(counts + 8 + 8 * fd, note, 0) { return }
+    let rows = counts + 8 + 8 * __word(pool + 40)
+    __atomicAdd(rows + 8 * ((note - 1) / 65536), -1)
+    __atomicAdd(rows + 524288 + 8 * ((note - 1) % 65536), -1)
+}
 
 fn __fileUses(capacity: Int) -> Int { return 4096 + 640 * capacity + 2056 * __tablePages(capacity) }
 
@@ -140,6 +192,8 @@ fn __linkDrop(table: Int, fd: Int, e: Int) {
     if __word(e + 40) != 0 { __secureEnd(fd, e) }
     if __word(e + 112) != 0 { __cas(__pageOwners(table) + 8 * __word(e + 112) - 8, fd + 1, 0) }
     let group = __linkGroupOf(table, fd)
+    // It can be a visitor whom another process speaks for.
+    __addressLeaves(__word(__POOL), fd)
     __store(e + 24, 0)
     __linkMark(table, fd, false)
     __httpMark()

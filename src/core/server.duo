@@ -44,11 +44,15 @@ fn __httpAccept(callback: Int) {
 fn __nextClient(listener: Int) -> Int {
     let pool = __word(__POOL)
     let from = __SCRATCH
-    __store(from, 0)
-    __store(from + 32, 28)
-    let fd = __sys(288, listener, from, from + 32, 526336, 0, 0)
-    if fd >= 0 && fd < __word(pool + 40) { __copy(pool + __visitorAddress(fd, __word(pool + 40)), from, 32) }
-    return fd
+    while true {
+        __store(from, 0)
+        __store(from + 32, 28)
+        let fd = __sys(288, listener, from, from + 32, 526336, 0, 0)
+        if fd < 0 || fd >= __word(pool + 40) { return fd }
+        __copy(pool + __visitorAddress(fd, __word(pool + 40)), from, 32)
+        if __addressCounts(pool, fd) { return fd }
+        __sys(3, fd, 0, 0, 0, 0, 0)
+    }
 }
 
 // What a process of the pool does first.

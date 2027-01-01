@@ -37,7 +37,7 @@ const ON_WINDOWS: List<List<Text>> = [
     ["__forkTest", "__winForkTest"], ["__tellTest", "__winTellTest"], ["__launch", "__winLaunch"], ["__testImage", "__winTestImage"],
     ["__systemWindow", "__winWindow"], ["__systemEvents", "__winEvents"], ["__systemPicture", "__winPicture"], ["__systemChange", "__winChanged"],
     ["__systemClipboard", "__winClipboard"], ["__systemScreen", "__winScreen"], ["__systemIcon", "__winIcon"], ["__systemName", "__winName"],
-    ["__systemStart", "__winStart"], ["__systemStarted", "__winStarted"],
+    ["__systemStart", "__winStart"], ["__systemStarted", "__winStarted"], ["__systemDropped", "__winDropped"], ["__systemPlace", "__winStands"], ["__systemBar", "__winBar"],
     ["__systemValue", "__winValue"], ["__setSystemValue", "__winSetValue"], ["__systemForget", "__winForget"], ["__systemShortcut", "__winShortcut"],
 ]
 

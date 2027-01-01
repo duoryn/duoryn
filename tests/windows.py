@@ -2,6 +2,7 @@
 Needs Linux, Xvfb and a TrueType font. With Wine it also tries a setup and later starts of a program for Windows."""
 import os
 import secrets
+import shutil
 import struct
 import subprocess
 import sys
@@ -52,6 +53,52 @@ with tempfile.TemporaryDirectory() as folder:
         found = use("click", "100", "75", "type", "ab cd", "key", "Control+z", "key", "Control+z", "key", "Control+y", "key", "Control+z", "type", "ab",  "key", "Tab", "type", "q", "key", "Tab",
                     "key", "Control+Home", "type", "UP ", "key", "Down", "key", "Down", "key", "End", "key", "Enter", "type", "new")
         assert found[-2] == "ab|q|UP A longer text over several lines, which goes on where the room ends.//new/Third paragraph.|0|false|0|false", found
+
+        # Another program gives a very long text in pieces.
+        if shutil.which("xclip"):
+            long = "".join(f"Grüße {n}, " for n in range(150000))
+            subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=long.encode(), check=True, env=environment)
+            found = use("click", "100", "75", "key", "Control+v", "wait", "1500")
+            assert found[-2].startswith(long + "|geheim|"), (len(found), found[-2][:200])
+
+        # Another program drags files over a window and lets them go.
+        subprocess.run([compiler, "build", HERE / "drops_app.duo", "-o", folder / "drops"], check=True, stdout=subprocess.DEVNULL)
+        app = subprocess.Popen([folder / "drops"], env=environment, stdout=subprocess.PIPE, text=True)
+        time.sleep(.5)
+        files = "file:///tmp/Gr%C3%BC%C3%9Fe%20100%25.txt\r\nhttp://other/one\r\nfile://here/b%2\r\n"
+        told = [subprocess.run([sys.executable, HERE / "display.py", display, "drag", *words], check=True, env=environment, capture_output=True, text=True).stdout.split("\n")[:-1]
+                for words in (("100", "50", "drop", files), ("300", "50", "leave", files), ("300", "50", "drop", files), ("300", "50", "drop", "http://other/one"))]
+        subprocess.run([sys.executable, HERE / "display.py", display, "wait", "200", "close"], check=True, env=environment)
+        assert told == [["status 1 True", "finished 1"], ["status 1 True"], ["status 1 True", "finished 1"], ["status 1 True", "finished 0"]], told
+        said = app.communicate(timeout=10)[0].splitlines()
+        assert said == ["left /tmp/Grüße 100%.txt", "left /b%2", "all 2", "over true", "over false", "over true", "right /tmp/Grüße 100%.txt", "right /b%2", "all 2", "over false", "over true", "over false"], said
+
+        # A window becomes as large as the desktop allows, covers all of it, comes back where it was and remembers that.
+        if shutil.which("openbox"):
+            desktop = subprocess.Popen(["openbox"], env=environment, stderr=subprocess.DEVNULL)
+            subprocess.run([compiler, "build", HERE / "forms_app.duo", "-o", folder / "forms"], check=True, stdout=subprocess.DEVNULL)
+            def forms(*words, more=()):
+                app = subprocess.Popen([folder / "forms", folder / "memory", *more], env=environment, stdout=subprocess.PIPE, text=True)
+                time.sleep(.7)
+                subprocess.run([sys.executable, HERE / "display.py", display, *words, "wait", "300", "close", "wait", "300", *["close"] * len(more)], check=True, env=environment)
+                return app.communicate(timeout=10)[0].splitlines(), (folder / "memory").read_text()
+            time.sleep(.5)
+            said, memory = forms("key", "w", "wait", "300", "key", "m", "wait", "300", "key", "w", "wait", "300", "key", "f", "wait", "300", "key", "w", "wait", "300", "key", "u", "wait", "300", "key", "w", "wait", "300", "key", "b", "wait", "800")
+            # Only the last of several sizes counts.
+            said = [line for line, more in zip(said, said[1:] + [""]) if not (line[0].isdigit() and more[:1].isdigit())]
+            assert said[0] == "400 300" and said[1] == "Usual" and said[3] == "Maximized" and said[4:] == ["1280 900", "FullScreen", "400 300", "Usual", "Minimized", "Usual", "ends false"], said
+            assert memory.endswith(" 400 300 Usual"), memory
+            # The same place again and again, without a step for the frame each time.
+            (folder / "memory").write_text("210 160 500 330 Usual")
+            for _ in range(3): assert forms() == (["500 330", "ends false"], "210 160 500 330 Usual"), (folder / "memory").read_text()
+            said, memory = forms("key", "m")
+            assert memory.endswith(" 500 330 Maximized"), memory
+            said, memory = forms(more=["asks"])
+            assert said[-1] == "ends true" and said[-2] not in ("400 300", "500 330") and memory.endswith("Maximized"), (said, memory)
+            # A place outside of the screen counts for nothing.
+            (folder / "memory").write_text("5000 160 500 330 Usual")
+            assert forms()[0][0] == "400 300"
+            desktop.kill()
 
         # Buttons, a tick box, a choice, and a dialog that hides what lies below.
         found = use("click", "40", "268", "click", "40", "268", "click", "160", "268", "click", "275", "268", "click", "110", "268", "wait", "50",

@@ -17,6 +17,7 @@ const __BARE_GATE = 0x7F8000000000
 const __BARE_WORDS = 0x7F8000001000 // see scripts/bare.s
 const __BARE_ROOT = 0x100000 // the tables that the start has made
 const __BARE_LIMIT = 0x8000000000 // 512 GiB, as far as one table of the third level reaches
+const __DEVICE_LIMIT = 0x10000000000000 // as far as the processors go
 const __PROMISED = 512
 const __PAGE_BITS = 0xFFFFFFFFFF000
 
@@ -66,6 +67,14 @@ const __BOOT_FILES = 0x7F800000D078
 const __HAS_SERIAL = 0x7F800000D080
 const __HAS_RANDOM = 0x7F800000D088
 const __USERS = 0x7F800000D090 // the record of the first user
+const __VIEW = 0x7F800000D098 // the points of the screen as data, 0 for a screen that shows letters itself
+const __VIEW_WIDTH = 0x7F800000D0A0
+const __VIEW_HEIGHT = 0x7F800000D0A8
+const __VIEW_ROW = 0x7F800000D0B0 // how many points the memory has for a row
+const __VIEW_RED_FIRST = 0x7F800000D0B8
+const __VIEW_PLACE = 0x7F800000D0C0 // the same points as an address of the machine
+const __FOR_DEVICES = 0x7F800000D0C8 // pages with the parts that deviceMemory gave: the next page, how many, start and end of each
+const __CELLS = 0x400000180000 // the letters on the screen, in the first 2 MiB, where no page for the program comes from
 const __REGIONS = 0x7F800000D400 // start and end of up to 128 parts
 const __FILES_AT = 0x7F800000DC00 // the same for up to 64 files of the loader
 
@@ -77,6 +86,7 @@ fn __bareBegin(info: Int) -> Int {
     let told = __BARE_MEMORY + info
     if __number32(told) != 0x336EC578 || __number32(told + 4) < 1 { __bareEnd("this loader does not tell which memory the machine has\n") }
     __readMemory(told)
+    __viewStart(told + 64)
     __protectImage()
     __processorStart()
     __linesStart()
@@ -128,17 +138,29 @@ fn __readMemory(told: Int) {
         __store(__ALL_MEMORY, __word(__ALL_MEMORY) + free)
     }
     // The start has the first 4 GiB in its tables.
-    for i in 0..n { for part in __word(__REGIONS + 16 * i) / 1073741824..(__word(__REGIONS + 16 * i + 8) + 1073741823) / 1073741824 { __reachMemory(part, 0x83) } }
+    for i in 0..n { for part in __word(__REGIONS + 16 * i) / 1073741824..(__word(__REGIONS + 16 * i + 8) + 1073741823) / 1073741824 { __reachMemory(part, part, 0x83) } }
 }
 
-// One more GiB of the machine as data
-fn __reachMemory(part: Int, bits: Int) {
-    let cell = __BARE_MEMORY + __BARE_ROOT + 0x1000 + 8 * part
+// One more GiB of the machine as data, at one of 512 places
+fn __reachMemory(at: Int, part: Int, bits: Int) {
+    let cell = __BARE_MEMORY + __BARE_ROOT + 0x1000 + 8 * at
     if __word(cell) != 0 { return }
     let table = __bareFrame()
     if table == 0 { __bareEnd("the machine has no memory left\n") }
     for i in 0..512 { __store(__BARE_MEMORY + table + 8 * i, 1073741824 * part + 2097152 * i + bits) }
     __store(cell, table + 3)
+}
+
+// Where such a GiB stands as data. Devices can be further away than 512 GiB, and then theirs takes a place that is free.
+fn __partAt(part: Int) -> Int {
+    for i in 0..512 {
+        let at = if part < 512 { (part + i) % 512 } else { 256 + (part + i) % 256 }
+        __reachMemory(at, part, 0x9B)
+        let table = __and(__word(__BARE_MEMORY + __BARE_ROOT + 0x1000 + 8 * at), __PAGE_BITS)
+        if __and(__word(__BARE_MEMORY + table), __PAGE_BITS) == 1073741824 * part { return __BARE_MEMORY + 1073741824 * at }
+    }
+    __end(__found("there is no place left for the memory of this device", 1073741824 * part))
+    return 0
 }
 
 // From here on nobody can write into the program or run anything else, and the lowest addresses lead nowhere.
@@ -431,11 +453,63 @@ fn __screenStart() {
     __machine(__PORT_OUT, 0x3FB, 1, 3)
     __machine(__PORT_OUT, 0x3FC, 1, 11)
     __store(__HAS_SERIAL, if __machine(__PORT_IN, 0x3FD, 1, 0) == 255 { 0 } else { 1 })
+    for i in 0..500 { __store(__CELLS + 8 * i, 0) }
     for i in 0..2000 { __cellOut(i, 32) }
 }
 
+// A start under UEFI tells where the points of the screen stand, see scripts/efi.s. Then the letters come from here.
+fn __viewStart(told: Int) {
+    if __word(told) != 0x31574549564F5544 { return }
+    let size = 4 * __word(told + 32) * __word(told + 24)
+    __store(__VIEW_WIDTH, __word(told + 16))
+    __store(__VIEW_HEIGHT, __word(told + 24))
+    __store(__VIEW_ROW, __word(told + 32))
+    __store(__VIEW_RED_FIRST, 1 - __word(told + 40))
+    __store(__VIEW_PLACE, __word(told + 8))
+    __store(__VIEW, __deviceAt(__word(told + 8), size, false))
+    for i in 0..size / 8 { __store(__word(__VIEW) + 8 * i, 0) }
+    for i in 0..500 { __store(__CELLS + 8 * i, 0) }
+    __store(__BARE_CURSOR, 0)
+}
+
 // A character in light grey on black
-fn __cellOut(at: Int, c: Int) { __machine(__MEMORY_OUT, __BARE_MEMORY + 0xB8000 + 2 * at, 2, 1792 + c) }
+fn __cellOut(at: Int, c: Int) { __cellPut(at, 1792 + c) }
+
+// A character in the low 8 bits, its color in 4 more and the color behind it in the last 4
+fn __cellPut(at: Int, cell: Int) {
+    // Only what changes: memory of a device is slow, in a virtual machine 1,000 times as slow as other memory.
+    if __cellAt(at) == cell { return }
+    __machine(__MEMORY_OUT, __CELLS + 2 * at, 2, cell)
+    if __word(__VIEW) == 0 { __machine(__MEMORY_OUT, __BARE_MEMORY + 0xB8000 + 2 * at, 2, cell) return }
+    // 80 by 25 cells of 6 by 10 points in the middle of the screen, each as large as there is room
+    let scale = __max(1, __min(__word(__VIEW_WIDTH) / 480, __word(__VIEW_HEIGHT) / 250))
+    let left = (__word(__VIEW_WIDTH) - 480 * scale) / 2 + at % 80 * 6 * scale
+    let top = (__word(__VIEW_HEIGHT) - 250 * scale) / 2 + at / 80 * 10 * scale
+    if left < 0 || top < 0 { return }
+    let letter = __and(cell, 255)
+    let rows = __start(__viewLetters()) + 8 * if letter >= 32 && letter < 127 { letter - 32 } else { 31 }
+    let ink = __colorOf(__and(cell / 256, 15))
+    let ground = __colorOf(cell / 4096)
+    for y in 0..10 * scale {
+        let row = if y / scale > 0 && y / scale < 9 { __byte(rows + y / scale - 1) - 48 } else { 0 }
+        let to = __word(__VIEW) + 4 * ((top + y) * __word(__VIEW_ROW) + left)
+        for x in 0..6 * scale { __store32(to + 4 * x, if __and(row, __shiftRight(16, x / scale)) != 0 { ink } else { ground }) }
+    }
+}
+
+fn __cellAt(at: Int) -> Int { return __machine(__MEMORY_IN, __CELLS + 2 * at, 2, 0) }
+
+// The 16 colors of a screen for letters: bit 1 is blue, 2 green, 4 red and 8 brighter
+fn __colorOf(n: Int) -> Int {
+    let low = if n > 7 { 85 } else { 0 }
+    let blue = low + 170 * __and(n, 1)
+    let green = low + if n == 6 { 85 } else { 85 * __and(n, 2) }
+    let red = low + 170 * (__and(n, 4) / 4)
+    return 256 * green + if __word(__VIEW_RED_FIRST) == 1 { 65536 * blue + red } else { 65536 * red + blue }
+}
+
+// The letters from the blank to the tilde, 5 by 8 points each: eight rows from above, each a sign behind "0"
+fn __viewLetters() -> Int { return "0000000044444040:::00000::O:O::04?D>5N40HI248C30<BD8EB=044800000248884208422248004E>E400044O440000000<48000O000000000<<001248@00>ACEIA>04<4444>0>A1248O0>A161A>026:BO220O@N11A>068@NAA>0O1248880>AA>AA>0>AA?12<00<<0<<000<<0<480248@842000O0O00084212480>A124040>A1=EE>0>AAOAAA0NAANAAN0>A@@@A>0LBAAABL0O@@N@@O0O@@N@@@0>A@GAA?0AAAOAAA0>44444>072222B<0ABDHDBA0@@@@@@O0AKEEAAA0AIECAAA0>AAAAA>0NAAN@@@0>AAAEB=0NAANDBA0?@@>11N0O4444440AAAAAA>0AAAAA:40AAAEEKA0AA:4:AA0AA:44440O1248@O0>88888>00@842100>22222>04:A000000000000O8420000000>1?A?0@@NAAAN000>A@A>011?AAA?000>AO@>0698L888000?AA?1>@@NAAAA040<444>0206222B<@@BDHDB0<44444>000JEEEE000NAAAA000>AAA>000NAAN@@00?AA?1100FI@@@000?@>1N088L8896000AAAA?000AAA:4000AEEE:000A:4:A000AAA?1>00O248O0244844204444444084424480008E2000" }
 
 fn __bareWrite(p: Int, n: Int) {
     for i in p..p + n {
@@ -464,8 +538,7 @@ fn __screenOut(c: Int) {
         at += 1
     }
     if at >= 2000 {
-        let screen = __BARE_MEMORY + 0xB8000
-        for i in 0..480 { __store(screen + 8 * i, __word(screen + 160 + 8 * i)) }
+        for i in 0..1920 { __cellPut(i, __cellAt(i + 80)) }
         for i in 1920..2000 { __cellOut(i, 32) }
         at -= 80
     }
@@ -567,10 +640,59 @@ fn __portWrite(port: Int, size: Int, value: Int) {
 
 // Where memory of a device stands. Nobody writes into that of the program.
 fn __deviceAt(address: Int, size: Int, write: Bool) -> Int {
-    if address < 0 || size < 0 || size > __BARE_LIMIT || address > __BARE_LIMIT - size { __end(__found("expected an address below 512 GiB", address)) }
-    if write { for i in 0..__word(__REGION_COUNT) { if address < __word(__REGIONS + 16 * i + 8) && address + size > __word(__REGIONS + 16 * i) { __end(__found("this is no memory of a device", address)) } } }
-    for part in address / 1073741824..(address + size + 1073741823) / 1073741824 { __reachMemory(part, 0x9B) }
-    return __BARE_MEMORY + address
+    if address < 0 || size < 0 || address > __DEVICE_LIMIT || size > __DEVICE_LIMIT - address { __end(__found("expected an address below 4 PiB", address)) }
+    if write && !__isForDevices(address, address + size) { for i in 0..__word(__REGION_COUNT) { if address < __word(__REGIONS + 16 * i + 8) && address + size > __word(__REGIONS + 16 * i) { __end(__found("this is no memory of a device", address)) } } }
+    let first = address / 1073741824
+    let start = __partAt(first)
+    for part in first + 1..(address + size + 1073741823) / 1073741824 { if __partAt(part) != start + 1073741824 * (part - first) { __end(__found("so many bytes of a device have no place, take fewer", size)) } }
+    return start + address % 1073741824
+}
+
+fn __isForDevices(from: Int, to: Int) -> Bool {
+    var list = __word(__FOR_DEVICES)
+    while list != 0 {
+        for i in 1..__word(list + 8) + 1 { if from >= __word(list + 16 * i) && to <= __word(list + 16 * i + 8) { return true } }
+        list = __word(list)
+    }
+    return false
+}
+
+// Pages that stand behind each other, for a device that reads and writes them itself
+fn __deviceMemory(size: Int) -> Int {
+    if size < 1 { __end(__found("expected at least one byte", size)) }
+    let free = __word(__ALL_MEMORY) - __word(__USED_MEMORY)
+    if size > free - 8192 { return __error("the machine has too little memory") }
+    let count = (size + 4095) / 4096
+    var list = __word(__FOR_DEVICES)
+    if list == 0 || __word(list + 8) == 255 {
+        let page = __bareFrame()
+        if page == 0 { return __error("the machine has too little memory") }
+        __store(__BARE_MEMORY + page, list)
+        list = __BARE_MEMORY + page
+        __store(__FOR_DEVICES, list)
+    }
+    var first = __newFrame()
+    var have = 1
+    while first != 0 && have < count {
+        let next = __newFrame()
+        if next == first + 4096 * have { have += 1 } else {
+            // The pages before a hole are for the program.
+            for i in 0..have {
+                __store(__USED_MEMORY, __word(__USED_MEMORY) + 4096)
+                __frameBack(first + 4096 * i)
+            }
+            first = next
+            have = 1
+        }
+    }
+    if first == 0 { return __error("the machine has no such large part of memory left") }
+    __store(__USED_MEMORY, __word(__USED_MEMORY) + 4096 * count)
+    __fill(__BARE_MEMORY + first, 0, 4096 * count)
+    let n = __word(list + 8) + 1
+    __store(list + 8, n)
+    __store(list + 16 * n, first)
+    __store(list + 16 * n + 8, first + 4096 * count)
+    return __success(first, 0)
 }
 
 fn __deviceSize(size: Int) { if size != 1 && size != 2 && size != 4 && size != 8 { __end(__found("expected 1, 2, 4 or 8 bytes", size)) } }
@@ -626,6 +748,19 @@ fn __wordList(n: Int, a: Int, b: Int, c: Int, d: Int) -> Int {
 }
 
 fn __machineMemory() -> Int { return __wordList(2, __word(__ALL_MEMORY), __word(__ALL_MEMORY) - __word(__USED_MEMORY), 0, 0) }
+
+// The address of its points, the width, the height, and the points that the memory has for a row, or nothing
+fn __bootScreen() -> Int { return if __word(__VIEW) == 0 { __wordList(0, 0, 0, 0, 0) } else { __wordList(4, __word(__VIEW_PLACE), __word(__VIEW_WIDTH), __word(__VIEW_HEIGHT), __word(__VIEW_ROW)) } }
+
+fn __screenWrite(row: Int, column: Int, text: Int, color: Int) {
+    if row < 0 || row > 24 || column < 0 || column > 79 { __end(__found("expected a row from 0 to 24 and a column from 0 to 79", if row < 0 || row > 24 { row } else { column })) }
+    if color < 0 || color > 255 { __end(__found("expected a color from 0 to 255", color)) }
+    for i in 0..__min(__word(text), 80 - column) {
+        let c = __byte(__start(text) + i)
+        __cellPut(80 * row + column + i, 256 * color + if c >= 32 && c < 127 { c } else { 63 })
+    }
+    __drop(text)
+}
 
 fn __bootLine() -> Int {
     let start = __word(__BOOT_LINE)

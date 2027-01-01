@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.23.0
+
+Released on 1 January 2027.
+
+Programs for 0.22.0 build as they are, with one exception: `strokePieces` of the module `draw` is gone. `strokeMask(pieces, width)` gives the covered pixels of a line directly, and `linePieces(path, zoom)` the pieces of a path for it.
+
+- **Files inside the program**: `const LOGO: Bytes = embed("logo.png")` puts a picture, a font or a page into the program when it is built. It then needs no file beside it and no permission.
+- **A kernel starts from a disk.** `duoryn build app.duo -o app.img --target kernel` makes a disk that a computer with UEFI starts, also from a USB stick, and `-o app.efi` the program alone. `print` draws its letters on the screen of the firmware. New are `screenWrite` for text at any place in 16 colors, and `bootScreen`, which tells where the points of the screen stand. Tried in QEMU, not yet on a real computer.
+- **Drivers for devices that use memory themselves**, such as disks, network cards and USB: `deviceMemory` gives a kernel memory for them, and the memory of a device may now stand beyond 512 GiB, where UEFI likes to put it. The example kernel has such a driver: keyboards and mice at USB, which can also come and go while it runs. `print` on the screen for letters writes only what changes, which makes it three times as fast in an emulator.
+- **Curved lines are as thin as they should be.** The soft edge of each curve in a `Shape.path` was nearly solid, so icons looked heavier than in a browser. They are also drawn more than twice as fast.
+- **A field can grow with its text**: `Entry { lines: 1, most: 6 }` is as high as its text needs, up to six lines, and then scrolls. Lines that are too long and go on below count as they look.
+- **Screen readers read and use every window** of `ui` on Linux, without a line in the program: kinds, names, values and states of all controls, texts letter by letter, lists, tables and dialogs, and what changes. A reader can press, tick, write and choose numbers. Tried with Orca. A control of one's own takes part as soon as it says what it is with `says`. `Says` with the role `dialog`, `radio`, `link` or `picture` is understood too.
+- **Files can be dropped into a window** from the file manager: `droppedFiles(name)` gives those for a control, a zone or the whole window, and `filesOver(name)` tells while the user holds some over it. In `window` these are `takeFiles`, `filesDropped` and `filesAbove`. On Linux and Windows.
+- **Full screen, maximizing, and the place of last time**: `setForm` and `formOf` change and tell how a window stands on the screen. `windowMemory` gives its place, size and form as a text, and `WindowOptions.like` brings them back. On Linux and Windows. The guide shows how a program asks before it closes.
+- `windowPlace` tells where the window stands on the screen and how large it is.
+- A very long text from the clipboard, which another program gives in pieces, arrives.
+- **Notices on the desktop**: `noticeOutside` shows one that the user also sees while the window is hidden, with buttons, and `outsideUsed` tells which was pressed. `isInFront` tells whether the window has the keys. On Linux, and without buttons on Windows.
+- **A picture in the bar of the desktop**: `barIcon` shows one with a menu, and `barUsed` tells what the user chose. With `WindowForm.Hidden` a program goes on there without a window. On Linux and Windows.
+- **Chinese, Japanese and Korean can be written.** Fields of `ui` work with the input method of the desktop: the unfinished text stands in the field, and its list of words below the cursor. This needs IBus, which GNOME brings along, and has been tried with its Japanese method. A field for a password gets the keys alone. A program with a window of its own says with `typeAt` where its cursor stands.
+- **Emoji have their colors** in windows and in `draw`: 😀 with skin tones, flags, families and keycaps, from the font of the system. Both kinds of such fonts work, small pictures as on Linux and layers as on Windows. The painter takes them from a font in `spare`. New in `font` are `hasColors`, `glyphPicture`, `glyphLayers` and `isEmoji`. Fonts with gradients in their layers show no colors yet.
+- **Numbers stand still and where they belong.** `Entry.align` puts the text of a field into the middle or at its end, `even: true` in `Entry` and `Type` gives all digits the same width (`evenDigits` in `font`), and `numberField` has both. `Says` has `least`, `most` and `step`, which `numberField` and `slider` tell.
+- **The module `dbus`** talks to the other programs and services of a Linux desktop: it calls them, hears their signals, and answers under a name of its own.
+- **`whenTaken`** of the module `ui` gives a number as it was when the user took a control, until it is let go. So `if touch.held { wide = whenTaken(wide) + touch.goneX }` moves an edge without a variable of its own.
+- In a window from right to left a field with many lines has its text at the right, as its hint and a field with one line.
+- In a field with many lines and without a frame of its own the scroll bar no longer touches the letters.
+- **`addressLimit(connections)`** before `serveHttp` says how many connections one address may have open, so one visitor cannot push out all others.
+- A program that waits for the lock of a store gives up after ten seconds without a change, and no longer after two. A busy disk can take longer than that for a single write, and then the others were told that the store is busy although all was well. Nothing was lost.
+- E303 names the function value that a function calls, when nothing else in it needs the permission.
+
 ## 0.22.0
 
 Released on 1 January 2027.

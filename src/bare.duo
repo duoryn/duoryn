@@ -63,6 +63,53 @@ fn checkMachine() uses workspace, console {
     }
 }
 
+// The program for UEFI around the finished kernel, with the start from scripts/efi.s in front
+fn efiProgram(kernel: Bytes) -> Bytes {
+    let code = efiCode() + kernel
+    let room = aligned(code.len, 512)
+    let moves = 4096 + aligned(code.len, 4096)
+    let marker = kernel.slice(kernel.len - 15)
+    // As for Windows, see windowsProgram, but with the number 10 for a program that the firmware starts
+    var file = "MZ".asBytes() + bytes(58) + small(128, 4) + bytes(32) + small(1024 + room + marker.len, 4) + bytes(28)
+    file = file + "PE".asBytes() + bytes(2) + small(0x8664, 2) + small(2, 2) + bytes(12) + small(240, 2) + small(0x22, 2)
+    file = file + small(0x20b, 2) + small(14, 2) + small(room, 4) + small(512, 4) + bytes(4) + small(4096, 4) + small(4096, 4)
+    file = file + bytes(8) + small(4096, 4) + small(512, 4) + bytes(16)
+    file = file + small(moves + 4096, 4) + small(512, 4) + bytes(4) + small(10, 2) + bytes(2) + bytes(36) + small(16, 4)
+    file = file + bytes(40) + small(moves, 4) + small(12, 4) + bytes(80)
+    file = file + filePart(".text", code.len, 4096, room, 512, 0x60000020) + filePart(".reloc", 12, moves, 512, 512 + room, 0x42000040)
+    return filled(file, 512) + filled(code, 512) + filled(small(4096, 4) + small(12, 4) + bytes(4), 512) + marker
+}
+
+// A disk with one part, where the firmware of a computer looks for this program: EFI/BOOT/BOOTX64.EFI. The part is
+// in the form FAT16, whose clusters have 2 KiB here and whose numbers are from 4,085 to 65,524.
+fn startDisk(program: Bytes) -> Bytes {
+    let used = aligned(program.len, 2048) / 2048
+    let clusters = if used < 4080 { 4096 } else { used + 16 }
+    if clusters > 65000 { failure("a disk holds programs up to 127 MiB, build it as .efi instead") }
+    let table = aligned(2 * (clusters + 2), 512)
+    let sectors = 1 + 2 * table / 512 + 32 + 4 * clusters
+    // The first sector of the disk: one part from sector 2,048 on, with the kind for UEFI. The size of the file stands
+    // at 96 as in every program, see writeBuild.
+    var disk = bytes(96) + small(1048576 + 512 * sectors, 4) + bytes(346) + small(0xFFFFFE80, 4) + small(0xFFFFFEEF, 4) + small(2048, 4) + small(sectors, 4) + bytes(48) + small(0xAA55, 2)
+    disk = filled(disk, 1048576)
+    var start = small(0x903CEB, 3) + "DUORYN  ".asBytes() + small(512, 2) + small(4, 1) + small(1, 2) + small(2, 1) + small(512, 2)
+    start = start + small(if sectors < 65536 { sectors } else { 0 }, 2) + small(0xF8, 1) + small(table / 512, 2) + small(63, 2) + small(255, 2) + small(2048, 4)
+    start = start + small(if sectors < 65536 { 0 } else { sectors }, 4) + small(0x290080, 3) + small(2048, 4) + "DUORYN     FAT16   ".asBytes()
+    start = filled(start, 510) + small(0xAA55, 2)
+    // Each cluster names the next one. The folders have 2 and 3, and the program all from 4 on.
+    var chain = bytes(table)
+    for i in 0..used + 4 { chain.putNumber(2 * i, 2, if i == 0 { 0xFFF8 } else if i < 4 || i == used + 3 { 0xFFFF } else { i + 1 }) }
+    let folders = filled(entryOf("EFI", 16, 2, 0), 16384) + filled(entryOf(".", 16, 2, 0) + entryOf("..", 16, 0, 0) + entryOf("BOOT", 16, 3, 0), 2048) + filled(entryOf(".", 16, 3, 0) + entryOf("..", 16, 2, 0) + entryOf("BOOTX64 EFI", 32, 4, program.len), 2048)
+    let marker = program.slice(program.len - 15)
+    let all = disk + start + chain + chain + folders + program
+    return all + bytes(1048576 + 512 * sectors - all.len - marker.len) + marker
+}
+
+// A file or folder in a folder of a disk, from 1 January 1980
+private fn entryOf(name: Text, kind: Int, cluster: Int, size: Int) -> Bytes {
+    return name.asBytes() + bytes(11 - name.len, 32) + small(kind, 1) + bytes(12) + small(33, 2) + small(cluster, 2) + small(size, 4)
+}
+
 private record Operation { name: Text, takes: Int, gives: Int }
 
 // The operations of such a program: what they take, as in dispatch, and what they give. From 11 on that is a list (1) or
@@ -74,12 +121,15 @@ private const OPERATIONS: List<Operation> = [
     Operation { name: "deviceWrite", takes: 111, gives: 0 },
     Operation { name: "deviceBytes", takes: 11, gives: 4 },
     Operation { name: "devicePut", takes: 14, gives: 0 },
+    Operation { name: "deviceMemory", takes: 1, gives: 21 },
     Operation { name: "controlRegister", takes: 1, gives: 1 },
     Operation { name: "setControlRegister", takes: 11, gives: 0 },
     Operation { name: "modelRegister", takes: 1, gives: 1 },
     Operation { name: "setModelRegister", takes: 11, gives: 0 },
     Operation { name: "processorFacts", takes: 1, gives: 11 },
     Operation { name: "machineMemory", takes: 0, gives: 11 },
+    Operation { name: "bootScreen", takes: 0, gives: 11 },
+    Operation { name: "screenWrite", takes: 1131, gives: 0 },
     Operation { name: "bootLine", takes: 0, gives: 23 },
     Operation { name: "bootFiles", takes: 0, gives: 1 },
     Operation { name: "bootFile", takes: 1, gives: 4 },

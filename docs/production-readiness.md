@@ -1,12 +1,12 @@
-# Production readiness of 0.22.0
+# Production readiness of 0.23.0
 
 Checked on 31 December 2026 with the compiler of the release on Linux x86-64 with 4 KiB pages.
 
 ## Decision
 
-**Duoryn 0.22.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
+**Duoryn 0.23.0 is ready for real trials with internal services and tools. It is not ready for payments, personal data or programs of strangers.** All faults that we know of are fixed, and the tests below find no new ones. What is missing is a review by somebody outside of the project and experience from real operation. Tests cannot replace either.
 
-| Use | With 0.22.0 |
+| Use | With 0.23.0 |
 | --- | --- |
 | Command-line tools and jobs on Linux, on x86-64 and ARM64 | Yes |
 | Internal services behind a proxy, with a backup of their data | Yes, as a trial that somebody watches |
@@ -14,7 +14,7 @@ Checked on 31 December 2026 with the compiler of the release on Linux x86-64 wit
 | Payments, personal data, or a server that is open to the internet without a proxy | Not yet |
 | Programs of people that you do not trust | No. The compiler checks permissions, but they are no sandbox. `confine` puts walls around a running program, and nobody outside of the project has reviewed them yet. |
 | Native programs for Windows | As a trial: console programs and programs with windows, without servers and databases. They are new in 0.22.0. |
-| Programs with windows on Linux | As a trial. They are new in 0.22.0, and screen readers and input methods cannot use them yet. |
+| Programs with windows on Linux | As a trial. They are new in 0.22.0. On Linux input methods work through IBus, tried with a Japanese one, and screen readers through AT-SPI, tried with Orca. On Windows input methods are those of the system, and nobody has tried one yet. Screen readers cannot use the windows there. |
 | Native programs for macOS | No. The portable edition runs console programs and libraries for JavaScript there. |
 
 ## What has been tested

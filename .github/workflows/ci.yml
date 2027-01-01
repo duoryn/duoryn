@@ -302,7 +302,7 @@ jobs:
           retention-days: 2
 
   windows-and-kernel:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -311,9 +311,12 @@ jobs:
       - name: Use windows like a person, on a display in memory
         run: |
           sudo apt-get update --quiet
-          sudo apt-get install --yes --no-install-recommends xvfb fonts-dejavu-core qemu-system-x86
+          sudo apt-get install --yes --no-install-recommends xvfb fonts-dejavu-core qemu-system-x86 ovmf xclip openbox dbus ibus ibus-anthy libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 python3-gi
           python3 -B tests/windows.py ./duoryn
           python3 -B tests/controls.py ./duoryn
+          python3 -B tests/dbus.py ./duoryn
+          python3 -B tests/input_method.py ./duoryn
+          /usr/bin/python3 -B tests/reader.py ./duoryn
           python3 -B tests/pictures.py ./duoryn
       - name: Start programs without an operating system
         run: python3 -B tests/kernel_checks.py

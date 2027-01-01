@@ -113,6 +113,8 @@ record Range {
     width: Float = 0.0
     grow: Float = 0.0
     off: Bool = false
+    /// Where the number stands in a `numberField`.
+    align: Align = Align.Left
 }
 
 private fn stepped(value: Float, range: Range) -> Float {
@@ -126,7 +128,7 @@ fn slider(name: Text, value: Float, range: Range) -> Float uses workspace {
     let t = theme()
     let knob = t.sizes.tick
     let touch = control(name, Look { width: if range.width == 0.0 && range.grow == 0.0 { 200.0 } else { range.width }, grow: range.grow, height: t.sizes.item, radius: t.sizes.radiusSmall })
-    says(Says { role: "slider", name: name, value: shortFloat(value), off: range.off })
+    says(Says { role: "slider", name: name, value: shortFloat(value), off: range.off, least: range.from, most: range.to, step: range.step })
     var now = value
     let way = max(1.0, touch.width - knob)
     if !range.off {
@@ -205,7 +207,8 @@ fn numberField(name: Text, value: Float, range: Range) -> Float uses clock, conn
     let usual = shortFloat(value)
     row(Look { width: if range.width == 0.0 && range.grow == 0.0 { 130.0 } else { range.width }, grow: range.grow, gap: 2.0 })
     let old = draft(name, usual)
-    let text = field(name, old, Entry { grow: 1.0, fixed: range.off, wrong: numberIn(old, range) == None })
+    let text = field(name, old, Entry { grow: 1.0, fixed: range.off, wrong: numberIn(old, range) == None, align: range.align, even: true })
+    says(Says { role: "field", name: name, value: text, fixed: range.off, wrong: numberIn(text, range) == None, least: range.from, most: range.to, step: range.step })
     var now = match numberIn(text, range) { Some(number) { if text == usual { value } else { number } } None { value } }
     var stepsTo = 0.0
     match keyIn(name).name { "Up" { stepsTo = 1.0 } "Down" { stepsTo = -1.0 } else {} }

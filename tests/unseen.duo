@@ -614,3 +614,170 @@ test "a notice shows a sign" uses clock, connect, env, files, workspace {
     for x in f.x.toInt() + 24..(f.x + f.width).toInt() { for y in f.y.toInt()..(f.y + f.height).toInt() { if isGreen(colorAt(lastPicture(), x, y)) { green += 1 } } }
     assert(green > 5)
 }
+
+test "a field gets higher with its text up to its most lines" uses clock, connect, env, files, workspace {
+    for bare in [false, true] {
+        openUnseen(Unseen { width: 200, height: 400 })?
+        useTheme(plainTheme(false))
+        var text = ""
+        var high = emptyList<Int>()
+        // A long line that goes on below counts as it looks.
+        act([Act.Click("note"), Act.Type("a\nb"), Act.Wait(1), Act.Type("\nc\nd\ne\nf"), Act.Wait(1), Act.Press("Control+a"), Act.Type("one two three four five six seven"), Act.Wait(1), Act.Press("Control+a"), Act.Type("x")])
+        while picture()? {
+            column(Look { pad: 10.0 })
+            text = field("note", text, Entry { lines: 1, most: 4, bare: bare })
+            end()
+            // The first picture has nothing to describe yet.
+            for one in described() {
+                let now = one.frame.height.round().toInt()
+                if high.len == 0 || high[high.len - 1] != now { high.push(now) }
+            }
+        }
+        let low = high.sorted()[0]
+        let line = (high.sorted()[high.len - 1] - low) / 3
+        assert(text == "x")
+        assert(high[0] == low && high[high.len - 1] == low)
+        assert(line > 12 && high.contains(low + line))
+    }
+}
+
+test "from right to left the lines of a long field stand at the right, as its hint does" uses clock, connect, env, files, workspace {
+    for text in ["", "abc\ndef"] {
+        for bare in [false, true] {
+            openUnseen(Unseen { width: 300, height: 120 })?
+            var t = plainTheme(false)
+            t.fromRight = true
+            useTheme(t)
+            while picture()? {
+                column(Look { pad: 10.0 })
+                let _ = field("many", text, Entry { lines: 3, hint: "hint", bare: bare })
+                end()
+            }
+            let p = lastPicture()
+            let ground = colorAt(p, 100, 60)
+            for x in 30..200 { for y in 14..70 { assert(colorAt(p, x, y) == ground) } }
+            var ink = 0
+            for x in 200..285 { for y in 14..70 { if colorAt(p, x, y) != ground { ink += 1 } } }
+            assert(ink > 20)
+        }
+    }
+}
+
+test "a control tells the numbers that held when it was taken" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 300 })?
+    useTheme(plainTheme(false))
+    var right = 20.0
+    var down = 30.0
+    act([Act.Drag("knob", 50.0, 10.0), Act.Wait(1), Act.Drag("knob", -5.0, 7.0)])
+    while picture()? {
+        row(Look { padLeft: right, padTop: down })
+        let knob = control("knob", Look { width: 30.0, height: 30.0 })
+        right = whenTaken(right) + if knob.held { knob.goneX } else { 0.0 }
+        down = whenTaken(down) + if knob.held { knob.goneY } else { 0.0 }
+        end()
+        end()
+    }
+    assert((right - 65.0).abs() < 0.01 && (down - 47.0).abs() < 0.01)
+}
+
+// From where to where a field has ink, in pixels from its left edge.
+fn inkIn(field: Frame) -> List<Int> uses workspace {
+    let p = lastPicture()
+    let ground = colorAt(p, field.x.toInt() + 4, field.y.toInt() + 5)
+    var out = [999, -1]
+    for x in 4..field.width.toInt() - 4 { for y in 5..field.height.toInt() - 5 { if colorAt(p, field.x.toInt() + x, field.y.toInt() + y) != ground { out = [min(out[0], x), max(out[1], x)] } } }
+    return out
+}
+
+test "a text stands in the middle or at the end of a field for as long as it fits" uses clock, connect, env, files, workspace {
+    for right in [false, true] {
+        for align in Align.all {
+            // The hint stands where the text does, and a long text fills the field.
+            for text in ["12", "", "a text that is much longer than its field"] {
+                openUnseen(Unseen { width: 240, height: 80 })?
+                var t = plainTheme(false)
+                t.fromRight = right
+                useTheme(t)
+                while picture()? {
+                    column(Look { pad: 20.0 })
+                    let _ = field("sum", text, Entry { align: align, hint: "12", width: 200.0, even: true })
+                    end()
+                }
+                let ink = inkIn(described()[0].frame)
+                let left = ink[0]
+                let after = 200 - ink[1]
+                if text.len > 2 { assert(left < 15 && after < 15) } else if align == Align.Center { assert((left - after).abs() < 4 && left > 50) } else if (align == Align.Right) != right { assert(after < 15 && left > 150) } else { assert(left < 15 && after > 150) }
+            }
+        }
+    }
+}
+
+test "the keys and the pointer find their place in a centered field" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 240, height: 80 })?
+    useTheme(plainTheme(false))
+    var text = "1000"
+    act([Act.Click("sum"), Act.Wait(1), Act.Type("x"), Act.Press("Home"), Act.Type("y"), Act.Press("End"), Act.Type("z")])
+    while picture()? {
+        column(Look { pad: 20.0 })
+        text = field("sum", text, Entry { align: Align.Center, width: 200.0 })
+        end()
+    }
+    // A click goes to the middle of the control, which is between the two digits there.
+    assert(text == "y10x00z")
+}
+
+test "digits of equal width keep a number in its place" uses env, files {
+    let all = systemFonts()
+    for name in ["UbuntuSans", "DejaVuSans", "LiberationSans-Regular"] {
+        if !all.has(name) { continue }
+        let p = Painter { width: 10, height: 10, fonts: [evenDigits(openFont(all[name], 400)?)] }
+        for text in ["1,111.11", "€ 1111", "−111"] { assert((textWidth(p, 0, 20.0, text) - textWidth(p, 0, 20.0, text.replace("1", "8"))).abs() < 0.001) }
+    }
+}
+
+test "a field for a number tells its range and its steps" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 240, height: 80 })?
+    useTheme(plainTheme(false))
+    var n = 5.0
+    act([Act.Click("rooms"), Act.Press("Up"), Act.Press("Up"), Act.Press("Down"), Act.Wait(1)])
+    while picture()? {
+        column(Look { pad: 20.0 })
+        n = numberField("rooms", n, Range { from: 1.0, to: 6.0, align: Align.Center })
+        end()
+    }
+    let told = described().filter(one => one.role == "field")
+    assert(n == 5.0 && told.len == 1)
+    assert(told[0].name == "rooms" && told[0].value == "5" && told[0].least == 1.0 && told[0].most == 6.0 && told[0].step == 1.0)
+}
+
+test "files fall on the zone under the pointer" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 200 })?
+    act([Act.Files("box", ["/a/one.txt", "/a/two words.txt"]), Act.Files("Other", ["/b"]), Act.Click("Other")])
+    var here = emptyList<Text>()
+    var all = 0
+    while picture()? {
+        let box = control("box", Look { width: 200.0, height: 80.0 })
+        label(if box.hot { "over" } else { "away" })
+        end()
+        let _ = button("Other")
+        here = here + droppedFiles("box")
+        all += droppedFiles("").len
+    }
+    assert(here == ["/a/one.txt", "/a/two words.txt"])
+    assert(all == 3)
+}
+
+test "files fall on a zone and on the window" uses files, workspace, env, clock, connect {
+    openUnseen(Unseen { width: 200, height: 100 })?
+    act([Act.Files("box", ["/a.png"]), Act.Files("", ["/b.png"])])
+    var onBox = ""
+    var onWindow = ""
+    while picture()? {
+        zone("box", Look { width: 50.0, height: 50.0 })
+        end()
+        for path in droppedFiles("box") { onBox += path }
+        for path in droppedFiles("") { onWindow += path }
+    }
+    assert(onBox == "/a.png")
+    assert(onWindow == "/a.png/b.png")
+}

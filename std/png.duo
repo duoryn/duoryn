@@ -8,6 +8,13 @@ use draw
 /// The picture in the bytes of a PNG file. One with more than `most` pixels is an Err, as a
 /// small file can stand for very many.
 fn readPng(data: Bytes, most: Int) -> Result<Image> {
+    let pixels = pngPixels(data, most)?
+    return imageOf(big(data, 16), big(data, 20), pixels)
+}
+
+/// The same as pixels of 4 bytes, for a program without the module `draw`: blue, green, red and how
+/// solid it is. The width and the height stand in the file from byte 16 and 20 on.
+fn pngPixels(data: Bytes, most: Int) -> Result<Bytes> {
     if data.len < 33 || big(data, 0) != 2303741511 || big(data, 4) != 218765834 { return Err("this is not a PNG file") }
     let width = big(data, 16)
     let height = big(data, 20)
@@ -104,7 +111,7 @@ fn readPng(data: Bytes, most: Int) -> Result<Image> {
             start += long + 1
         }
     }
-    return imageOf(width, height, pixels)
+    return Ok(pixels)
 }
 
 /// The bytes of a PNG file with this picture, for example with `lastPicture()` of the module

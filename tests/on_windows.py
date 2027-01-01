@@ -58,6 +58,7 @@ def make(compiler, folder):
         build("build", source, "--target", "windows", "-o", source.stem + ".exe")
         (folder / (source.stem + ".said")).write_text(said([folder / "linux", "ä b", 'c "d" \\'], folder), encoding="utf-8")
     build("build", ROOT / "tests/window_app.duo", "--target", "windows", "-o", "window_app.exe")
+    build("build", ROOT / "tests/bar_app.duo", "--target", "windows", "-o", "bar_app.exe")
     (folder / "opened.duo").write_text('fn main() uses args, console { print("opened", arg(0)) }\n')
     (folder / "words.txt").write_text("words")
     (folder / "duoryn.toml").write_text(SETTINGS)
@@ -142,6 +143,40 @@ def window(folder):
     assert lines[-1] == "closed", lines
 
 
+def bar(folder):
+    """A program without a window goes on in the bar: its notice, its picture and its menu."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.FindWindowW.restype = wintypes.HWND
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    app = subprocess.Popen([folder / "bar_app.exe", "notice"], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    watch = threading.Timer(40, app.kill)
+    watch.start()
+
+    def hears(*expected):
+        for line in expected:
+            told = app.stdout.readline().strip()
+            assert told == line, f"the bar: expected {line}, heard {told}"
+    hears("shown true", "notice true", "Hidden")
+    found = user.FindWindowW(None, "Mail")
+    assert found and not user.IsWindowVisible(found), "the window is not hidden"
+    # What the bar of Windows sends when somebody clicks on the notice, and then on the picture.
+    user.PostMessageW(found, 0x8001, 1, 0x405)
+    hears("film open")
+    user.PostMessageW(found, 0x8001, 1, 0x202)
+    hears("used open", "Usual")
+    assert user.IsWindowVisible(found), "the window does not come back"
+    # The right button opens the menu. Up is its last line.
+    user.PostMessageW(found, 0x8001, 1, 0x205)
+    time.sleep(1)
+    for code in 0x26, 0x0D: user.PostMessageW(found, 0x100, code, 1)
+    hears("used Quit_now", "gone true")
+    assert app.wait(timeout=20) == 0
+    watch.cancel()
+
+
 def setup(folder):
     """Installs a program for this user, looks at its files and entries, and takes it away again."""
     import winreg
@@ -176,10 +211,10 @@ else:
             wrong += 1
             print(f"FAIL {wanted.stem}\n--- on Linux\n{expected[:600]}--- here\n{told[:600]}")
     if os.name == "nt":
-        for part in window, setup:
+        for part in window, bar, setup:
             try: part(folder)
             except (AssertionError, SystemExit, OSError, subprocess.SubprocessError) as reason:
                 wrong += 1
                 print(f"FAIL {part.__name__}: {reason}")
     if wrong: raise SystemExit(f"{wrong} parts failed")
-    print(f"{len(list(folder.glob('*.said')))} programs say the same as on Linux" + (", and a window and a setup work" if os.name == "nt" else ""))
+    print(f"{len(list(folder.glob('*.said')))} programs say the same as on Linux" + (", and a window, the bar and a setup work" if os.name == "nt" else ""))

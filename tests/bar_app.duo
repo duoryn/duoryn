@@ -1,0 +1,82 @@
+/// The program that tests/reader.py and tests/on_windows.py use for the bar of the desktop. With "desktop" it plays the
+/// desktop: it takes the picture of the program, reads its menu, clicks on it and chooses the last line.
+use dbus
+use draw
+use ui
+use window
+
+fn desktop() -> Result<Bool> uses clock, connect, console, env, files, workspace {
+    let bus = openBus("").getOr(Bus { id: -1, name: "" })
+    let watcher = "org.kde.StatusNotifierWatcher"
+    if !nameOnBus(bus, watcher).getOr(false) { return Err("no name") }
+    print("bar ready")
+    var item = ""
+    while item == "" {
+        for one in busNews(bus, 60000)? {
+            if one.name != "RegisterStatusNotifierItem" { continue }
+            item = busTextOf(one.values[0])
+            answerBus(bus, one, Ok([]))?
+        }
+    }
+    let of = "org.kde.StatusNotifierItem"
+    let all = busItemsOf(askBus(bus, BusCall { to: item, path: "/StatusNotifierItem", of: "org.freedesktop.DBus.Properties", name: "GetAll", values: [busText(of)] }, 5000)?[0])
+    for fact in all {
+        match fact {
+            Pair(key, value) {
+                if busTextOf(key) == "Title" { print("title", busTextOf(value)) }
+                if busTextOf(key) == "ToolTip" { print("hint", busTextOf(busItemsOf(value)[2])) }
+                if busTextOf(key) == "IconPixmap" {
+                    let picture = busItemsOf(busItemsOf(value)[0])
+                    let cells = busItemsOf(picture[2])
+                    print("picture", busNumberOf(picture[0]), busNumberOf(picture[1]), cells.len, cells.slice(0, 4).map(v => intText(busNumberOf(v))).join(" "))
+                }
+            }
+            else {}
+        }
+    }
+    let menu = "com.canonical.dbusmenu"
+    let layout = askBus(bus, BusCall { to: item, path: "/MenuBar", of: menu, name: "GetLayout", values: [busInt(0), busInt(-1), BusValue.List("s", [])] }, 5000)?
+    let lines = busItemsOf(busItemsOf(layout[1])[2])
+    for line in lines { print("line", busNumberOf(busItemsOf(line)[0]), factsOf(busItemsOf(line)[1])) }
+    askBus(bus, BusCall { to: item, path: "/StatusNotifierItem", of: of, name: "Activate", values: [busInt(5), busInt(5)] }, 5000)?
+    sleepMillis(500)
+    askBus(bus, BusCall { to: item, path: "/MenuBar", of: menu, name: "Event", values: [busInt(lines.len), busText("clicked"), BusValue.Any(busInt(0)), busWord(0)] }, 5000)?
+    sleepMillis(500)
+    return Ok(true)
+}
+
+fn factsOf(value: BusValue) -> Text {
+    var out = emptyList<Text>()
+    for fact in busItemsOf(value) { match fact { Pair(key, inner) { if ["label", "type"].contains(busTextOf(key)) { out.push(busTextOf(inner)) } } else {} } }
+    return out.join(" ")
+}
+
+fn logo() -> Image {
+    var pixels = bytes(4 * 64 * 64)
+    for i in 0..64 * 64 { pixels.putNumber(4 * i, 4, if i % 64 < 32 { 0xFF1E90FF } else { 0xFFFF8C00 }) }
+    return imageOf(64, 64, pixels).getOr(Image { width: 0, height: 0, levels: [] })
+}
+
+fn main() uses args, clock, connect, console, env, files, process, workspace {
+    if argCount() > 0 && arg(0) == "desktop" {
+        desktop()?
+        return
+    }
+    openUi(WindowOptions { title: "Mail", width: 400, height: 300 })?
+    print("shown", barIcon(Some(BarIcon { picture: logo(), hint: "3 new", choices: ["Open", "", "Quit_now"] }))?)
+    if argCount() > 0 { print("notice", noticeOutside("Ready", Outside { name: "film", text: "The film is ready" })?) }
+    setForm(uiWindow(), WindowForm.Hidden)?
+    print(formOf(uiWindow())?.name)
+    while picture()? {
+        let film = outsideUsed("film")
+        if film != "" { print("film", film) }
+        let used = barUsed()
+        if used != "" { print("used", used) }
+        if used == "open" {
+            setForm(uiWindow(), WindowForm.Usual)?
+            print(formOf(uiWindow())?.name)
+        }
+        if used == "Quit_now" { break }
+    }
+    print("gone", barIcon(None<BarIcon>())?)
+}

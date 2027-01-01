@@ -1,3 +1,4 @@
+use dbus
 use draw
 use unicode
 
@@ -22,7 +23,14 @@ record WindowOptions {
     /// Fingers on a touch screen come as `Event.Finger`. Without this, and always on Windows,
     /// the first one works like the left button of a mouse.
     fingers: Bool = false
+    /// The place, the size and the form of the last time, from `windowMemory`. Without it, and when
+    /// that place is not on the screen any more, the desktop chooses one.
+    like: Text = ""
 }
+
+/// How a window stands on the screen: as the user has made it, as large as the desktop allows,
+/// over the whole screen without a frame, or only in the bar of the desktop.
+enum WindowForm { Usual Maximized FullScreen Minimized Hidden }
 
 /// An open window.
 record Window {
@@ -97,8 +105,12 @@ private record WindowState {
     keys: List<Int> = []
     dead: Int = 0
     copied: Text = ""
+    // A long text from the clipboard arrives in pieces.
+    coming: Bool = false
+    pieces: Bytes = bytes(0)
     lastDown: List<Int> = [0, 0, 0, 0, 0]
     size: Int = 0
+    title: Text = ""
     cursor: Text = ""
     // When a key went up last.
     upAt: Int = 0
@@ -107,11 +119,29 @@ private record WindowState {
     down: Int = 0
     // The number of the input extension, 0 for none.
     input: Int = 0
+    typing: Typing = Typing {}
+    // The window of another program that the user drags something from, 0 for none, whether
+    // there are files in it, where the pointer is, and what has been dropped.
+    source: Int = 0
+    brings: Bool = false
+    spot: List<Int> = [0, 0]
+    dropped: List<Text> = []
+    // On the desktop without the window there is nothing that tells it.
+    hidden: Bool = false
+    // For Windows: the choices of the menu in the bar, the name of the last notice, and what the
+    // user has done with them.
+    choices: List<Text> = []
+    notice: Text = ""
+    outside: List<List<Text>> = []
 }
+
+// The input method of the user: the address of its bus, and when it has been asked for last.
+// It gets the keys while a text has its cursor in the window and the window is in front.
+private record Typing { address: Text = "", user: Text = "", tried: Int = 0, bus: Option<Bus> = None, context: Text = "", cursor: Option<Area> = None, front: Bool = true, on: Bool = false }
 
 private var windowStates: Map<Int, WindowState> = emptyMap()
 
-private const ATOMS: List<Text> = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "DUORYN_PASTE", "_GTK_THEME_VARIANT", "_NET_WM_ICON", "INCR", "_NET_ACTIVE_WINDOW"]
+private const ATOMS: List<Text> = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "DUORYN_PASTE", "_GTK_THEME_VARIANT", "_NET_WM_ICON", "INCR", "_NET_ACTIVE_WINDOW", "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy", "text/uri-list", "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_HIDDEN", "WM_CHANGE_STATE"]
 
 private fn windowTake(id: Int) -> Result<WindowState> uses workspace {
     var all = exchange(windowStates, emptyMap())
@@ -361,7 +391,7 @@ fn openWindow(options: WindowOptions) -> Result<Window> uses connect, env, files
     if setup[screen + 38] != 24 { return Err("the display has " + intText(setup[screen + 38]) + " bits for each pixel, expected 24") }
     let root = setup.numberAt(screen, 4)
     let base = setup.numberAt(4, 4)
-    var state = WindowState { first: setup[26] }
+    var state = WindowState { first: setup[26], typing: Typing { address: typingAddress(place), user: userNumber() } }
     // Longer requests, the names of things, the keys and the settings of the user.
     state.sent = 1
     sendData(id, windowCall(98, 0, [both(12, 0)], "BIG-REQUESTS"), 10000)?
@@ -409,8 +439,9 @@ fn openWindow(options: WindowOptions) -> Result<Window> uses connect, env, files
     let text = lossy(settings.data.slice(32, 32 + settings.data.numberAt(16, 4)))
     let dots = parseFloat(windowSetting(text, "Xft.dpi")).getOr(96.0)
     let scale = if options.scale > 0.0 { options.scale } else { max(1.0, dots / 96.0) }
-    let width = (toFloat(options.width) * scale).toInt()
-    let height = (toFloat(options.height) * scale).toInt()
+    let last = memoryOf(options.like, setup.numberAt(screen + 20, 2), setup.numberAt(screen + 22, 2))
+    let width = if last.len > 0 { last[2] } else { (toFloat(options.width) * scale).toInt() }
+    let height = if last.len > 0 { last[3] } else { (toFloat(options.height) * scale).toInt() }
     let w = Window {
         id: id,
         number: base + 1,
@@ -425,20 +456,33 @@ fn openWindow(options: WindowOptions) -> Result<Window> uses connect, env, files
     }
     state.size = both(width, height)
     // Gravity to the upper left keeps the picture while the size changes. The events are
-    // keys, buttons, moves, leaving, exposure, size and focus.
-    let wanted = 1 + 2 + 4 + 8 + 32 + 64 + 32768 + 131072 + 2097152
-    var out = windowCall(1, 0, [w.number, root, 0, both(width, height), both(0, 1), 0, 16 + 2048, 1, wanted], bytes(0))
+    // keys, buttons, moves, leaving, exposure, size, focus and the pieces of a long text.
+    let wanted = 1 + 2 + 4 + 8 + 32 + 64 + 32768 + 131072 + 2097152 + 4194304
+    var out = windowCall(1, 0, [w.number, root, if last.len > 0 { both(last[0], last[1]) } else { 0 }, both(width, height), both(0, 1), 0, 16 + 2048, 1, wanted], bytes(0))
     out = out + windowCall(55, 0, [base + 2, w.number, 65536, 0], bytes(0)) + windowCall(45, 0, [base + 3, 6], "cursor")
     var limits = bytes(72)
     limits[0] = 16
     limits.putNumber(20, 4, (toFloat(options.leastWidth) * scale).toInt())
     limits.putNumber(24, 4, (toFloat(options.leastHeight) * scale).toInt())
+    if last.len > 0 {
+        // The user has chosen this place, and it is that of the inside without the frame.
+        limits.putNumber(0, 4, 16 + 1 + 512)
+        limits.putNumber(68, 4, 10)
+    }
     var ends = bytes(8)
     ends.putNumber(0, 4, atoms[1])
     ends.putNumber(4, 4, atoms[2])
     let class = (options.title + "\u0000" + options.title + "\u0000").asBytes()
-    out = out + property(w, 40, 41, 32, limits) + property(w, atoms[0], 4, 32, ends) + property(w, 67, 31, 8, class) + windowCall(8, 0, [w.number], bytes(0))
+    out = out + property(w, 40, 41, 32, limits) + property(w, atoms[0], 4, 32, ends) + property(w, 67, 31, 8, class)
     state.sent += 7
+    let begins = formAtoms(w, memoryForm(options.like))
+    if begins.len > 0 {
+        var data = bytes(4 * begins.len)
+        for i, atom in begins { data.putNumber(4 * i, 4, atom) }
+        out = out + property(w, atoms[23], 4, 32, data)
+        state.sent += 1
+    }
+    out = out + windowCall(8, 0, [w.number], bytes(0))
     if hasTouch {
         // The kinds 18 to 20 of all pointers together: a finger comes, moves and goes.
         out = out + windowCall(state.input, 46, [w.number, 1, both(1, 1), 1835008], bytes(0))
@@ -473,8 +517,259 @@ private fn windowSend(w: Window, requests: List<Bytes>) -> Result<Bool> uses con
     return Ok(true)
 }
 
+/// The title that the window has now.
+fn titleOf(w: Window) -> Text uses workspace {
+    match windowTake(w.id) {
+        Ok(state) {
+            let title = state.title
+            windowKeep(w.id, state)
+            return title
+        }
+        Err(_) { return "" }
+    }
+}
+
+/// Where the window stands on the screen, in pixels. This is for Linux. `windowMemory` keeps
+/// the place for the next start on Windows too.
+fn windowPlace(w: Window) -> Result<Area> uses connect, workspace {
+    if systemName() == "windows" { return Err("the place of a window is only known on Linux so far") }
+    var state = windowTake(w.id)?
+    state.sent += 1
+    sendData(w.id, windowCall(40, 0, [w.number, w.root, 0], bytes(0)), 10000)?
+    let answer = windowAnswer(w.id, state, state.sent)?
+    windowKeep(w.id, answer.state)
+    return Ok(Area { x: signed16(answer.data, 12), y: signed16(answer.data, 14), width: bitAnd(answer.state.size, 65535), height: shiftRight(answer.state.size, 16) })
+}
+
+/// Change how the window stands on the screen. The new size comes as `Event.Resize`:
+///
+///     if pressed("F11") { setForm(uiWindow(), if formOf(uiWindow())? == WindowForm.FullScreen { WindowForm.Usual } else { WindowForm.FullScreen })? }
+fn setForm(w: Window, form: WindowForm) -> Result<Bool> uses connect, workspace {
+    if systemName() == "windows" { return changed(systemChange(w.id, 9, match form { Usual { 0 } Maximized { 1 } FullScreen { 2 } Minimized { 3 } Hidden { 4 } }, "")) }
+    var state = windowTake(w.id)?
+    let hidden = state.hidden
+    state.hidden = form == WindowForm.Hidden
+    windowKeep(w.id, state)
+    if form == WindowForm.Hidden { return hide(w) }
+    if hidden { windowSend(w, [windowCall(8, 0, [w.number], bytes(0))])? }
+    var requests = emptyList<Bytes>()
+    if form == WindowForm.Minimized { requests.push(stateWish(w, w.atoms[28], [3])) } else {
+        // The new form comes first and the one before goes then, so the window does not change twice.
+        if form != WindowForm.Usual { requests.push(stateWish(w, w.atoms[23], [1] + pairOf(formAtoms(w, form)))) }
+        // Some desktops change nothing else of a window without a frame, so that goes first.
+        for other in [WindowForm.FullScreen, WindowForm.Maximized] { if other != form { requests.push(stateWish(w, w.atoms[23], [0] + pairOf(formAtoms(w, other)))) } }
+        if formOf(w)? == WindowForm.Minimized { bringForward(w)? }
+    }
+    return windowSend(w, requests)
+}
+
+/// How the window stands on the screen now.
+fn formOf(w: Window) -> Result<WindowForm> uses connect, workspace {
+    if systemName() == "windows" {
+        let place = systemPlace(w.id)
+        return if place.len < 5 { Err("the window is closed") } else { Ok(FORMS[place[4]]) }
+    }
+    var state = windowTake(w.id)?
+    if state.hidden {
+        windowKeep(w.id, state)
+        return Ok(WindowForm.Hidden)
+    }
+    state.sent += 1
+    sendData(w.id, windowCall(20, 0, [w.number, w.atoms[23], 4, 0, 1024], bytes(0)), 10000)?
+    let answer = windowAnswer(w.id, state, state.sent)?
+    windowKeep(w.id, answer.state)
+    var has = emptyList<Int>()
+    for i in 0..answer.data.numberAt(16, 4) { has.push(answer.data.numberAt(32 + 4 * i, 4)) }
+    for form in [WindowForm.Minimized, WindowForm.FullScreen, WindowForm.Maximized] { if formAtoms(w, form).all(atom => has.contains(atom)) { return Ok(form) } }
+    return Ok(WindowForm.Usual)
+}
+
+private const FORMS: List<WindowForm> = [WindowForm.Usual, WindowForm.Maximized, WindowForm.FullScreen, WindowForm.Minimized, WindowForm.Hidden]
+
+// The window goes, and the desktop hears it even when it was only in the bar.
+private fn hide(w: Window) -> Result<Bool> uses connect, workspace {
+    var gone = bytes(32)
+    gone[0] = 18
+    gone.putNumber(4, 4, w.root)
+    gone.putNumber(8, 4, w.number)
+    return windowSend(w, [windowCall(10, 0, [w.number], bytes(0)), windowCall(25, 0, [w.root, 1572864], gone)])
+}
+
+private fn formAtoms(w: Window, form: WindowForm) -> List<Int> {
+    return match form { Usual { [] } Maximized { [w.atoms[25], w.atoms[26]] } FullScreen { [w.atoms[24]] } Minimized { [w.atoms[27]] } Hidden { [] } }
+}
+
+private fn pairOf(atoms: List<Int>) -> List<Int> { return [atoms[0], if atoms.len > 1 { atoms[1] } else { 0 }, 1] }
+
+private fn stateWish(w: Window, atom: Int, words: List<Int>) -> Bytes {
+    var wish = bytes(32)
+    wish[0] = 33
+    wish[1] = 32
+    wish.putNumber(4, 4, w.number)
+    wish.putNumber(8, 4, atom)
+    for i, word in words { wish.putNumber(12 + 4 * i, 4, word) }
+    return windowCall(25, 0, [w.root, 1572864], wish)
+}
+
+/// The place, the size and the form of the window as a short text. A program keeps it in a file
+/// and gives it to `WindowOptions.like` the next time, so that the window comes back as it was:
+///
+///     openUi(WindowOptions { title: "Notes", like: readText(file, 100).getOr("") })?
+///     while picture()? { screen() }
+///     writeFile(file, windowMemory(uiWindow())?)?
+fn windowMemory(w: Window) -> Result<Text> uses connect, workspace {
+    let form = formOf(w)?
+    var place = emptyList<Int>()
+    if systemName() == "windows" { place = systemPlace(w.id).slice(0, 4) } else {
+        let area = windowPlace(w)?
+        // Of a large window only the form is worth keeping, and it has its first size again later.
+        place = if form == WindowForm.Usual { [area.x, area.y, area.width, area.height] } else { [max(0, area.x), max(0, area.y), w.width, w.height] }
+    }
+    return Ok(place.map(n => intText(n)).join(" ") + " " + (if form == WindowForm.Minimized || form == WindowForm.Hidden { WindowForm.Usual } else { form }).name)
+}
+
+private fn memoryForm(text: Text) -> WindowForm {
+    let words = text.trim().split(" ")
+    for form in [WindowForm.Maximized, WindowForm.FullScreen] { if words.len == 5 && words[4] == form.name { return form } }
+    return WindowForm.Usual
+}
+
+// The four numbers when enough of the window would be on the screen, otherwise none.
+private fn memoryOf(text: Text, screenWidth: Int, screenHeight: Int) -> List<Int> {
+    let n = text.trim().split(" ").map(word => parseInt(word).getOr(-99999))
+    if n.len != 5 || n[2] < 50 || n[3] < 50 || n[2] > 32767 || n[3] > 32767 { return [] }
+    return if screenWidth == 0 { n.slice(0, 4) } else if n[0] + n[2] < 100 || n[1] < 0 || n[0] > screenWidth - 100 || n[1] > screenHeight - 50 { [] } else { n.slice(0, 4) }
+}
+
+/// Let the user drop files of other programs on the window, such as from the file manager.
+/// `droppedFiles` then gives them, and the pointer comes as `Event.Move` meanwhile.
+fn takeFiles(w: Window) -> Result<Bool> uses connect, workspace {
+    if systemName() == "windows" { return changed(systemChange(w.id, 8, 1, "")) }
+    var version = bytes(4)
+    version[0] = 5
+    return windowSend(w, [property(w, w.atoms[12], 4, 32, version)])
+}
+
+/// The files that the user has dropped since the last call, each with its whole path. The last
+/// `Event.Move` tells where.
+fn filesDropped(w: Window) -> List<Text> uses connect, workspace {
+    match windowTake(w.id) {
+        Ok(before) {
+            var state = before
+            let files = state.dropped
+            state.dropped = []
+            windowKeep(w.id, state)
+            return files
+        }
+        Err(_) { return [] }
+    }
+}
+
+/// Whether the user holds files over the window now. Windows does not tell that.
+fn filesAbove(w: Window) -> Bool uses workspace { return windowStates.get(w.id).map(state => state.brings).getOr(false) }
+
+// The paths in a list of addresses such as file:///home/ann/a%20b.txt.
+private fn pathsIn(text: Text) -> List<Text> {
+    var out = emptyList<Text>()
+    for line in text.replace("\r", "").split("\n") {
+        if !line.startsWith("file:") { continue }
+        var path = line.slice(5)
+        // The name of the computer, which is this one.
+        if path.startsWith("//") { path = path.slice(2 + path.slice(2).indexOf("/")) }
+        let parts = path.split("%")
+        var data = parts[0].asBytes()
+        for part in parts.slice(1) {
+            // Two digits, and then the text goes on.
+            let digits = part.lower().chars().slice(0, min(2, part.chars().len)).map(c => "0123456789abcdef".indexOf(c))
+            if digits.len < 2 || digits.contains(16) { data = data + ("%" + part).asBytes() } else {
+                data = data + bytes(1, 16 * digits[0] + digits[1]) + part.slice(2).asBytes()
+            }
+        }
+        match tryText(data) { Ok(name) { if name != "" { out.push(name) } } Err(_) {} }
+    }
+    return out
+}
+
+// A word to the window of the other program.
+private fn tellSource(w: Window, source: Int, atom: Int, more: List<Int>) -> Result<Bool> uses connect {
+    var data = bytes(32)
+    data[0] = 33
+    data[1] = 32
+    data.putNumber(4, 4, source)
+    data.putNumber(8, 4, atom)
+    data.putNumber(12, 4, w.number)
+    for i, word in more { data.putNumber(16 + 4 * i, 4, word) }
+    sendData(w.id, windowCall(25, 0, [source, 0], data), 10000)?
+    return Ok(true)
+}
+
+// The steps of a drag from another program: it comes, moves, and leaves or lets go.
+private fn dragged(w: Window, before: WindowState, data: Bytes) -> Result<WindowState> uses connect, workspace {
+    var state = before
+    let kind = w.atoms.indexOf(data.numberAt(8, 4))
+    let source = data.numberAt(12, 4)
+    if kind == 13 {
+        state.source = source
+        state.brings = [20, 24, 28].any(at => data.numberAt(at, 4) == w.atoms[22])
+        if data[16] % 2 == 1 {
+            // More than three kinds stand in a list.
+            state.sent += 1
+            sendData(w.id, windowCall(20, 0, [source, w.atoms[20], 4, 0, 1024], bytes(0)), 10000)?
+            let answer = windowAnswer(w.id, state, state.sent)?
+            state = answer.state
+            for i in 0..answer.data.numberAt(16, 4) { if answer.data.numberAt(32 + 4 * i, 4) == w.atoms[22] { state.brings = true } }
+        }
+    }
+    if source != state.source { return Ok(state) }
+    if kind == 14 {
+        state.sent += 1
+        sendData(w.id, windowCall(40, 0, [w.root, w.number, both(data.numberAt(22, 2), data.numberAt(20, 2))], bytes(0)), 10000)?
+        let answer = windowAnswer(w.id, state, state.sent)?
+        state = answer.state
+        state.spot = [signed16(answer.data, 12), signed16(answer.data, 14)]
+        if state.brings { state.events.push(Event.Move(state.spot[0], state.spot[1])) }
+        state.sent += 1
+        tellSource(w, source, w.atoms[15], if state.brings { [3, 0, 0, w.atoms[21]] } else { [0, 0, 0, 0] })?
+    }
+    if kind == 16 {
+        state.source = 0
+        state.brings = false
+        state.events.push(Event.Leave)
+    }
+    if kind == 17 {
+        if state.brings {
+            state.sent += 1
+            sendData(w.id, windowCall(24, 0, [w.number, w.atoms[19], w.atoms[22], w.atoms[7], data.numberAt(20, 4)], bytes(0)), 10000)?
+        } else { state = dropEnds(w, state, "")? }
+    }
+    return Ok(state)
+}
+
+private fn dropEnds(w: Window, before: WindowState, text: Text) -> Result<WindowState> uses connect {
+    var state = before
+    let files = pathsIn(text)
+    state.sent += 1
+    tellSource(w, state.source, w.atoms[18], if files.len > 0 { [1, w.atoms[21]] } else { [0, 0] })?
+    state.source = 0
+    state.brings = false
+    state.dropped = state.dropped + files
+    state.events.push(if files.len > 0 { Event.Move(state.spot[0], state.spot[1]) } else { Event.Leave })
+    return Ok(state)
+}
+
+// A text that another program has given, for the clipboard or as files.
+private fn arrived(w: Window, before: WindowState, text: Text) -> Result<WindowState> uses connect {
+    if before.source != 0 { return dropEnds(w, before, text) }
+    var state = before
+    state.events.push(Event.Paste(text))
+    return Ok(state)
+}
+
 /// Change the title.
 fn setTitle(w: Window, title: Text) -> Result<Bool> uses connect, workspace {
+    var state = windowTake(w.id)?
+    state.title = title
+    windowKeep(w.id, state)
     if systemName() == "windows" { return changed(systemChange(w.id, 1, 0, title)) }
     return windowSend(w, [property(w, w.atoms[3], w.atoms[4], 8, title), property(w, 39, 31, 8, title)])
 }
@@ -619,17 +914,209 @@ fn askClipboard(w: Window) -> Result<Bool> uses connect, workspace {
     return windowSend(w, [windowCall(24, 0, [w.number, w.atoms[5], w.atoms[4], w.atoms[7], 0], bytes(0))])
 }
 
+/// A text has its cursor here, in pixels. An input method, with which people write Chinese,
+/// Japanese, Korean and others, then gets the keys first, and its texts come as
+/// `Event.Compose`. With None the program gets all keys itself, as for a password. Call it
+/// whenever the cursor has moved. It does nothing when no input method runs. On Linux this is
+/// IBus, which GNOME brings along. Windows shows the unfinished text in a window of its own at
+/// the cursor, and the finished one comes as `Event.Press`. On Linux it gives false
+/// without an input method, and then the keys come as usual.
+fn typeAt(w: Window, cursor: Option<Area>) -> Result<Bool> uses clock, connect, workspace {
+    if systemName() == "windows" { return changed(systemChange(w.id, 11, match cursor { Some(area) { both(area.x, area.y) + shiftLeft(area.height, 32) } None { -1 } }, "")) }
+    var state = windowTake(w.id)?
+    let before = state.typing.cursor
+    state.typing.cursor = cursor
+    if cursor.isSome() && state.typing.bus.isNone() && state.typing.address != "" && (state.typing.tried == 0 || monotonicNanos() - state.typing.tried > 5000000000) {
+        state.typing.tried = monotonicNanos()
+        state.typing = opened(state.typing).getOr(state.typing)
+    }
+    state.typing = attended(state.typing)
+    match cursor {
+        Some(area) {
+            if state.typing.on && before != cursor {
+                // The list of words stands below the cursor, in pixels of the whole screen.
+                state.sent += 1
+                sendData(w.id, windowCall(40, 0, [w.number, w.root, both(area.x, area.y)], bytes(0)), 10000)?
+                let answer = windowAnswer(w.id, state, state.sent)?
+                state = answer.state
+                let _ = toldTyping(state.typing, "SetCursorLocation", [signed16(answer.data, 12), signed16(answer.data, 14), area.width, area.height].map(n => busInt(n)))
+            }
+        }
+        None {}
+    }
+    let on = state.typing.on
+    windowKeep(w.id, state)
+    return Ok(on)
+}
+
+private const TYPING: Text = "org.freedesktop.IBus"
+
+// The address of the input method stands in a file of the user, one for each display.
+private fn typingAddress(place: Text) -> Text uses env, files {
+    match environment("IBUS_ADDRESS") { Ok(address) { return address } Err(_) {} }
+    let machine = readText("/etc/machine-id").getOr(readText("/var/lib/dbus/machine-id").getOr("")).trim()
+    let folder = environment("XDG_CONFIG_HOME").getOr(environment("HOME").getOr("") + "/.config") + "/ibus/bus/" + machine + "-unix-"
+    for name in [environment("WAYLAND_DISPLAY").getOr(""), place.slice(min(place.len, place.indexOf(":") + 1)).split(".")[0]] {
+        if name == "" { continue }
+        for line in readText(folder + name).getOr("").split("\n") { if line.startsWith("IBUS_ADDRESS=") { return line.slice(13).trim() } }
+    }
+    return ""
+}
+
+private fn opened(before: Typing) -> Result<Typing> uses clock, connect, workspace {
+    var typing = before
+    let bus = joinBus(typing.address, typing.user)?
+    match askBus(bus, BusCall { to: TYPING, path: "/org/freedesktop/IBus", of: TYPING, name: "CreateInputContext", values: [busText("duoryn")] }, 2000) {
+        Ok(said) {
+            typing.bus = Some(bus)
+            typing.context = if said.len > 0 { busTextOf(said[0]) } else { "" }
+            // The program shows the unfinished text itself, and the desktop the list of words.
+            toldTyping(typing, "SetCapabilities", [busWord(9)])?
+            return Ok(typing)
+        }
+        Err(reason) {
+            closeBus(bus)
+            return Err(reason)
+        }
+    }
+}
+
+private fn toldTyping(typing: Typing, name: Text, values: List<BusValue>) -> Result<Bool> uses connect, workspace {
+    return match typing.bus { Some(bus) { tellBus(bus, BusCall { to: TYPING, path: typing.context, of: TYPING + ".InputContext", name: name, values: values }) } None { Ok(false) } }
+}
+
+// The input method learns when a text begins to need it and when it does not any more.
+private fn attended(before: Typing) -> Typing uses connect, workspace {
+    var typing = before
+    let on = typing.bus.isSome() && typing.front && typing.cursor.isSome()
+    if on == typing.on { return typing }
+    typing.on = on
+    if toldTyping(typing, if on { "FocusIn" } else { "FocusOut" }, []).isErr() { typing = lost(typing) }
+    return typing
+}
+
+// It has ended, so the keys go to the program alone.
+private fn lost(before: Typing) -> Typing uses connect, workspace {
+    var typing = before
+    match typing.bus { Some(bus) { closeBus(bus) } None {} }
+    typing.bus = None
+    typing.on = false
+    return typing
+}
+
+// Whether the input method takes this key for itself.
+private fn takesKey(before: WindowState, code: Int, held: Int, sign: Int) -> Taken uses clock, connect, workspace {
+    var state = before
+    if !state.typing.on { return Taken { state: state } }
+    match state.typing.bus {
+        Some(bus) {
+            match askBus(bus, BusCall { to: TYPING, path: state.typing.context, of: TYPING + ".InputContext", name: "ProcessKeyEvent", values: [busWord(sign), busWord(code - 8), busWord(held)] }, 1000) {
+                Ok(said) {
+                    state = withTyped(state)
+                    return Taken { state: state, whole: said.len > 0 && busNumberOf(said[0]) == 1 }
+                }
+                Err(_) { state.typing = lost(state.typing) }
+            }
+        }
+        None {}
+    }
+    return Taken { state: state }
+}
+
+private record Taken { state: WindowState, whole: Bool = false }
+
+// What the input method has written since the last look.
+private fn withTyped(before: WindowState) -> WindowState uses clock, connect, workspace {
+    var state = before
+    match state.typing.bus {
+        Some(bus) {
+            match busNews(bus, 0) {
+                Ok(news) {
+                    for one in news {
+                        if one.path != state.typing.context { continue }
+                        // A text of IBus is a group: its kind, a table, the text and its colors.
+                        let parts = if one.values.len > 0 { busItemsOf(one.values[0]) } else { [] }
+                        let text = if parts.len > 2 { busTextOf(parts[2]) } else { "" }
+                        match one.name {
+                            "CommitText" { state.events.push(Event.Compose(text, text.len, true)) }
+                            "UpdatePreeditText", "UpdatePreeditTextWithMode" {
+                                if one.values.len > 2 {
+                                    let seen = busNumberOf(one.values[2]) == 1
+                                    state.events.push(if seen { Event.Compose(text, byteOf(text, busNumberOf(one.values[1])), false) } else { Event.Compose("", 0, false) })
+                                }
+                            }
+                            "HidePreeditText" { state.events.push(Event.Compose("", 0, false)) }
+                            "ForwardKeyEvent" {
+                                if one.values.len > 2 {
+                                    let held = busNumberOf(one.values[2])
+                                    let key = keyOf(state, busNumberOf(one.values[1]) + 8, bitAnd(held, 255), busNumberOf(one.values[0]))
+                                    if bitAnd(held, RELEASED) == 0 { state.events.push(Event.Press(key)) }
+                                }
+                            }
+                            else {}
+                        }
+                    }
+                }
+                Err(_) { state.typing = lost(state.typing) }
+            }
+        }
+        None {}
+    }
+    return state
+}
+
+private const RELEASED: Int = 1073741824
+
+// Where a character of a text begins.
+private fn byteOf(text: Text, characters: Int) -> Int {
+    let data = text.asBytes()
+    var left = characters
+    for i in 0..data.len {
+        if bitAnd(data[i], 192) != 128 {
+            if left <= 0 { return i }
+            left -= 1
+        }
+    }
+    return data.len
+}
+
 /// Close the window.
 fn closeWindow(w: Window) -> Bool uses connect, workspace {
+    if systemName() != "windows" {
+        match windowTake(w.id) {
+            Ok(state) {
+                let _ = lost(state.typing)
+                windowKeep(w.id, state)
+            }
+            Err(_) {}
+        }
+    }
     return windowTake(w.id).isOk() && if systemName() == "windows" { systemChange(w.id, 6, 0, "") } else { closeConnection(w.id) }
 }
 
 /// Wait until one of several windows has events for `nextEvents`, at most so many
 /// milliseconds, or as long as it takes with -1.
-fn waitWindows(windows: List<Window>, timeoutMillis: Int) uses connect, workspace {
+fn waitWindows(windows: List<Window>, timeoutMillis: Int) uses connect, workspace { return waitBeside(windows, [], timeoutMillis) }
+
+/// The same, and also until there is something on one of these connections.
+fn waitBeside(windows: List<Window>, connections: List<Int>, timeoutMillis: Int) uses connect, workspace {
     if systemName() == "windows" { let _ = systemEvents(-1, timeoutMillis) } else {
-        let _ = waitConnections(windows.map(w => w.id) + startsAt.slice(0, min(1, startsAt.len)), [], if timeoutMillis < 0 { 3600000 } else { timeoutMillis })
+        let _ = waitConnections(windows.map(w => w.id) + connections + typingBuses(windows) + startsAt.slice(0, min(1, startsAt.len)), [], if timeoutMillis < 0 { 3600000 } else { timeoutMillis })
     }
+}
+
+private fn typingBuses(windows: List<Window>) -> List<Int> uses workspace {
+    var out = emptyList<Int>()
+    for w in windows {
+        match windowTake(w.id) {
+            Ok(state) {
+                match state.typing.bus { Some(bus) { out.push(bus.id) } None {} }
+                windowKeep(w.id, state)
+            }
+            Err(_) {}
+        }
+    }
+    return out
 }
 
 /// What has happened since the last call, in its order. Without anything new it waits up
@@ -647,7 +1134,7 @@ fn nextEvents(w: Window, timeoutMillis: Int) -> Result<List<Event>> uses clock, 
         if systemName() == "windows" {
             let left = if timeoutMillis < 0 { -1 } else { max(0, (end - monotonicNanos() + 999999) / 1000000) }
             let told = systemEvents(w.id, if state.events.len > 0 { 0 } else { left })
-            for i in 0..told.len / 6 { state = windowsEvent(state, told.slice(6 * i, 6 * i + 6), monotonicNanos() / 1000000) }
+            for i in 0..told.len / 6 { state = windowsEvent(w.id, state, told.slice(6 * i, 6 * i + 6), monotonicNanos() / 1000000) }
             let events = state.events
             state.events = []
             windowKeep(w.id, state)
@@ -680,13 +1167,14 @@ fn nextEvents(w: Window, timeoutMillis: Int) -> Result<List<Event>> uses clock, 
             }
         }
         state.rest = state.rest.slice(at)
+        state = withTyped(state)
         let events = state.events
         state.events = []
         windowKeep(w.id, state)
         if events.len > 0 { return Ok(events) }
         let left = if timeoutMillis < 0 { 3600000 } else { (end - monotonicNanos() + 999999) / 1000000 }
         if left <= 0 { return Ok([]) }
-        let _ = waitConnections([w.id] + startsAt.slice(0, min(1, startsAt.len)), [], left)
+        let _ = waitConnections([w.id] + typingBuses([w]) + startsAt.slice(0, min(1, startsAt.len)), [], left)
     }
 }
 
@@ -739,13 +1227,20 @@ private fn windowsWindow(options: WindowOptions) -> Result<Window> uses connect,
     let id = systemWindow(options.title, width, height)?
     let _ = systemChange(id, 4, (toFloat(options.leastWidth) * scale).toInt() + shiftLeft((toFloat(options.leastHeight) * scale).toInt(), 32), "")
     windowKeep(id, WindowState { size: both(width, height) })
+    // Windows itself moves a window back that would be outside of all screens.
+    let last = memoryOf(options.like, 0, 0)
+    if last.len > 0 {
+        let _ = systemChange(id, 10, both(last[0], last[1]) + shiftLeft(both(last[2], last[3]), 32), "")
+        let form = memoryForm(options.like)
+        if form != WindowForm.Usual { let _ = systemChange(id, 9, if form == WindowForm.Maximized { 1 } else { 2 }, "") }
+    }
     return Ok(Window { id: id, number: 0, root: 0, width: width, height: height, scale: scale, screenWidth: screen[1], screenHeight: screen[2], theme: "", atoms: [] })
 }
 
 private fn changed(done: Bool) -> Result<Bool> { return if done { Ok(true) } else { Err("the window is closed, or the system refuses this") } }
 
 // What a row of `systemEvents` means. The time is in milliseconds.
-private fn windowsEvent(before: WindowState, e: List<Int>, time: Int) -> WindowState {
+private fn windowsEvent(id: Int, before: WindowState, e: List<Int>, time: Int) -> WindowState uses connect {
     var state = before
     match e[0] {
         1, 2 {
@@ -796,9 +1291,54 @@ private fn windowsEvent(before: WindowState, e: List<Int>, time: Int) -> WindowS
             }
             state.events.push(Event.Press(key))
         }
+        15 {
+            state.dropped = state.dropped + systemDropped().split("\n").filter(path => path != "").map(path => path.replace("\\", "/"))
+            state.events.push(Event.Move(e[1], e[2]))
+        }
+        16 {
+            if e[1] == 2 && state.choices.len > 0 {
+                let chosen = systemBar(id, 3, 0, bytes(0), state.choices.join("\n"))
+                if chosen > 0 { state.outside.push(["", state.choices[chosen - 1]]) }
+            } else { state.outside.push(if e[1] == 3 { [state.notice, "open"] } else { ["", "open"] }) }
+            state.events.push(Event.Move(-1, -1))
+        }
         else {}
     }
     return state
+}
+
+/// For Windows, the work of `barIcon`: a square of pixels as in `setIcon`, what stands there for
+/// the pointer, and the choices of its menu. Without pixels the picture goes.
+fn windowBar(w: Window, pixels: Bytes, hint: Text, choices: List<Text>) -> Result<Bool> uses connect, workspace {
+    var state = windowTake(w.id)?
+    state.choices = choices.map(choice => choice.replace("\n", " "))
+    windowKeep(w.id, state)
+    var size = 0
+    while 4 * size * size < pixels.len { size += 1 }
+    return Ok(systemBar(w.id, if size == 0 { 0 } else { 1 }, size, pixels, hint) != 0)
+}
+
+/// For Windows, the work of `noticeOutside`.
+fn windowNotice(w: Window, name: Text, title: Text, text: Text) -> Result<Bool> uses connect, workspace {
+    var state = windowTake(w.id)?
+    state.notice = name
+    windowKeep(w.id, state)
+    return Ok(systemBar(w.id, 2, 0, bytes(0), title.replace("\n", " ") + "\n" + text) != 0)
+}
+
+/// What the user has done with them since the last call: the name of the notice, or an empty one
+/// for the picture in the bar, and "open" or the choice.
+fn windowOutside(w: Window) -> List<List<Text>> uses workspace {
+    match windowTake(w.id) {
+        Ok(before) {
+            var state = before
+            let out = state.outside
+            state.outside = []
+            windowKeep(w.id, state)
+            return out
+        }
+        Err(_) { return [] }
+    }
 }
 
 // The numbers of Windows for keys without a character of their own.
@@ -813,7 +1353,7 @@ private fn withKeys(before: WindowState, answer: Bytes) -> WindowState {
 }
 
 // What a message of the display means.
-private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<WindowState> uses connect {
+private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<WindowState> uses clock, connect, workspace {
     var state = before
     let x = signed16(data, 24)
     let y = signed16(data, 26)
@@ -824,6 +1364,9 @@ private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<
         1 { if data.numberAt(2, 2) == bitAnd(state.shown, 65535) { state.shown = 0 } }
         2 {
             let sign = keySign(state, detail, data.numberAt(28, 2))
+            let taken = takesKey(state, detail, bitAnd(data.numberAt(28, 2), 255), sign)
+            state = taken.state
+            if taken.whole { return Ok(state) }
             var key = keyOf(state, detail, data.numberAt(28, 2), sign)
             if ACCENTS.has(sign) {
                 state.dead = sign
@@ -837,6 +1380,8 @@ private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<
         }
         3 {
             state.upAt = data.numberAt(4, 4)
+            // Some change their language when Shift goes up alone.
+            state = takesKey(state, detail, bitAnd(data.numberAt(28, 2), 255) + RELEASED, keySign(state, detail, data.numberAt(28, 2))).state
             state.events.push(Event.Release(keyOf(state, detail, data.numberAt(28, 2), keySign(state, detail, 0))))
         }
         4 {
@@ -855,7 +1400,13 @@ private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<
             state.events.push(Event.Move(x, y))
         }
         8 { state.events.push(Event.Leave) }
-        9, 10 { if detail < 5 { state.events.push(Event.Focus(data[0] == 9)) } }
+        9, 10 {
+            if detail < 5 {
+                state.typing.front = data[0] == 9
+                state.typing = attended(state.typing)
+                state.events.push(Event.Focus(data[0] == 9))
+            }
+        }
         12 { state.events.push(Event.Expose(data.numberAt(8, 2), data.numberAt(10, 2), data.numberAt(12, 2), data.numberAt(14, 2))) }
         22 {
             let size = data.numberAt(20, 4)
@@ -892,11 +1443,31 @@ private fn windowHappens(w: Window, before: WindowState, data: Bytes) -> Result<
                 state.sent += 1
                 let answer = windowAnswer(w.id, state, state.sent)?
                 state = answer.state
-                let text = tryText(answer.data.slice(32, 32 + answer.data.numberAt(16, 4))).getOr("")
-                if answer.data.numberAt(8, 4) != w.atoms[10] { state.events.push(Event.Paste(text)) }
+                // Taking the announcement away asks for the first piece.
+                state.coming = answer.data.numberAt(8, 4) == w.atoms[10]
+                state.pieces = bytes(0)
+                if !state.coming { state = arrived(w, state, tryText(answer.data.slice(32, 32 + answer.data.numberAt(16, 4))).getOr(""))? }
+            } else if data.numberAt(12, 4) == w.atoms[19] { state = dropEnds(w, state, "")? }
+        }
+        28 {
+            if state.coming && data.numberAt(8, 4) == w.atoms[7] && data[16] == 0 {
+                sendData(w.id, windowCall(20, 1, [w.number, w.atoms[7], 0, 0, 268435456], bytes(0)), 10000)?
+                state.sent += 1
+                let answer = windowAnswer(w.id, state, state.sent)?
+                state = answer.state
+                let more = answer.data.slice(32, 32 + answer.data.numberAt(16, 4))
+                state.pieces += more
+                // An empty piece is the last one.
+                if more.len == 0 {
+                    let text = tryText(state.pieces).getOr("")
+                    state.coming = false
+                    state.pieces = bytes(0)
+                    state = arrived(w, state, text)?
+                }
             }
         }
         33 {
+            if w.atoms.slice(13).contains(data.numberAt(8, 4)) { return dragged(w, state, data) }
             if data.numberAt(12, 4) == w.atoms[1] { state.events.push(Event.Close) }
             if data.numberAt(12, 4) == w.atoms[2] {
                 // The desktop asks whether the program still answers.

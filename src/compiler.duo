@@ -48,6 +48,7 @@ use stored
 use linker
 use aggregates
 use modules
+use embed
 use runtime
 use names
 use manual
@@ -119,6 +120,7 @@ fn buildSetup() uses files, workspace, console, executable {
 
 fn compileLoaded(path: Text, executable: Bool, tests: Text) uses files, workspace, console, executable {
     headers()
+    readEmbedded()
     if tests != "" { chooseTests(path, tests) }
     if executable && workGet(17) == 0 && workGet(8) == 0 {
         reportAt(path, 1, 0, 0, "E113 fn main() is missing in this file, every program starts there")
@@ -372,7 +374,8 @@ fn main() uses args, files, console, workspace, executable, database, input, con
             output = filename(path) + if forWindows() { ".exe" } else { "" }
         }
         link()
-        if boot { done(writeExecutable(output, image())) } else { writeBuild(output, image()) }
+        let name = if workGet(BARE) == 1 { output.lower() } else { "" }
+        if boot { done(writeExecutable(output, image())) } else if name.endsWith(".efi") { writeBuild(output, efiProgram(image())) } else if name.endsWith(".img") { writeBuild(output, startDisk(efiProgram(image()))) } else { writeBuild(output, image()) }
         print(shown(output))
     }
 }
