@@ -1,0 +1,87 @@
+/// A small kernel: no system stands under this program, it has the machine for itself.
+///
+///     duoryn build examples/kernel/main.duo -o kernel --target kernel
+///     duoryn build examples/kernel/programs/primes.duo -o primes
+///     tar -cf programs.tar --format ustar primes
+///     qemu-system-x86_64 -kernel kernel -initrd programs.tar -serial stdio
+///
+/// Its own tasks take turns where they wait: the keyboard, the line at the top and the programs. A program of a user
+/// has a memory of its own and is interrupted after 10 ms, so none can stop the others. These programs are made
+/// for Linux, and the kernel answers the few functions of it that they need.
+use keyboard
+use programs
+
+const SCREEN = 0xB8000
+
+fn main() uses console, clock, machine, random, workspace {
+    print("This is a kernel in Duoryn. Write help and press enter.")
+    unpack()
+    for name in bootLine().getOr("").split(" ") { if name != "" { start(name) } }
+    writeBytes("> ".asBytes())
+    interruptLine(1, true)
+    // The serial port tells when a byte comes.
+    interruptLine(4, true)
+    portWrite(0x3F9, 1, 1)
+    let _ = ["keyboard", "clock", "programs"].togetherMap(name => work(name), 3)
+}
+
+fn work(name: Text) -> Bool uses console, clock, machine, random, workspace {
+    while true {
+        if name == "clock" {
+            showState()
+            sleepMillis(200)
+        } else if name == "programs" {
+            // A short pause gives the others their turn.
+            sleepMillis(if runPrograms() { 1 } else { 5 })
+        } else {
+            let source = nextInterrupt(60000)
+            for letter in if source == 1 { typed() } else { received() } {
+                if letter == 10 {
+                    print("")
+                    obey(written().trim())
+                    showState()
+                    rewrite("")
+                } else if letter == 8 && written().len > 0 { rewrite(written().slice(0, written().len - 1)) } else if letter >= 32 && letter < 127 && written().len < 70 {
+                    rewrite(written() + bytes(1, letter).asText())
+                }
+            }
+        }
+    }
+}
+
+/// The line at the top, white on blue
+fn showState() uses clock, machine, workspace {
+    let up = monotonicNanos() / 1000000000
+    let memory = machineMemory()
+    let left = " Duoryn   up " + clockText(up) + "   free " + intText(memory[1] / 1048576) + " of " + intText(memory[0] / 1048576) + " MiB   programs " + intText(running().len)
+    let now = clockText(unixMillis() / 1000) + " UTC "
+    let all = (left + " ".repeat(80 - left.len - now.len) + now).asBytes()
+    for i in 0..80 { deviceWrite(SCREEN + 2 * i, 2, 0x1F00 + all[i]) }
+}
+
+fn clockText(seconds: Int) -> Text { return [seconds / 3600 % 24, seconds / 60 % 60, seconds % 60].map(n => if n < 10 { "0" + intText(n) } else { intText(n) }).join(":") }
+
+fn obey(line: Text) uses console, clock, machine, random, workspace {
+    let words = line.split(" ")
+    let name = if words.len > 1 { words[1] } else { "" }
+    match words[0] {
+        "" {}
+        "help" { print("memory  time  tasks  files  run NAME  stop NUMBER  clear  off") }
+        "memory" {
+            let memory = machineMemory()
+            print(memory[1] / 1024, "KiB of", memory[0] / 1024, "KiB are free. This kernel has", memoryUsed() / 1024, "KiB in use")
+        }
+        "time" { print(clockText(unixMillis() / 1000), "UTC, up", monotonicNanos() / 1000000, "ms") }
+        "tasks" {
+            print("keyboard, clock and programs are tasks of the kernel")
+            for one in running() { print(one.number, one.name, "has worked for", one.worked / 1000000, "ms") }
+        }
+        "files" { for one in fileNames() { print(one) } }
+        "run" { start(name) }
+        "stop" { stop(parseInt(name).getOr(0)) }
+        "clear" { for i in 0..25 { print("") } }
+        // The switch of the emulator
+        "off" { portWrite(0x604, 2, 0x2000) }
+        else { print("there is no command", words[0]) }
+    }
+}

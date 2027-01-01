@@ -2364,6 +2364,108 @@
         pop     rbx
         cdqe
 
+# __callWindows: function, arguments, count -> what the function gives back
+# Calls a function of Windows. Its first four arguments travel in RCX, RDX, R8 and R9 with room
+# for them on the stack, and the others lie above that room. It may change XMM6 to XMM15 here,
+# because the way of a system call keeps them, see src/windows.duo.
+        pop     rcx
+        pop     rsi
+        pop     rax
+        push    rbx
+        mov     rbx, rsp
+        lea     rdx, [rcx*8+32]
+        sub     rsp, rdx
+        and     rsp, -16
+        mov     rdi, rsp
+        rep     movsq
+        mov     rcx, [rsp]
+        mov     rdx, [rsp+8]
+        mov     r8, [rsp+16]
+        mov     r9, [rsp+24]
+        call    rax
+        mov     rsp, rbx
+        pop     rbx
+
+# __windowProc: cell -> the cell, which gets the address of the function that Windows calls with a message
+# See core/screen.duo for the words that it uses. It keeps what a function of Windows has to keep, and
+# leaves the stack like __switchStack. When the program has answered, it comes back here.
+        pop     rcx
+        .byte   0xe9
+        .long   2f - 1f
+1:      mov     rax, [267390016]
+        cmp     qword ptr [267389952], 0
+        je      4f
+        push    rbx
+        push    rbp
+        push    rdi
+        push    rsi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 168
+        movdqu  [rsp], xmm6
+        movdqu  [rsp+16], xmm7
+        movdqu  [rsp+32], xmm8
+        movdqu  [rsp+48], xmm9
+        movdqu  [rsp+64], xmm10
+        movdqu  [rsp+80], xmm11
+        movdqu  [rsp+96], xmm12
+        movdqu  [rsp+112], xmm13
+        movdqu  [rsp+128], xmm14
+        movdqu  [rsp+144], xmm15
+        mov     [267389976], rcx
+        mov     [267389984], rdx
+        mov     [267389992], r8
+        mov     [267390000], r9
+        mov     qword ptr [267389952], 0
+        mov     qword ptr [267390024], 1
+        push    [267390000]
+        push    [267389992]
+        push    [267389984]
+        push    [267389976]
+        .byte   0x36                    # LEA of a place to which others jump, see arm64.duo
+        lea     rax, [rip+3f]
+        push    rax
+        mov     [267389968], rsp
+        mov     rsp, [267389960]
+        pop     rax
+        jmp     rax
+3:      pop     rcx
+        pop     rdx
+        pop     r8
+        pop     r9
+        movdqu  xmm6, [rsp]
+        movdqu  xmm7, [rsp+16]
+        movdqu  xmm8, [rsp+32]
+        movdqu  xmm9, [rsp+48]
+        movdqu  xmm10, [rsp+64]
+        movdqu  xmm11, [rsp+80]
+        movdqu  xmm12, [rsp+96]
+        movdqu  xmm13, [rsp+112]
+        movdqu  xmm14, [rsp+128]
+        movdqu  xmm15, [rsp+144]
+        add     rsp, 168
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rsi
+        pop     rdi
+        pop     rbp
+        pop     rbx
+        mov     rax, [267390016]
+        cmp     qword ptr [267390032], 0
+        jne     4f
+        mov     rax, [267390008]
+        pop     rcx
+        jmp     rcx
+4:      jmp     rax
+2:      .byte   0x3e                    # LEA of a place that the system calls, see arm64.duo
+        lea     rax, [rip+1b]
+        mov     [rcx], rax
+        mov     rax, rcx
+
 # __guardCode: cell -> the cell, which gets the address of a handler for the signal SIGBUS
 # The system sends it when a page of a mapped file cannot be read. When the page lies in the
 # guarded part, from the address at 268501984 on with the length at 268501992, the handler
@@ -2420,7 +2522,8 @@
 
 # __switchStack: place, stack
 # Leaves this stack and goes on with another one that was left in the same way. The place
-# keeps where. It comes back behind this routine when somebody goes on with this stack.
+# keeps where. It comes back behind this routine when somebody goes on with this stack. By then the
+# others have used all registers, and the last lines say so to whoever reads what this changes.
         pop     rdx
         pop     rcx
         push    rbx
@@ -2442,6 +2545,12 @@
         pop     r12
         pop     rbp
         pop     rbx
+        xor     esi, esi
+        xor     edi, edi
+        xor     r8d, r8d
+        xor     r9d, r9d
+        xor     r10d, r10d
+        xor     r11d, r11d
 
 # __splitStack: place, top -> 1 on the new stack, and 0 when somebody goes on with the old one
 # The same with an empty stack below this top. The function goes on there with all its registers.
@@ -2469,5 +2578,11 @@
         pop     r12
         pop     rbp
         pop     rbx
+        xor     esi, esi
+        xor     edi, edi
+        xor     r8d, r8d
+        xor     r9d, r9d
+        xor     r10d, r10d
+        xor     r11d, r11d
         xor     eax, eax
 2:

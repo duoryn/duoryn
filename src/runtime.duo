@@ -3,7 +3,7 @@
 const RUNTIME: List<Text> = [
     "globals", "start", "memory", "buffers", "checks", "input", "files", "shared", "launch", "objects", "numbers", "parallel",
     "store", "jsontext", "listening", "requests", "bodies", "streams", "clients", "queues", "limits", "server", "supervisor", "burial", "counters", "websocket", "inside", "joined", "later",
-    "together", "connections", "system", "tests", "lists", "text", "json", "maps", "sorting", "programs", "digests", "curves", "tls", "tlsserver", "arm64",
+    "together", "connections", "system", "tests", "lists", "text", "json", "maps", "sorting", "programs", "digests", "curves", "tls", "tlsserver", "arm64", "windows", "winnet", "screen", "registry", "bare",
 ]
 
 const FILE_MARK = "// The file "

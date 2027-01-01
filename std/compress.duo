@@ -13,11 +13,11 @@ record Compression {
     data: Bytes
 }
 
-/// Start a "gzip" or "br" stream. An empty name, as encodingFor() gives it for
+/// Start a "gzip", "br", "deflate" or "raw" stream. An empty name, as encodingFor() gives it for
 /// a client that takes no compression, leaves the data unchanged. Any other name
 /// ends the program.
 fn compressStart(encoding: Text) -> Compression {
-    assert(encoding == "gzip" || encoding == "br" || encoding == "", "expected gzip, br or an empty text, found " + encoding)
+    assert(["gzip", "br", "deflate", "raw", ""].contains(encoding), "expected gzip, br, deflate, raw or an empty text, found " + encoding)
     var head = bytes(0)
     if encoding == "gzip" {
         head = bytes(10)
@@ -28,12 +28,13 @@ fn compressStart(encoding: Text) -> Compression {
     }
     // A 256 KiB window, then an empty block up to the byte boundary.
     if encoding == "br" { head = bytes(1, 99) + bytes(1) }
-    return Compression { encoding: encoding, checksum: if encoding == "br" { 0 } else { 4294967295 }, size: 0, data: head }
+    if encoding == "deflate" { head = bytes(1, 120) + bytes(1, 1) }
+    return Compression { encoding: encoding, checksum: if encoding == "gzip" { 4294967295 } else if encoding == "deflate" { 1 } else { 0 }, size: 0, data: head }
 }
 
 /// Compress the next part of a stream.
 fn compressPart(c: Compression, data: Bytes) -> Compression {
-    if c.encoding != "gzip" && c.encoding != "br" {
+    if c.encoding == "" {
         return Compression { encoding: c.encoding, checksum: 0, size: 0, data: data }
     }
     var out = bytes(0)
@@ -50,6 +51,7 @@ fn compressPart(c: Compression, data: Bytes) -> Compression {
         from = to
     }
     if c.encoding == "gzip" { checksum = zipCrc32Step(c.checksum, data) }
+    if c.encoding == "deflate" { checksum = adler32Step(c.checksum, data) }
     return Compression { encoding: c.encoding, checksum: checksum, size: bitAnd(c.size + data.len, 4294967295), data: out }
 }
 
@@ -66,10 +68,14 @@ fn compressEnd(c: Compression) -> Compression {
             tail[6 + i] = bitAnd(shiftRight(c.size, 8 * i), 255)
         }
     }
+    if c.encoding == "raw" || c.encoding == "deflate" { tail = bytes(1, 3) + bytes(1) }
+    // This frame has the highest byte of its checksum first.
+    if c.encoding == "deflate" { for i in 0..4 { tail = tail + bytes(1, bitAnd(shiftRight(c.checksum, 24 - 8 * i), 255)) } }
     return Compression { encoding: c.encoding, checksum: 0, size: 0, data: tail }
 }
 
-/// Compress a complete value as "gzip" or "br". An empty name leaves it as it is.
+/// Compress a complete value as "gzip", "br", "deflate" with the frame of zlib, as in a PNG
+/// picture, or "raw" without a frame, as in a ZIP file. An empty name leaves it as it is.
 fn compress(encoding: Text, data: Bytes) -> Bytes {
     let start = compressStart(encoding)
     let part = compressPart(start, data)
@@ -94,7 +100,7 @@ fn decompress(encoding: Text, data: Bytes, most: Int) -> Result<Bytes> {
         if done.next + 4 > data.len { return Err(zipShort()) }
         if done.next + 4 < data.len { return Err("the compressed data goes on behind its end at byte " + intText(done.next + 4)) }
         let sum = ((data[done.next] * 256 + data[done.next + 1]) * 256 + data[done.next + 2]) * 256 + data[done.next + 3]
-        return if sum == zipAdler32(done.data) { Ok(done.data) } else { Err("the checksum of the compressed data is wrong") }
+        return if sum == adler32(done.data) { Ok(done.data) } else { Err("the checksum of the compressed data is wrong") }
     }
     if encoding == "br" { return unbrotli(data, most) }
     if encoding != "gzip" { return Err("expected gzip, br, deflate, raw or an empty text, found " + encoding) }
@@ -146,9 +152,12 @@ private fn zipBehindHead(data: Bytes, start: Int) -> Result<Int> {
     return if at > data.len { Err(zipShort()) } else { Ok(at) }
 }
 
-private fn zipAdler32(data: Bytes) -> Int {
-    var a = 1
-    var b = 0
+/// The checksum that zlib uses.
+fn adler32(data: Bytes) -> Int { return adler32Step(1, data) }
+
+private fn adler32Step(before: Int, data: Bytes) -> Int {
+    var a = bitAnd(before, 65535)
+    var b = shiftRight(before, 16)
     var at = 0
     while at < data.len {
         var end = at + 4096

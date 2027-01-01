@@ -93,10 +93,11 @@ const __TLS_USED = 268500632 // 1 when TLS may hold much memory
 const __DISKS_FAILED = 268500944 // a bit for each file that failed
 const __ALLOCATIONS_SEEN = 268501976 // ALLOCATIONS when the worker last gave memory back
 const __FILE_LIMIT = 268502200 // how many files the program could have open before it asked for more, or 0
+const __RUN_NUMBERS = 268438048 // the row of random numbers of this run
+const __SCRATCH_END = 268443648 // the byte behind them, where a second path begins
 
 // start.duo
 const __NO_ITEMS_KIND = 268438336 // its word for the kind
-const __SCRATCH_END = 268443648 // the byte behind them, where a second path begins
 const __NONE = 268499088 // the None of an Option in an Option, see moves.duo
 const __NONE_KIND = 268499104 // its word for the kind
 const __NONE_VALUE = 268499128 // its value
@@ -131,6 +132,7 @@ const __OWN_DISK = 4294967296 // more for a file that this worker opened
 
 // programs.duo
 const __CONFINED = 268502224 // 1 when this process has confined itself
+const __FOLLOWS = 268502552 // 1 while a function of together follows a program
 
 // shared.duo
 const __CELL_COUNT = 268500400 // how many cells workGet and workSet have
@@ -214,6 +216,7 @@ const __LINE_TIME = 268502408 // two words, how long to sleep until then
 
 // together.duo
 const __STACKS = 268502432 // 2 when a function can have a stack of its own, 1 when it cannot, 0 before the first look
+const __NO_END = 9000000000000000000 // nanoseconds, for a wait without an end
 
 // supervisor.duo
 const __SIGNALS = 268439368 // a page for signals and what comes with them, see supervisor.duo
@@ -263,7 +266,6 @@ const __SAMPLES = 268500936 // the table of profile, or 0
 const __TEST_STATUS = 268435536 // how the process of a test ended
 const __FORK_STATUS = 268438008 // how the child ended
 const __TESTS_FAILED = 268438016 // how many tests failed
-const __RUN_NUMBERS = 268438048 // the row of random numbers of this run
 const __RUN_COUNT = 268438056 // how many runs a test has
 const __RUN_SEED = 268438064 // the number that they start from
 

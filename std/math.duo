@@ -477,3 +477,47 @@ fn randomInt(low: Int, high: Int) -> Int uses random {
     }
     return low + n % span
 }
+
+/// A number from low to high, both included, that depends only on the seed and the step, so a
+/// game, a simulation or a generated map comes out the same each time. Count the step up for
+/// the next number, or take a position for it: `seededInt(seed, y * width + x, 1, 6)`. Others can
+/// work it out, so it is nothing for keys and passwords.
+fn seededInt(seed: Int, step: Int, low: Int, high: Int) -> Int noalloc uses none {
+    assert(low <= high, "seededInt takes the lower limit first")
+    let span = wrapAdd(wrapSub(high, low), 1)
+    var n = mixedBits(wrapAdd(mixedBits(seed), wrapMul(step, 0x1e3779b97f4a7c15)))
+    while span < 1 {
+        if n >= low && n <= high { return n }
+        n = mixedBits(n)
+    }
+    let most = 9223372036854775807 - 9223372036854775807 % span
+    while shiftRight(n, 1) >= most { n = mixedBits(n) }
+    return wrapAdd(low, shiftRight(n, 1) % span)
+}
+
+/// The items in an order that depends only on the seed.
+fn shuffled<T>(items: List<T>, seed: Int) -> List<T> uses none {
+    var out = items
+    for left in 1..items.len {
+        let last = items.len - left
+        let other = seededInt(seed, last, 0, last)
+        let item = out[last]
+        out[last] = out[other]
+        out[other] = item
+    }
+    return out
+}
+
+private fn mixedBits(n: Int) -> Int noalloc uses none {
+    var x = wrapAdd(n, 0x1e3779b97f4a7c15)
+    x = wrapMul(bitXor(x, shiftRight(x, 30)), -4658895280553007687)
+    x = wrapMul(bitXor(x, shiftRight(x, 27)), -7723592293110705685)
+    return bitXor(x, shiftRight(x, 31))
+}
+
+/// How many of the 64 bits are 1.
+fn bitCount(n: Int) -> Int noalloc uses none {
+    var x = wrapSub(n, bitAnd(shiftRight(n, 1), 0x5555555555555555))
+    x = bitAnd(x, 0x3333333333333333) + bitAnd(shiftRight(x, 2), 0x3333333333333333)
+    return shiftRight(wrapMul(bitAnd(x + shiftRight(x, 4), 0x0f0f0f0f0f0f0f0f), 0x0101010101010101), 56)
+}

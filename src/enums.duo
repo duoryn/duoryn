@@ -61,53 +61,75 @@ fn valueCount(n: Int) -> Text {
 
 // Circle(radius: Float), as it stands in the declaration.
 fn variantText(e: Int, v: Int) -> Text uses workspace {
-    let n = workGet(variantValues(e, v))
-    var text = spelling(variantName(e, v))
-    if n == 0 { return text }
-    text = text + "("
-    for i in 0..n {
-        if i > 0 { text = text + ", " }
-        text = text + spelling(workGet(variantValues(e, v) + 1 + 2 * i)) + ": " + describeType(valueType(e, v, i))
-    }
-    return text + ")"
+    let around = describeAs(e)
+    var values = emptyList<Text>()
+    for i in 0..workGet(variantValues(e, v)) { values.push(spelling(workGet(variantValues(e, v) + 1 + 2 * i)) + ": " + describeType(valueType(e, v, i))) }
+    workSet(TYPE_NAMES, around)
+    return spelling(variantName(e, v)) + if values.len > 0 { "(" + values.join(", ") + ")" } else { "" }
 }
 
 // Types can stand before their declaration, and their code depends on whether
-// an enum has values. So the first walk finds the enums and counts variants.
-fn findEnums() uses workspace, console {
+// an enum has values. So the first walk finds the enums and counts variants. It also
+// notes which records and enums have type parameters.
+fn findTypes() uses workspace, console {
     workSet(93, 0)
-    let word = symbol("enum")
-    if word == 0 { return }
+    let choice = symbol("enum")
+    if choice == 0 && workGet(HAS_OPEN_TYPES) == 0 { return }
+    let record = symbol("record")
+    let start = cursor()
     var depth = 0
-    var i = cursor()
+    var i = start
     while token(i) != 0 {
         let here = token(i)
         if here == 123 { depth += 1 }
         if here == 125 { depth -= 1 }
         i += 1
-        if here == word && depth == 0 && token(i) >= 1120000 && (token(i + 1) == 123 || token(i + 2) == 129 && token(i + 3) == 123) {
-            let id = token(i)
-            if enumNamed(id) != 0 { typeTaken(i) }
-            while token(i) != 123 { i += 1 }
-            i += 1
-            var count = 0
-            var shape = 9
-            var open = 0
-            while token(i) != 0 && token(i) != 125 {
-                if token(i) == 40 {
-                    open += 1
-                    shape = 8
-                } else if token(i) == 41 { open -= 1 }
-                else if open == 0 && token(i) >= 1120000 && token(i + 1) != 129 { count += 1 }
-                i += 1
-            }
-            i += 1
-            let p = typeOf(shape, id)
-            workSet(p + 2, count)
-            workSet(p + 3, 0)
-            workSet(93, workGet(93) + 1)
+        if depth != 0 || here != choice && here != record || token(i) < 1120000 { continue }
+        let open = token(i + 1) == 60
+        if open {
+            notesTypes(i)
+            if here == record { let _ = typeOf(3, token(i)) }
         }
+        if here == choice && (open || token(i + 1) == 123 || token(i + 2) == 129 && token(i + 3) == 123) { i = findEnum(i) }
     }
+    workSet(2, start)
+}
+
+// Note the names between < and > behind the name of a record or an enum.
+fn notesTypes(at: Int) uses workspace, console {
+    workSet(2, at + 2)
+    let names = typeParameters("a record or an enum")
+    let place = variableList(names)
+    workSet(typeOf(NAMES_KIND, token(at)) + 2, place)
+}
+
+// The enum whose name stands at a token. The answer is the token behind it.
+fn findEnum(at: Int) -> Int uses workspace, console {
+    let id = token(at)
+    if enumNamed(id) != 0 { typeTaken(at) }
+    var i = at
+    while token(i) != 123 && token(i) != 0 { i += 1 }
+    i += 1
+    var count = 0
+    var shape = 9
+    var open = 0
+    while token(i) != 0 && token(i) != 125 {
+        if token(i) == 40 {
+            open += 1
+            shape = 8
+        } else if token(i) == 41 { open -= 1 }
+        else if open == 0 && token(i) >= 1120000 && token(i + 1) != 129 { count += 1 }
+        i += 1
+    }
+    if shape == 9 && typeNames(id) != 0 {
+        workSet(2, at)
+        stop("E212 no variant of " + spelling(id) + " has a value, so nothing needs a type, write enum " + spelling(id) + " without " + ownNames(typeOf(3, id)))
+    }
+    let p = typeOf(shape, id)
+    workSet(p + 2, count)
+    workSet(p + 3, 0)
+    workSet(93, workGet(93) + 1)
+    return i + 1
 }
 
 // The words behind a name that JSON uses instead of it.
@@ -120,9 +142,10 @@ fn skipJsonName() uses workspace, console {
 
 fn enumBody() uses workspace, console {
     let id = identifier()
-    if current() == 60 { noTypesFor(spelling(id)) }
     if enumNamed(id) == 0 && !reservedType(id) { stop("E214 an enum is written enum Name { First Second(value: Int) }") }
     if reservedType(id) || workGet(id + 4) != 0 || enumNamed(id) == 0 { typeTaken(cursor() - 1) }
+    workSet(TYPE_NAMES, typeNames(id))
+    if current() == 60 { workSet(2, closing(cursor(), 60, 62)) }
     let e = enumOf(enumNamed(id))
     skipJsonName()
     // The word before the variants is the place of the declaration.
@@ -168,6 +191,7 @@ fn enumBody() uses workspace, console {
         eat(44)
     }
     if v == 0 { stop("E214 an enum needs a variant") }
+    workSet(TYPE_NAMES, 0)
 }
 
 // The arm for all other values has a different name in many languages.
@@ -177,7 +201,8 @@ fn noOtherwise() uses workspace, console {
 
 // The variant that is written here, as Circle or as Shape.Circle.
 fn variantHere(e: Int) -> Int uses workspace, console {
-    if token(cursor() + 1) == 46 && current() >= 1120000 && trueName(current()) == workGet(e + 1) {
+    if token(cursor() + 1) == 60 && useOf(e) != 0 && trueName(current()) == nameOf(e) { stop("E214 an arm starts with the variant alone, its types are those of the value, so leave out " + describeType(e) + ".") }
+    if token(cursor() + 1) == 46 && current() >= 1120000 && trueName(current()) == nameOf(e) {
         if workGet(54) != 0 { probed(2, 0, current()) }
         advance()
         advance()
@@ -190,7 +215,7 @@ fn variantNamed(e: Int) -> Int uses workspace, console {
     let name = plainName(identifier())
     for v in 0..workGet(e + 2) { if variantName(e, v) == name { return v } }
     workSet(2, cursor() - 1)
-    stop("E210 unknown variant " + spelling(name) + " of " + fullName(workGet(e + 1)) + ", it has " + variantNames(e))
+    stop("E210 unknown variant " + spelling(name) + " of " + fullName(nameOf(e)) + ", it has " + variantNames(e))
     return 0
 }
 
@@ -235,9 +260,37 @@ fn nameOfNumber(t: Int) -> Int uses workspace, console {
     return 3
 }
 
-// Shape.Circle(2.0), after the name of the enum.
+// Color.all, a list of all variants in the order of the declaration.
+fn allVariants(t: Int) -> Int uses workspace, console {
+    let count = workGet(enumOf(t) + 2)
+    effect(64)
+    out(184)
+    bits(count, 4)
+    pushValue()
+    runtime("__packed")
+    for v in 0..count {
+        waits(true)
+        immediate(v)
+        arrived(1)
+        emit("59 48 89 81")
+        bits(32 + 8 * v, 4)
+        emit("48 ff 01 48 89 c8")
+    }
+    workSet(16, 0)
+    return typeOf(1, t)
+}
+
+// The first variant with values.
+fn withValues(e: Int) -> Int uses workspace {
+    for v in 0..workGet(e + 2) { if workGet(variantValues(e, v)) > 0 { return v } }
+    return 0
+}
+
+// Shape.Circle(2.0), after the name of the enum. Without types for its type parameters the
+// values settle them.
 fn variantValue(t: Int) -> Int uses workspace, console {
     let e = enumOf(t)
+    let start = cursor() - 1
     if current() != 46 { stop("E210 " + describeType(t) + " is an enum, its values are " + describeType(t) + "." + variantText(e, 0) + " and so on") }
     advance()
     if named(current(), "from") && token(cursor() + 1) == 40 && managed(t) && position(variantIds(e), current()) < 0 {
@@ -261,6 +314,11 @@ fn variantValue(t: Int) -> Int uses workspace, console {
         workSet(16, -1)
         return typeOf(5, t)
     }
+    if named(current(), "all") && position(variantIds(e), current()) < 0 {
+        if managed(t) { stop("E210 " + describeType(t) + ".all needs an enum without values, because " + describeType(t) + "." + variantText(e, withValues(e)) + " has many") }
+        advance()
+        return allVariants(t)
+    }
     let v = variantNamed(e)
     let n = workGet(variantValues(e, v))
     if n == 0 && current() == 40 { stop("E214 " + spelling(variantName(e, v)) + " has no values, write " + describeType(t) + "." + variantText(e, v)) }
@@ -270,7 +328,9 @@ fn variantValue(t: Int) -> Int uses workspace, console {
         workSet(16, -1)
         return t
     }
+    let bindings = openBindings(t)
     if n == 0 {
+        if bindings != 0 { return settledUse(t, bindings, start) }
         // One constant record serves all. Nothing counts references to it.
         let words = wordsOfVariant(e, v)
         let header = jump()
@@ -298,13 +358,12 @@ fn variantValue(t: Int) -> Int uses workspace, console {
             advance()
         }
         if current() == 41 { stop("E214 " + spelling(variantName(e, v)) + " needs " + valueCount(n) + ": " + variantText(e, v)) }
-        typedValue(valueType(e, v, i))
-        var child = 0
-        if managed(valueType(e, v, i)) { child = workGet(16) }
-        if bound < 0 || child < 0 || 9223372036854775799 - bound < child { bound = -1 } else { bound += 8 + child }
-        waits(managed(valueType(e, v, i)))
+        var item = valueType(e, v, i)
+        if bindings == 0 { typedValue(item) } else { item = openPart(t, item, bindings, start) }
+        bound = withPart(bound, item)
+        waits(managed(item))
         slots.push(i)
-        slots.push(if managed(valueType(e, v, i)) { 1 } else { 0 })
+        slots.push(if managed(item) { 1 } else { 0 })
         if i + 1 < n {
             if current() == 41 { stop("E214 " + spelling(variantName(e, v)) + " needs " + valueCount(n) + ": " + variantText(e, v)) }
             want(44)
@@ -314,13 +373,14 @@ fn variantValue(t: Int) -> Int uses workspace, console {
     advance()
     arrived(n)
     effect(64)
-    for i in 1 + n..wordsOfVariant(e, v) {
+    let whole = settledUse(t, bindings, start)
+    for i in 1 + n..wordsOfVariant(whole, v) {
         slots.push(0)
         slots.push(3)
     }
     makeRecord(n, slots)
     workSet(16, bound)
-    return t
+    return whole
 }
 
 fn variantIds(e: Int) -> List<Int> uses workspace {
@@ -451,6 +511,7 @@ fn matchCases(t: Int, value: Int, lent: Int, head: Int, ways: Int, wanted: Int) 
         openBlock(ARM_BLOCK, ways, wanted >= 0)
         if current() == 40 {
             if e == 0 { stop("E214 an arm for a constant gives no names, write its body in braces { }") }
+            if v < 0 && bodies.len == 0 { stop("E214 else stands for all other variants and gives no names, write its body in braces { }") }
             if bodies.len > 0 { stop("E214 several variants share this arm, so it cannot name their values") }
             nameValues(e, v, value, lent, head)
             if current() == 44 { stop("E214 an arm that names values stands for one variant only") }

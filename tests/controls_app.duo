@@ -1,0 +1,158 @@
+/// The program that `tests/controls.py` uses like a person. F12 makes it print what the
+/// controls say of themselves, and everything that changes is printed too.
+use draw
+use ui
+use uifiles
+use uiparts
+use uitable
+use window
+
+fn blue(_text: Text, from: Int, to: Int) -> List<Ink> uses none { return [Ink { from: from, to: min(from + 2, to), color: rgb(0, 0, 255) }] }
+
+fn asksAll() -> Bool uses workspace { return uiEvent().map(event => match event { Press(key) { key.name == "F12" } else { false } }).getOr(false) }
+
+fn main() uses args, clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Trial", width: 800, height: 620 })?
+    var design = plainTheme(false)
+    // Short times make a short test.
+    design.notices.time = 700
+    useTheme(design)
+    let page = arg(0)
+    var asked = false
+    var seen = ""
+    var tells = emptyList<Text>()
+    var code = "one {\n    two\n}\n"
+    var ticked = false
+    var chosen = -1
+    var numbers = emptyList<Int>()
+    for i in 0..1000 { numbers.push(i * 7 % 1000) }
+    let all = numbers.sortedBy(i => i)
+    var table1 = Table { columns: [Column { title: "Number", width: 100.0 }, Column { title: "Half", width: 100.0, grow: 1.0 }] }
+    var tab = Tabs { closes: true }
+    var wide = 200.0
+    var value = 50.0
+    var price = 10.0
+    var day = "2027-01-31"
+    var second = false
+    var shared = ""
+    while picture()? {
+        tells = []
+        match page {
+            "menus" {
+                menuBar()
+                menu("File")
+                if itemWith("Save", Item { key: "Control+s" }) { tells.push("save") }
+                if itemWith("Off", Item { key: "Control+o", off: true }) { tells.push("off") }
+                menu("Recent")
+                if item("First") { tells.push("first") }
+                if item("Second") { tells.push("second") }
+                end()
+                if itemWith("Bold", Item { on: ticked, stays: true }) { ticked = !ticked }
+                end()
+                menu("Help")
+                if item("About") { tells.push("about") }
+                end()
+                end()
+                for i in 0..3 {
+                    if rowButton("row " + intText(i), Look { height: 40.0, pad: 10.0 }) { tells.push("row " + intText(i)) }
+                    label("Row " + intText(i))
+                    end()
+                    contextMenu()
+                    if item("Use") { tells.push("use " + menuTarget()) }
+                    if itemWith("Drop", Item { key: "Delete" }) { tells.push("drop " + intText(i)) }
+                    end()
+                }
+                let names = ["Anna", "Ben", "Carl", "Dora", "Emil", "Fritz", "Gerd", "Hanna", "Ida", "Jan", "Karl", "Lea", "Mia"]
+                let was = chosen
+                chosen = dropDown(names, chosen, Drop { hint: "Names" })
+                // Two of the same kind beside each other are still two.
+                let other = dropDown(["One", "Two"], 0, Drop { hint: "Few" })
+                if other != 0 { tells.push("few " + intText(other)) }
+                if button("Same") { tells.push("same 1") }
+                if button("Same") { tells.push("same 2") }
+                if chosen != was { tells.push("chosen " + names[chosen]) }
+                if button("Popup") { openPopup("more") }
+                if popupWith("more", Place { side: Side.Start }, Look {}) {
+                    if button("Inside") { tells.push("inside") }
+                    if button("Close") { closePopup() }
+                    end()
+                }
+                if popupClosed("more") { tells.push("popup closed") }
+                if button("Notices") {
+                    noticeWith("One", Notice { action: "Undo" })
+                    noticeWith("Two", Notice { action: "Undo", name: "two" })
+                }
+                if noticeUsed("Undo") { tells.push("undo one") }
+                if noticeUsed("two") { tells.push("undo two") }
+                let _ = buttonWith("Nothing", Push { off: true })
+                hint("Why not")
+            }
+            "code" {
+                code = field("code", code, Entry { lines: 10, code: true, numbers: true, colors: blue })
+                tells.push(code.replace("\n", "/"))
+            }
+            "table" {
+                table1 = table("numbers", table1, numbers.len, Look { height: 300.0 }, (i, column) => label(intText(if column == 0 { numbers[i] } else { numbers[i] / 2 })))
+                if table1.sorted { table1 = inOrder(table1, all.sortedBy(i => numbers[i])) }
+                tree("tree", Look { height: 200.0 })
+                if branch("a") {
+                    if leaf("one") { tells.push("leaf one") }
+                    if branch("b") {
+                        if leaf("two") { tells.push("leaf two") }
+                        end()
+                    }
+                    end()
+                }
+                if leaf("z") { tells.push("leaf z") }
+                end()
+                tells.push(pickedItems(table1).map(i => intText(numbers[i])).join(",") + "|" + intText(table1.opened) + "|" + treeAt("tree") + "|" + intText(table1.columns[0].width.toInt()))
+            }
+            "values" {
+                tab = tabsWith("tabs", ["First tab", "Second tab", "Third tab"], tab)
+                if tab.closed >= 0 { tells.push("close " + intText(tab.closed)) }
+                row(Look { height: 60.0, gap: 0.0 })
+                column(Look { width: wide })
+                end()
+                wide = paneBar("bar", wide, Bar { least: 100.0, most: 400.0 })
+                end()
+                value = slider("slider", value, Range { step: 5.0 })
+                price = numberField("price", price, Range { to: 20.0, step: 0.5 })
+                day = dateField("day", day, Days { to: "2027-03-10" })
+                progress(value / 100.0)
+                tells.push([intText(tab.at), floatText(wide), floatText(value), floatText(price), day].join("|"))
+            }
+            "files" {
+                if button("Open") { askFile("open", Ask { folder: arg(1), endings: [".txt"], many: true })? }
+                if button("Save") { askFile("save", Ask { wish: Wish.Save, folder: arg(1), name: "new.txt" })? }
+                if button("Folder") { askFile("folder", Ask { wish: Wish.Folder, folder: arg(1) })? }
+                for path in chosenFiles("open") + chosenFiles("save") + chosenFiles("folder") { tells.push("path " + path.replace(arg(1), "")) }
+                if button("Window") { second = true }
+                shared = field("shared", shared, Entry {})
+                if second {
+                    if otherWindow("second", WindowOptions { title: "Second", width: 300, height: 200 })? {
+                        shared = field("shared", shared, Entry {})
+                        if asksAll() { asked = true }
+                        if button("Here") { tells.push("here") }
+                        end()
+                    } else {
+                        second = false
+                        tells.push("second closed")
+                    }
+                }
+                tells.push("shared " + shared)
+            }
+            "calm" { tells.push("moves " + toJson(uiMoves())) }
+            else { break }
+        }
+        let state = tells.join("; ")
+        if state != seen && state != "" { print(state) }
+        seen = state
+        // Also while a menu is open, which takes all keys.
+        if asked || asksAll() {
+            asked = false
+            for one in described() { print("#", [one.role, one.name, one.value.replace("\n", "/"), toJson(if one.opens { one.open } else { one.on }), toJson(one.off), intText((one.frame.x + one.frame.width / 2.0).toInt()), intText((one.frame.y + one.frame.height / 2.0).toInt())].join("|")) }
+            print("#")
+        }
+    }
+    print("closed")
+}

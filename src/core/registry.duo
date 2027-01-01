@@ -1,0 +1,131 @@
+// What a program for Windows leaves for the whole system: texts in the registry of the user and entries of the menu.
+// On Linux the same operations find nothing and change nothing.
+
+fn __systemValue(key: Int, name: Int) -> Int {
+    __drop(key)
+    __drop(name)
+    return __utf8(__bytes(0, 0))
+}
+fn __setSystemValue(key: Int, name: Int, value: Int) -> Bool {
+    __drop(value)
+    return __systemForget(key, name)
+}
+fn __systemForget(key: Int, name: Int) -> Bool {
+    __drop(key)
+    __drop(name)
+    return false
+}
+fn __systemShortcut(place: Int, program: Int) -> Bool { return __systemForget(place, program) }
+
+const __RegGetValueW = 184
+const __RegSetKeyValueW = 185
+const __RegDeleteKeyValueW = 186
+const __RegOpenKeyExW = 187
+const __RegQueryInfoKeyW = 188
+const __RegCloseKey = 189
+const __RegDeleteKeyW = 190
+const __CoInitializeEx = 192
+const __CoCreateInstance = 193
+const __SHChangeNotify = 195
+
+// The part of the registry that belongs to the user. The next number is that of the computer.
+fn __usersOwn() -> Int { return -2147483647 }
+
+// The key and the name of a value, at the two places for paths
+fn __winValueNamed(key: Int, name: Int) {
+    __winLibrary("advapi32.dll", 184, "RegGetValueW RegSetKeyValueW RegDeleteKeyValueW RegOpenKeyExW RegQueryInfoKeyW RegCloseKey RegDeleteKeyW")
+    __wideText(key, __WIDE)
+    __wideText(name, __WIDE_MORE)
+    __drop(key)
+    __drop(name)
+}
+
+// The text of the user, otherwise that of the computer
+fn __winValue(key: Int, name: Int) -> Int {
+    __winValueNamed(key, name)
+    for i in 0..2 {
+        __store(__COUNT, 64000)
+        __store(__CALL + 32, 0)
+        __store(__CALL + 40, __WIDE_END)
+        __store(__CALL + 48, __COUNT)
+        // Only texts, and with an end behind each
+        if __winFour(__RegGetValueW, __usersOwn() + i, __WIDE, __WIDE_MORE, 2, 7) == 0 {
+            let units = __number32(__COUNT) / 2 - 1
+            if units > 0 {
+                let room = __bytes(3 * units, 0)
+                return __utf8(__take(room, __utf8Of(__WIDE_END, units, __addr(room, 0), 3 * units)))
+            }
+        }
+    }
+    return __utf8(__bytes(0, 0))
+}
+
+fn __winSetValue(key: Int, name: Int, value: Int) -> Bool {
+    __winValueNamed(key, name)
+    __wideText(value, __WIDE_END)
+    __drop(value)
+    var units = 0
+    while __number16(__WIDE_END + 2 * units) != 0 { units += 1 }
+    __store(__CALL + 32, __WIDE_END)
+    __store(__CALL + 40, 2 * units + 2)
+    return __winFour(__RegSetKeyValueW, __usersOwn(), __WIDE, __WIDE_MORE, 1, 6) == 0
+}
+
+// A key without any value and without others below it goes, too, like an empty folder.
+fn __winForget(key: Int, name: Int) -> Bool {
+    __winValueNamed(key, name)
+    let done = __low(__win(__RegDeleteKeyValueW, __usersOwn(), __WIDE, __WIDE_MORE, 0)) == 0
+    __store(__CALL + 32, __PLACE)
+    if __winFour(__RegOpenKeyExW, __usersOwn(), __WIDE, 0, 1, 5) != 0 { return done }
+    let open = __word(__PLACE)
+    for i in 4..12 { __store(__CALL + 8 * i, 0) }
+    __store(__CALL + 32, __COUNT)
+    __store(__CALL + 56, __COUNT + 4)
+    let known = __winFour(__RegQueryInfoKeyW, open, 0, 0, 0, 12) == 0
+    __win(__RegCloseKey, open, 0, 0, 0)
+    if known && __word(__COUNT) == 0 { __win(__RegDeleteKeyW, __usersOwn(), __WIDE, 0, 0) }
+    return done
+}
+
+// Call a function of an object by its place in the table of the object.
+fn __winMethod(object: Int, place: Int, a: Int, b: Int) -> Int {
+    __store(__CALL, object)
+    __store(__CALL + 8, a)
+    __store(__CALL + 16, b)
+    return __low(__callWindows(__word(__word(object) + 8 * place), __CALL, 3))
+}
+
+// The name of a kind of object of Windows. The second half is the same for all of these.
+fn __winKind(at: Int, kind: Int) -> Int {
+    __store(at, kind)
+    __store(at + 8, 5044031582654955712)
+    return at
+}
+
+// A file that starts a program, such as an entry of the menu. Then the desktop looks again at all that it knows.
+fn __winShortcut(place: Int, program: Int) -> Bool {
+    __winLibrary("ole32.dll", 192, "CoInitializeEx CoCreateInstance")
+    __winLibrary("shell32.dll", 195, "SHChangeNotify")
+    __wideText(place, __WIDE)
+    __wideText(program, __WIDE_MORE)
+    let wanted = __word(program) > 0
+    __drop(place)
+    __drop(program)
+    var done = false
+    if wanted {
+        __win(__CoInitializeEx, 0, 2, 0, 0)
+        __store(__CALL + 32, __PLACE)
+        if __winFour(__CoCreateInstance, __winKind(__ABOUT, 136193), 0, 1, __winKind(__ABOUT + 16, 136441), 5) == 0 {
+            let link = __word(__PLACE)
+            // SetPath, then the file in which the link stands
+            if __winMethod(link, 20, __WIDE_MORE, 0) == 0 && __winMethod(link, 0, __winKind(__ABOUT, 267), __PLACE) == 0 {
+                let file = __word(__PLACE)
+                done = __winMethod(file, 6, __WIDE, 1) == 0
+                __winMethod(file, 2, 0, 0)
+            }
+            __winMethod(link, 2, 0, 0)
+        }
+    }
+    __win(__SHChangeNotify, 134217728, 0, 0, 0)
+    return done
+}

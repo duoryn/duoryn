@@ -551,5 +551,9 @@ fn holdsFunction(id: Int) -> Bool uses workspace {
     return constantNamed(id) != 0 && kind(workGet(constantNamed(id) + 4)) == 10
 }
 
-// The same for a field: route.handle(request) calls what lies in the field.
-fn fieldWithFunction(t: Int, name: Int) -> Bool uses workspace { return kind(t) == 3 && hasField(t, name) && kind(typeOfField(t, name)) == 10 }
+// The same for a field: route.handle(request) calls what lies in the field. Several functions of this name can have given
+// the call the name of one of them, while a field keeps the plain one.
+fn fieldWithFunction(t: Int, name: Int) -> Bool uses workspace {
+    let plain = plainName(name)
+    return kind(t) == 3 && hasField(t, plain) && kind(typeOfField(t, plain)) == 10
+}

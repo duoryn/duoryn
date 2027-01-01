@@ -1,0 +1,50 @@
+/// Letters from the keyboard and from the serial port.
+
+// The keys by their number, for an American keyboard, and the same with shift. A blank stands for none.
+private const PLAIN = "  1234567890-=\b qwertyuiop[]\n asdfghjkl;'` \\zxcvbnm,./ *  "
+private const SHIFTED = "  !@#$%^&*()_+\b QWERTYUIOP{}\n ASDFGHJKL:\"~ |ZXCVBNM<>? *  "
+private const BLANK_KEY = 57
+
+private var isShifted = false
+
+/// What has been typed since the last time
+fn typed() -> Bytes uses machine, workspace {
+    var letters = bytes(0)
+    while portRead(0x64, 1) % 2 == 1 {
+        let key = portRead(0x60, 1)
+        // 128 more when a key is let go
+        if key % 128 == 42 || key % 128 == 54 { isShifted = key < 128 } else if key == BLANK_KEY { letters += bytes(1, 32) } else if key < PLAIN.len {
+            let letter = (if isShifted { SHIFTED } else { PLAIN }).asBytes()[key]
+            if letter != 32 { letters += bytes(1, letter) }
+        }
+    }
+    return letters
+}
+
+/// The bytes that wait at the serial port. Its end of a line is a carriage return, and some send 127 to delete.
+fn received() -> Bytes uses machine {
+    var letters = bytes(0)
+    while portRead(0x3FD, 1) % 2 == 1 {
+        let letter = portRead(0x3F8, 1)
+        letters += bytes(1, if letter == 13 { 10 } else if letter == 127 { 8 } else { letter })
+    }
+    return letters
+}
+
+private var line: Text = ""
+
+/// What somebody is writing and has not sent yet
+fn written() -> Text uses workspace { return line }
+
+/// Show another line behind the prompt.
+fn rewrite(text: Text) uses console, workspace {
+    writeBytes(("\r" + " ".repeat(line.len + 2) + "\r> " + text).asBytes())
+    line = text
+}
+
+/// Print whole lines of a program above the line that somebody is writing.
+fn printAbove(data: Bytes) uses console, workspace {
+    if data.len == 0 { return }
+    let end = if data[data.len - 1] == 10 { "" } else { "\n" }
+    writeBytes(("\r" + " ".repeat(line.len + 2) + "\r").asBytes() + data + (end + "> " + line).asBytes())
+}

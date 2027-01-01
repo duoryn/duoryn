@@ -1,0 +1,148 @@
+// Records and enums with type parameters, as programs use them: a queue by priority, a cache,
+// a tree and a history.
+// The program is a test: duoryn test tests/types.duo
+record Queue<T> { items: List<T> = [], before: fn(T, T) -> Bool }
+
+fn add<T>(queue: Queue<T>, value: T) -> Queue<T> {
+    var next = queue
+    next.items.push(value)
+    var i = next.items.len - 1
+    while i > 0 && next.before(value, next.items[(i - 1) / 2]) {
+        next.items[i] = next.items[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    next.items[i] = value
+    return next
+}
+
+fn first<T>(queue: Queue<T>) -> Option<T> { return if queue.items.len == 0 { None } else { Some(queue.items[0]) } }
+
+fn rest<T>(queue: Queue<T>) -> Queue<T> {
+    var next = queue
+    let last = next.items[next.items.len - 1]
+    next.items.dropLast()
+    if next.items.len == 0 { return next }
+    var i = 0
+    while 2 * i + 1 < next.items.len {
+        var child = 2 * i + 1
+        if child + 1 < next.items.len && next.before(next.items[child + 1], next.items[child]) { child += 1 }
+        if !next.before(next.items[child], last) { break }
+        next.items[i] = next.items[child]
+        i = child
+    }
+    next.items[i] = last
+    return next
+}
+
+record Cache<V> { entries: Map<Text, V> = emptyMap(), most: Int = 2 }
+record Found<V> { cache: Cache<V>, value: Option<V> }
+
+fn look<V>(cache: Cache<V>, key: Text) -> Found<V> {
+    var next = cache
+    let value = cache.entries.get(key)
+    match value {
+        Some(own) {
+            next.entries.remove(key)
+            next.entries[key] = own
+        }
+        None {}
+    }
+    return Found { cache: next, value: value }
+}
+
+fn keep<V>(cache: Cache<V>, key: Text, value: V) -> Cache<V> {
+    var next = cache
+    next.entries.remove(key)
+    next.entries[key] = value
+    if next.entries.len > next.most { next.entries.remove(next.entries.keys()[0]) }
+    return next
+}
+
+record Pair<A, B> { first: A, second: B }
+
+enum Tree<K, V> as "kind" {
+    Leaf as "-"
+    Node(left: Tree<K, V>, entry: Pair<K, V>, right: Tree<K, V> as "other")
+}
+
+fn put<K, V>(tree: Tree<K, V>, key: K, value: V, before: fn(K, K) -> Bool) -> Tree<K, V> {
+    let entry = Pair { first: key, second: value }
+    return match tree {
+        Leaf { Tree.Node(Tree.Leaf, entry, Tree.Leaf) }
+        Node(left, own, right) {
+            if before(key, own.first) { Tree.Node(put(left, key, value, before), own, right) }
+            else if before(own.first, key) { Tree.Node(left, own, put(right, key, value, before)) }
+            else { Tree.Node(left, entry, right) }
+        }
+    }
+}
+
+fn entries<K, V>(tree: Tree<K, V>) -> List<Pair<K, V>> {
+    return match tree { Leaf { [] } Node(left, own, right) { entries(left) + [own] + entries(right) } }
+}
+
+record History<S> { past: List<S> = [], now: S, future: List<S> = [] }
+
+fn change<S>(history: History<S>, step: fn(S) -> S) -> History<S> {
+    return History { past: history.past.push(history.now), now: step(history.now) }
+}
+
+fn undo<S>(history: History<S>) -> History<S> {
+    if history.past.len == 0 { return history }
+    return History { past: history.past.slice(0, history.past.len - 1), now: history.past[history.past.len - 1], future: history.future.push(history.now) }
+}
+
+record Point { x: Int, y: Int }
+
+const EMPTY: Cache<Int> = Cache<Int> {}
+
+test "a queue by priority" {
+    var numbers = Queue<Int> { before: (a, b) => a < b }
+    for i in 0..500 { numbers = numbers.add(i * 7919 % 1009) }
+    var sorted = emptyList<Int>()
+    while numbers.items.len > 0 {
+        sorted.push(numbers.first().getOr(-1))
+        numbers = numbers.rest()
+    }
+    assert(sorted.len == 500 && sorted == sorted.sorted())
+    let jobs = Queue<Pair<Int, Text>> { before: (a, b) => a.first < b.first }.add(Pair { first: 2, second: "b" })
+    assert(jobs.add(Pair { first: 1, second: "a" }).first() == Some(Pair { first: 1, second: "a" }))
+}
+
+test "a cache" {
+    let cache = EMPTY.keep("a", 1).keep("b", 2)
+    let found = cache.look("a")
+    assert(found.value == Some(1) && cache.look("c").value == None)
+    assert(found.cache.keep("c", 3).entries.keys() == ["a", "c"])
+    assert(cache.entries.keys() == ["a", "b"] && EMPTY.entries.len == 0)
+    assert(Cache<List<Point>> { most: 1 }.keep("a", [Point { x: 1, y: 2 }]).look("a").value.getOr([])[0].y == 2)
+}
+
+test "a tree" {
+    var tree = Tree<Text, Int>.Leaf
+    for i, word in ["m", "c", "x", "c"] { tree = tree.put(word, i, (a, b) => a < b) }
+    assert(tree.entries().map(entry => entry.first + intText(entry.second)) == ["c3", "m0", "x2"])
+    assert(fromJson<Tree<Text, Int>>(toJson(tree)) == Ok(tree) && tree != Tree.Leaf)
+    assert(toJson(Tree<Int, Bool>.Leaf) == "{\"kind\":\"-\"}")
+    let other: Tree<Int, Point> = Tree.Node(left: Tree.Leaf, entry: Pair { first: 1, second: Point { x: 3, y: 4 } }, right: Tree.Leaf)
+    match other {
+        Node(_, entry, _) { assert(entry.second.x == 3) }
+        Leaf { assert(false) }
+    }
+}
+
+test "a history" {
+    var drawing = History { now: [Point { x: 0, y: 0 }] }
+    for i in 1..5 { drawing = drawing.change(points => points.push(Point { x: i, y: i * i })) }
+    let before = drawing
+    drawing = drawing.undo().undo()
+    drawing.now[0].x = 9
+    assert(toJson(drawing.now) == "[{\"x\":9,\"y\":0},{\"x\":1,\"y\":1},{\"x\":2,\"y\":4}]")
+    assert(before.now.len == 5 && before.now[0].x == 0 && drawing.future.len == 2)
+}
+
+test "random values" (pair: Pair<Int, Option<Text>>, tree: Tree<Int, Bool>, cache: Cache<Point>) {
+    assert(fromJson<Pair<Int, Option<Text>>>(toJson(pair)) == Ok(pair))
+    assert(fromJson<Tree<Int, Bool>>(toJson(tree)) == Ok(tree))
+    assert(fromJson<Cache<Point>>(toJson(cache)) == Ok(cache))
+}

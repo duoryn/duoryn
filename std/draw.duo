@@ -1,0 +1,1427 @@
+use font
+use math
+use unicode
+
+/// Pictures from shapes: boxes with round corners, borders, gradients and shadows, paths
+/// as in SVG files, and texts. A program describes the whole picture each time. The
+/// painter compares it with the one before and draws only the places that differ.
+///
+/// A part of a picture in pixels.
+record Area { x: Int, y: Int, width: Int, height: Int }
+
+/// A rectangle in points, of which a fine screen has several pixels.
+record Frame { x: Float, y: Float, width: Float, height: Float }
+
+/// Where a text stands in its box.
+enum Align { Left Center Right }
+
+/// Which way a line of text runs. `ByText` goes by its first letter, which is right for a
+/// whole paragraph. For its other lines take `flowOf` of the paragraph.
+enum Flow { ByText ToRight ToLeft }
+
+/// Colors that change from one to the next, or a plain one:
+/// `Paint { colors: [red, yellow, green], angle: 90.0 }`.
+record Paint {
+    colors: List<Int>
+    /// Where each of them stands, from 0.0 to 1.0. Without it all are equally far apart.
+    at: List<Float> = []
+    /// Where they go in degrees: 0 is up, 90 to the right and 180 down.
+    angle: Float = 180.0
+    /// From one place outwards in all directions instead. The place counts in parts of the
+    /// box, and so does how far the last color is away. 0 reaches the corner far away.
+    round: Bool = false
+    x: Float = 0.5
+    y: Float = 0.5
+    wide: Float = 0.0
+    high: Float = 0.0
+}
+
+/// Something in a picture. Leave out what it does not have. Colors come from `rgb`.
+record Shape {
+    x: Float = 0.0
+    y: Float = 0.0
+    width: Float = 0.0
+    height: Float = 0.0
+    /// How round the corners are, or each of them: upper left, upper right, lower right and
+    /// lower left. None is larger than half of the box.
+    radius: Float = 0.0
+    corners: List<Float> = []
+    /// What fills the box. With a second color it changes from top to bottom, or from left
+    /// to right with `across`.
+    color: Int = 0
+    until: Int = 0
+    across: Bool = false
+    /// More of them on top of that, each over the one before.
+    paints: List<Paint> = []
+    /// The line around the box, inside of it, or the line along a path.
+    line: Float = 0.0
+    lineColor: Int = 0
+    /// How far a shadow reaches, how far below the box and to the right of it it lies, and
+    /// how much larger than the box it is. With `inside` it falls into the box, from the inner
+    /// edge of its line on. Without reach it has a sharp edge.
+    shadow: Float = 0.0
+    shadowColor: Int = 1073741824
+    drop: Float = 0.0
+    side: Float = 0.0
+    spread: Float = 0.0
+    inside: Bool = false
+    /// A picture that fills the box. What goes beyond its form is cut on both sides, so that
+    /// nothing gets distorted.
+    image: Image = NO_IMAGE
+    /// Several shapes as one. Their places are those of the whole picture, or of the
+    /// `drawing` of the module `ui`.
+    shapes: List<Shape> = []
+    /// How much the `image` or the `shapes` as a whole cover what lies below.
+    solid: Float = 1.0
+    /// A path in the form of SVG, such as "M4 12 L10 18 L20 6". Its points count from x and
+    /// y, `zoom` times as large. `color` fills it, and a `line` follows it.
+    path: Text = ""
+    zoom: Float = 1.0
+    /// One line of text, in the middle of the height.
+    text: Text = ""
+    size: Float = 14.0
+    ink: Int = 4278190080
+    align: Align = Align.Left
+    flow: Flow = Flow.ByText
+    /// The number of a font of the painter.
+    font: Int = 0
+    /// Draw only what lies in this frame.
+    within: Option<Frame> = None
+}
+
+/// A picture from `imageOf` or from `readPng` in the module `png`. Each level has half the
+/// size of the one before, for small copies. The colors are multiplied by how solid they are.
+record Image { width: Int, height: Int, levels: List<Bytes> }
+
+private const NO_IMAGE: Image = Image { width: 0, height: 0, levels: [] }
+
+/// A picture from pixels of 4 bytes: blue, green, red and how solid it is.
+fn imageOf(width: Int, height: Int, pixels: Bytes) -> Result<Image> {
+    if width < 1 || height < 1 || pixels.len != 4 * width * height { return Err("expected " + intText(4 * width * height) + " bytes for a picture of this size, found " + intText(pixels.len)) }
+    var data = pixels
+    for i in 0..width * height {
+        let c = data.numberAt(4 * i, 4)
+        let solid = shiftRight(c, 24)
+        if solid < 255 { data.putNumber(4 * i, 4, bitOr(shiftLeft(solid, 24), bitOr(bitAnd(shiftRight(bitAnd(c, PAIR) * (solid + 1), 8), PAIR), bitAnd(shiftRight(bitAnd(c, 65280) * (solid + 1), 8), 65280)))) }
+    }
+    var levels = [data]
+    var w = width
+    var h = height
+    while w > 1 && h > 1 {
+        let last = levels[levels.len - 1]
+        let wide = w
+        w = w / 2
+        h = h / 2
+        var next = bytes(4 * w * h)
+        for y in 0..h {
+            for x in 0..w {
+                let at = 4 * (2 * y * wide + 2 * x)
+                var a = 131074
+                var b = 131074
+                for c in [last.numberAt(at, 4), last.numberAt(at + 4, 4), last.numberAt(at + 4 * wide, 4), last.numberAt(at + 4 * wide + 4, 4)] {
+                    a += bitAnd(c, PAIR)
+                    b += bitAnd(shiftRight(c, 8), PAIR)
+                }
+                next.putNumber(4 * (y * w + x), 4, bitOr(bitAnd(shiftRight(a, 2), PAIR), shiftLeft(bitAnd(shiftRight(b, 2), PAIR), 8)))
+            }
+        }
+        levels.push(next)
+    }
+    return Ok(Image { width: width, height: height, levels: levels })
+}
+
+/// The color of one pixel of a picture, as `rgb` gives it. Where something shines through,
+/// red, green and blue are already as much darker as they cover less.
+fn colorAt(image: Image, x: Int, y: Int) -> Int { return image.levels[0].numberAt(4 * (y * image.width + x), 4) }
+
+// Two of the four bytes of a pixel, with room between them.
+private const PAIR = 16711935
+
+/// Draws shapes into pixels of 4 bytes: blue, green, red and 255.
+record Painter {
+    width: Int
+    height: Int
+    /// Pixels for each point.
+    scale: Float = 1.0
+    /// The first font is the usual one. Characters that it does not have come from `spare`.
+    fonts: List<Font> = []
+    spare: List<Font> = []
+    /// The color where no shape is.
+    back: Int = 4294967295
+    pixels: Bytes = bytes(0)
+    /// What `paint` has changed in the pixels.
+    changed: List<Area> = []
+    shown: List<Shape> = []
+    masks: Map<Text, Mask> = emptyMap()
+    glyphs: Map<Int, Mask> = emptyMap()
+    /// How many bytes of drawn letters and paths to keep.
+    keeps: Int = 16777216
+    kept: Int = 0
+}
+
+/// How much of each pixel something covers, from 0 to 255, and where it starts.
+record Mask { x: Int, y: Int, width: Int, height: Int, cover: Bytes }
+
+/// A color of red, green and blue from 0 to 255. Anything outside is taken as the nearer end.
+fn rgb(red: Int, green: Int, blue: Int) -> Int { return 4278190080 + 65536 * max(0, min(255, red)) + 256 * max(0, min(255, green)) + max(0, min(255, blue)) }
+
+/// The same color, of which only this part from 0.0 to 1.0 covers what lies below.
+fn faded(color: Int, part: Float) -> Int {
+    return bitAnd(color, 16777215) + 16777216 * (toFloat(shiftRight(color, 24)) * max(0.0, min(1.0, part)) + 0.5).toInt()
+}
+
+/// A color between two others, at 0.0 the first and at 1.0 the second one.
+fn blended(from: Int, to: Int, part: Float) -> Int {
+    let n = (max(0.0, min(1.0, part)) * 256.0).toInt()
+    var out = 0
+    for i in 0..4 {
+        let a = bitAnd(shiftRight(from, 8 * i), 255)
+        let b = bitAnd(shiftRight(to, 8 * i), 255)
+        out += shiftLeft((a * (256 - n) + b * n + 128) / 256, 8 * i)
+    }
+    return out
+}
+
+/// Another size of the picture. Everything is new then.
+fn resized(before: Painter, width: Int, height: Int) -> Painter {
+    var p = before
+    p.width = width
+    p.height = height
+    p.pixels = bytes(0)
+    p.shown = []
+    return p
+}
+
+private const TILE = 64
+
+/// Draw these shapes, the last one on top. `painter.changed` then tells which parts of
+/// `painter.pixels` are new.
+fn paint(before: Painter, shapes: List<Shape>) -> Painter {
+    var p = before
+    let across = (p.width + TILE - 1) / TILE
+    let down = (p.height + TILE - 1) / TILE
+    // Everything is drawn in tiles. Those under a shape that is new, other or gone change.
+    var tiles = bytes(across * down)
+    if p.pixels.len != 4 * p.width * p.height {
+        p.pixels = bytes(4 * p.width * p.height, 255)
+        tiles = bytes(across * down, 1)
+    } else {
+        // Shapes that come in between or go move all later ones, so both ends count.
+        var same = 0
+        while same < shapes.len && same < p.shown.len && shapes[same] == p.shown[same] { same += 1 }
+        var end = 0
+        while end < shapes.len - same && end < p.shown.len - same && shapes[shapes.len - 1 - end] == p.shown[p.shown.len - 1 - end] { end += 1 }
+        let equal = shapes.len == p.shown.len
+        for i in same..shapes.len - end { if !equal || shapes[i] != p.shown[i] { tiles = marked(tiles, across, p, shapes[i]) } }
+        for i in same..p.shown.len - end { if !equal || shapes[i] != p.shown[i] { tiles = marked(tiles, across, p, p.shown[i]) } }
+    }
+    p.shown = shapes
+    p.changed = []
+    if p.kept > p.keeps {
+        p.masks = emptyMap()
+        p.glyphs = emptyMap()
+        p.kept = 0
+    }
+    // Rows of tiles side by side, and then equal rows below each other, are one area.
+    for row in 0..down {
+        var from = 0
+        while from < across {
+            if tiles[row * across + from] == 0 {
+                from += 1
+                continue
+            }
+            var to = from
+            while to < across && tiles[row * across + to] == 1 { to += 1 }
+            var until = row
+            while until < down && allMarked(tiles, until * across + from, to - from) {
+                for i in from..to { tiles[until * across + i] = 0 }
+                until += 1
+            }
+            p.changed.push(Area { x: TILE * from, y: TILE * row, width: min(p.width, TILE * to) - TILE * from, height: min(p.height, TILE * until) - TILE * row })
+            from = to
+        }
+    }
+    let reaches = shapes.map(s => reach(p, s))
+    for area in p.changed {
+        let box = Box { left: area.x, top: area.y, right: area.x + area.width, bottom: area.y + area.height }
+        // A solid box over all of it hides what comes before.
+        var first = shapes.len - 1
+        while first >= 0 && !hides(p, shapes[first], box) { first -= 1 }
+        if first < 0 { p = drawn(p, Shape { width: toFloat(p.width) / p.scale, height: toFloat(p.height) / p.scale, color: p.back }, box) }
+        for i in max(0, first)..shapes.len {
+            let part = common(box, reaches[i])
+            if part.left < part.right && part.top < part.bottom { p = drawn(p, shapes[i], part) }
+        }
+    }
+    return p
+}
+
+private fn hides(p: Painter, s: Shape, box: Box) -> Bool {
+    if s.radius > 0.0 || s.path != "" || s.corners.len > 0 || s.shapes.len > 0 || s.within != None || shiftRight(s.color, 24) < 255 || s.until != 0 && shiftRight(s.until, 24) < 255 { return false }
+    return s.x * p.scale <= toFloat(box.left) && s.y * p.scale <= toFloat(box.top) && (s.x + s.width) * p.scale >= toFloat(box.right) && (s.y + s.height) * p.scale >= toFloat(box.bottom)
+}
+
+private fn allMarked(tiles: Bytes, from: Int, count: Int) -> Bool {
+    for i in 0..count { if tiles[from + i] == 0 { return false } }
+    return true
+}
+
+// A part of the picture with its first and the first pixel behind it.
+private record Box { left: Int, top: Int, right: Int, bottom: Int }
+
+private fn common(a: Box, b: Box) -> Box {
+    return Box { left: max(a.left, b.left), top: max(a.top, b.top), right: min(a.right, b.right), bottom: min(a.bottom, b.bottom) }
+}
+
+private fn pixelBox(x: Float, y: Float, width: Float, height: Float) -> Box {
+    return Box { left: x.floor().toInt(), top: y.floor().toInt(), right: (x + width).ceil().toInt(), bottom: (y + height).ceil().toInt() }
+}
+
+// Where a shape can change pixels.
+private fn reach(p: Painter, s: Shape) -> Box {
+    if s.shapes.len > 0 {
+        var all = reach(p, s.shapes[0])
+        for one in s.shapes {
+            let part = reach(p, one)
+            if part.left < part.right && part.top < part.bottom { all = if all.left < all.right && all.top < all.bottom { Box { left: min(all.left, part.left), top: min(all.top, part.top), right: max(all.right, part.right), bottom: max(all.bottom, part.bottom) } } else { part } }
+        }
+        return all
+    }
+    var x = s.x
+    var y = s.y
+    var width = s.width
+    var height = s.height
+    if s.path != "" {
+        // A path may leave its box, so its points tell.
+        let points = pathPoints(s.path)
+        var low = [1.0e9, 1.0e9]
+        var high = [-1.0e9, -1.0e9]
+        for i in 0..points.len {
+            low[i % 2] = min(low[i % 2], points[i])
+            high[i % 2] = max(high[i % 2], points[i])
+        }
+        if points.len == 0 { return Box { left: 0, top: 0, right: 0, bottom: 0 } }
+        x = s.x + low[0] * s.zoom - s.line
+        y = s.y + low[1] * s.zoom - s.line
+        width = (high[0] - low[0]) * s.zoom + 2.0 * s.line
+        height = (high[1] - low[1]) * s.zoom + 2.0 * s.line
+    } else if s.text != "" {
+        // Letters may stand out by their own size.
+        let long = if width > 0.0 { width } else { toFloat(s.text.len) * s.size }
+        x = x - s.size
+        y = y - s.size
+        width = long + 2.0 * s.size
+        height = height + 2.0 * s.size
+    }
+    let more = if s.inside { 0.0 } else { s.shadow + max(s.drop.abs(), s.side.abs()) + max(0.0, s.spread) }
+    let k = p.scale
+    var out = pixelBox((x - more) * k - 1.0, (y - more) * k - 1.0, (width + 2.0 * more) * k + 2.0, (height + 2.0 * more) * k + 2.0)
+    match s.within {
+        Some(f) { out = common(out, pixelBox(f.x * k, f.y * k, f.width * k, f.height * k)) }
+        None {}
+    }
+    return common(out, Box { left: 0, top: 0, right: p.width, bottom: p.height })
+}
+
+private fn marked(before: Bytes, across: Int, p: Painter, s: Shape) -> Bytes {
+    var tiles = before
+    let box = reach(p, s)
+    if box.left >= box.right || box.top >= box.bottom { return tiles }
+    for row in box.top / TILE..(box.bottom - 1) / TILE + 1 {
+        for column in box.left / TILE..(box.right - 1) / TILE + 1 { tiles[row * across + column] = 1 }
+    }
+    return tiles
+}
+
+private fn drawn(before: Painter, s: Shape, box: Box) -> Painter {
+    var p = before
+    let k = p.scale
+    if s.path != "" { return drawnPath(p, s, box) }
+    if s.shapes.len > 0 { return drawnTogether(p, s, box) }
+    if s.corners.len == 4 {
+        // Each quarter of the box is that of one with equal corners.
+        var one = s
+        one.corners = []
+        let middle = [((s.x + s.width / 2.0) * k).round().toInt(), ((s.y + s.height / 2.0) * k).round().toInt()]
+        for i in 0..4 {
+            one.radius = s.corners[i]
+            let right = i == 1 || i == 2
+            let quarter = Box { left: if right { max(box.left, middle[0]) } else { box.left }, top: if i > 1 { max(box.top, middle[1]) } else { box.top }, right: if right { box.right } else { min(box.right, middle[0]) }, bottom: if i > 1 { box.bottom } else { min(box.bottom, middle[1]) } }
+            if quarter.left < quarter.right && quarter.top < quarter.bottom { p = drawn(p, one, quarter) }
+        }
+        return p
+    }
+    let x = s.x * k
+    let y = s.y * k
+    let width = s.width * k
+    let height = s.height * k
+    let radius = min(s.radius * k, min(width, height) / 2.0)
+    let more = s.spread * k
+    let whole = Form { x: x, y: y, width: width, height: height, radius: radius }
+    let casts = shiftRight(s.shadowColor, 24) > 0 && (s.shadow > 0.0 || more > 0.0 || s.drop != 0.0 || s.side != 0.0)
+    if casts && !s.inside {
+        let form = Form { x: x + s.side * k - more, y: y + s.drop * k - more, width: width + 2.0 * more, height: height + 2.0 * more, radius: if s.shadow > 0.0 { max(radius + more, s.shadow * k / 2.0) } else { max(0.0, radius + more) }, soft: s.shadow * k }
+        // Nobody sees the shadow below a solid box, so only what lies around it is drawn.
+        let solid = shiftRight(s.color, 24) == 255 && (s.until == 0 || shiftRight(s.until, 24) == 255)
+        let left = (x + radius).ceil().toInt()
+        let top = (y + radius).ceil().toInt()
+        let hidden = if solid { common(box, Box { left: left, top: top, right: max(left, (x + width - radius).floor().toInt()), bottom: max(top, (y + height - radius).floor().toInt()) }) } else { Box { left: 0, top: 0, right: 0, bottom: 0 } }
+        if hidden.left < hidden.right && hidden.top < hidden.bottom {
+            for part in [Box { left: box.left, top: box.top, right: box.right, bottom: hidden.top }, Box { left: box.left, top: hidden.bottom, right: box.right, bottom: box.bottom }, Box { left: box.left, top: hidden.top, right: hidden.left, bottom: hidden.bottom }, Box { left: hidden.right, top: hidden.top, right: box.right, bottom: hidden.bottom }] { p.pixels = covered(p.pixels, p.width, part, form, s.shadowColor, 0, false) }
+        } else if solid { p.pixels = covered(p.pixels, p.width, box, form, s.shadowColor, 0, false) } else {
+            // Through a clear box nobody sees its own shadow.
+            p.pixels = between(p.pixels, p.width, box, form, whole, s.shadowColor)
+        }
+    }
+    if s.color != 0 || s.until != 0 { p.pixels = covered(p.pixels, p.width, box, whole, s.color, s.until, s.across) }
+    for paint in s.paints { p.pixels = painted(p.pixels, p.width, box, whole, paint) }
+    if s.image.levels.len > 0 && width > 0.0 && height > 0.0 { p.pixels = pictured(p.pixels, p.width, box, whole, s.image, s.solid) }
+    if casts && s.inside {
+        let edge = s.line * k
+        let inner = Form { x: x + edge, y: y + edge, width: max(0.0, width - 2.0 * edge), height: max(0.0, height - 2.0 * edge), radius: max(0.0, radius - edge) }
+        let hole = Form { x: inner.x + s.side * k + more, y: inner.y + s.drop * k + more, width: max(0.0, inner.width - 2.0 * more), height: max(0.0, inner.height - 2.0 * more), radius: if s.shadow > 0.0 { max(inner.radius, s.shadow * k / 2.0) } else { max(0.0, inner.radius - more) }, soft: s.shadow * k }
+        p.pixels = between(p.pixels, p.width, box, inner, hole, s.shadowColor)
+    }
+    if s.line > 0.0 && s.lineColor != 0 { p.pixels = covered(p.pixels, p.width, box, Form { x: x, y: y, width: width, height: height, radius: radius, line: s.line * k }, s.lineColor, 0, false) }
+    return if s.text == "" { p } else { drawnText(p, s, box) }
+}
+
+// A box with round corners as a whole, only its border, or soft at its edge.
+private record Form { x: Float, y: Float, width: Float, height: Float, radius: Float, line: Float = 0.0, soft: Float = 0.0 }
+
+// How much of a pixel lies in the form, for a distance to its edge, below 0 inside.
+private fn part(distance: Float, line: Float, soft: Float) -> Float {
+    if soft > 0.0 {
+        if distance <= -soft { return 1.0 }
+        if distance >= soft { return 0.0 }
+        let t = 0.5 - distance / (2.0 * soft)
+        return t * t * (3.0 - 2.0 * t)
+    }
+    let outer = if distance <= -0.5 { 1.0 } else if distance >= 0.5 { 0.0 } else { 0.5 - distance }
+    if line <= 0.0 { return outer }
+    let inner = distance + line
+    return outer - (if inner <= -0.5 { 1.0 } else if inner >= 0.5 { 0.0 } else { 0.5 - inner })
+}
+
+// Red, green and blue of a color with room between them, so that one multiplication does
+// all three.
+private const LANES = 1095233372415
+private fn lanes(color: Int) -> Int { return bitAnd(bitOr(color, shiftLeft(bitAnd(color, 65280), 24)), LANES) }
+
+// A pixel with this much of a color on top, from 0 to 256.
+private fn onTop(below: Int, color: Int, much: Int) -> Int {
+    let mixed = bitAnd(shiftRight(lanes(below) * (256 - much) + color * much, 8), LANES)
+    return bitOr(bitAnd(mixed, 16711935), bitOr(shiftRight(mixed, 24), 4278190080))
+}
+
+private fn covered(before: Bytes, stride: Int, box: Box, f: Form, color: Int, until: Int, across: Bool) -> Bytes {
+    var pixels = before
+    let halfWidth = f.width / 2.0
+    let halfHeight = f.height / 2.0
+    let centerX = f.x + halfWidth
+    let centerY = f.y + halfHeight
+    // Between these columns a row has the same cover everywhere.
+    let edge = f.radius + max(f.line, f.soft) + 1.0
+    let from = min(box.right, max(box.left, (f.x + edge).ceil().toInt()))
+    let to = max(from, min(box.right, (f.x + f.width - edge).floor().toInt()))
+    // The colors of a whole row, which stay the same while they do not change downwards.
+    var row = bytes(0)
+    var rowColor = 0
+    for y in box.top..box.bottom {
+        let deepY = (toFloat(y) + 0.5 - centerY).abs() - halfHeight + f.radius
+        if deepY - f.radius > f.soft + 0.5 { continue }
+        let shade = if until == 0 || across { color } else { blended(color, until, (toFloat(y) + 0.5 - f.y) / f.height) }
+        var ink = lanes(shade)
+        var solid = shiftRight(shade, 24) + 1
+        var x = box.left
+        while x < box.right {
+            if x == from && to > from {
+                let much = part(deepY - f.radius, f.line, f.soft)
+                let at = 4 * (y * stride + x)
+                x = to
+                if much <= 0.0 { continue }
+                if across && row.len == 0 {
+                    row = bytes(4 * (to - from))
+                    for i in 0..to - from { row.putNumber(4 * i, 4, blended(color, until, (toFloat(from + i) + 0.5 - f.x) / f.width)) }
+                }
+                if much >= 1.0 && shiftRight(shade, 24) == 255 && (!across || shiftRight(until, 24) == 255) {
+                    if row.len == 0 || !across && rowColor != shade {
+                        row = plainRow(4 * (to - from), shade)
+                        rowColor = shade
+                    }
+                    pixels.put(at, row)
+                } else if across {
+                    for i in 0..to - from {
+                        let here = row.numberAt(4 * i, 4)
+                        pixels.putNumber(at + 4 * i, 4, onTop(pixels.numberAt(at + 4 * i, 4), lanes(here), (much * toFloat(shiftRight(here, 24) + 1)).toInt()))
+                    }
+                } else { pixels = tinted(pixels, at, to - from, ink, (much * toFloat(solid)).toInt()) }
+                continue
+            }
+            let deepX = (toFloat(x) + 0.5 - centerX).abs() - halfWidth + f.radius
+            let distance = if deepX > 0.0 && deepY > 0.0 { (deepX * deepX + deepY * deepY).sqrt() } else if deepX > deepY { deepX } else { deepY }
+            if across {
+                let here = blended(color, until, (toFloat(x) + 0.5 - f.x) / f.width)
+                ink = lanes(here)
+                solid = shiftRight(here, 24) + 1
+            }
+            let much = (part(distance - f.radius, f.line, f.soft) * toFloat(solid)).toInt()
+            if much > 0 {
+                let at = 4 * (y * stride + x)
+                pixels.putNumber(at, 4, onTop(pixels.numberAt(at, 4), ink, much))
+            }
+            x += 1
+        }
+    }
+    return pixels
+}
+
+// A picture over the whole form, each pixel mixed from the four that lie around its place.
+private fn pictured(before: Bytes, stride: Int, box: Box, f: Form, image: Image, solid: Float) -> Bytes {
+    var pixels = before
+    var step = min(toFloat(image.width) / f.width, toFloat(image.height) / f.height)
+    var level = 0
+    while step >= 2.0 && level < image.levels.len - 1 {
+        step /= 2.0
+        level += 1
+    }
+    let data = image.levels[level]
+    let wide = shiftRight(image.width, level)
+    let high = shiftRight(image.height, level)
+    let whole = (max(0.0, min(1.0, solid)) * 256.0).toInt()
+    for y in max(box.top, f.y.floor().toInt())..min(box.bottom, (f.y + f.height).ceil().toInt()) {
+        let v = ((toFloat(y) + 0.5 - f.y - f.height / 2.0) * step + toFloat(high) / 2.0 - 0.5) * 256.0
+        let down = max(0, min(256 * (high - 1), v.floor().toInt()))
+        let top = 4 * wide * (down / 256)
+        let under = 4 * wide * min(high - 1, down / 256 + 1)
+        for x in max(box.left, f.x.floor().toInt())..min(box.right, (f.x + f.width).ceil().toInt()) {
+            let much = (part(far(f, x, y), 0.0, 0.0) * toFloat(whole)).toInt()
+            if much == 0 { continue }
+            let u = ((toFloat(x) + 0.5 - f.x - f.width / 2.0) * step + toFloat(wide) / 2.0 - 0.5) * 256.0
+            let right = max(0, min(256 * (wide - 1), u.floor().toInt()))
+            let first = 4 * (right / 256)
+            let second = 4 * min(wide - 1, right / 256 + 1)
+            let c00 = data.numberAt(top + first, 4)
+            let c01 = data.numberAt(top + second, 4)
+            let c10 = data.numberAt(under + first, 4)
+            let c11 = data.numberAt(under + second, 4)
+            let a = mixed(mixed(bitAnd(c00, PAIR), bitAnd(c01, PAIR), right % 256), mixed(bitAnd(c10, PAIR), bitAnd(c11, PAIR), right % 256), down % 256) * much
+            let b = mixed(mixed(bitAnd(shiftRight(c00, 8), PAIR), bitAnd(shiftRight(c01, 8), PAIR), right % 256), mixed(bitAnd(shiftRight(c10, 8), PAIR), bitAnd(shiftRight(c11, 8), PAIR), right % 256), down % 256) * much
+            let covers = shiftRight(b, 24)
+            let less = 256 - covers - shiftRight(covers, 7)
+            let at = 4 * (y * stride + x)
+            let below = pixels.numberAt(at, 4)
+            let one = bitAnd(shiftRight(a, 8), PAIR) + bitAnd(shiftRight(bitAnd(below, PAIR) * less, 8), PAIR)
+            let two = bitAnd(shiftRight(b, 8), PAIR) + bitAnd(shiftRight(bitAnd(shiftRight(below, 8), PAIR) * less, 8), PAIR)
+            pixels.putNumber(at, 4, bitOr(4278190080, bitOr(one, shiftLeft(bitAnd(two, 255), 8))))
+        }
+    }
+    return pixels
+}
+
+private fn mixed(a: Int, b: Int, part: Int) -> Int { return bitAnd(shiftRight(a * (256 - part) + b * part, 8), PAIR) }
+
+// A color where the first form is and the second one is not, such as a shadow that falls into
+// a box through a soft hole, or one around a clear box.
+private fn between(before: Bytes, stride: Int, box: Box, f: Form, hole: Form, color: Int) -> Bytes {
+    var pixels = before
+    let ink = lanes(color)
+    let solid = toFloat(shiftRight(color, 24) + 1)
+    let edge = hole.soft + hole.radius + 1.0
+    let left = (hole.x + edge).ceil().toInt()
+    let right = (hole.x + hole.width - edge).floor().toInt()
+    for y in box.top..box.bottom {
+        let calm = toFloat(y) > hole.y + edge && toFloat(y) < hole.y + hole.height - edge
+        var x = box.left
+        while x < box.right {
+            if calm && x >= left && x < right {
+                x = right
+                continue
+            }
+            let much = part(far(f, x, y), 0.0, f.soft) * (1.0 - part(far(hole, x, y), 0.0, hole.soft)) * solid
+            if much >= 1.0 {
+                let at = 4 * (y * stride + x)
+                pixels.putNumber(at, 4, onTop(pixels.numberAt(at, 4), ink, much.toInt()))
+            }
+            x += 1
+        }
+    }
+    return pixels
+}
+
+// Shapes that cover what lies below as if they were one picture.
+private fn drawnTogether(before: Painter, s: Shape, box: Box) -> Painter {
+    var p = before
+    let long = 4 * (box.right - box.left)
+    let much = (max(0.0, min(1.0, s.solid)) * 256.0).round().toInt()
+    if much == 0 { return p }
+    var below = emptyList<Bytes>()
+    if much < 256 { for y in box.top..box.bottom { below.push(p.pixels.slice(4 * (y * p.width + box.left), 4 * (y * p.width + box.left) + long)) } }
+    for one in s.shapes {
+        let part = common(box, reach(p, one))
+        if part.left < part.right && part.top < part.bottom { p = drawn(p, one, part) }
+    }
+    for y in 0..below.len {
+        let from = 4 * ((box.top + y) * p.width + box.left)
+        for x in 0..long / 4 {
+            let old = below[y].numberAt(4 * x, 4)
+            let new = p.pixels.numberAt(from + 4 * x, 4)
+            if old != new { p.pixels.putNumber(from + 4 * x, 4, onTop(old, lanes(new), much)) }
+        }
+    }
+    return p
+}
+
+// The colors of a gradient in so many steps.
+private fn steps(paint: Paint, count: Int) -> List<Int> {
+    let colors = paint.colors
+    let last = colors.len - 1
+    var out = emptyList<Int>()
+    var next = 0
+    for i in 0..count {
+        let t = toFloat(i) / toFloat(count - 1)
+        while next <= last && placed(paint, next) <= t { next += 1 }
+        out.push(if next == 0 { colors[0] } else if next > last { colors[last] } else {
+            let from = placed(paint, next - 1)
+            blended(shown(colors[next - 1], colors[next]), shown(colors[next], colors[next - 1]), (t - from) / (placed(paint, next) - from))
+        })
+    }
+    return out
+}
+
+private fn placed(paint: Paint, i: Int) -> Float { return if paint.at.len == paint.colors.len { paint.at[i] } else { toFloat(i) / toFloat(max(1, paint.colors.len - 1)) } }
+
+// What is wholly clear has no color of its own, so it takes that of the other end.
+private fn shown(color: Int, other: Int) -> Int { return if shiftRight(color, 24) == 0 { bitAnd(other, 16777215) } else { color } }
+
+private fn painted(before: Bytes, stride: Int, box: Box, f: Form, paint: Paint) -> Bytes {
+    var pixels = before
+    if paint.colors.len == 0 || f.width <= 0.0 || f.height <= 0.0 { return pixels }
+    if paint.colors.len == 1 { return covered(pixels, stride, box, f, paint.colors[0], 0, false) }
+    let turn = paint.angle * pi() / 180.0
+    let long = (f.width * sin(turn)).abs() + (f.height * cos(turn)).abs()
+    let stepX = if paint.round { 1.0 / (f.width * (if paint.wide > 0.0 { paint.wide } else { max(paint.x, 1.0 - paint.x) * 2.0.sqrt() })) } else { sin(turn) / long }
+    let stepY = if paint.round { 1.0 / (f.height * (if paint.high > 0.0 { paint.high } else { max(paint.y, 1.0 - paint.y) * 2.0.sqrt() })) } else { 0.0 - cos(turn) / long }
+    let centerX = f.x + f.width * (if paint.round { paint.x } else { 0.5 })
+    let centerY = f.y + f.height * (if paint.round { paint.y } else { 0.5 })
+    let count = max(2, min(1024, (if paint.round { max(f.width, f.height) } else { long }).ceil().toInt()))
+    let colors = steps(paint, count)
+    let many = toFloat(count - 1)
+    let top = max(box.top, f.y.floor().toInt())
+    let bottom = min(box.bottom, (f.y + f.height).ceil().toInt())
+    for y in top..bottom {
+        let down = (toFloat(y) + 0.5 - centerY) * stepY
+        if !paint.round && stepX.abs() * f.width < 0.0001 {
+            // Straight up or down a whole row has one color.
+            pixels = covered(pixels, stride, Box { left: box.left, top: y, right: box.right, bottom: y + 1 }, f, colors[max(0, min(count - 1, ((down + 0.5) * many + 0.5).toInt()))], 0, false)
+            continue
+        }
+        let calm = toFloat(y) > f.y + f.radius && toFloat(y) < f.y + f.height - f.radius - 1.0
+        for x in max(box.left, f.x.floor().toInt())..min(box.right, (f.x + f.width).ceil().toInt()) {
+            let right = (toFloat(x) + 0.5 - centerX) * stepX
+            let t = if paint.round { (right * right + down * down).sqrt() } else { right + down + 0.5 }
+            let color = colors[max(0, min(count - 1, (t * many + 0.5).toInt()))]
+            let much = if calm && toFloat(x) > f.x && toFloat(x) < f.x + f.width - 1.0 { 1.0 } else { part(far(f, x, y), 0.0, 0.0) }
+            if much > 0.0 {
+                let at = 4 * (y * stride + x)
+                pixels.putNumber(at, 4, onTop(pixels.numberAt(at, 4), lanes(color), (much * toFloat(shiftRight(color, 24) + 1)).toInt()))
+            }
+        }
+    }
+    return pixels
+}
+
+// How far the middle of a pixel is from the edge of a form, below 0 inside.
+private fn far(f: Form, x: Int, y: Int) -> Float {
+    let deepX = (toFloat(x) + 0.5 - f.x - f.width / 2.0).abs() - f.width / 2.0 + f.radius
+    let deepY = (toFloat(y) + 0.5 - f.y - f.height / 2.0).abs() - f.height / 2.0 + f.radius
+    return (if deepX > 0.0 && deepY > 0.0 { (deepX * deepX + deepY * deepY).sqrt() } else { max(deepX, deepY) }) - f.radius
+}
+
+// Lay this much of a color, from 0 to 256, on so many pixels in a row, two at a time: one
+// number holds three of their six bytes with room between them.
+private const SIDES = 1095216660735
+private fn tinted(before: Bytes, from: Int, count: Int, ink: Int, much: Int) -> Bytes {
+    var pixels = before
+    let less = 256 - much
+    let first = bitOr(bitAnd(ink, 16711935), shiftLeft(bitAnd(ink, 255), 32)) * much
+    let green = shiftRight(ink, 32)
+    let second = (bitOr(bitOr(green, shiftLeft(green, 32)), bitAnd(ink, 16711680))) * much
+    for i in 0..count / 2 {
+        let at = from + 8 * i
+        let two = pixels.intAt(at)
+        let a = shiftRight(bitAnd(two, LANES) * less + first, 8)
+        let b = bitOr(bitAnd(shiftRight(two, 8), SIDES), bitAnd(shiftRight(two, 32), 16711680)) * less + second
+        pixels.putInt(at, bitOr(bitOr(bitAnd(a, LANES), bitAnd(b, 280375465148160)), bitOr(shiftLeft(bitAnd(b, 4278190080), 24), -72057589759737856)))
+    }
+    if count % 2 == 1 {
+        let at = from + 4 * (count - 1)
+        pixels.putNumber(at, 4, onTop(pixels.numberAt(at, 4), ink, much))
+    }
+    return pixels
+}
+
+private fn plainRow(size: Int, color: Int) -> Bytes {
+    var row = bytes(size)
+    let two = bitOr(shiftLeft(bitAnd(color, 2147483647), 32), color)
+    for i in 0..size / 8 { row.putInt(8 * i, two) }
+    for i in 0..size / 4 { row[4 * i + 3] = 255 }
+    if size % 8 == 4 { row.putNumber(size - 4, 4, color) }
+    return row
+}
+
+// Lay a color on the picture where the mask covers it.
+private fn masked(before: Bytes, stride: Int, box: Box, mask: Mask, left: Int, top: Int, color: Int) -> Bytes {
+    var pixels = before
+    let ink = lanes(color)
+    let solid = shiftRight(color, 24) + 1
+    let x = left + mask.x
+    let y = top + mask.y
+    for row in max(0, box.top - y)..min(mask.height, box.bottom - y) {
+        for column in max(0, box.left - x)..min(mask.width, box.right - x) {
+            let much = mask.cover[row * mask.width + column]
+            if much > 0 {
+                let at = 4 * ((y + row) * stride + x + column)
+                pixels.putNumber(at, 4, onTop(pixels.numberAt(at, 4), ink, shiftRight((much + 1) * solid, 8)))
+            }
+        }
+    }
+    return pixels
+}
+
+/// How much each pixel lies inside of an outline. It consists of straight pieces, each
+/// with the x and y of its start and of its end.
+fn outlineMask(pieces: List<Float>) -> Mask {
+    if pieces.len < 4 { return Mask { x: 0, y: 0, width: 0, height: 0, cover: bytes(0) } }
+    var left = pieces[0]
+    var right = left
+    var top = pieces[1]
+    var bottom = top
+    for i in 0..pieces.len / 2 {
+        left = min(left, pieces[2 * i])
+        right = max(right, pieces[2 * i])
+        top = min(top, pieces[2 * i + 1])
+        bottom = max(bottom, pieces[2 * i + 1])
+    }
+    left = left.floor()
+    top = top.floor()
+    let width = (right - left).ceil().toInt() + 1
+    let height = (bottom - top).ceil().toInt() + 1
+    // Each piece leaves in every row what it adds to all pixels on its right. The running
+    // sum of a row is then how much the outline covers.
+    var sums = filledList(width * height + 2, 0.0)
+    for i in 0..pieces.len / 4 {
+        let down = pieces[4 * i + 1] < pieces[4 * i + 3]
+        let first = if down { 4 * i } else { 4 * i + 2 }
+        let last = if down { 4 * i + 2 } else { 4 * i }
+        let startY = pieces[first + 1] - top
+        let endY = pieces[last + 1] - top
+        if startY == endY { continue }
+        var x = pieces[first] - left
+        let slope = (pieces[last] - pieces[first]) / (endY - startY)
+        let turn = if down { 1.0 } else { -1.0 }
+        for y in startY.toInt()..endY.ceil().toInt() {
+            let tall = min(toFloat(y + 1), endY) - max(toFloat(y), startY)
+            let next = x + slope * tall
+            let d = tall * turn
+            let low = max(0.0, min(x, next))
+            let high = max(x, next)
+            let begin = low.toInt()
+            let end = high.ceil().toInt()
+            let at = y * width + begin
+            if end <= begin + 1 {
+                let middle = (low + high) / 2.0 - toFloat(begin)
+                sums[at] += d - d * middle
+                sums[at + 1] += d * middle
+            } else {
+                let s = 1.0 / (high - low)
+                let into = low - toFloat(begin)
+                let out = high - toFloat(end - 1)
+                let area = s * (1.0 - into) * (1.0 - into) / 2.0
+                let rest = s * out * out / 2.0
+                sums[at] += d * area
+                if end == begin + 2 {
+                    sums[at + 1] += d * (1.0 - area - rest)
+                } else {
+                    let second = s * (1.5 - into)
+                    sums[at + 1] += d * (second - area)
+                    for j in begin + 2..end - 1 { sums[y * width + j] += d * s }
+                    sums[y * width + end - 1] += d * (1.0 - second - toFloat(end - begin - 3) * s - rest)
+                }
+                sums[y * width + end] += d * rest
+            }
+            x = next
+        }
+    }
+    var cover = bytes(width * height)
+    for y in 0..height {
+        var sum = 0.0
+        for x in y * width..(y + 1) * width {
+            sum += sums[x]
+            cover[x] = (min(1.0, sum.abs()) * 255.0 + 0.5).toInt()
+        }
+    }
+    return Mask { x: left.toInt(), y: top.toInt(), width: width, height: height, cover: cover }
+}
+
+/// The straight pieces of a path as SVG files have it, with curves and arcs cut so finely
+/// that nobody sees it at this zoom.
+fn pathPieces(path: Text, zoom: Float) -> List<Float> { return pathWalk(path, zoom, true) }
+
+// All points of a path, those beside it that form its curves included.
+private fn pathPoints(path: Text) -> List<Float> { return pathWalk(path, 1.0, false) }
+
+private fn pathWalk(path: Text, zoom: Float, close: Bool) -> List<Float> {
+    var out = emptyList<Float>()
+    let data = path.asBytes()
+    var at = 0
+    var kind = 0
+    var numbers = emptyList<Float>()
+    // Where the pen is, where this part began, and the last point beside a curve.
+    var x = 0.0
+    var y = 0.0
+    var startX = 0.0
+    var startY = 0.0
+    var besideX = 0.0
+    var besideY = 0.0
+    while at <= data.len {
+        let c = if at < data.len { data[at] } else { 90 }
+        let letter = bitAnd(c, 223) >= 65 && bitAnd(c, 223) <= 90 && c != 101
+        if letter {
+            if c == 90 || c == 122 || c == 77 || c == 109 {
+                // A filled part always ends where it began.
+                if (close || at < data.len && (c == 90 || c == 122)) && (x != startX || y != startY) { out.push(x * zoom) out.push(y * zoom) out.push(startX * zoom) out.push(startY * zoom) }
+                if c == 90 || c == 122 { x = startX y = startY }
+            }
+            kind = c
+            numbers = []
+            at += 1
+            continue
+        }
+        if c == 32 || c == 44 || c == 10 || c == 9 {
+            at += 1
+            continue
+        }
+        // A number ends where a sign, a second point or anything else begins. The two
+        // flags of an arc are single digits.
+        var end = at + 1
+        let flag = bitAnd(kind, 223) == 65 && (numbers.len == 3 || numbers.len == 4)
+        var point = c == 46
+        while !flag && end < data.len {
+            let n = data[end]
+            if n == 46 && !point { point = true } else if (n < 48 || n > 57) && n != 101 && !(n == 45 && data[end - 1] == 101) { break }
+            end += 1
+        }
+        numbers.push(parseFloat(path.slice(at, end)).getOr(0.0))
+        at = end
+        let small = kind > 96
+        let baseX = if small { x } else { 0.0 }
+        let baseY = if small { y } else { 0.0 }
+        let wanted = match bitAnd(kind, 223) { 77, 76, 84 { 2 } 72, 86 { 1 } 67 { 6 } 83, 81 { 4 } 65 { 7 } else { 1 } }
+        if numbers.len < wanted { continue }
+        let n = numbers
+        numbers = []
+        let fromX = x
+        let fromY = y
+        let moved = bitAnd(kind, 223) == 77
+        match bitAnd(kind, 223) {
+            77 {
+                x = baseX + n[0]
+                y = baseY + n[1]
+                startX = x
+                startY = y
+                kind = if small { 108 } else { 76 }
+            }
+            76 { x = baseX + n[0] y = baseY + n[1] }
+            72 { x = baseX + n[0] }
+            86 { y = baseY + n[0] }
+            67, 83 {
+                let k = if wanted == 6 { 2 } else { 0 }
+                let firstX = if k == 2 { baseX + n[0] } else { besideX }
+                let firstY = if k == 2 { baseY + n[1] } else { besideY }
+                let secondX = baseX + n[k]
+                let secondY = baseY + n[k + 1]
+                x = baseX + n[k + 2]
+                y = baseY + n[k + 3]
+                out = curve(out, [fromX, fromY, firstX, firstY, secondX, secondY, x, y], zoom)
+                besideX = 2.0 * x - secondX
+                besideY = 2.0 * y - secondY
+                continue
+            }
+            81, 84 {
+                let middleX = if wanted == 4 { baseX + n[0] } else { besideX }
+                let middleY = if wanted == 4 { baseY + n[1] } else { besideY }
+                x = baseX + n[wanted - 2]
+                y = baseY + n[wanted - 1]
+                out = curve(out, [fromX, fromY, fromX + (middleX - fromX) * 2.0 / 3.0, fromY + (middleY - fromY) * 2.0 / 3.0, x + (middleX - x) * 2.0 / 3.0, y + (middleY - y) * 2.0 / 3.0, x, y], zoom)
+                besideX = 2.0 * x - middleX
+                besideY = 2.0 * y - middleY
+                continue
+            }
+            65 {
+                x = baseX + n[5]
+                y = baseY + n[6]
+                out = arc(out, fromX, fromY, n, x, y, zoom)
+                besideX = x
+                besideY = y
+                continue
+            }
+            else {}
+        }
+        besideX = x
+        besideY = y
+        if !moved && (fromX != x || fromY != y) { out.push(fromX * zoom) out.push(fromY * zoom) out.push(x * zoom) out.push(y * zoom) }
+    }
+    return out
+}
+
+// A curve with two points beside it, in pieces.
+private fn curve(before: List<Float>, p: List<Float>, zoom: Float) -> List<Float> {
+    var out = before
+    // The steps grow with the root of how far it bends.
+    let bend = (p[0] - 2.0 * p[2] + p[4]).abs() + (p[1] - 2.0 * p[3] + p[5]).abs() + (p[2] - 2.0 * p[4] + p[6]).abs() + (p[3] - 2.0 * p[5] + p[7]).abs()
+    let steps = (bend * zoom * 4.0).sqrt().toInt() + 1
+    var x = p[0]
+    var y = p[1]
+    for i in 1..steps + 1 {
+        let t = toFloat(i) / toFloat(steps)
+        let u = 1.0 - t
+        let nextX = u * u * u * p[0] + 3.0 * u * u * t * p[2] + 3.0 * u * t * t * p[4] + t * t * t * p[6]
+        let nextY = u * u * u * p[1] + 3.0 * u * u * t * p[3] + 3.0 * u * t * t * p[5] + t * t * t * p[7]
+        out.push(x * zoom)
+        out.push(y * zoom)
+        out.push(nextX * zoom)
+        out.push(nextY * zoom)
+        x = nextX
+        y = nextY
+    }
+    return out
+}
+
+// An arc of an ellipse, as SVG describes it in its appendix on arcs.
+private fn arc(before: List<Float>, x1: Float, y1: Float, n: List<Float>, x2: Float, y2: Float, zoom: Float) -> List<Float> {
+    var out = before
+    var rx = n[0].abs()
+    var ry = n[1].abs()
+    if rx == 0.0 || ry == 0.0 { return out + [x1 * zoom, y1 * zoom, x2 * zoom, y2 * zoom] }
+    let turn = n[2] * pi() / 180.0
+    let c = cos(turn)
+    let s = sin(turn)
+    let px = (c * (x1 - x2) + s * (y1 - y2)) / 2.0
+    let py = (c * (y1 - y2) - s * (x1 - x2)) / 2.0
+    let large = (px * px / (rx * rx) + py * py / (ry * ry)).sqrt()
+    if large > 1.0 { rx = rx * large ry = ry * large }
+    let under = rx * rx * py * py + ry * ry * px * px
+    let k = (max(0.0, rx * rx * ry * ry - under) / max(under, 1.0e-12)).sqrt() * (if (n[3] != 0.0) == (n[4] != 0.0) { -1.0 } else { 1.0 })
+    let qx = k * rx * py / ry
+    let qy = 0.0 - k * ry * px / rx
+    let centerX = c * qx - s * qy + (x1 + x2) / 2.0
+    let centerY = s * qx + c * qy + (y1 + y2) / 2.0
+    let from = atan2((py - qy) / ry, (px - qx) / rx)
+    var sweep = atan2((0.0 - py - qy) / ry, (0.0 - px - qx) / rx) - from
+    if n[4] != 0.0 && sweep < 0.0 { sweep += 2.0 * pi() }
+    if n[4] == 0.0 && sweep > 0.0 { sweep -= 2.0 * pi() }
+    let steps = (sweep.abs() * (max(rx, ry) * zoom).sqrt() * 2.0).toInt() + 2
+    var x = x1
+    var y = y1
+    for i in 1..steps + 1 {
+        let angle = from + sweep * toFloat(i) / toFloat(steps)
+        let nextX = if i == steps { x2 } else { centerX + rx * cos(angle) * c - ry * sin(angle) * s }
+        let nextY = if i == steps { y2 } else { centerY + rx * cos(angle) * s + ry * sin(angle) * c }
+        out = out + [x * zoom, y * zoom, nextX * zoom, nextY * zoom]
+        x = nextX
+        y = nextY
+    }
+    return out
+}
+
+/// The outline of a line of this width along straight pieces, with round ends.
+fn strokePieces(pieces: List<Float>, width: Float) -> List<Float> {
+    var out = emptyList<Float>()
+    let r = width / 2.0
+    let sides = (r.sqrt() * 5.0).toInt() + 6
+    for i in 0..pieces.len / 4 {
+        let x = pieces[4 * i]
+        let y = pieces[4 * i + 1]
+        let dx = pieces[4 * i + 2] - x
+        let dy = pieces[4 * i + 3] - y
+        // Half a circle at each end, all in the same direction, so that parts on top of
+        // each other never cancel.
+        let angle = atan2(dy, dx) + pi() / 2.0
+        var lastX = 0.0
+        var lastY = 0.0
+        var firstX = 0.0
+        var firstY = 0.0
+        for step in 0..2 * sides {
+            let second = step >= sides
+            let turn = angle + pi() * toFloat(if second { step - 1 } else { step }) / toFloat(sides - 1)
+            let nextX = x + r * cos(turn) + (if second { dx } else { 0.0 })
+            let nextY = y + r * sin(turn) + (if second { dy } else { 0.0 })
+            if step == 0 {
+                firstX = nextX
+                firstY = nextY
+            } else {
+                out.push(lastX)
+                out.push(lastY)
+                out.push(nextX)
+                out.push(nextY)
+            }
+            lastX = nextX
+            lastY = nextY
+        }
+        out.push(lastX)
+        out.push(lastY)
+        out.push(firstX)
+        out.push(firstY)
+    }
+    return out
+}
+
+private fn drawnPath(before: Painter, s: Shape, box: Box) -> Painter {
+    var p = before
+    let k = p.scale
+    // The place counts in quarters of a pixel, so the same icon is drawn only once.
+    let x = (s.x * k * 4.0 + 0.5).floor() / 4.0
+    let y = (s.y * k * 4.0 + 0.5).floor() / 4.0
+    for part in 0..2 {
+        let color = if part == 0 { s.color } else { s.lineColor }
+        if color == 0 || part == 1 && s.line <= 0.0 { continue }
+        let line = if part == 0 { 0.0 } else { s.line * k }
+        let key = s.path + "|" + floatText(s.zoom * k) + "|" + floatText(line) + "|" + floatText(x - x.floor()) + "|" + floatText(y - y.floor())
+        if !p.masks.has(key) {
+            var pieces = if part == 0 { pathPieces(s.path, s.zoom * k) } else { strokePieces(pathWalk(s.path, s.zoom * k, false), line) }
+            for i in 0..pieces.len { pieces[i] += if i % 2 == 0 { x - x.floor() } else { y - y.floor() } }
+            let mask = outlineMask(pieces)
+            p.kept += mask.cover.len
+            p.masks.put(key, mask)
+        }
+        p.pixels = masked(p.pixels, p.width, box, p.masks[key], x.floor().toInt(), y.floor().toInt(), color)
+    }
+    return p
+}
+
+/// One letter of a line of text: the number of its glyph, its font, counted on into the
+/// spare ones, where it stands in points, the byte of the text where it begins, and how far
+/// it stands below the line, such as a mark under a letter.
+record Letter { glyph: Int, font: Int, x: Float, at: Int, y: Float = 0.0 }
+
+/// The letters of a line and where they stand. The last one has no glyph and tells where
+/// the line ends.
+fn lineLetters(p: Painter, font: Int, size: Float, text: Text) -> List<Letter> {
+    var out = emptyList<Letter>()
+    let data = text.asBytes()
+    var x = 0.0
+    var at = 0
+    var glyphBefore = 0
+    var usedBefore = -1
+    var characterBefore = 0
+    assert(font < p.fonts.len, "a Painter draws text with the fonts in its field `fonts`, such as openFont(path, 400), and there is no font " + intText(font))
+    let main = p.fonts[font]
+    let scale = size / main.units
+    while at < data.len {
+        let first = data[at]
+        if first >= 32 && first < 127 && (glyphBefore == 0 || usedBefore == font && characterBefore < 127) && main.usual[first - 32] != 0 {
+            // Most letters are these, and everything about them is known already.
+            if glyphBefore != 0 { x += main.near[95 * (characterBefore - 32) + first - 32] * scale }
+            glyphBefore = main.usual[first - 32]
+            usedBefore = font
+            characterBefore = first
+            out.push(Letter { glyph: glyphBefore, font: font, x: x, at: at })
+            x += main.widths[glyphBefore] * scale
+            at += 1
+            continue
+        }
+        let count = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        var n = if count == 1 { first } else { bitAnd(first, shiftRight(127, count)) }
+        for i in 1..count { n = 64 * n + bitAnd(data[at + i], 63) }
+        if isShaped(n) { return textLine(p, font, size, text, Flow.ByText).letters }
+        var used = font
+        var glyph = glyphOf(main, n)
+        var i = 0
+        while glyph == 0 && i < p.spare.len {
+            glyph = glyphOf(p.spare[i], n)
+            if glyph != 0 { used = p.fonts.len + i }
+            i += 1
+        }
+        let from = fontAt(p, used)
+        if usedBefore == used { x += pairMove(from, glyphBefore, glyph) * size / from.units }
+        out.push(Letter { glyph: glyph, font: used, x: x, at: at })
+        x += from.widths[glyph] * size / from.units
+        glyphBefore = glyph
+        usedBefore = used
+        // A missing glyph counts as one that is not among the usual ones.
+        characterBefore = if glyph == 0 { 127 } else { n }
+        at += count
+    }
+    out.push(Letter { glyph: 0, font: -1, x: x, at: data.len })
+    return out
+}
+
+private fn fontAt(p: Painter, n: Int) -> Font { return if n < p.fonts.len { p.fonts[n] } else { p.spare[n - p.fonts.len] } }
+
+/// A line of text in any script. `letters` is the same as from `lineLetters`, and `cells` has
+/// every place where a caret can stand, in the order of the text. `back` says that the line
+/// begins on the right.
+record TextLine { letters: List<Letter>, cells: List<Cell>, width: Float, back: Bool }
+
+/// A letter as readers count them, with its marks: from which byte to which, and its left and
+/// right edge in points. `back` says that it runs from right to left.
+record Cell { at: Int, end: Int, left: Float, right: Float, back: Bool }
+
+/// Which way a paragraph runs: to the left when its first letter is an Arabic or Hebrew one.
+fn flowOf(text: Text) -> Flow { return if lineDirection(decoded(text).codes) == 1 { Flow.ToLeft } else { Flow.ToRight } }
+
+// Whether a text has letters of scripts that change. Their first bytes are from 214 on, so
+// Latin, Greek and Cyrillic ones need no closer look.
+private fn hasShaped(text: Text) -> Bool {
+    if text.isAscii() { return false }
+    for byte in text.asBytes() { if byte >= 214 { return decoded(text).codes.any(code => isShaped(code)) } }
+    return false
+}
+
+private record Decoded { codes: List<Int>, places: List<Int> }
+
+// The characters of a text and the byte where each begins, and behind them its length.
+private fn decoded(text: Text) -> Decoded {
+    var out = Decoded { codes: [], places: [] }
+    let data = text.asBytes()
+    var at = 0
+    while at < data.len {
+        let first = data[at]
+        let count = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        var n = if count == 1 { first } else { bitAnd(first, shiftRight(127, count)) }
+        for i in 1..count { n = 64 * n + bitAnd(data[at + i], 63) }
+        out.codes.push(n)
+        out.places.push(at)
+        at += count
+    }
+    out.places.push(at)
+    return out
+}
+
+// Letters of one font that run one way. `edges` and `marks` have the bytes where its glyphs
+// begin and how far they stand from the beginning of the piece, in the order of the text.
+private record Piece { letters: List<Letter>, edges: List<Int>, marks: List<Float>, end: Int, width: Float, level: Int }
+
+/// A line with its letters and the places between them, for a field in which somebody
+/// writes: `caretAt`, `byteAt` and `markedParts` answer from it.
+fn textLine(p: Painter, font: Int, size: Float, text: Text, flow: Flow) -> TextLine {
+    let whole = decoded(text)
+    let base = match flow { ByText { lineDirection(whole.codes) } ToRight { 0 } ToLeft { 1 } }
+    let pieces = piecesOf(p, font, size, text, whole, directionLevels(whole.codes, base))
+    // Parts of a higher level turn around as a whole, the highest first.
+    var order = emptyList<Int>()
+    var highest = 0
+    for i, piece in pieces {
+        order.push(i)
+        highest = max(highest, piece.level)
+    }
+    for down in 0..highest {
+        var from = 0
+        while from < order.len {
+            var to = from
+            while to < order.len && pieces[order[to]].level >= highest - down { to += 1 }
+            for k in 0..(to - from) / 2 {
+                let one = order[from + k]
+                order[from + k] = order[to - 1 - k]
+                order[to - 1 - k] = one
+            }
+            from = max(to, from + 1)
+        }
+    }
+    var lefts = filledList(pieces.len, 0.0)
+    var width = 0.0
+    for i in order {
+        lefts[i] = width
+        width += pieces[i].width
+    }
+    var out = TextLine { letters: [], cells: [], width: width, back: base == 1 }
+    let starts = letterStarts(text)
+    var next = 0
+    for i, piece in pieces {
+        for letter in piece.letters { out.letters.push(Letter { glyph: letter.glyph, font: letter.font, x: lefts[i] + letter.x, at: letter.at, y: letter.y }) }
+        // A glyph for several letters is as wide as all of them together.
+        var at = piece.edges[0]
+        var left = 0.0
+        for k in 0..piece.edges.len {
+            let end = if k + 1 < piece.edges.len { piece.edges[k + 1] } else { piece.end }
+            let right = if k + 1 < piece.edges.len { piece.marks[k + 1] } else { piece.width }
+            while next < starts.len && starts[next] <= piece.edges[k] { next += 1 }
+            var inside = 0
+            while next + inside < starts.len && starts[next + inside] < end { inside += 1 }
+            let ends = next + inside == starts.len || starts[next + inside] == end || k + 1 == piece.edges.len
+            for n in 0..inside + (if ends { 1 } else { 0 }) {
+                let to = if n < inside { starts[next + n] } else { end }
+                let edge = if n < inside { piece.marks[k] + (right - piece.marks[k]) * toFloat(n + 1) / toFloat(inside + 1) } else { right }
+                let back = piece.level % 2 == 1
+                out.cells.push(Cell { at: at, end: to, left: lefts[i] + (if back { piece.width - edge } else { left }), right: lefts[i] + (if back { piece.width - left } else { edge }), back: back })
+                at = to
+                left = edge
+            }
+        }
+    }
+    out.letters.push(Letter { glyph: 0, font: -1, x: width, at: text.len })
+    return out
+}
+
+private fn piecesOf(p: Painter, font: Int, size: Float, text: Text, whole: Decoded, levels: List<Int>) -> List<Piece> {
+    var out = emptyList<Piece>()
+    let codes = whole.codes
+    // A sign goes with the script in front of it, and the first ones with the one behind.
+    var scripts = codes.map(code => scriptOf(code))
+    var script = scripts.find(n => n >= 0).getOr(0)
+    for i, own in scripts { if own < 0 { scripts[i] = script } else { script = own } }
+    var from = 0
+    while from < codes.len {
+        var to = from
+        while to < codes.len && levels[to] == levels[from] && scripts[to] == scripts[from] { to += 1 }
+        let back = levels[from] % 2 == 1
+        if scripts[from] == 0 && !back && codes.slice(from, to).all(code => !isShaped(code)) {
+            let start = whole.places[from]
+            var letters = lineLetters(p, font, size, text.slice(start, whole.places[to]))
+            for i in 0..letters.len { letters[i].at += start }
+            let end = letters[letters.len - 1]
+            letters.dropLast()
+            out.push(Piece { letters: letters, edges: letters.map(l => l.at), marks: letters.map(l => l.x), end: end.at, width: end.x, level: levels[from] })
+            from = to
+            continue
+        }
+        let fonts = withFonts(filledList(to - from, font), p, font, codes.slice(from, to), 0, to - from, 0)
+        while from < to {
+            var end = from
+            while end < to && fonts[end - to + fonts.len] == fonts[from - to + fonts.len] { end += 1 }
+            out.push(shapedPiece(p, fonts[from - to + fonts.len], size, scripts[from], codes.slice(from, end), whole.places.slice(from, end + 1), levels[from]))
+            from = end
+        }
+    }
+    return out
+}
+
+private fn shapedPiece(p: Painter, font: Int, size: Float, script: Int, codes: List<Int>, places: List<Int>, level: Int) -> Piece {
+    let used = fontAt(p, font)
+    let scale = size / used.units
+    let glyphs = shaped(used, script, codes, places, level % 2 == 1)
+    let width = glyphs.sum(g => g.width) * scale
+    var out = Piece { letters: [], edges: [places[0]], marks: [0.0], end: places[places.len - 1], width: width, level: level }
+    var x = 0.0
+    for g in glyphs {
+        if g.at > out.edges[out.edges.len - 1] {
+            out.edges.push(g.at)
+            out.marks.push(x)
+        }
+        let after = x + g.width * scale
+        if g.glyph >= 0 { out.letters.push(Letter { glyph: g.glyph, font: font, x: (if level % 2 == 1 { width - after } else { x }) + g.x * scale, at: g.at, y: 0.0 - g.y * scale }) }
+        x = after
+    }
+    return out
+}
+
+// The font for each character: the first one that has all letters, or else the first one for
+// each word, then for each letter with its marks. Signs and digits stay in the usual font.
+private fn withFonts(before: List<Int>, p: Painter, font: Int, codes: List<Int>, from: Int, to: Int, fine: Int) -> List<Int> {
+    var out = before
+    var used = -1
+    var others = [font]
+    for n in 0..p.spare.len { others.push(p.fonts.len + n) }
+    for n in others { if used < 0 && codes.slice(from, to).all(code => isLoose(code) || glyphOf(fontAt(p, n), code) > 0) { used = n } }
+    if used < 0 && fine < 2 {
+        var start = from
+        for i in from + 1..to + 1 {
+            if i < to && (if fine == 0 { codes[i - 1] != 32 } else { isMark(codes[i]) || isLoose(codes[i]) || isJoined(codes, i) }) { continue }
+            out = withFonts(out, p, font, codes, start, i, fine + 1)
+            start = i
+        }
+        return out
+    }
+    for i in from..to {
+        out[i] = if used < 0 { font } else { used }
+        if isLoose(codes[i]) && !isShaped(codes[i]) && codes[i] != 32 || used < 0 { for n in others.reversed() { if glyphOf(fontAt(p, n), codes[i]) > 0 { out[i] = n } } }
+    }
+    return out
+}
+
+private fn isLoose(code: Int) -> Bool { return scriptOf(code) < 0 && !isMark(code) }
+
+// Whether a halant joins this letter to the one before it.
+private fn isJoined(codes: List<Int>, i: Int) -> Bool {
+    let code = codes[i - 1]
+    return code >= 2304 && code < 3456 && code % 128 == 77
+}
+
+/// Where the caret stands in a line, in points from the left, for a place in its text. In
+/// front of a letter it stands on the side where that one begins.
+fn caretAt(line: TextLine, at: Int) -> Float {
+    for cell in line.cells { if at < cell.end { return if cell.back { cell.right } else { cell.left } } }
+    if line.cells.len == 0 { return 0.0 }
+    let last = line.cells[line.cells.len - 1]
+    return if last.back { last.left } else { last.right }
+}
+
+/// The place in the text of a line, as a byte, that is closest to a distance from its left.
+fn byteAt(line: TextLine, x: Float) -> Int {
+    var best = 0
+    var far = 1.0e9
+    for cell in line.cells {
+        // Outside of the line the cell at this end counts.
+        let away = max(0.0, max(cell.left - x, x - cell.right))
+        if away < far {
+            far = away
+            best = if (x > (cell.left + cell.right) / 2.0) == cell.back { cell.at } else { cell.end }
+        }
+    }
+    return best
+}
+
+/// The parts of a line that belong to its text from one byte to another, such as what
+/// somebody has marked. In a line with both directions they may be several ones.
+fn markedParts(line: TextLine, from: Int, to: Int) -> List<Stretch> {
+    var out = emptyList<Stretch>()
+    for cell in line.cells.filter(c => c.at < to && c.end > from && c.right > c.left).sortedBy(c => c.left) {
+        if out.len > 0 && cell.left - out[out.len - 1].right < 0.01 { out[out.len - 1].right = cell.right } else { out.push(Stretch { left: cell.left, right: cell.right }) }
+    }
+    return out
+}
+
+/// A part of a line in points from its left.
+record Stretch { left: Float, right: Float }
+
+/// How long a line of text is in points.
+fn textWidth(p: Painter, font: Int, size: Float, text: Text) -> Float {
+    let letters = lineLetters(p, font, size, text)
+    return letters[letters.len - 1].x
+}
+
+/// Where the lines of a text begin that are not longer than this, broken between words
+/// where it can be. The last number is the length of the text.
+fn lineStarts(p: Painter, font: Int, size: Float, text: Text, width: Float) -> List<Int> {
+    var out = [0]
+    var start = 0
+    for line in text.split("\n") {
+        if start > 0 { out.push(start) }
+        if hasShaped(line) {
+            for at in shapedStarts(textLine(p, font, size, line, Flow.ByText), line, width) { out.push(start + at) }
+            start += line.len + 1
+            continue
+        }
+        let letters = lineLetters(p, font, size, line)
+        let data = line.asBytes()
+        var from = 0
+        var fromX = 0.0
+        var blank = 0
+        for i in 1..letters.len {
+            let before = letters[i - 1].at
+            if data[before] == 32 { blank = i }
+            // The letter before this place ends here. Blanks may stand over the edge.
+            if letters[i].x - fromX > width && before > from && data[before] != 32 {
+                let next = if blank > 0 && letters[blank].at > from { blank } else { i - 1 }
+                from = letters[next].at
+                fromX = letters[next].x
+                out.push(start + from)
+            }
+        }
+        start += line.len + 1
+    }
+    out.push(text.len)
+    return out
+}
+
+// Where new lines begin: behind a blank or the sign for a place between two words, or else
+// in front of a letter that does not fit any more.
+private fn shapedStarts(line: TextLine, text: Text, room: Float) -> List<Int> {
+    var out = emptyList<Int>()
+    let data = text.asBytes()
+    var from = 0
+    var width = 0.0
+    var blank = 0
+    var blankWidth = 0.0
+    var spot = 0
+    var spotWidth = 0.0
+    for cell in line.cells {
+        // A vowel of Thai and Lao in front of its consonant stays there.
+        let free = cell.at < 3 || data[cell.at - 3] != 224 || data[cell.at - 2] != 185 && data[cell.at - 2] != 187 || data[cell.at - 1] < 128 || data[cell.at - 1] > 132
+        if free {
+            spot = cell.at
+            spotWidth = width
+        }
+        let after = width + cell.right - cell.left
+        if data[cell.at] == 32 || text.slice(cell.at, cell.end) == "\u200b" {
+            blank = cell.end
+            blankWidth = after
+        } else if after > room && spot > from {
+            from = if blank > from { blank } else { spot }
+            let gone = if from == blank { blankWidth } else { spotWidth }
+            out.push(from)
+            width -= gone
+            spotWidth -= gone
+            blankWidth -= gone
+            if width + cell.right - cell.left > room && spot > from {
+                from = spot
+                out.push(from)
+                width -= spotWidth
+                spotWidth = 0.0
+            }
+        }
+        width += cell.right - cell.left
+    }
+    return out
+}
+
+/// A text in lines that are not longer than this.
+fn wrapText(p: Painter, font: Int, size: Float, text: Text, width: Float) -> List<Text> {
+    let starts = lineStarts(p, font, size, text, width)
+    var out = emptyList<Text>()
+    for i in 0..starts.len - 1 {
+        var end = starts[i + 1]
+        while end > starts[i] && (text.asBytes()[end - 1] == 32 || text.asBytes()[end - 1] == 10) { end -= 1 }
+        out.push(text.slice(starts[i], end))
+    }
+    return out
+}
+
+/// The text, or its beginning with three dots when it is longer than this.
+fn shortened(p: Painter, font: Int, size: Float, text: Text, width: Float) -> Text {
+    let letters = lineLetters(p, font, size, text)
+    if letters[letters.len - 1].x <= width { return text }
+    let room = width - textWidth(p, font, size, "…")
+    var end = 0
+    if hasShaped(text) {
+        var long = 0.0
+        for cell in textLine(p, font, size, text, Flow.ByText).cells {
+            long += cell.right - cell.left
+            if long > room { break }
+            end = cell.end
+        }
+        return text.slice(0, end).trim() + "…"
+    }
+    for letter in letters { if letter.x <= room { end = letter.at } }
+    return text.slice(0, end).trim() + "…"
+}
+
+private fn drawnText(before: Painter, s: Shape, box: Box) -> Painter {
+    var p = before
+    let letters = if s.flow == Flow.ByText { lineLetters(p, s.font, s.size, s.text) } else { textLine(p, s.font, s.size, s.text, s.flow).letters }
+    let long = letters[letters.len - 1].x
+    let x = s.x + (match s.align { Left { 0.0 } Center { (s.width - long) / 2.0 } Right { s.width - long } })
+    let main = p.fonts[s.font]
+    // The middle of a capital letter stands in the middle of the box.
+    let base = ((s.y + s.height / 2.0 + main.capital * s.size / main.units / 2.0) * p.scale).round().toInt()
+    let pixels = s.size * p.scale
+    for letter in letters {
+        if letter.font < 0 { continue }
+        let quarters = ((x + letter.x) * p.scale * 4.0 + 0.5).floor().toInt()
+        let shift = bitAnd(quarters, 3)
+        let left = (quarters - shift) / 4
+        let used = fontAt(p, letter.font)
+        if left > box.right || left + (2.0 * pixels + used.widths[letter.glyph] * pixels / used.units).toInt() < box.left { continue }
+        let key = letter.glyph + 65536 * (shift + 4 * (letter.font + 4096 * (pixels * 16.0).toInt()))
+        if !p.glyphs.has(key) {
+            var pieces = glyphPieces(used, letter.glyph, pixels)
+            for i in 0..pieces.len / 2 { pieces[2 * i] += toFloat(shift) / 4.0 }
+            let mask = outlineMask(pieces)
+            p.kept += mask.cover.len + 64
+            p.glyphs.put(key, mask)
+        }
+        p.pixels = masked(p.pixels, p.width, box, p.glyphs[key], left, base + (letter.y * p.scale).round().toInt(), s.ink)
+    }
+    return p
+}

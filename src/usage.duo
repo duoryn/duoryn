@@ -1,7 +1,7 @@
 // What duoryn --help says, and the answers to a line that no command
 // understands.
 
-const VERSION = "0.21.0"
+const VERSION = "0.22.0"
 
 // Groups, and behind each of them its commands: the form, two blanks and what
 // it does.
@@ -9,11 +9,12 @@ const COMMANDS = """
     Write and run a program
       new PATH  Create a project
       run [FILE] [-- ARGS...]  Build and run
-      test [FILE] [PART] [--runs N] [--seed N] [--allow-empty]  Run the tests, each in a process of its own
+      test [FILE] [PART] [--runs N] [--seed N] [--allow-empty] [-o PATH] [--target TARGET]  Run the tests, each in a process of its own, or write them as a program
       check [FILE] [--all] [--fix] [--json]  Find errors without building
       lint [FILE] [--json]  The same, and private functions that nothing calls
       fmt [FILE | FOLDER] [--check]  Write the standard format
       build [FILE] [-o PATH] [--symbols] [--debug] [--library] [--target TARGET]  Make one executable file
+      package [FILE] --deb | --rpm | --tar | --zip | --setup [-o PATH] [--target TARGET]  Make a file that installs the program, for its users
     Learn about the language and a program
       guide [NAME]  The language on one page, or one operation, module or error code
       doc [FILE] [--json]  Records, enums and functions as Markdown
@@ -26,7 +27,7 @@ const COMMANDS = """
       add  Fetch the packages of duoryn.toml that are missing here
       remove NAME  Take it out again
       tree [FILE] [--json]  All files that a program consists of
-      pack [FOLDER]  Make one file of a package, for others to add
+      pack [FOLDER]  Make one file of a module in source, for other programs to add
       lock [FILE] [--check]  Keep a copy of the imported sources
       proto FILE [-o PATH]  Records and functions for the messages and services of a .proto file
     Stores of dbPut
@@ -52,10 +53,15 @@ const WORDS = """
     --check  change nothing and fail when something would change
     --json  the answer and all errors as JSON for other programs
     --memory  also why a value is kept or copied
+    --deb  for Debian, Ubuntu and their relatives, with an entry in the menu
+    --rpm  the same for Fedora, openSUSE and their relatives
+    --tar  a .tar.gz with a script that installs it, for every other Linux
+    --zip  for Windows, with the .exe and its files
+    --setup  for Windows, one .exe that installs the program for the user and can remove it again
     --library  a program that answers calls of its public functions
     --symbols  with the names of the functions for perf and gdb
     --debug  with lines and variables for gdb, the program is slower
-    TARGET  arm64 or x86-64, the processor of another machine with Linux
+    TARGET  arm64 or x86-64 for Linux on this processor, windows, or kernel for a machine without a system
     --production  also build the compiler twice more and run a long test
     ARGS  what follows goes to the program, which reads it with arg(i)
     PATH  the new file, build/NAME without it

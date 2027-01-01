@@ -1,0 +1,287 @@
+// Programs for Windows on x86-64. Their code is the same as on Linux, with two differences: the file has
+// another form, and there are no system calls. In the place of each one stands a call of wayToSystem below,
+// which leads to __winSys in core/windows.duo.
+
+use tables
+use native
+use linker
+use arm64
+
+// The cell ARM64 names the system and the processor of the program: 0 for Linux on x86-64, 1 for Linux on
+// ARM64 and 2 for Windows on x86-64.
+fn targets() -> List<Text> { return ["x86-64", "arm64", "windows"] }
+fn forWindows() -> Bool uses workspace { return workGet(ARM64) == 2 }
+
+// The functions of Windows that the runtime uses, behind the name of their library. Their order gives each
+// one its place, see the numbers in core/windows.duo. A 0 stands behind each library and has a place, too.
+const WINDOWS_FUNCTIONS: List<List<Text>> = [
+    [
+        "KERNEL32.dll", "ExitProcess", "GetStdHandle", "WriteFile", "VirtualAlloc", "VirtualFree", "VirtualQuery", "VirtualProtect",
+        "AddVectoredExceptionHandler", "GetLastError", "GetCommandLineW", "GetEnvironmentStringsW", "GetModuleFileNameW",
+        "MultiByteToWideChar", "WideCharToMultiByte", "GetFileType", "GetConsoleMode", "WriteConsoleW", "ReadConsoleW", "ReadFile",
+        "CreateFileW", "CloseHandle", "GetFileInformationByHandle", "GetFileInformationByHandleEx", "SetFileInformationByHandle",
+        "FlushFileBuffers", "LockFileEx", "UnlockFileEx", "DuplicateHandle", "GetCurrentProcess", "GetCurrentProcessId",
+        "GetFullPathNameW", "GetCurrentDirectoryW", "GetFileAttributesW", "SetFileAttributesW", "CreateDirectoryW", "RemoveDirectoryW",
+        "DeleteFileW", "MoveFileExW", "CreateHardLinkW", "GetDiskFreeSpaceExW", "GetSystemTimePreciseAsFileTime",
+        "QueryPerformanceCounter", "QueryPerformanceFrequency", "Sleep", "GetSystemDirectoryW", "SetErrorMode",
+        "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "TerminateProcess", "CreateFileMappingW", "MapViewOfFile",
+        "SetEnvironmentVariableW", "GetEnvironmentVariableW", "GetTempPathW", "GetFinalPathNameByHandleW", "LoadLibraryExW",
+        "GetProcAddress", "PeekNamedPipe",
+    ],
+    ["ADVAPI32.dll", "SystemFunction036"],
+]
+
+// What the runtime does in another way on Windows, where a system call could not do the same: the function,
+// and the one in core/windows.duo that takes its place.
+const ON_WINDOWS: List<List<Text>> = [
+    ["__forkTest", "__winForkTest"], ["__tellTest", "__winTellTest"], ["__launch", "__winLaunch"], ["__testImage", "__winTestImage"],
+    ["__systemWindow", "__winWindow"], ["__systemEvents", "__winEvents"], ["__systemPicture", "__winPicture"], ["__systemChange", "__winChanged"],
+    ["__systemClipboard", "__winClipboard"], ["__systemScreen", "__winScreen"], ["__systemIcon", "__winIcon"], ["__systemName", "__winName"],
+    ["__systemStart", "__winStart"], ["__systemStarted", "__winStarted"],
+    ["__systemValue", "__winValue"], ["__setSystemValue", "__winSetValue"], ["__systemForget", "__winForget"], ["__systemShortcut", "__winShortcut"],
+]
+
+fn useWindows() uses workspace {
+    for pair in ON_WINDOWS {
+        let usual = workGet(symbol(pair[0]) + 4)
+        let own = workGet(symbol(pair[1]) + 4)
+        for i in 0..workGet(10) { if workGet(callCells(i) + 1) == usual && workGet(callCells(i)) != own { workSet(callCells(i) + 1, own) } }
+    }
+}
+
+// What does not work on Windows yet: functions of the runtime with a system call that __winSys does not know.
+// tests/windows_calls.py checks that none is missing here.
+const NOT_ON_WINDOWS: List<Text> = [
+    "__allowedProcessors", "__askProcess", "__becomeProgram", "__buryDead", "__closeCopies",
+    "__confineProgram", "__dbFound", "__dbTidy", "__doorOpens", "__endConfined", "__endProcesses", "__endProgram",
+    "__endStarted", "__explainBusError", "__followParent", "__followProgram", "__forkWait", "__holdSignals", "__httpEnters",
+    "__httpJoin", "__httpOverdue", "__keepRights", "__letGo", "__letTalk", "__lineWaits", "__memoryFile", "__needSignal",
+    "__openInside", "__parallelLoss", "__parallelRun", "__parallelStart", "__processors", "__profileStart", "__programEnded",
+    "__refuseCalls", "__releaseSignals", "__sampleEach", "__sendFile", "__serverEnds", "__serverListens", "__serverQueues",
+    "__serverStops", "__startProcess", "__supervisorWaits", "__testServer", "__timeLimit", "__useProcessors", "__visitorDoor",
+]
+
+// These need such a call, too, but only the workers of a server reach it, and the server itself is refused.
+const IN_SERVERS: List<Text> = ["__httpCalls", "__openConnection", "__acceptConnection", "__httpWait", "__joinedAsk"]
+
+// Where the name of the operation stands whose call ends or begins here
+fn nameOfCall(at: Int) -> Int uses workspace {
+    var i = at
+    var depth = 0
+    while i > 0 && (depth > 0 || token(i) < 1120000) {
+        if token(i) == 41 { depth += 1 }
+        if token(i) == 40 { depth -= 1 }
+        i -= 1
+    }
+    return i
+}
+
+// Refuse a program that needs one of them, at the place where it asks for it.
+fn refuseWindows() uses workspace, console {
+    for name in NOT_ON_WINDOWS {
+        let f = workGet(symbol(name) + 4)
+        if workGet(f + 12) == 0 { continue }
+        var needed = [f]
+        var next = 0
+        var at = 0
+        while at == 0 && next < needed.len {
+            for i in 0..workGet(10) {
+                let edge = callCells(i)
+                let caller = workGet(edge)
+                if workGet(edge + 1) == needed[next] && caller != 0 && workGet(caller + 12) == 1 {
+                    // A module of the standard library is not the place to change.
+                    if i >= workGet(35) && !inStandard(begin(workGet(edge + 3))) { at = workGet(edge + 3) }
+                    if !needed.contains(caller) { needed.push(caller) }
+                }
+            }
+            next += 1
+        }
+        at = nameOfCall(at)
+        workSet(2, at)
+        problem("E308 " + if at == 0 { name } else { spelling(token(at)) } + " does not work on Windows yet")
+    }
+}
+
+// Where the parts of the program stand in memory, counted from its beginning: the addresses of the functions
+// of Windows, the table for a move to another address, and the code.
+const IMPORTS_AT = 4096
+const MOVES_AT = 16384
+const CODE_AT = 20480
+
+// A system call of Linux. The three bytes behind it do nothing and leave room for the call that stands there
+// in a program for Windows.
+fn systemCall() uses workspace, console { emit("0f 05 0f 1f 00") }
+
+// Call the function at this place of the table, or take the address of the place.
+fn toWindows(instruction: Text, place: Int) uses workspace, console {
+    emit(instruction)
+    bits(IMPORTS_AT + 8 * place - CODE_AT - pc() - 4, 4)
+}
+
+// The numbers of the functions that the start needs, as in core/windows.duo
+const EXIT_PROCESS = 0
+const GET_STD_HANDLE = 1
+const WRITE_FILE = 2
+const VIRTUAL_ALLOC = 3
+
+// What a program for Windows does first, up to the place where the one for Linux has its global words. The
+// result is the jump to take when somebody else has their place.
+fn windowsStart() -> Int uses workspace, console {
+    let start = jump()
+    wayToSystem()
+    let handler = memoryHandler()
+    bind(start)
+    // VirtualAlloc(0x0ff00000, size + 1 MiB, reserve and commit, read and write). GLOBAL_ROOM gets the size.
+    emit("48 83 ec 28 b9 00 00 f0 0f ba")
+    workSet(GLOBAL_ROOM, pc())
+    bits(0, 4)
+    emit("81 c2 00 00 10 00 41 b8 00 30 00 00 41 b9 04 00 00 00")
+    toWindows("ff 15", VIRTUAL_ALLOC)
+    emit("48 83 c4 28 48 3d 00 00 f0 0f 0f 85")
+    let taken = reserve()
+    // Linux leaves the arguments on the stack. Eight zeros stand for none, see __windowsGiven.
+    emit("31 c0 50 50 50 50 50 50 50 50 48 89 24 25 00 00 00 10")
+    toWindows("48 8d 05", 0)
+    emit("48 89 04 25 00 00 f0 0f 48 8d 05")
+    bits(handler - pc() - 4, 4)
+    enterWith("__windowsStart")
+    return taken
+}
+
+// The registers of a system call become the arguments of __winSys. Linux only changes RAX, RCX and R11, and
+// the code around the call relies on that. It starts at FIRST_CODE + 5.
+fn wayToSystem() uses workspace, console {
+    assert(pc() == FIRST_CODE + 5)
+    emit("55 48 89 e5 57 56 52 41 50 41 51 41 52 48 81 ec 00 01 00 00")
+    vectors("7f")
+    emit("41 51 4d 89 c1 4d 89 d0 48 89 d1 48 89 f2 48 89 fe 48 89 c7 e8")
+    failsAt("__winSys")
+    emit("48 83 c4 08")
+    vectors("6f")
+    emit("48 8d 65 d0 41 5a 41 59 41 58 5a 5e 5f 5d c3")
+}
+
+// Store all vector registers on the stack, or load them again.
+fn vectors(way: Text) uses workspace, console {
+    for i in 0..16 {
+        emit(if i < 8 { "f3 0f" } else { "f3 44 0f" })
+        emit(way)
+        out(132 + i % 8 * 8)
+        out(36)
+        bits(16 * i, 4)
+    }
+}
+
+// Windows calls this when the program uses memory that is not there. An address in one of the two parts at
+// __LAZY gets its memory, 64 KiB of it, and the program goes on.
+fn memoryHandler() -> Int uses workspace, console {
+    let start = pc()
+    // Only a wrong access has an address, and no other fault is for us.
+    emit("48 8b 01 81 38 05 00 00 c0 75 20 48 8b 48 28 ba 00 02 f0 0f")
+    emit("48 3b 0a 72 06 48 3b 4a 08 72 0f 48 83 c2 10 81 fa 20 02 f0 0f 75 e9 31 c0 c3")
+    emit("48 83 ec 28 48 81 e1 00 00 ff ff ba 00 00 01 00 41 b8 00 10 00 00 41 b9 04 00 00 00")
+    toWindows("ff 15", VIRTUAL_ALLOC)
+    emit("48 83 c4 28 48 85 c0 74 d2 83 c8 ff c3")
+    return start
+}
+
+// Say why the program cannot start, and end it with status 1.
+fn windowsRefusal(message: Text) uses workspace, console {
+    emit("48 83 ec 38 b9 f4 ff ff ff")
+    toWindows("ff 15", GET_STD_HANDLE)
+    emit("48 89 c1 48 8d 15 25 00 00 00 41 b8")
+    bits(message.len, 4)
+    emit("4c 8d 4c 24 30 48 c7 44 24 20 00 00 00 00")
+    toWindows("ff 15", WRITE_FILE)
+    emit("b9 01 00 00 00")
+    toWindows("ff 15", EXIT_PROCESS)
+    for ch in message.asBytes() { out(ch) }
+}
+
+// Every system call in the code of the runtime becomes a call of wayToSystem. In texts these five bytes never
+// stand, and only the runtime has any.
+fn callSystem() uses workspace, console {
+    let code = workGet(1016)
+    for at in FIRST_CODE..pc() - 4 {
+        if workGet(code + at) == 15 && workGet(code + at + 1) == 5 && workGet(code + at + 2) == 15 && workGet(code + at + 3) == 31 && workGet(code + at + 4) == 0 {
+            workSet(code + at, 232)
+            patch(at + 1, FIRST_CODE + 5 - at - 5)
+        }
+    }
+}
+
+// A number in the order of x86-64, the lowest byte first
+fn small(value: Int, size: Int) -> Bytes { return if size == 8 { bytes(8).putInt(0, value) } else { bytes(size).putNumber(0, size, value) } }
+
+fn aligned(n: Int, to: Int) -> Int { return (n + to - 1) / to * to }
+
+fn filled(data: Bytes, to: Int) -> Bytes { return data + bytes(aligned(data.len, to) - data.len) }
+
+// The addresses of the functions first, which Windows fills in, then for each library where they stand, their
+// names, and its own name.
+fn importTable() -> Bytes {
+    let size = 8 * importPlaces()
+    var cells = bytes(0)
+    var texts = bytes(0)
+    var libraries = bytes(0)
+    let first = IMPORTS_AT + 2 * size + 20 * (WINDOWS_FUNCTIONS.len + 1)
+    for library in WINDOWS_FUNCTIONS {
+        let own = cells.len
+        for name in library.slice(1) {
+            cells = cells + small(first + texts.len, 8)
+            // Two bytes in front of a name can guess its number, and its end is at an even place.
+            texts = filled(texts + bytes(2) + name.asBytes() + bytes(1), 2)
+        }
+        cells = cells + bytes(8)
+        libraries = libraries + small(IMPORTS_AT + size + own, 4) + bytes(8) + small(first + texts.len, 4) + small(IMPORTS_AT + own, 4)
+        texts = filled(texts + library[0].asBytes() + bytes(1), 2)
+    }
+    return cells + cells + libraries + bytes(20) + texts
+}
+
+// A part of the file with its name, its size and place in memory and in the file, and what it allows
+fn filePart(name: Text, size: Int, place: Int, room: Int, at: Int, rights: Int) -> Bytes {
+    return name.asBytes() + bytes(8 - name.len) + small(size, 4) + small(place, 4) + small(room, 4) + small(at, 4) + bytes(12) + small(rights, 4)
+}
+
+// The file for Windows around the finished code, with an icon and a version or without
+fn windowsProgram(code: Bytes, resources: List<Resource>) -> Bytes uses workspace {
+    let imports = importTable()
+    assert(imports.len <= MOVES_AT - IMPORTS_AT)
+    let marker = code.slice(code.len - 15)
+    // The program needs no changes for another address, and this table says so.
+    let moves = small(CODE_AT, 4) + small(12, 4) + bytes(4)
+    let importRoom = aligned(imports.len, 512)
+    let codeRoom = aligned(code.len, 512)
+    let about = if resources.len > 0 { resourceTable(resources, CODE_AT + aligned(code.len, 4096)) } else { bytes(0) }
+    let parts = if about.len > 0 { 4 } else { 3 }
+    let head = aligned(392 + 40 * parts, 512)
+    let total = head + importRoom + 512 + codeRoom + aligned(about.len, 512) + marker.len
+    // The head of an old program for DOS, of which Windows reads where the real one stands. The size of the file
+    // stands at 96, as in a program for Linux, see writeBuild.
+    var file = "MZ".asBytes() + bytes(58) + small(128, 4) + bytes(32) + small(total, 4) + bytes(28)
+    // x86-64, the parts, no date, a program for more than 2 GiB
+    file = file + "PE".asBytes() + bytes(2) + small(0x8664, 2) + small(parts, 2) + bytes(12) + small(240, 2) + small(0x22, 2)
+    file = file + small(0x20b, 2) + small(14, 2) + small(codeRoom, 4) + small(importRoom + 512 + aligned(about.len, 512), 4) + bytes(4) + small(CODE_AT + FIRST_CODE, 4) + small(CODE_AT, 4)
+    // Its usual address, and the version that the tools of Windows write. With 10 the loader refuses a program without
+    // tables about its own protection.
+    file = file + small(0x140000000, 8) + small(4096, 4) + small(512, 4) + small(6, 4) + bytes(4) + small(6, 4) + bytes(4)
+    // A program for the console or for the screen, at any address, whose data is never code
+    let screen = workGet(workGet(symbol("__winWindow") + 4) + 12) == 1
+    file = file + small(CODE_AT + aligned(code.len, 4096) + aligned(about.len, 4096), 4) + small(head, 4) + bytes(4) + small(if screen { 2 } else { 3 }, 2) + small(0x8160, 2)
+    // The whole stack from the beginning, since the code does not ask for its pages one after the other
+    file = file + small(8388608, 8) + small(8388608, 8) + small(1048576, 8) + small(4096, 8) + bytes(4) + small(16, 4)
+    let cells = 8 * importPlaces()
+    for i in 0..16 { file = file + if i == 1 { small(IMPORTS_AT + 2 * cells, 4) + small(20 * (WINDOWS_FUNCTIONS.len + 1), 4) } else if i == 2 && about.len > 0 { small(CODE_AT + aligned(code.len, 4096), 4) + small(about.len, 4) } else if i == 5 { small(MOVES_AT, 4) + small(12, 4) } else if i == 12 { small(IMPORTS_AT, 4) + small(cells, 4) } else { bytes(8) } }
+    file = file + filePart(".idata", MOVES_AT - IMPORTS_AT, IMPORTS_AT, importRoom, head, 0x40000040)
+    file = file + filePart(".reloc", 12, MOVES_AT, 512, head + importRoom, 0x42000040)
+    file = file + filePart(".text", code.len, CODE_AT, codeRoom, head + importRoom + 512, 0x60000020)
+    if about.len > 0 { file = file + filePart(".rsrc", about.len, CODE_AT + aligned(code.len, 4096), aligned(about.len, 512), head + importRoom + 512 + codeRoom, 0x40000040) }
+    return filled(file, head) + filled(imports, 512) + filled(moves, 512) + filled(code, 512) + filled(about, 512) + marker
+}
+
+fn importPlaces() -> Int {
+    var places = 0
+    for library in WINDOWS_FUNCTIONS { places += library.len }
+    return places
+}

@@ -52,6 +52,7 @@ fn unprintable(i: Int, t: Int, count: Int) uses workspace, console {
     let path = if pathHere(at, at + 1) == value { value } else { "value" }
     if kind(t) == 5 {
         let inner = workGet(t + 1)
+        if enumOf(inner) != 0 { stop("E206 " + call + " cannot show " + oneOf(t) + ", take it apart with match, or write " + shownCall(call, path + ".map(one => one.name).getOr(\"\")", count)) }
         let other = if inner == 1 || isExact(inner) { "0" } else if inner == 2 { "false" } else if inner == 3 { "\"\"" } else if inner == 5 { "0.0" } else { "value" }
         stop("E206 " + call + " cannot show " + oneOf(t) + ", write " + shownCall(call, path + ".getOr(" + other + ")", count) + ", or take the Option apart with match")
     }
@@ -283,7 +284,9 @@ fn dispatch(id: Int, sig: Int) -> Int uses workspace, console {
     if t < 0 { t = answerCall(id, sig) }
     if t < 0 { t = serverCall(id, sig) }
     if t < 0 { t = connectionCall(id, sig) }
+    if t < 0 { t = screenCall(id, sig) }
     if t < 0 { t = cipherCall(id, sig) }
+    if t < 0 { t = machineCall(id, sig) }
     return t
 }
 

@@ -115,6 +115,7 @@ fn placeTable(cell: Int, roomy: Bool, places: List<Int>) uses workspace {
 // counters are written before they are read.
 fn resetCompiler() uses workspace {
     let target = workGet(ARM64)
+    let bare = workGet(BARE)
     clearCells(1050000, 1116542)
     clearCells(workGet(1002), workGet(1002) + 10 * workGet(5))
     clearCells(workGet(1006), func(workGet(6)))
@@ -124,6 +125,7 @@ fn resetCompiler() uses workspace {
     clearCells(3750000, 3780000)
     clearCells(0, 1000)
     workSet(ARM64, target)
+    workSet(BARE, bare)
     placeTables()
 }
 

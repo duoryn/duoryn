@@ -1,0 +1,7 @@
+/// A program for a user of the kernel in this folder. It mostly waits.
+fn main() uses console, clock {
+    for i in 1..6 {
+        print("ticks: round", i)
+        sleepMillis(400)
+    }
+}

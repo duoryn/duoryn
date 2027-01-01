@@ -88,6 +88,16 @@ fn folderCall(id: Int, sig: Int) -> Int uses workspace, console {
         runtime("__setFileMode")
         return typeOf(2, 2)
     }
+    if named(id, "linkTarget") && sig == 3 {
+        effect(4)
+        runtime("__linkTarget")
+        return typeOf(2, typeOf(5, 3))
+    }
+    if named(id, "createLink") && sig == 33 {
+        effect(4)
+        runtime("__createLink")
+        return typeOf(2, 2)
+    }
     if named(id, "writeOutputTo") && sig == 3 {
         effect(4)
         effect(1)

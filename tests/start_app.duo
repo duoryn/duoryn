@@ -1,0 +1,39 @@
+/// A program that runs once. tests/windows.py starts it several times.
+use ui
+use window
+
+fn main() uses args, clock, connect, console, env, files, workspace {
+    if !firstStart("start app/ä", 3000)? {
+        print("handed over")
+        return
+    }
+    print("first")
+    if arg(0) == "crash" {
+        sleepMillis(1000)
+        crash()
+    }
+    if arg(0) == "hang" {
+        sleepMillis(8000)
+        return
+    }
+    openUi(WindowOptions { title: "Starts" })?
+    var last = ""
+    while picture()? {
+        match uiEvent() {
+            Some(event) {
+                match event {
+                    Start(words, folder) {
+                        last = toJson(words)
+                        print(folder, last)
+                        if words == ["end"] { return }
+                    }
+                    else {}
+                }
+            }
+            None {}
+        }
+        label(last)
+    }
+}
+
+fn crash() { assert(false, "crashed") }

@@ -1,0 +1,152 @@
+use compress
+use draw
+
+/// Pictures from PNG files, of every kind that the format has, and back into them:
+///
+///     let photo = readPng(readFile("photo.png", 50000000)?, 40000000)?
+
+/// The picture in the bytes of a PNG file. One with more than `most` pixels is an Err, as a
+/// small file can stand for very many.
+fn readPng(data: Bytes, most: Int) -> Result<Image> {
+    if data.len < 33 || big(data, 0) != 2303741511 || big(data, 4) != 218765834 { return Err("this is not a PNG file") }
+    let width = big(data, 16)
+    let height = big(data, 20)
+    let depth = data[24]
+    let kind = data[25]
+    let channels = match kind { 0, 3 { 1 } 2 { 3 } 4 { 2 } 6 { 4 } else { 0 } }
+    let fits = match depth { 8 { true } 16 { kind != 3 } 1, 2, 4 { kind == 0 || kind == 3 } else { false } }
+    if width == 0 || height == 0 || channels == 0 || !fits || data[28] > 1 { return Err("the beginning of the PNG file is damaged") }
+    if width > most / height { return Err("the picture has " + intText(width) + " x " + intText(height) + " pixels, more than the " + intText(most) + " that are allowed") }
+    var packed = bytes(0)
+    var colors = bytes(0)
+    var clear = bytes(0)
+    var at = 8
+    while at + 12 <= data.len {
+        let size = big(data, at)
+        if at + 12 + size > data.len { return Err("the PNG file ends too early") }
+        let content = data.slice(at + 8, at + 8 + size)
+        match big(data, at + 4) {
+            // IDAT, PLTE, tRNS and IEND as numbers.
+            1229209940 { packed = packed + content }
+            1347179589 { colors = content }
+            1951551059 { clear = content }
+            1229278788 { break }
+            else {}
+        }
+        at += 12 + size
+    }
+    if packed.len == 0 { return Err("the PNG file ends too early") }
+    // Seven passes over some of the pixels each, or one over all of them.
+    let passes = if data[28] == 1 { [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] } else { [[0, 0, 1, 1]] }
+    let bits = channels * depth
+    var all = 0
+    for pass in passes {
+        let wide = (width - pass[0] + pass[2] - 1) / pass[2]
+        if wide > 0 { all += (height - pass[1] + pass[3] - 1) / pass[3] * ((wide * bits + 7) / 8 + 1) }
+    }
+    var rows = decompress("deflate", packed, all)?
+    if rows.len != all { return Err("the PNG file has too few rows") }
+    var pixels = bytes(4 * width * height)
+    let step = max(1, bits / 8)
+    var start = 0
+    for pass in passes {
+        let wide = (width - pass[0] + pass[2] - 1) / pass[2]
+        if wide <= 0 { continue }
+        let long = (wide * bits + 7) / 8
+        for line in 0..(height - pass[1] + pass[3] - 1) / pass[3] {
+            let filter = rows[start]
+            if filter > 4 { return Err("a row of the PNG file is damaged") }
+            let from = start + 1
+            for i in 0..if filter == 0 { 0 } else { long } {
+                let left = if i >= step { rows[from + i - step] } else { 0 }
+                let above = if line > 0 { rows[from + i - long - 1] } else { 0 }
+                let more = match filter {
+                    1 { left }
+                    2 { above }
+                    3 { (left + above) / 2 }
+                    else {
+                        let corner = if line > 0 && i >= step { rows[from + i - long - 1 - step] } else { 0 }
+                        let a = (above - corner).abs()
+                        let b = (left - corner).abs()
+                        let c = (left + above - 2 * corner).abs()
+                        if a <= b && a <= c { left } else if b <= c { above } else { corner }
+                    }
+                }
+                rows[from + i] = bitAnd(rows[from + i] + more, 255)
+            }
+            for x in 0..wide {
+                var red = sample(rows, from, x * channels, depth)
+                var green = red
+                var blue = red
+                var solid = 255
+                if kind == 3 {
+                    if 3 * red + 2 >= colors.len { return Err("the PNG file uses a color that it does not have") }
+                    if red < clear.len { solid = clear[red] }
+                    blue = colors[3 * red + 2]
+                    green = colors[3 * red + 1]
+                    red = colors[3 * red]
+                } else {
+                    if kind == 2 || kind == 6 {
+                        green = sample(rows, from, x * channels + 1, depth)
+                        blue = sample(rows, from, x * channels + 2, depth)
+                    }
+                    if kind > 3 { solid = sample(rows, from, x * channels + channels - 1, depth) }
+                    // One color of these kinds can stand for nothing at all.
+                    if kind == 0 && clear.len == 2 && red == big2(clear, 0) || kind == 2 && clear.len == 6 && red == big2(clear, 0) && green == big2(clear, 2) && blue == big2(clear, 4) { solid = 0 }
+                    let full = shiftLeft(1, depth) - 1
+                    red = red * 255 / full
+                    green = green * 255 / full
+                    blue = blue * 255 / full
+                    if kind > 3 { solid = solid * 255 / full }
+                }
+                pixels.putNumber(4 * ((pass[1] + line * pass[3]) * width + pass[0] + x * pass[2]), 4, shiftLeft(solid, 24) + 65536 * red + 256 * green + blue)
+            }
+            start += long + 1
+        }
+    }
+    return imageOf(width, height, pixels)
+}
+
+/// The bytes of a PNG file with this picture, for example with `lastPicture()` of the module
+/// `ui`.
+fn writePng(image: Image) -> Bytes {
+    let long = 4 * image.width
+    var rows = bytes((long + 1) * image.height)
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let at = y * (long + 1) + 1 + 4 * x
+            let from = y * long + 4 * x
+            let solid = image.levels[0][from + 3]
+            // The file has the colors as they are without being clear.
+            for i in 0..3 { rows[at + i] = if solid == 0 { 0 } else { min(255, (image.levels[0][from + 2 - i] * 255 + solid / 2) / solid) } }
+            rows[at + 3] = solid
+        }
+    }
+    var head = bytes(13)
+    head.put(0, number4(image.width) + number4(image.height))
+    head[8] = 8
+    head[9] = 6
+    return number4(2303741511) + number4(218765834) + part(1229472850, head) + part(1229209940, compress("deflate", rows)) + part(1229278788, bytes(0))
+}
+
+private fn part(kind: Int, content: Bytes) -> Bytes {
+    let whole = number4(kind) + content
+    return number4(content.len) + whole + number4(crc32(whole))
+}
+
+private fn number4(n: Int) -> Bytes {
+    var out = bytes(4)
+    for i in 0..4 { out[i] = bitAnd(shiftRight(n, 24 - 8 * i), 255) }
+    return out
+}
+
+private fn big(data: Bytes, at: Int) -> Int { return 65536 * big2(data, at) + big2(data, at + 2) }
+
+private fn big2(data: Bytes, at: Int) -> Int { return 256 * data[at] + data[at + 1] }
+
+// A number of so many bits in a row that starts here.
+private fn sample(rows: Bytes, from: Int, number: Int, depth: Int) -> Int {
+    if depth == 8 { return rows[from + number] }
+    if depth == 16 { return big2(rows, from + 2 * number) }
+    return bitAnd(shiftRight(rows[from + number * depth / 8], 8 - depth - number * depth % 8), shiftLeft(1, depth) - 1)
+}

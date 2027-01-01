@@ -131,7 +131,11 @@ fn subjectOf(name: Text) -> Text {
         "comprehension: lists",
         "closure closures lambda lambdas callback callbacks arrow middleware: arguments",
         "global globals static final: constants",
-        "database sql postgres db query: PostgreSQL",
+        "sql postgres query: PostgreSQL",
+        "db: database",
+        "tcp socket sockets: protocol",
+        "recursive recursion: record",
+        "parameter parameters argument: arguments",
         "tls ssl https certificate certificates: encrypted",
         "jwt oauth oidc: tokens",
         "bcrypt argon2 scrypt login: passwords",
@@ -305,6 +309,20 @@ fn guideLines(word: Text) -> Bool uses console {
     return found
 }
 
+// The first paragraphs of the language guide with a word that has no entry of its own.
+fn showParagraphs(page: Text, word: Text) -> Bool uses console {
+    var left = 4
+    var program = false
+    for text in page.lines() {
+        if text.startsWith("```") { program = !program }
+        if left > 0 && !program && mentions(text, word) {
+            print(text + "\n")
+            left -= 1
+        }
+    }
+    return left < 4
+}
+
 fn inName(c: Int) -> Bool { return letter(c) || digit(c) }
 
 fn smallLetter(c: Int) -> Int {
@@ -416,6 +434,7 @@ fn guide(name: Text) uses workspace, files, console {
     if found && subject == name && name != "Text" && name != "List" && name != "Map" { return }
     if showChapters(guidePage(), subject) || showChapters(languagePage(), subject) || found { return }
     if guideLines(name) { return }
-    if name.len > 1 && similarNames(name) > 0 { return }
+    let similar = if name.len > 1 { similarNames(name) } else { 0 }
+    if name.len > 2 && showParagraphs(languagePage(), name) || similar > 0 { return }
     failure("no entry for " + name + ", duoryn guide prints one page and duoryn guide language the whole language")
 }

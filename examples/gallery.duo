@@ -1,0 +1,518 @@
+use draw
+use math
+use png
+use ui
+use uifiles
+use uiparts
+use uitable
+use window
+
+// Every control of the module `ui` on a page of its own. Build it with
+//     duoryn build examples/gallery.duo -o gallery
+//     duoryn build examples/gallery.duo -o gallery.exe --target windows
+
+const PAGES: List<Text> = ["Controls", "Text", "Menus", "Popups and notices", "Tables and trees", "Values", "Panes and tabs", "Pictures and files", "Windows", "Design", "All scripts"]
+const COUNTRIES: List<Text> = ["Argentina", "Australia", "Austria", "Belgium", "Brazil", "Canada", "Chile", "China", "Denmark", "Egypt", "Finland", "France", "Germany", "Ghana", "Greece", "Iceland", "India", "Indonesia", "Ireland", "Italy", "Japan", "Kenya", "Mexico", "Morocco", "Nepal", "Netherlands", "New Zealand", "Nigeria", "Norway", "Peru", "Poland", "Portugal", "Singapore", "South Africa", "Spain", "Sweden", "Switzerland", "Thailand", "Turkey", "Vietnam"]
+const STAR = "M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z"
+const COPY = "M9 9h11v11H9z M5 15H4V4h11v1"
+const TRASH = "M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13"
+const FOLDER = "M3 6h6l2 2h10v11H3z"
+const SAMPLE = "// Counts the words of a text.\nfn wordsIn(text: Text) -> Int {\n    var count = 0\n    for word in text.split(\" \") {\n        if word != \"\" { count += 1 }\n    }\n    return count\n}\n\nfn main() {\n    print(wordsIn(\"one two  three\"))\n}\n"
+const KEYWORDS: List<Text> = ["fn", "var", "let", "for", "in", "if", "else", "return", "while", "match", "record", "enum", "use", "uses", "true", "false"]
+
+// Colors for the source of a program: comments, texts, numbers and words of the language.
+fn sourceInks(text: Text, from: Int, to: Int, dark: Bool) -> List<Ink> uses none {
+    let data = text.asBytes()
+    var out = emptyList<Ink>()
+    var at = from
+    while at < to {
+        let start = at
+        let c = data[at]
+        if c == 47 && at + 1 < to && data[at + 1] == 47 {
+            while at < to && data[at] != 10 { at += 1 }
+            out.push(Ink { from: start, to: at, color: pick(dark, rgb(110, 120, 134), rgb(130, 140, 158)) })
+        } else if c == 34 {
+            at += 1
+            while at < to && data[at] != 34 && data[at] != 10 { at += if data[at] == 92 { 2 } else { 1 } }
+            at = min(to, at + 1)
+            out.push(Ink { from: start, to: at, color: pick(dark, rgb(20, 122, 72), rgb(120, 205, 150)) })
+        } else if isLetter(c) {
+            while at < to && isLetter(data[at]) { at += 1 }
+            let word = text.slice(start, at)
+            if KEYWORDS.contains(word) { out.push(Ink { from: start, to: at, color: pick(dark, rgb(150, 50, 190), rgb(205, 150, 250)) }) } else if c < 58 || c < 91 { out.push(Ink { from: start, to: at, color: pick(dark, rgb(180, 84, 10), rgb(240, 180, 110)) }) }
+        } else { at += 1 }
+    }
+    return out
+}
+
+fn pick(dark: Bool, light: Int, other: Int) -> Int { return if dark { other } else { light } }
+
+fn isLetter(c: Int) -> Bool { return c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
+
+fn lightInks(text: Text, from: Int, to: Int) -> List<Ink> uses none { return sourceInks(text, from, to, false) }
+fn darkInks(text: Text, from: Int, to: Int) -> List<Ink> uses none { return sourceInks(text, from, to, true) }
+
+// A picture that the program makes itself: hills in the evening.
+fn hills(width: Int, height: Int) -> Result<Image> {
+    var pixels = bytes(4 * width * height)
+    for y in 0..height {
+        for x in 0..width {
+            let far = ((toFloat(x) - 430.0) * (toFloat(x) - 430.0) + (toFloat(y) - 210.0) * (toFloat(y) - 210.0)).sqrt()
+            var color = blended(blended(rgb(40, 60, 140), rgb(250, 170, 120), toFloat(y) / toFloat(height)), rgb(255, 236, 190), if far < 36.0 { 1.0 } else { 0.5 * max(0.0, 1.0 - far / 260.0) })
+            for k in 0..3 {
+                let top = 290.0 + 37.0 * toFloat(k) + (38.0 - 9.0 * toFloat(k)) * sin(toFloat(x) / 70.0 + 1.9 * toFloat(k)) + 9.0 * sin(toFloat(x) / 23.0 + toFloat(k))
+                color = blended(color, [rgb(120, 70, 120), rgb(80, 50, 100), rgb(44, 32, 70)][k], toFloat(y) - top)
+            }
+            pixels.putNumber(4 * (y * width + x), 4, color)
+        }
+    }
+    return imageOf(width, height, pixels)
+}
+
+// A part of a page with a small heading.
+fn part(title: Text) uses workspace { words(title, Type { bold: true, color: theme().colors.soft, size: theme().sizes.small }) }
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Gallery", width: 1040, height: 700, leastWidth: 560, leastHeight: 360 })?
+    var page = 0
+    var design = plainTheme(uiWindow().theme == "dark")
+    var times = 1.0
+    useTheme(design)
+    // What the controls hold.
+    var count = 0
+    var done = true
+    var sound = false
+    var size = 1
+    var country = -1
+    var color = 0
+    var name = ""
+    var secret = ""
+    var note = "A text over several lines. It goes on below where the field ends, and scrolls when it needs more room.\n\nSelect with the mouse or with Shift and the arrow keys. Undo is Ctrl+Z and redo is Ctrl+Y."
+    var source = SAMPLE
+    var bars = [true, false]
+    var sorted = 0
+    var history = ["12 + 30 = 42", "7 × 8 = 56", "100 ÷ 4 = 25", "9 - 11 = -2"]
+    var kept = history
+    var told = "Nothing chosen yet"
+    var items = Table { columns: [Column { title: "Number", width: 90.0, align: Align.Right }, Column { title: "Country", width: 160.0, grow: 1.0 }, Column { title: "Value", align: Align.Right }, Column { title: "State", width: 110.0 }] }
+    var first = emptyList<Int>()
+    for i in 0..100000 { first.push(i) }
+    let numbers = first.map(i => i * 7919 % 100003)
+    var loud = 40.0
+    var price = 12.5
+    var day = "2027-01-31"
+    var later = ""
+    var works = false
+    var names = ["one.txt", "two.txt", "three.txt"]
+    var papers = Tabs { closes: true }
+    var wide = 220.0
+    var high = 100.0
+    var photo = hills(640, 420)?
+    var round = 300.0
+    var others = emptyList<Int>()
+    var opens = 1
+    var query = ""
+    var greeting = "سلام Ann, שלום 42"
+    var letter = "هذه فقرة باللغة العربية مع كلمة English في الوسط.\nयह हिन्दी का एक छोटा अनुच्छेद है।\nதமிழ் மொழி இனிமையானது."
+    while picture()? {
+        let t = theme()
+        menuBar()
+        menu("File")
+        if itemWith("New", Item { key: "Control+n" }) { told = "New" }
+        if itemWith("Save", Item { key: "Control+s" }) { told = "Save" }
+        divider()
+        if itemWith("Quit", Item { key: "Control+q" }) { break }
+        end()
+        menu("View")
+        for i in 0..PAGES.len { if itemWith(PAGES[i], Item { key: "Alt+" + intText(i + 1), on: page == i, dot: true }) { page = i } }
+        divider()
+        if itemWith("Dark", Item { key: "F6", on: t.dark }) {
+            let corner = design.notices.corner
+            design = plainTheme(!t.dark)
+            design.notices.corner = corner
+            design.fromRight = t.fromRight
+        }
+        menu("Size")
+        for step in [1.0, 1.25, 1.5] { if itemWith(intText((step * 100.0).toInt()) + " %", Item { on: times == step, dot: true }) { times = step } }
+        end()
+        end()
+        end()
+        if design.dark != t.dark || times * 14.0 != t.sizes.text { useTheme(enlarged(design, times)) }
+        divider()
+        row(Look { grow: 1.0, gap: 0.0 })
+        column(Look { width: 190.0, pad: 10.0, gap: 2.0, color: t.colors.panel })
+        for i in 0..PAGES.len {
+            if rowButton(PAGES[i], Look { height: 34.0, pad: 10.0, padY: 0.0, radius: t.sizes.radius, color: if page == i { t.colors.chosen } else { 0 } }) { page = i }
+            words(PAGES[i], Type { bold: page == i, grow: 1.0 })
+            end()
+        }
+        end()
+        divider()
+        scroll("page " + intText(page), Look { grow: 1.0, pad: 24.0, gap: 14.0 })
+        heading(PAGES[page])
+        match PAGES[page] {
+            "Controls" {
+                part("BUTTONS")
+                row(Look { wraps: true })
+                if buttonWith("Clicked " + intText(count) + " times", Push { main: true }) { count += 1 }
+                if button("Usual") { count += 1 }
+                let _ = buttonWith("Delete", Push { danger: true, icon: TRASH })
+                let _ = buttonWith("Quiet", Push { quiet: true })
+                let _ = buttonWith("Star", Push { icon: STAR })
+                hint("A button with a picture")
+                let _ = buttonWith("Off", Push { off: true })
+                hint("Nothing to do here yet")
+                let _ = buttonWith("", Push { icon: STAR })
+                hint("Only a picture")
+                end()
+                part("YES OR NO")
+                row(Look { gap: 24.0 })
+                done = tick("Done", done)
+                sound = toggle("Sound", sound)
+                end()
+                part("ONE OF SEVERAL")
+                row(Look { wraps: true, gap: 16.0 })
+                size = choice(["Small", "Medium", "Large"], size)
+                country = dropDown(COUNTRIES, country, Drop { hint: "Country", width: 200.0 })
+                color = dropDown(["Red", "Green", "Blue"], color, Drop { width: 130.0 })
+                let _ = dropDown(["Red"], 0, Drop { width: 130.0, off: true })
+                end()
+                part("FIELDS")
+                row(Look {})
+                name = field("name", name, Entry { hint: "Your name", grow: 1.0 })
+                secret = field("secret", secret, Entry { hint: "Password", secret: true, grow: 1.0 })
+                end()
+            }
+            "Text" {
+                part("SEVERAL LINES")
+                note = field("note", note, Entry { hint: "Write something", lines: 6 })
+                part("THE SOURCE OF A PROGRAM")
+                source = field("source", source, Entry { lines: 14, code: true, numbers: true, colors: if t.dark { darkInks } else { lightInks } })
+                let at = selectedIn("source")
+                words("Line " + intText(source.slice(0, at[0]).split("\n").len) + (if at[1] > at[0] { ", " + intText(at[1] - at[0]) + " bytes selected" } else { "" }), Type { size: t.sizes.small, color: t.colors.soft })
+            }
+            "Menus" {
+                label(told)
+                words("Click with the right button on the panel or on a row of the history.", Type { color: t.colors.soft })
+                row(Look { gap: 16.0 })
+                card(Look { width: 260.0, height: 190.0 })
+                words("42", Type { size: 40.0, bold: true, align: Align.Right })
+                words("The display of a calculator", Type { color: t.colors.soft })
+                end()
+                contextMenu()
+                if itemWith("Copy", Item { key: "Control+Shift+c", icon: COPY }) { notice("Copied") }
+                if itemWith("Paste", Item { off: true }) { told = "Paste" }
+                divider()
+                menuHeading("Show")
+                if itemWith("Digits in groups", Item { on: bars[0], stays: true }) { bars[0] = !bars[0] }
+                if itemWith("Exact value", Item { on: bars[1], stays: true }) { bars[1] = !bars[1] }
+                divider()
+                menu("Sort by")
+                for i in 0..3 { if itemWith(["Name", "Date", "Size"][i], Item { on: sorted == i, dot: true }) { sorted = i } }
+                menu("More")
+                if item("Far inside") { told = "Far inside" }
+                end()
+                end()
+                divider()
+                if itemWith("Clear", Item { danger: true, icon: TRASH }) { told = "Clear" }
+                end()
+                card(Look { width: 280.0, height: 190.0, gap: 2.0, pad: 8.0 })
+                var gone = -1
+                for i in 0..history.len {
+                    if rowButton(history[i], Look { height: 32.0, pad: 10.0, padY: 0.0, radius: t.sizes.radiusSmall }) { told = history[i] }
+                    words(history[i], Type { code: true, grow: 1.0 })
+                    end()
+                    contextMenu()
+                    if item("Use again") { told = "Use again: " + menuTarget() }
+                    if itemWith("Remove", Item { danger: true }) { gone = i }
+                    end()
+                }
+                end()
+                end()
+                if gone >= 0 {
+                    kept = history
+                    history.remove(gone)
+                    noticeWith("Removed", Notice { action: "Undo", name: "history" })
+                }
+            }
+            "Popups and notices" {
+                part("POPUPS")
+                row(Look { wraps: true })
+                for side in [Side.Below, Side.Above, Side.Start, Side.End] {
+                    let title = match side { Below { "Below" } Above { "Above" } Start { "Left" } End { "Right" } }
+                    if button(title) { openPopup(title) }
+                    if popupWith(title, Place { side: side }, Look { width: 230.0 }) {
+                        words("A popup with any controls", Type { bold: true })
+                        name = field("popup name", name, Entry { hint: "Your name" })
+                        sound = toggle("Sound", sound)
+                        row(Look { align: Align.Right })
+                        if buttonWith("Done", Push { main: true }) { closePopup() }
+                        end()
+                        end()
+                    }
+                }
+                end()
+                part("NOTICES")
+                row(Look { wraps: true })
+                if button("Copied") { noticeWith("Copied", Notice { color: t.colors.good.strong }) }
+                if button("With an action") { noticeWith("The file has been deleted", Notice { action: "Undo", name: "file" }) }
+                if button("Two at once") {
+                    notice("The first one")
+                    noticeWith("The second one is longer and goes on in another line when it needs more room than there is", Notice { color: t.colors.warn.strong })
+                }
+                if noticeUsed("file") { notice("It is there again") }
+                end()
+                part("WHERE NOTICES STAND")
+                let corners = [Corner.TopStart, Corner.Top, Corner.TopEnd, Corner.BottomStart, Corner.Bottom, Corner.BottomEnd]
+                let old = corners.indexOf(design.notices.corner)
+                let place = dropDown(["Top left", "Top", "Top right", "Bottom left", "Bottom", "Bottom right"], old, Drop {})
+                if place != old {
+                    design.notices.corner = corners[place]
+                    useTheme(enlarged(design, times))
+                    notice("Here")
+                }
+                part("A DIALOG")
+                row(Look {})
+                if button("Open a dialog") { count = -1 }
+                end()
+            }
+            "Tables and trees" {
+                row(Look { gap: 16.0, height: 460.0 })
+                column(Look { width: 220.0 })
+                part("A TREE")
+                tree("files", Look { grow: 1.0, color: t.colors.panel, line: t.sizes.border, lineColor: t.colors.line, radius: t.sizes.radius })
+                for folder in ["docs", "examples", "std"] {
+                    if branchWith(folder, FOLDER) {
+                        for i in 0..4 { if leaf("file " + intText(i + 1)) { told = treeAt("files") } }
+                        if branchWith("more", FOLDER) {
+                            for i in 0..30 { if leaf("item " + intText(i + 1)) { told = treeAt("files") } }
+                            end()
+                        }
+                        end()
+                    }
+                }
+                if leaf("README.md") { told = treeAt("files") }
+                end()
+                words(treeAt("files"), Type { color: t.colors.soft, size: t.sizes.small })
+                end()
+                column(Look { grow: 1.0 })
+                part("A TABLE WITH 100,000 ROWS")
+                items = table("items", items, numbers.len, Look { grow: 1.0, radius: t.sizes.radius }, (i, column) => match column {
+                    0 { words(intText(i + 1), Type { code: true, color: theme().colors.soft }) }
+                    1 { label(COUNTRIES[i * 7 % COUNTRIES.len]) }
+                    2 { words(intText(numbers[i]), Type { code: true }) }
+                    else { label(if numbers[i] % 3 == 0 { "ready" } else { "waiting" }) }
+                })
+                contextMenu()
+                if item("Copy the number") { told = intText(numbers[max(0, items.at)]) }
+                if itemWith("Nothing chosen", Item { off: items.picked.len == 0 }) { items = pickItem(items, -1) }
+                end()
+                if items.sorted { items = inOrder(items, match items.sort { 1 { first.sortedBy(i => COUNTRIES[i * 7 % COUNTRIES.len]) } 2 { first.sortedBy(i => numbers[i]) } 3 { first.sortedBy(i => numbers[i] % 3 > 0) } else { first } }) }
+                if items.opened >= 0 { notice("Opened " + intText(items.opened + 1)) }
+                words(intText(items.picked.len) + " chosen", Type { color: t.colors.soft, size: t.sizes.small })
+                end()
+                end()
+            }
+            "Values" {
+                part("SLIDERS")
+                row(Look { gap: 16.0 })
+                loud = slider("Volume", loud, Range { width: 260.0 })
+                hint("Volume")
+                words(intText(loud.toInt()), Type { code: true, width: 40.0 })
+                let _ = slider("Off", 30.0, Range { width: 140.0, off: true })
+                end()
+                part("NUMBERS AND DAYS")
+                row(Look { gap: 16.0 })
+                loud = numberField("loud", loud, Range {})
+                price = numberField("price", price, Range { to: 1000.0, step: 0.25 })
+                day = dateField("day", day, Days {})
+                later = dateField("later", later, Days { from: day })
+                end()
+                part("PROGRESS")
+                column(Look { width: 420.0, gap: 14.0 })
+                progress(loud / 100.0)
+                if works { progress(-1.0) }
+                works = toggle("Something works", works)
+                end()
+                part("BADGES")
+                row(Look {})
+                badge("New", t.colors.accent)
+                badge("Ready", t.colors.good)
+                badge("Waiting", t.colors.warn)
+                badge("Failed", t.colors.danger)
+                badge("12", t.colors.info)
+                end()
+            }
+            "Panes and tabs" {
+                part("TABS")
+                papers = tabsWith("papers", names, papers)
+                if papers.closed >= 0 {
+                    names.remove(papers.closed)
+                    if papers.at >= papers.closed { papers.at = max(0, papers.at - 1) }
+                }
+                label(if names.len == 0 { "All are closed" } else { "This is " + names[min(papers.at, names.len - 1)] })
+                if names.len < 3 { if button("Open them again") { names = ["one.txt", "two.txt", "three.txt"] } }
+                part("PANES")
+                row(Look { height: 300.0, gap: 0.0, color: t.colors.panel, line: t.sizes.border, lineColor: t.colors.line, radius: t.sizes.radius })
+                column(Look { width: wide, pad: 12.0 })
+                label("Drag the bar between us")
+                end()
+                wide = paneBar("side", wide, Bar { least: 60.0, most: 500.0 })
+                column(Look { grow: 1.0, gap: 0.0 })
+                column(Look { grow: 1.0, pad: 12.0 })
+                label("Or the one below")
+                end()
+                high = paneBar("foot", high, Bar { least: 40.0, most: 220.0, lies: true, behind: true })
+                column(Look { height: high, pad: 12.0 })
+                label("The arrow keys move a bar too")
+                end()
+                end()
+                end()
+            }
+            "Pictures and files" {
+                part("A PICTURE")
+                row(Look { gap: 16.0 })
+                image(photo, round, 0.0, 16.0)
+                image(photo, 120.0, 120.0, 60.0)
+                image(photo, 48.0, 48.0, 8.0)
+                end()
+                round = slider("Size", round, Range { from: 60.0, to: 420.0 })
+                part("FILES")
+                row(Look { wraps: true })
+                if button("Open a PNG file") { askFile("open", Ask { endings: [".png"] })? }
+                if button("Save as") { askFile("save", Ask { wish: Wish.Save, name: "gallery.txt" })? }
+                if button("Choose a folder") { askFile("folder", Ask { wish: Wish.Folder })? }
+                end()
+                words(told, Type { color: t.colors.soft, wrap: true })
+            }
+            "Windows" {
+                words("A program can have as many windows as it likes. All of them are described in the same loop.", Type { wrap: true })
+                row(Look {})
+                if button("Open another window") {
+                    opens += 1
+                    others.push(opens)
+                }
+                end()
+                name = field("shared", name, Entry { hint: "Your name, in all windows", width: 300.0 })
+            }
+            "All scripts" {
+                let turned = toggle("From right to left", t.fromRight)
+                if turned != t.fromRight { design.fromRight = turned useTheme(enlarged(design, times)) }
+                part("FIELDS")
+                greeting = field("greeting", greeting, Entry { width: 360.0 })
+                letter = field("letter", letter, Entry { lines: 5 })
+                part("PARAGRAPHS")
+                words(letter, Type { wrap: true })
+                words("Letters join, turn around and stand above each other, and the arrow keys go where they point.", Type { wrap: true, color: t.colors.soft })
+            }
+            else {
+                part("TONES")
+                for tone in [t.colors.accent, t.colors.good, t.colors.warn, t.colors.danger, t.colors.info] {
+                    row(Look { gap: 6.0 })
+                    for fill in [tone.strong, tone.hover, tone.press, tone.fill] {
+                        row(Look { width: 90.0, height: 34.0, color: fill, radius: t.sizes.radius, align: Align.Center })
+                        words("Text", Type { color: if fill == tone.fill { tone.text } else { tone.on } })
+                        end()
+                    }
+                    end()
+                }
+                part("SHADOWS")
+                row(Look { gap: 24.0, pad: 12.0 })
+                for shades in [t.shadows.control, t.shadows.panel, t.shadows.float, t.shadows.dialog, [Shade { x: 2.0, y: 3.0, blur: 6.0, color: faded(rgb(0, 0, 0), 0.35), inside: true }], [Shade { blur: 0.0, spread: 3.0, color: t.colors.focus }, Shade { y: 8.0, blur: 18.0 }]] {
+                    row(Look { width: 90.0, height: 70.0, radius: 12.0, color: t.colors.float, shadows: shades })
+                    end()
+                }
+                end()
+                part("COLORS THAT CHANGE, AND CORNERS")
+                row(Look { gap: 24.0, wraps: true })
+                for paint in [Paint { colors: [rgb(90, 80, 240), rgb(230, 70, 160)], angle: 90.0 }, Paint { colors: [rgb(250, 190, 60), rgb(240, 90, 70), rgb(120, 50, 180)], angle: 135.0 }, Paint { colors: [rgb(150, 230, 255), rgb(30, 90, 200)], round: true, x: 0.3, y: 0.3 }] {
+                    row(Look { width: 130.0, height: 70.0, paints: [paint], corners: [24.0, 6.0, 24.0, 6.0] })
+                    end()
+                }
+                row(Look { width: 130.0, height: 70.0, paints: [Paint { colors: [t.colors.accent.strong, t.colors.accent.hover] }], radius: 12.0, solid: 0.5, align: Align.Center })
+                words("Half of it", Type { color: t.colors.accent.on })
+                end()
+                end()
+                part("TEXTS")
+                row(Look { gap: 16.0, stand: Stand.Baseline, wraps: true })
+                for weight in [400, 500, 600, 700] { words("Weight " + intText(weight), Type { weight: weight, size: 13.0 + toFloat(weight - 400) / 50.0 }) }
+                words("WIDE", Type { spacing: 0.2, size: t.sizes.small })
+                end()
+                part("A GRID, AND A FIELD WITH SURROUNDINGS OF ITS OWN")
+                grid([Track {}, Track { grow: 1.0, least: 120.0 }, Track { width: 120.0 }], Look { gap: 10.0, mostWidth: 560.0, stand: Stand.Middle })
+                label("Name")
+                name = field("name of the grid", name, Entry {})
+                let _ = button("Check")
+                label("Search")
+                let around = zone("around", Look { pad: 14.0, padY: 7.0, radius: 20.0, color: t.colors.hover, line: 2.0, lineColor: if isFocused("query") { t.colors.accent.strong } else { 0 } })
+                if around.clicked { focusField("query") }
+                query = field("query", query, Entry { bare: true, grow: 1.0, hint: "Anything" })
+                end()
+                span(2, 1)
+                end()
+                part("A MENU WITH CONTENTS OF ITS OWN")
+                row(Look {})
+                if button("Paint it") { openPopup("paint") }
+                if popup("paint", Look { pad: 6.0, gap: 0.0, leastWidth: 170.0 }) {
+                    for i, tone in [t.colors.good, t.colors.warn] {
+                        let more = menuBox(["Calm", "Loud"][i], Item {})
+                        row(Look { width: 14.0, height: 14.0, radius: 7.0, color: tone.strong })
+                        end()
+                        words(["Calm", "Loud"][i], Type { grow: 1.0, color: if more.hot { t.colors.onPicked } else { t.colors.text } })
+                        words("›", Type { color: if more.hot { t.colors.onPicked } else { t.colors.soft } })
+                        end()
+                        menuPanel(Look { leastWidth: 130.0, lineColor: tone.strong })
+                        for kind in ["Fill", "Line"] { if item(kind) { notice(["Calm", "Loud"][i] + ": " + kind) } }
+                        end()
+                    }
+                    end()
+                }
+                end()
+                part("A DESIGN OF YOUR OWN")
+                row(Look {})
+                if button("Square") { design.sizes.radius = 0.0 design.sizes.radiusSmall = 0.0 design.sizes.radiusTick = 0.0 design.sizes.radiusPanel = 0.0 design.sizes.radiusFloat = 0.0 useTheme(enlarged(design, times)) }
+                if button("Green") { design.colors.accent = toneOf(rgb(20, 130, 90), t.dark) design.colors.picked = rgb(20, 130, 90) useTheme(enlarged(design, times)) }
+                if button("Usual") { design = plainTheme(t.dark) useTheme(enlarged(design, times)) }
+                end()
+            }
+        }
+        if noticeUsed("history") { history = kept }
+        end()
+        end()
+        let opened = chosenFile("open")
+        if opened != "" {
+            match readPng(readFile(opened, 100000000)?, 50000000) {
+                Ok(new) {
+                    photo = new
+                    told = opened
+                }
+                Err(reason) { noticeWith(reason, Notice { color: t.colors.danger.strong }) }
+            }
+        }
+        for other in ["save", "folder"] {
+            let path = chosenFile(other)
+            if path != "" { told = "Chosen: " + path }
+        }
+        for i in others {
+            if otherWindow("window " + intText(i), WindowOptions { title: "Window " + intText(i), width: 420, height: 260 })? {
+                column(Look { pad: 20.0, grow: 1.0 })
+                heading("Window " + intText(i))
+                name = field("shared", name, Entry { hint: "Your name, in all windows" })
+                label("Clicked " + intText(max(0, count)) + " times")
+                if buttonWith("Click", Push { main: true }) { count += 1 }
+                end()
+                end()
+            } else { others = others.filter(other => other != i) }
+        }
+        if count < 0 {
+            dialog(Look { width: 380.0, gap: 14.0 })
+            heading("Delete the file?")
+            words("A dialog keeps the keys. Tab stays inside, Enter presses the button that stands out and Escape leaves it.", Type { wrap: true, color: t.colors.soft })
+            row(Look { align: Align.Right })
+            if button("Cancel") || pressed("Escape") { count = 0 }
+            if buttonWith("Delete", Push { main: true }) { count = 0 noticeWith("Deleted", Notice { action: "Undo" }) }
+            end()
+            end()
+        }
+    }
+}

@@ -104,9 +104,12 @@ fn __parallelRun(items: Int, callback: Int, timeoutMs: Int, processes: Int, form
         if left <= 0 { problem = __join(__join("parallelMap timed out after ", __intText(timeoutMs)), " ms") } else {
             // A process that somebody has killed says nothing, so look now and then.
             let seen = __word(shared + 8)
-            __store(__POLL, 0)
-            __store(__POLL_MORE, __min(left, 10000000))
-            __sys(202, shared + 8, 0, seen, __POLL, 0, 0)
+            // Other functions of together go on meanwhile, such as the one of a window.
+            if __word(__FIBER) != 0 { __awaits(0, 0, 1) } else {
+                __store(__POLL, 0)
+                __store(__POLL_MORE, __min(left, 10000000))
+                __sys(202, shared + 8, 0, seen, __POLL, 0, 0)
+            }
             if __word(shared + 8) == seen { problem = __parallelLoss(shared, workers) }
         }
     }

@@ -1,0 +1,16 @@
+/// A program for a user of the kernel in this folder. It runs on Linux as well.
+fn main() uses console, clock {
+    let begin = monotonicNanos()
+    var isPrime = bytes(5000000, 1)
+    var count = 0
+    for i in 2..isPrime.len {
+        if isPrime[i] == 0 { continue }
+        count += 1
+        var k = i * i
+        while k < isPrime.len {
+            isPrime[k] = 0
+            k += i
+        }
+    }
+    print("primes: there are", count, "below 5 million, found in", (monotonicNanos() - begin) / 1000000, "ms")
+}

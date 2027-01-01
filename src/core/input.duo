@@ -184,6 +184,15 @@ fn __putInt(v: Int, at: Int, value: Int) -> Int {
 fn __putNumber(v: Int, at: Int, size: Int, value: Int) -> Int {
     if size < 1 || size > 7 { __numberSize(size) }
     if value < 0 || __shiftRight(value, 8 * size) != 0 { __noRoom(value, size) }
+    // The usual case first: one owner, one block of memory and four bytes, such as a pixel.
+    if size == 4 && at >= 0 && at <= __word(v) - 4 && __word(v + 8) == 1 && __word(v + 16) > 0 && __word(v + 24) == 0 {
+        let p = __word(v + 16) + at
+        __writeByte(p, __and(value, 255))
+        __writeByte(p + 1, __and(__shiftRight(value, 8), 255))
+        __writeByte(p + 2, __and(__shiftRight(value, 16), 255))
+        __writeByte(p + 3, __shiftRight(value, 24))
+        return v
+    }
     let p = __partToChange(v, at, size)
     for i in 0..size { __writeByte(p + i, __and(__shiftRight(value, 8 * i), 255)) }
     return __word(__NEW_SIZE)

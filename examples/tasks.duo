@@ -1,0 +1,31 @@
+/// A list of things to do in a window: duoryn run examples/tasks.duo
+use ui
+use uiparts
+use window
+
+record Task { text: Text done: Bool = false }
+
+fn main() uses clock, connect, env, files, workspace {
+    openUi(WindowOptions { title: "Today", width: 420, height: 380 })?
+    var tasks = [
+        Task { text: "Water the plants", done: true },
+        Task { text: "Call Ada", done: true },
+        Task { text: "Send the report" },
+        Task { text: "Buy tea and bread" }
+    ]
+    var text = ""
+    while picture()? {
+        column(Look { pad: 22.0, gap: 14.0 })
+        heading("Today")
+        row(Look {})
+        text = field("new", text, Entry { hint: "Something to do", grow: 1.0 })
+        if (buttonWith("Add", Push { main: true }) || entered("new")) && text != "" {
+            tasks = tasks.push(Task { text: text })
+            text = ""
+        }
+        end()
+        for i, task in tasks { tasks[i].done = tick(task.text, task.done) }
+        progress(toFloat(tasks.filter(task => task.done).len) / toFloat(tasks.len))
+        end()
+    }
+}

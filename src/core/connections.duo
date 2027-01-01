@@ -913,7 +913,7 @@ fn __waitConnections(receiving: Int, sending: Int, wait: Int) -> Int {
                 __store(places + 8 * i, at)
             }
         }
-        count = __awaits(set, entries, left)
+        count = __awaitsOthers(set, entries, left)
     }
     for i in 0..n {
         let at = __word(places + 8 * i)

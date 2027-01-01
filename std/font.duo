@@ -1,0 +1,2092 @@
+use unicode
+
+/// Letters from TrueType fonts, as they are on every computer: their outlines, their
+/// widths and how close two of them stand. Fonts of any thickness in one file work too.
+/// Texts in Arabic, Hebrew, Thai and the scripts of India follow the rules in the font for
+/// them. A damaged font gives an error or wrong letters, but it never stops a program.
+///
+/// An opened font. Distances in it count units, of which `units` are the size of the text.
+record Font {
+    data: Bytes
+    units: Float
+    /// How far letters reach above and below the line on which they stand.
+    above: Float = 0.0
+    below: Float = 0.0
+    /// The heights of an x and of an H.
+    small: Float = 0.0
+    capital: Float = 0.0
+    glyphs: Int = 0
+    places: List<Int> = []
+    shape: Int = 0
+    widths: List<Float> = []
+    letters: Int = 0
+    pairs: List<Int> = []
+    oldPairs: Int = 0
+    thickness: List<Float> = []
+    changes: Int = 0
+    // The glyphs of the 95 characters of ASCII, and how each pair of them moves.
+    usual: List<Int> = []
+    near: List<Float> = []
+    // What the font says about scripts whose letters change, and about its glyphs.
+    gsub: Int = 0
+    gpos: Int = 0
+    kinds: Int = 0
+    markKinds: Int = 0
+    markSets: Int = 0
+    plans: List<Plan> = []
+}
+
+// A damaged font may point anywhere. Behind its end stand only zeros.
+private fn at8(data: Bytes, at: Int) -> Int { return if at < 0 || at >= data.len { 0 } else { data[at] } }
+private fn at16(data: Bytes, at: Int) -> Int { return if at < 0 || at + 2 > data.len { 0 } else { 256 * data[at] + data[at + 1] } }
+private fn at32(data: Bytes, at: Int) -> Int { return 65536 * at16(data, at) + at16(data, at + 2) }
+private fn signed(data: Bytes, at: Int) -> Int {
+    let n = at16(data, at)
+    return if n > 32767 { n - 65536 } else { n }
+}
+
+private fn fontFolders() -> List<Text> uses env {
+    if systemName() == "windows" { return [environment("SystemRoot").getOr("C:/Windows") + "/Fonts", environment("LOCALAPPDATA").getOr("") + "/Microsoft/Windows/Fonts"] }
+    let home = environment("HOME").getOr("")
+    return ["/usr/share/fonts", "/usr/local/share/fonts", home + "/.local/share/fonts", home + "/.fonts"]
+}
+
+/// The TrueType fonts of the system: the path of each file under its name without the
+/// ending and without what stands in brackets, such as "UbuntuSans" for
+/// "UbuntuSans[wdth,wght].ttf" and "segoeui" for the usual one of Windows.
+fn systemFonts() -> Map<Text, Text> uses env, files {
+    var folders = fontFolders()
+    var found = emptyMap<Text, Text>()
+    var at = 0
+    while at < folders.len {
+        for name in listDir(folders[at]).getOr([]) {
+            let path = folders[at] + "/" + name
+            let low = name.lower()
+            if low.endsWith(".ttf") || low.endsWith(".ttc") { found.put(name.slice(0, name.len - 4).split("[")[0], path) } else if !name.contains(".") { folders.push(path) }
+        }
+        at += 1
+    }
+    return found
+}
+
+// Fonts of Linux and Windows for Arabic, Hebrew, Hindi, Bengali, Tamil, Telugu and Thai.
+private const OTHERS: List<List<Text>> = [["NotoSansArabic-Regular", "NotoSansArabic", "NotoNaskhArabic-Regular", "KacstOne", "tahoma"], ["NotoSansHebrew-Regular", "NotoSansHebrew", "tahoma"], ["NotoSansDevanagari-Regular", "NotoSansDevanagari", "Lohit-Devanagari", "Nirmala"], ["NotoSansBengali-Regular", "NotoSansBengali", "Lohit-Bengali", "Nirmala"], ["NotoSansTamil-Regular", "NotoSansTamil", "Lohit-Tamil", "Nirmala"], ["NotoSansTelugu-Regular", "NotoSansTelugu", "Lohit-Telugu", "Nirmala"], ["NotoSansThai-Regular", "NotoSansThai", "Loma", "leelawui", "tahoma"]]
+
+/// The paths of fonts for Arabic, Hebrew, Hindi, Bengali, Tamil, Telugu and Thai, as far as
+/// the system has them. Most fonts for Latin letters are without these scripts, so open them
+/// as `spare` ones of a `Painter`.
+fn scriptFonts(fonts: Map<Text, Text>) -> List<Text> {
+    var out = emptyList<Text>()
+    for names in OTHERS {
+        let path = firstFont(fonts, names).getOr("")
+        if path != "" && !out.contains(path) { out.push(path) }
+    }
+    return out
+}
+
+/// The path of the first of these names that is among the fonts.
+fn firstFont(fonts: Map<Text, Text>, names: List<Text>) -> Result<Text> {
+    for name in names { if fonts.has(name) { return Ok(fonts[name]) } }
+    return Err("none of these fonts is there: " + names.join(", "))
+}
+
+/// Open a font file. The weight counts for files with every thickness: 400 is usual and
+/// 700 bold.
+fn openFont(path: Text, weight: Int) -> Result<Font> uses files { return readFont(readFile(path)?, weight) }
+
+/// The same for the contents of a file.
+fn readFont(data: Bytes, weight: Int) -> Result<Font> {
+    if data.len < 12 { return Err("this is no TrueType font") }
+    let start = if data.take(4) == "ttcf".asBytes() { at32(data, 12) } else { 0 }
+    var tables = emptyMap<Text, Int>()
+    for i in 0..at16(data, start + 4) {
+        let entry = start + 12 + 16 * i
+        if entry + 16 > data.len || at32(data, entry + 8) + at32(data, entry + 12) > data.len { return Err("this font is not complete") }
+        tables.put(tryText(data.slice(entry, entry + 4))?, at32(data, entry + 8))
+    }
+    for name in ["head", "hhea", "maxp", "hmtx", "cmap", "loca", "glyf"] { if !tables.has(name) { return Err("this font has no table " + name + ", only TrueType outlines work") } }
+    let head = tables["head"]
+    var font = Font { data: data, units: toFloat(at16(data, head + 18)), glyphs: at16(data, tables["maxp"] + 4), shape: tables["glyf"] }
+    if font.units < 16.0 || font.glyphs == 0 { return Err("this font is damaged") }
+    font.above = toFloat(signed(data, tables["hhea"] + 4))
+    font.below = 0.0 - toFloat(signed(data, tables["hhea"] + 6))
+    let wide = at16(data, head + 50) == 1
+    for i in 0..font.glyphs + 1 { font.places.push(if wide { at32(data, tables["loca"] + 4 * i) } else { 2 * at16(data, tables["loca"] + 2 * i) }) }
+    font.letters = charactersAt(data, tables["cmap"])
+    if font.letters == 0 { return Err("this font has no table of characters that works") }
+    font.oldPairs = tables.getOr("kern", 0)
+    if tables.has("GPOS") { font.pairs = pairTables(data, tables["GPOS"]) }
+    if tables.has("fvar") && tables.has("gvar") {
+        font.thickness = axes(data, tables["fvar"], tables.getOr("avar", 0), weight)
+        if font.thickness.any(n => n != 0.0) && hasOrder(data, tables["gvar"], font.glyphs) { font.changes = tables["gvar"] }
+    }
+    let many = at16(data, tables["hhea"] + 34)
+    for i in 0..font.glyphs {
+        let width = toFloat(at16(data, tables["hmtx"] + 4 * min(i, max(0, many - 1))))
+        font.widths.push(if font.changes == 0 { width } else { width + widthChange(font, i) })
+    }
+    font.small = highest(font, 120)
+    font.capital = highest(font, 72)
+    for c in 32..127 { font.usual.push(glyphOf(font, c)) }
+    var near = emptyList<Float>()
+    for a in font.usual { for b in font.usual { near.push(pairMove(font, a, b)) } }
+    font.near = near
+    font.gsub = tables.getOr("GSUB", 0)
+    font.gpos = tables.getOr("GPOS", 0)
+    if tables.has("GDEF") {
+        let gdef = tables["GDEF"]
+        if at16(data, gdef + 4) > 0 { font.kinds = gdef + at16(data, gdef + 4) }
+        if at16(data, gdef + 10) > 0 { font.markKinds = gdef + at16(data, gdef + 10) }
+        if at16(data, gdef + 2) > 1 && at16(data, gdef + 12) > 0 { font.markSets = gdef + at16(data, gdef + 12) }
+    }
+    font.plans = plansOf(font)
+    return Ok(font)
+}
+
+private fn highest(font: Font, character: Int) -> Float {
+    let y = glyphPoints(font, glyphOf(font, character), MOST_PARTS).y
+    var out = 0.0
+    for n in y { out = max(out, n) }
+    return out
+}
+
+// The best table of characters: all of Unicode, or its first 65,536.
+private fn charactersAt(data: Bytes, cmap: Int) -> Int {
+    var best = 0
+    for i in 0..at16(data, cmap + 2) {
+        let at = cmap + at32(data, cmap + 8 + 8 * i)
+        let form = at16(data, at)
+        if form == 12 || form == 4 && best == 0 && at16(data, cmap + 4 + 8 * i) != 1 { best = at }
+    }
+    return best
+}
+
+/// Whether a font file has a character, without opening it.
+fn fontHas(data: Bytes, character: Int) -> Bool {
+    let start = if data.len > 12 && data.take(4) == "ttcf".asBytes() { at32(data, 12) } else { 0 }
+    for i in 0..at16(data, start + 4) {
+        let entry = start + 12 + 16 * i
+        // The name of the table is cmap.
+        if at32(data, entry) != 1668112752 { continue }
+        let at = charactersAt(data, at32(data, entry + 8))
+        return at > 0 && glyphIn(data, at, character) > 0
+    }
+    return false
+}
+
+/// The number of the picture for a character, or 0 when the font does not have it.
+fn glyphOf(font: Font, character: Int) -> Int {
+    let glyph = glyphIn(font.data, font.letters, character)
+    return if glyph < font.glyphs { glyph } else { 0 }
+}
+
+private fn glyphIn(data: Bytes, at: Int, character: Int) -> Int {
+    if at16(data, at) == 12 {
+        var low = 0
+        var high = at32(data, at + 12)
+        while low < high {
+            let middle = (low + high) / 2
+            let group = at + 16 + 12 * middle
+            if character < at32(data, group) { high = middle } else if character > at32(data, group + 4) { low = middle + 1 } else { return at32(data, group + 8) + character - at32(data, group) }
+        }
+        return 0
+    }
+    if character > 65535 { return 0 }
+    let twice = at16(data, at + 6)
+    var low = 0
+    var high = twice / 2 - 1
+    while low < high {
+        let middle = (low + high) / 2
+        if at16(data, at + 14 + 2 * middle) < character { low = middle + 1 } else { high = middle }
+    }
+    let first = at16(data, at + 16 + twice + 2 * low)
+    if character < first || character > at16(data, at + 14 + 2 * low) { return 0 }
+    let move = at16(data, at + 16 + 2 * twice + 2 * low)
+    let place = at + 16 + 3 * twice + 2 * low
+    let far = at16(data, place)
+    if far == 0 { return bitAnd(character + move, 65535) }
+    let glyph = at16(data, place + far + 2 * (character - first))
+    return if glyph == 0 { 0 } else { bitAnd(glyph + move, 65535) }
+}
+
+// The tables for pairs of letters in the newer form, of the feature with the name kern.
+private fn pairTables(data: Bytes, gpos: Int) -> List<Int> {
+    var out = emptyList<Int>()
+    let features = gpos + at16(data, gpos + 6)
+    let lookups = gpos + at16(data, gpos + 8)
+    var seen = emptyMap<Int, Bool>()
+    for i in 0..at16(data, features) {
+        if at32(data, features + 2 + 6 * i) != 1801810542 { continue }
+        let feature = features + at16(data, features + 6 + 6 * i)
+        for j in 0..at16(data, feature + 2) { seen.put(at16(data, feature + 4 + 2 * j), true) }
+    }
+    for n in seen.keys().sorted() {
+        let lookup = lookups + at16(data, lookups + 2 + 2 * n)
+        for j in 0..at16(data, lookup + 4) {
+            var table = lookup + at16(data, lookup + 6 + 2 * j)
+            var kind = at16(data, lookup)
+            if kind == 9 {
+                kind = at16(data, table + 2)
+                table += at32(data, table + 4)
+            }
+            if kind == 2 { out.push(table) }
+        }
+    }
+    return out
+}
+
+// The place of a glyph in a list of them, or -1.
+private fn coverOf(data: Bytes, at: Int, glyph: Int) -> Int {
+    let ranges = at16(data, at) == 2
+    var low = 0
+    var high = at16(data, at + 2)
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = at + 4 + middle * (if ranges { 6 } else { 2 })
+        let first = at16(data, entry)
+        let last = if ranges { at16(data, entry + 2) } else { first }
+        if glyph < first { high = middle } else if glyph > last { low = middle + 1 } else { return if ranges { at16(data, entry + 4) + glyph - first } else { middle } }
+    }
+    return -1
+}
+
+private fn classOf(data: Bytes, at: Int, glyph: Int) -> Int {
+    if at16(data, at) == 1 {
+        let n = glyph - at16(data, at + 2)
+        return if n < 0 || n >= at16(data, at + 4) { 0 } else { at16(data, at + 6 + 2 * n) }
+    }
+    var low = 0
+    var high = at16(data, at + 2)
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = at + 4 + 6 * middle
+        if glyph < at16(data, entry) { high = middle } else if glyph > at16(data, entry + 2) { low = middle + 1 } else { return at16(data, entry + 4) }
+    }
+    return 0
+}
+
+private fn valueSize(form: Int) -> Int {
+    var n = 0
+    for i in 0..8 { n += 2 * bitAnd(shiftRight(form, i), 1) }
+    return n
+}
+
+/// How much closer two glyphs stand than their widths say, below zero, or how much
+/// farther.
+fn pairMove(font: Font, left: Int, right: Int) -> Float {
+    let data = font.data
+    for at in font.pairs {
+        let place = coverOf(data, at + at16(data, at + 2), left)
+        if place < 0 { continue }
+        let first = at16(data, at + 4)
+        let size = valueSize(first) + valueSize(at16(data, at + 6))
+        // The number for the width stands behind those for the place.
+        if bitAnd(first, 4) == 0 { continue }
+        let inside = valueSize(bitAnd(first, 3))
+        if at16(data, at) == 1 {
+            let set = at + at16(data, at + 10 + 2 * place)
+            var low = 0
+            var high = at16(data, set)
+            while low < high {
+                let middle = (low + high) / 2
+                let entry = set + 2 + middle * (size + 2)
+                let second = at16(data, entry)
+                if right < second { high = middle } else if right > second { low = middle + 1 } else { return toFloat(signed(data, entry + 2 + inside)) }
+            }
+        } else {
+            let row = classOf(data, at + at16(data, at + 8), left)
+            let column = classOf(data, at + at16(data, at + 10), right)
+            return toFloat(signed(data, at + 16 + size * (row * at16(data, at + 14) + column) + inside))
+        }
+    }
+    if font.pairs.len == 0 && font.oldPairs > 0 && at16(data, font.oldPairs) == 0 && at16(data, font.oldPairs + 2) > 0 {
+        let wanted = 65536 * left + right
+        let table = font.oldPairs + 4
+        var low = 0
+        var high = if at16(data, table + 4) < 256 { at16(data, table + 6) } else { 0 }
+        while low < high {
+            let middle = (low + high) / 2
+            let pair = at32(data, table + 14 + 6 * middle)
+            if wanted < pair { high = middle } else if wanted > pair { low = middle + 1 } else { return toFloat(signed(data, table + 18 + 6 * middle)) }
+        }
+    }
+    return 0.0
+}
+
+// Where the wanted weight lies on each axis of the font, from -1 to 1.
+private fn axes(data: Bytes, fvar: Int, avar: Int, weight: Int) -> List<Float> {
+    var out = emptyList<Float>()
+    var map = avar + 8
+    for i in 0..min(at16(data, fvar + 8), 64) {
+        let axis = fvar + at16(data, fvar + 4) + i * at16(data, fvar + 10)
+        let low = toFloat(signed(data, axis + 4))
+        let usual = toFloat(signed(data, axis + 8))
+        let high = toFloat(signed(data, axis + 12))
+        var n = 0.0
+        if at32(data, axis) == 2003265652 {
+            let wanted = max(low, min(high, toFloat(weight)))
+            if wanted < usual { n = (wanted - usual) / (usual - low) }
+            if wanted > usual { n = (wanted - usual) / (max(high, wanted) - usual) }
+        }
+        if avar > 0 {
+            // The font may bend this line.
+            let count = at16(data, map)
+            let before = n
+            for j in 1..count {
+                let fromA = fraction(data, map + 4 * j - 2)
+                let fromB = fraction(data, map + 4 * j + 2)
+                if before >= fromA && before <= fromB && fromB > fromA { n = fraction(data, map + 4 * j) + (before - fromA) / (fromB - fromA) * (fraction(data, map + 4 * j + 4) - fraction(data, map + 4 * j)) }
+            }
+            map += 2 + 4 * count
+        }
+        out.push(n)
+    }
+    return out
+}
+
+private fn fraction(data: Bytes, at: Int) -> Float { return toFloat(signed(data, at)) / 16384.0 }
+
+// The points of a glyph, the last one of each closed line, and which lie on the line.
+// `used` counts the glyphs that it consists of.
+private record Points { x: List<Float> = [], y: List<Float> = [], on: List<Bool> = [], ends: List<Int> = [], used: Int = 1 }
+
+private const MOST_PARTS = 200
+
+// Two bytes of a glyph can stand for 256 points, not for more.
+private fn mostPoints(font: Font, glyph: Int) -> Int { return 128 * (font.places[glyph + 1] - font.places[glyph]) }
+
+// `room` is how many glyphs this one may consist of, as a damaged font may have a glyph in
+// itself.
+private fn glyphPoints(font: Font, glyph: Int, room: Int) -> Points {
+    var out = Points {}
+    if glyph < 0 || glyph >= font.glyphs || font.places[glyph] == font.places[glyph + 1] || room < 1 { return out }
+    let data = font.data
+    var at = font.shape + font.places[glyph]
+    let count = signed(data, at)
+    at += 10
+    if count >= 0 {
+        for i in 0..count {
+            let end = at16(data, at + 2 * i)
+            if i > 0 && end <= out.ends[i - 1] { return Points {} }
+            out.ends.push(end)
+        }
+        let many = if count == 0 { 0 } else { out.ends[count - 1] + 1 }
+        if many > mostPoints(font, glyph) { return Points {} }
+        at += 2 * count
+        at += 2 + at16(data, at)
+        var flags = emptyList<Int>()
+        while flags.len < many {
+            let flag = at8(data, at)
+            at += 1
+            flags.push(flag)
+            if bitAnd(flag, 8) != 0 {
+                for _ in 0..at8(data, at) { flags.push(flag) }
+                at += 1
+            }
+        }
+        var x = 0
+        for i in 0..many {
+            let flag = flags[i]
+            if bitAnd(flag, 2) != 0 {
+                x += if bitAnd(flag, 16) != 0 { at8(data, at) } else { -at8(data, at) }
+                at += 1
+            } else if bitAnd(flag, 16) == 0 {
+                x += signed(data, at)
+                at += 2
+            }
+            out.x.push(toFloat(x))
+            out.on.push(bitAnd(flag, 1) != 0)
+        }
+        var y = 0
+        for i in 0..many {
+            let flag = flags[i]
+            if bitAnd(flag, 4) != 0 {
+                y += if bitAnd(flag, 32) != 0 { at8(data, at) } else { -at8(data, at) }
+                at += 1
+            } else if bitAnd(flag, 32) == 0 {
+                y += signed(data, at)
+                at += 2
+            }
+            out.y.push(toFloat(y))
+        }
+        if font.changes > 0 { out = thicker(font, glyph, out) }
+        return out
+    }
+    // A letter with an accent consists of other glyphs, each at a place of its own.
+    var parts = emptyList<Int>()
+    var moves = Points {}
+    var forms = emptyList<List<Float>>()
+    var more = true
+    while more && parts.len < room {
+        let flags = at16(data, at)
+        parts.push(at16(data, at + 2))
+        at += 4
+        let words = bitAnd(flags, 1) != 0
+        var x = if words { signed(data, at) } else { at8(data, at) }
+        var y = if words { signed(data, at + 2) } else { at8(data, at + 1) }
+        if !words && x > 127 { x -= 256 }
+        if !words && y > 127 { y -= 256 }
+        at += if words { 4 } else { 2 }
+        let moved = bitAnd(flags, 2) != 0
+        moves.x.push(if moved { toFloat(x) } else { 0.0 })
+        moves.y.push(if moved { toFloat(y) } else { 0.0 })
+        var form = [1.0, 0.0, 0.0, 1.0]
+        if bitAnd(flags, 8) != 0 {
+            form = [fraction(data, at), 0.0, 0.0, fraction(data, at)]
+            at += 2
+        } else if bitAnd(flags, 64) != 0 {
+            form = [fraction(data, at), 0.0, 0.0, fraction(data, at + 2)]
+            at += 4
+        } else if bitAnd(flags, 128) != 0 {
+            form = [fraction(data, at), fraction(data, at + 2), fraction(data, at + 4), fraction(data, at + 6)]
+            at += 8
+        }
+        forms.push(form)
+        more = bitAnd(flags, 32) != 0
+    }
+    if font.changes > 0 { moves = thicker(font, glyph, moves) }
+    for i in 0..parts.len {
+        let part = glyphPoints(font, parts[i], room - out.used)
+        out.used += part.used
+        let form = forms[i]
+        let before = out.x.len
+        for j in 0..part.x.len {
+            out.x.push(part.x[j] * form[0] + part.y[j] * form[2] + moves.x[i])
+            out.y.push(part.x[j] * form[1] + part.y[j] * form[3] + moves.y[i])
+            out.on.push(part.on[j])
+        }
+        for end in part.ends { out.ends.push(end + before) }
+    }
+    return out
+}
+
+// What a font with every thickness changes: how far each point of a glyph moves. Behind
+// its points four more stand for its edges, the first two for its width.
+private record Changes { x: List<Float>, y: List<Float>, touched: List<Bool> }
+
+private fn packedPoints(data: Bytes, from: Int) -> List<Int> {
+    // The first number is the place behind the list. None means all points.
+    var at = from
+    var count = at8(data, at)
+    at += 1
+    if count > 127 {
+        count = 256 * (count - 128) + at8(data, at)
+        at += 1
+    }
+    var out = [0]
+    var point = 0
+    while out.len <= count {
+        let run = at8(data, at)
+        at += 1
+        for _ in 0..bitAnd(run, 127) + 1 {
+            point += if run > 127 { at16(data, at) } else { at8(data, at) }
+            at += if run > 127 { 2 } else { 1 }
+            out.push(point)
+        }
+    }
+    out[0] = at
+    return out
+}
+
+private fn packedMoves(data: Bytes, from: Int, count: Int) -> List<Int> {
+    var at = from
+    var out = [0]
+    while out.len <= count {
+        let run = at8(data, at)
+        at += 1
+        for _ in 0..bitAnd(run, 63) + 1 {
+            if run > 127 { out.push(0) } else if bitAnd(run, 64) != 0 {
+                out.push(signed(data, at))
+                at += 2
+            } else {
+                out.push(if at8(data, at) > 127 { at8(data, at) - 256 } else { at8(data, at) })
+                at += 1
+            }
+        }
+    }
+    out[0] = at
+    return out
+}
+
+// Whether what each glyph changes stands behind what the one before it changes, as in every
+// font that is not damaged.
+private fn hasOrder(data: Bytes, gvar: Int, glyphs: Int) -> Bool {
+    var before = 0
+    for glyph in 0..glyphs + 1 {
+        let next = changePlace(data, gvar, glyph)
+        if next < before { return false }
+        before = next
+    }
+    return gvar + at32(data, gvar + 16) + before <= data.len
+}
+
+private fn changePlace(data: Bytes, gvar: Int, glyph: Int) -> Int { return if bitAnd(at16(data, gvar + 14), 1) == 1 { at32(data, gvar + 20 + 4 * glyph) } else { 2 * at16(data, gvar + 20 + 2 * glyph) } }
+
+// The sum of all changes of a glyph. `shape` gives the points, or only how many there are.
+private fn changesOf(font: Font, glyph: Int, count: Int, shape: Points) -> Changes {
+    let data = font.data
+    let gvar = font.changes
+    let from = changePlace(data, gvar, glyph)
+    let to = changePlace(data, gvar, glyph + 1)
+    let many = count + 4
+    var sum = Changes { x: filledList(many, 0.0), y: filledList(many, 0.0), touched: [] }
+    if from == to { return sum }
+    let start = gvar + at32(data, gvar + 16) + from
+    let axisCount = font.thickness.len
+    var values = start + at16(data, start + 2)
+    var shared = emptyList<Int>()
+    if at16(data, start) > 32767 {
+        shared = packedPoints(data, values)
+        values = shared[0]
+    }
+    var at = start + 4
+    for _ in 0..bitAnd(at16(data, start), 4095) {
+        let size = at16(data, at)
+        let index = at16(data, at + 2)
+        at += 4
+        var peak = gvar + at32(data, gvar + 8) + 2 * axisCount * bitAnd(index, 4095)
+        if bitAnd(index, 32768) != 0 {
+            peak = at
+            at += 2 * axisCount
+        }
+        let between = bitAnd(index, 16384) != 0
+        var much = 1.0
+        for i in 0..axisCount {
+            let top = fraction(data, peak + 2 * i)
+            let n = font.thickness[i]
+            if top == 0.0 || n == top { continue }
+            let low = if between { fraction(data, at + 2 * i) } else { min(0.0, top) }
+            let high = if between { fraction(data, at + 2 * axisCount + 2 * i) } else { max(0.0, top) }
+            much = much * (if n <= low || n >= high { 0.0 } else if n < top { (n - low) / (top - low) } else { (high - n) / (high - top) })
+        }
+        if between { at += 4 * axisCount }
+        if values + size > start + to - from { break }
+        if much != 0.0 && size > 0 {
+            var place = values
+            var points = shared
+            if bitAnd(index, 8192) != 0 {
+                points = packedPoints(data, values)
+                place = points[0]
+            }
+            let all = points.len < 2
+            let n = if all { many } else { points.len - 1 }
+            let moveX = packedMoves(data, place, n)
+            let moveY = packedMoves(data, moveX[0], n)
+            var one = Changes { x: filledList(many, 0.0), y: filledList(many, 0.0), touched: filledList(many, all) }
+            for i in 0..n {
+                let point = if all { i } else { points[i + 1] }
+                if point >= many { continue }
+                one.x[point] = toFloat(moveX[i + 1])
+                one.y[point] = toFloat(moveY[i + 1])
+                one.touched[point] = true
+            }
+            if !all && shape.ends.len > 0 { one = filledChanges(one, shape) }
+            for i in 0..many {
+                sum.x[i] += much * one.x[i]
+                sum.y[i] += much * one.y[i]
+            }
+        }
+        values += size
+    }
+    return sum
+}
+
+// Points that the font does not name move with their neighbours on the same line.
+private fn filledChanges(before: Changes, shape: Points) -> Changes {
+    var out = before
+    var first = 0
+    for end in shape.ends {
+        var named = emptyList<Int>()
+        for i in first..end + 1 { if out.touched[i] { named.push(i) } }
+        for k in 0..named.len {
+            let a = named[k]
+            let b = named[(k + 1) % named.len]
+            var i = if a == end { first } else { a + 1 }
+            while i != b && i != a {
+                out.x[i] = between(shape.x[i], shape.x[a], shape.x[b], out.x[a], out.x[b])
+                out.y[i] = between(shape.y[i], shape.y[a], shape.y[b], out.y[a], out.y[b])
+                i = if i == end { first } else { i + 1 }
+            }
+        }
+        first = end + 1
+    }
+    return out
+}
+
+private fn between(n: Float, a: Float, b: Float, moveA: Float, moveB: Float) -> Float {
+    if a == b { return if moveA == moveB { moveA } else { 0.0 } }
+    if n <= min(a, b) { return if a < b { moveA } else { moveB } }
+    if n >= max(a, b) { return if a > b { moveA } else { moveB } }
+    return moveA + (n - a) / (b - a) * (moveB - moveA)
+}
+
+private fn thicker(font: Font, glyph: Int, before: Points) -> Points {
+    var out = before
+    let changes = changesOf(font, glyph, out.x.len, out)
+    for i in 0..out.x.len {
+        out.x[i] += changes.x[i]
+        out.y[i] += changes.y[i]
+    }
+    return out
+}
+
+private fn widthChange(font: Font, glyph: Int) -> Float {
+    if font.places[glyph] == font.places[glyph + 1] { return 0.0 }
+    let data = font.data
+    let at = font.shape + font.places[glyph]
+    let lines = signed(data, at)
+    var count = 0
+    if lines > 0 { count = at16(data, at + 8 + 2 * lines) + 1 }
+    if lines < 0 { count = glyphParts(data, at + 10) }
+    if count > mostPoints(font, glyph) { return 0.0 }
+    let changes = changesOf(font, glyph, count, Points {})
+    return changes.x[count + 1] - changes.x[count]
+}
+
+private fn glyphParts(data: Bytes, from: Int) -> Int {
+    var at = from
+    var count = 1
+    while bitAnd(at16(data, at), 32) != 0 {
+        let flags = at16(data, at)
+        at += 4 + (if bitAnd(flags, 1) != 0 { 4 } else { 2 }) + (if bitAnd(flags, 8) != 0 { 2 } else if bitAnd(flags, 64) != 0 { 4 } else if bitAnd(flags, 128) != 0 { 8 } else { 0 })
+        count += 1
+    }
+    return count
+}
+
+/// The outline of a glyph at a size in pixels, as straight pieces with the x and y of both
+/// ends. The y grows downwards, and 0 is the line on which letters stand. Up to 40 pixels
+/// the tops of small and of capital letters lie on whole pixels, so that they are sharp.
+fn glyphPieces(font: Font, glyph: Int, size: Float) -> List<Float> {
+    let points = glyphPoints(font, glyph, MOST_PARTS)
+    let k = size / font.units
+    var area = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..points.x.len { area = [min(area[0], points.x[i]), max(area[1], points.x[i]), min(area[2], points.y[i]), max(area[3], points.y[i])] }
+    // No letter is that large, only one of a damaged font.
+    if (area[1] - area[0]) * (area[3] - area[2]) > 400.0 * font.units * font.units { return [] }
+    let small = if size > 40.0 { font.small * k } else { (font.small * k).round() }
+    let capital = if size > 40.0 { font.capital * k } else { max(small + 1.0, (font.capital * k).round()) }
+    var out = emptyList<Float>()
+    var first = 0
+    for end in points.ends {
+        let n = end - first + 1
+        if n > 1 {
+            // Two points beside the line have one on it in the middle between them.
+            var start = first
+            while start < end && !points.on[start] { start += 1 }
+            let none = !points.on[start]
+            var x = points.x[start] * k
+            var y = raised(points.y[start] * k, font, k, small, capital)
+            if none {
+                let next = if start == end { first } else { start + 1 }
+                x = (x + points.x[next] * k) / 2.0
+                y = (y + raised(points.y[next] * k, font, k, small, capital)) / 2.0
+            }
+            let beginX = x
+            let beginY = y
+            var beside = false
+            var besideX = 0.0
+            var besideY = 0.0
+            for i in 1..n + 1 {
+                let at = first + (start - first + i) % n
+                let px = points.x[at] * k
+                let py = raised(points.y[at] * k, font, k, small, capital)
+                let on = points.on[at]
+                let last = i == n
+                if beside {
+                    let toX = if last && none { beginX } else if on { px } else { (besideX + px) / 2.0 }
+                    let toY = if last && none { beginY } else if on { py } else { (besideY + py) / 2.0 }
+                    out = bent(out, x, y, besideX, besideY, toX, toY)
+                    x = toX
+                    y = toY
+                } else if on {
+                    out.push(x)
+                    out.push(-y)
+                    out.push(px)
+                    out.push(-py)
+                    x = px
+                    y = py
+                }
+                beside = !on
+                besideX = px
+                besideY = py
+            }
+            if x != beginX || y != beginY {
+                if beside { out = bent(out, x, y, besideX, besideY, beginX, beginY) } else { out = out + [x, -y, beginX, -beginY] }
+            }
+        }
+        first = end + 1
+    }
+    return out
+}
+
+private fn raised(y: Float, font: Font, k: Float, small: Float, capital: Float) -> Float {
+    let a = font.small * k
+    let b = font.capital * k
+    if y <= 0.0 || a <= 0.0 || b <= a { return y }
+    if y <= a { return y * small / a }
+    return if y <= b { small + (y - a) * (capital - small) / (b - a) } else { y + capital - b }
+}
+
+private fn bent(before: List<Float>, x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float) -> List<Float> {
+    var out = before
+    let steps = (((x0 - 2.0 * x1 + x2).abs() + (y0 - 2.0 * y1 + y2).abs()) * 4.0).sqrt().toInt() + 1
+    var x = x0
+    var y = y0
+    for i in 1..steps + 1 {
+        let t = toFloat(i) / toFloat(steps)
+        let u = 1.0 - t
+        let nextX = u * u * x0 + 2.0 * u * t * x1 + t * t * x2
+        let nextY = u * u * y0 + 2.0 * u * t * y1 + t * t * y2
+        out.push(x)
+        out.push(-y)
+        out.push(nextX)
+        out.push(-nextY)
+        x = nextX
+        y = nextY
+    }
+    return out
+}
+
+// From here on: scripts whose letters change their form or stand in another order than they
+// are written. The tables GSUB and GPOS of a font say how, after the specification OpenType.
+
+/// A glyph of a shaped text: the first byte of the letters that it stands for, and in units
+/// of the font its width and how far it moves to the right and up.
+record Glyph { glyph: Int, at: Int, width: Float, x: Float, y: Float }
+
+// The scripts from Devanagari to Malayalam stand in the order of their blocks.
+private const HEBREW = 1
+private const ARABIC = 2
+private const SYRIAC = 3
+private const MANDAIC = 7
+private const DEVANAGARI = 8
+private const TAMIL = 13
+private const TELUGU = 14
+private const KANNADA = 15
+private const MALAYALAM = 16
+private const THAI = 17
+private const LAO = 18
+
+// The names of each script in a font, the better one first, and a letter that no font for
+// it is without.
+private const SCRIPTS: List<Text> = ["", "hebr", "arab", "syrc", "thaa", "nko ", "samr", "mand", "dev2 deva", "bng2 beng", "gur2 guru", "gjr2 gujr", "ory2 orya", "tml2 taml", "tel2 telu", "knd2 knda", "mlm2 mlym", "thai", "lao "]
+private const SAMPLES: List<Int> = [0, 1488, 1575, 1808, 1920, 1994, 2048, 2112, 2325, 2453, 2581, 2709, 2837, 2965, 3093, 3221, 3349, 3585, 3713]
+
+/// The number of the script of a character that changes its form, 0 for letters that always
+/// look the same, such as Latin and Chinese ones, and -1 for a sign that belongs to the
+/// letters around it.
+fn scriptOf(code: Int) -> Int {
+    if code >= 2304 && code < 3456 { return if code == 2404 || code == 2405 { -1 } else { DEVANAGARI + (code - 2304) / 128 } }
+    if code >= 1424 && code < 2304 {
+        if code < 1536 { return HEBREW }
+        if code < 1792 || code >= 1872 && code < 1920 || code >= 2160 { return if code == 1548 || code == 1563 || code == 1567 { -1 } else { ARABIC } }
+        return if code < 1872 || code >= 2144 { SYRIAC } else if code < 1984 { 4 } else if code < 2048 { 5 } else if code < 2112 { 6 } else { MANDAIC }
+    }
+    if code >= 3584 && code < 3840 { return if code < 3712 { THAI } else { LAO } }
+    if code >= 64285 && code < 65279 && (code < 65024 || code >= 65136) { return if code < 64336 { HEBREW } else { ARABIC } }
+    if code >= 43232 && code < 43264 { return DEVANAGARI }
+    return if directionOf(code) == 0 { 0 } else { -1 }
+}
+
+/// Whether a text with this character needs more than one glyph after the other.
+fn isShaped(code: Int) -> Bool { return code >= 1424 && (scriptOf(code) > 0 || isHidden(code)) }
+
+// Characters that only say how others look.
+private fn isHidden(code: Int) -> Bool {
+    return code == 173 || code == 847 || code == 1564 || code >= 8203 && (code <= 8207 || code >= 8234 && code <= 8238 || code >= 8288 && code <= 8303 || code >= 65024 && code <= 65039 || code == 65279)
+}
+
+// A lookup of the font: a list of changes of one kind. `stage` says when it comes, `wants`
+// which letters it is for, `strict` that it sees the joiners between letters, and `own` that
+// it stays in one syllable. `low` and `high` tell quickly which glyphs it cannot begin with.
+private record Lookup { at: Int, stage: Int, wants: Int, strict: Bool, own: Bool, low: Int = 0, high: Int = 0 }
+
+// What a font does with a script.
+// `consonants` has the place that each consonant of a script of India takes behind another.
+private record Plan { script: Int, kind: Int, old: Bool, glyphs: List<Lookup>, moves: List<Lookup>, consonants: List<Int> }
+
+private const PLAIN = 0
+private const JOINING = 1
+private const SYLLABIC = 2
+
+// The features of a font in the order in which they work on the letters. Those with a place
+// in MARKED are only for letters that the shaper chooses, all others are for every letter.
+private const MARKED: List<Text> = ["", "isol", "fina", "medi", "init", "rphf", "pref", "blwf", "abvf", "half", "pstf"]
+private const USUAL = "abvm blwm ccmp locl mark mkmk rlig calt clig curs dist kern liga rclt"
+private const JOINED: List<Text> = ["ccmp locl", "isol", "fina", "medi", "init", "rlig", "calt", "rclt liga clig mset"]
+private const SYLLABLES: List<Text> = ["locl ccmp", "nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct", "init pres abvs blws psts haln calt clig rlig rclt"]
+
+private fn markOf(feature: Text) -> Int {
+    let n = MARKED.indexOf(feature)
+    return if n == MARKED.len { 1 } else { shiftLeft(1, n) }
+}
+
+private fn isSyllabic(script: Int) -> Bool { return script >= DEVANAGARI && script <= MALAYALAM }
+
+private fn plansOf(font: Font) -> List<Plan> {
+    var out = emptyList<Plan>()
+    for script in 1..SCRIPTS.len {
+        if glyphOf(font, SAMPLES[script]) == 0 { continue }
+        let names = SCRIPTS[script]
+        let found = scriptTable(font.data, font.gsub, names)
+        // A font that only has rules for all scripts knows nothing of syllables.
+        let usual = found.slot >= names.split(" ").len
+        let kind = if script == ARABIC || script >= SYRIAC && script <= MANDAIC && !usual { JOINING } else if isSyllabic(script) && !usual { SYLLABIC } else { PLAIN }
+        let stages = if kind == JOINING { JOINED } else if kind == SYLLABIC { SYLLABLES } else { [USUAL] }
+        var plan = Plan { script: script, kind: kind, old: found.slot != 0, glyphs: [], moves: [], consonants: [] }
+        for stage, features in stages { plan.glyphs += lookupsOf(font, font.gsub, found.at, features, stage, kind) }
+        plan.glyphs = withGlyphs(font.data, plan.glyphs, false)
+        plan.moves = withGlyphs(font.data, lookupsOf(font, font.gpos, scriptTable(font.data, font.gpos, names).at, USUAL, 0, PLAIN), true)
+        if kind == SYLLABIC { plan.consonants = consonantPlaces(font, plan) }
+        out.push(plan)
+    }
+    return out
+}
+
+private record Found { at: Int = 0, slot: Int = -1 }
+
+// The features of a script, in the table of the first of these names that the font has.
+private fn scriptTable(data: Bytes, table: Int, names: Text) -> Found {
+    if table == 0 { return Found {} }
+    let scripts = table + at16(data, table + 4)
+    for slot, name in (names + " DFLT dflt latn").split(" ") {
+        for i in 0..at16(data, scripts) {
+            let entry = scripts + 2 + 6 * i
+            if at32(data, entry) != tagOf(name) { continue }
+            let script = scripts + at16(data, entry + 4)
+            return Found { at: if at16(data, script) == 0 { 0 } else { script + at16(data, script) }, slot: slot }
+        }
+    }
+    return Found {}
+}
+
+private fn tagOf(name: Text) -> Int { return at32(name.padEnd(4).asBytes(), 0) }
+
+private const MOST_LOOKUPS = 4096
+
+// The lookups of these features in the order of the font.
+private fn lookupsOf(font: Font, table: Int, features: Int, names: Text, stage: Int, kind: Int) -> List<Lookup> {
+    var out = emptyList<Lookup>()
+    if features == 0 { return out }
+    let data = font.data
+    let all = table + at16(data, table + 6)
+    let lookups = table + at16(data, table + 8)
+    let wanted = names.split(" ")
+    var found = emptyMap<Int, Lookup>()
+    for i in -1..min(at16(data, features + 4), MOST_LOOKUPS) {
+        // A script may have one feature that always works.
+        let n = at16(data, features + (if i < 0 { 2 } else { 6 + 2 * i }))
+        let name = tryText(data.slice(min(data.len, all + 2 + 6 * n), min(data.len, all + 6 + 6 * n))).getOr("")
+        if n == 65535 || (if i < 0 { stage > 0 } else { !wanted.contains(name) }) { continue }
+        let feature = all + at16(data, all + 6 + 6 * n)
+        let free = kind == SYLLABIC && "calt clig rlig rclt".contains(name)
+        for j in 0..min(at16(data, feature + 2), MOST_LOOKUPS) {
+            let k = at16(data, feature + 4 + 2 * j)
+            if k >= at16(data, lookups) { continue }
+            let old = found.getOr(k, Lookup { at: lookups + at16(data, lookups + 2 + 2 * k), stage: stage, wants: 0, strict: false, own: kind == SYLLABIC })
+            found.put(k, Lookup { at: old.at, stage: stage, wants: bitOr(old.wants, markOf(name)), strict: old.strict || kind == JOINING || kind == SYLLABIC && !free && name != "locl" && name != "ccmp", own: old.own && !free })
+        }
+    }
+    for k in found.keys().sorted() { out.push(found[k]) }
+    return out
+}
+
+// What a lookup does. The table GPOS counts from 11 on, and both have rules for glyphs in
+// the company of others.
+private const SINGLE = 1
+private const MULTIPLE = 2
+private const ALTERNATE = 3
+private const LIGATURE = 4
+private const CONTEXT = 5
+private const CHAIN = 6
+private const BACKWARDS = 8
+private const MOVE = 11
+private const PAIR = 12
+private const CURSIVE = 13
+private const ON_BASE = 14
+private const ON_LIGATURE = 15
+private const ON_MARK = 16
+
+private fn kindOf(data: Bytes, lookup: Int, moves: Bool) -> Int {
+    let kind = at16(data, lookup)
+    let real = if kind == (if moves { 9 } else { 7 }) { at16(data, lookup + at16(data, lookup + 6) + 2) } else { kind }
+    return if !moves { real } else if real > 6 { real - 2 } else { real + 10 }
+}
+
+private fn subtable(data: Bytes, lookup: Int, n: Int, moves: Bool) -> Int {
+    let at = lookup + at16(data, lookup + 6 + 2 * n)
+    return if at16(data, lookup) == (if moves { 9 } else { 7 }) { at + at32(data, at + 4) } else { at }
+}
+
+// With the glyphs that each lookup can begin with. Only in damaged fonts it takes so many
+// steps that the rest stays open.
+private fn withGlyphs(data: Bytes, before: List<Lookup>, moves: Bool) -> List<Lookup> {
+    var out = before
+    var steps = 1000000
+    for n in 0..out.len {
+        let kind = kindOf(data, out[n].at, moves)
+        var low = 0
+        var high = 0
+        for j in 0..at16(data, out[n].at + 4) {
+            let table = subtable(data, out[n].at, j, moves)
+            var first = table + 2
+            if at16(data, table) == 3 && kind == CONTEXT { first = table + 6 }
+            if at16(data, table) == 3 && kind == CHAIN { first = table + 6 + 2 * at16(data, table + 2) }
+            let cover = table + at16(data, first)
+            let ranges = at16(data, cover) == 2
+            let size = if ranges { 6 } else { 2 }
+            for i in 0..min(at16(data, cover + 2), data.len / size) {
+                steps -= 1
+                let from = at16(data, cover + 4 + size * i)
+                let to = if ranges { at16(data, cover + 6 + size * i) } else { from }
+                if to - from > 63 { low = -1 } else { for glyph in from..to + 1 { low = bitOr(low, shiftLeft(1, glyph % 64)) } }
+                for block in from / 64..min(to / 64, from / 64 + 63) + 1 { high = bitOr(high, shiftLeft(1, block % 64)) }
+                if steps < 0 { break }
+            }
+            steps -= 1
+            if steps < 0 {
+                low = -1
+                high = -1
+                break
+            }
+        }
+        out[n].low = low
+        out[n].high = high
+    }
+    return out
+}
+
+// A glyph on its way through the lookups: the letter that it came from, what kind of glyph
+// it is, which features it takes, and its syllable. `family` and `piece` tell which part of
+// a ligature a mark belongs to, and `pieces` of how many letters a ligature consists. `link`
+// counts to the glyph on which a mark stands or to which a joined letter belongs. A glyph
+// below 0 is gone.
+private record Slot {
+    glyph: Int
+    code: Int
+    at: Int
+    wants: Int = 1
+    kind: Int = 0
+    changed: Bool = false
+    ligated: Bool = false
+    multiplied: Bool = false
+    family: Int = 0
+    piece: Int = 0
+    pieces: Int = 1
+    syllable: Int = 0
+    class: Int = 0
+    place: Int = 0
+    width: Float = 0.0
+    x: Float = 0.0
+    y: Float = 0.0
+    link: Int = 0
+    cursive: Bool = false
+}
+
+// The glyphs of a run and what is left of the steps that they may take, so that no font can
+// hold up a program. `end` is the place behind the last change, or -1 for none.
+private record Work { slots: List<Slot>, steps: Int, end: Int = -1, families: Int = 0 }
+
+// How a lookup looks at the glyphs around the one that it changes.
+private record Look { flags: Int, set: Int, wants: Int, strict: Bool, own: Bool, moves: Bool, back: Bool, depth: Int }
+
+private const BASE = 1
+private const JOINED_LETTERS = 2
+private const MARK = 3
+
+// The kind of a glyph and, 256 times, the class of a mark.
+private fn glyphKind(font: Font, glyph: Int, code: Int) -> Int {
+    if font.kinds == 0 { return if isMark(code) { MARK } else { BASE } }
+    let kind = classOf(font.data, font.kinds, glyph)
+    return if kind == MARK && font.markKinds > 0 { MARK + 256 * classOf(font.data, font.markKinds, glyph) } else { kind }
+}
+
+// Whether a lookup does not see this glyph.
+private fn unseen(font: Font, s: Slot, flags: Int, set: Int) -> Bool {
+    if s.glyph < 0 { return true }
+    if flags < 2 { return false }
+    let kind = s.kind % 256
+    if kind == 0 || kind > MARK { return false }
+    if bitAnd(flags, shiftLeft(1, kind)) != 0 { return true }
+    if kind != MARK { return false }
+    if bitAnd(flags, 16) != 0 { return set == 0 || coverOf(font.data, set, s.glyph) < 0 }
+    return flags > 255 && flags / 256 != s.kind / 256
+}
+
+// Whether a rule may pass over the sign that joins letters or keeps them apart.
+private fn passes(s: Slot, look: Look, around: Bool) -> Bool {
+    if s.changed || !isHidden(s.code) { return false }
+    if s.code == 8204 { return look.moves || around && !look.strict }
+    return s.code != 8205 || look.moves || around || !look.strict
+}
+
+// How a rule names a glyph: by its number, by a class or by the list in which it stands.
+private const BY_GLYPH = 0
+private const BY_CLASS = 1
+private const BY_LIST = 2
+
+private fn fits(data: Bytes, glyph: Int, how: Int, table: Int, value: Int) -> Bool {
+    return if how == BY_GLYPH { glyph == value } else if how == BY_CLASS { classOf(data, table, glyph) == value } else { coverOf(data, table + value, glyph) >= 0 }
+}
+
+// How far a rule looks for the next glyph that it sees, so that a text of nothing but marks
+// takes no longer than others.
+private const MOST_BETWEEN = 256
+
+// The place of the next glyph that the rule names, forwards or backwards, or -1.
+private fn nextFit(font: Font, slots: List<Slot>, look: Look, from: Int, step: Int, around: Bool, how: Int, table: Int, value: Int) -> Int {
+    var i = from + step
+    while i >= 0 && i < slots.len && abs(i - from) < MOST_BETWEEN {
+        if !unseen(font, slots[i], look.flags, look.set) {
+            if (around || bitAnd(slots[i].wants, look.wants) != 0) && (!look.own || slots[i].syllable == slots[from].syllable) && fits(font.data, slots[i].glyph, how, table, value) { return i }
+            if !passes(slots[i], look, around) { return -1 }
+        }
+        i += step
+    }
+    return -1
+}
+
+// The place of the last one of several glyphs in a row that a rule names, or -1.
+private fn lastFit(font: Font, slots: List<Slot>, look: Look, from: Int, step: Int, around: Bool, how: Int, table: Int, list: Int, count: Int) -> Int {
+    var at = from
+    for n in 0..count {
+        at = nextFit(font, slots, look, at, step, around, how, table, at16(font.data, list + 2 * n))
+        if at < 0 { return -1 }
+    }
+    return at
+}
+
+private fn allFits(font: Font, slots: List<Slot>, look: Look, from: Int, how: Int, table: Int, list: Int, count: Int) -> List<Int> {
+    var out = [from]
+    for n in 0..count { out.push(nextFit(font, slots, look, out[n], 1, false, how, table, at16(font.data, list + 2 * n))) }
+    return out
+}
+
+// The glyph before this one that a lookup sees, or -1.
+private fn seenBefore(font: Font, slots: List<Slot>, look: Look, from: Int, flags: Int) -> Int {
+    var i = from - 1
+    while i >= 0 && (unseen(font, slots[i], flags, look.set) || isHidden(slots[i].code) && !slots[i].changed) {
+        i -= 1
+        if from - i > MOST_BETWEEN { return -1 }
+    }
+    return i
+}
+
+private fn mayBegin(lookup: Lookup, glyph: Int) -> Bool { return bitAnd(shiftRight(lookup.low, glyph % 64), shiftRight(lookup.high, glyph / 64 % 64)) % 2 != 0 }
+
+// Let the lookups work on all glyphs, one after the other.
+private fn worked(before: Work, font: Font, lookups: List<Lookup>, stage: Int, moves: Bool, back: Bool) -> Work {
+    var w = before
+    let data = font.data
+    for lookup in lookups {
+        if lookup.stage != stage { continue }
+        let backwards = kindOf(data, lookup.at, moves) == BACKWARDS
+        let look = lookOf(font, lookup.at, lookup.wants, lookup.strict, lookup.own, moves, back, 0)
+        var gone = false
+        var i = if backwards { w.slots.len - 1 } else { 0 }
+        while i >= 0 && i < w.slots.len && w.steps > 0 {
+            let glyph = w.slots[i].glyph
+            if glyph >= 0 && mayBegin(lookup, glyph) && bitAnd(w.slots[i].wants, lookup.wants) != 0 && !unseen(font, w.slots[i], look.flags, look.set) {
+                w = workedAt(w, font, look, lookup.at, i)
+                if w.end > i && !backwards {
+                    gone = true
+                    i = w.end
+                    continue
+                }
+            }
+            i += if backwards { -1 } else { 1 }
+        }
+        if gone && !moves && w.slots.any(s => s.glyph < 0) { w.slots = w.slots.filter(s => s.glyph >= 0) }
+    }
+    return w
+}
+
+private fn lookOf(font: Font, lookup: Int, wants: Int, strict: Bool, own: Bool, moves: Bool, back: Bool, depth: Int) -> Look {
+    let flags = at16(font.data, lookup + 2)
+    var set = 0
+    if bitAnd(flags, 16) != 0 && font.markSets > 0 {
+        let n = at16(font.data, lookup + 6 + 2 * at16(font.data, lookup + 4))
+        if n < at16(font.data, font.markSets + 2) { set = font.markSets + at32(font.data, font.markSets + 4 + 4 * n) }
+    }
+    return Look { flags: flags, set: set, wants: wants, strict: strict, own: own, moves: moves, back: back, depth: depth }
+}
+
+// Let the first table of a lookup that knows this glyph change it.
+private fn workedAt(before: Work, font: Font, look: Look, lookup: Int, i: Int) -> Work {
+    var w = before
+    let data = font.data
+    let kind = kindOf(data, lookup, look.moves)
+    for n in 0..at16(data, lookup + 4) {
+        w.steps -= 1
+        w.end = -1
+        if w.steps < 0 { return w }
+        let at = subtable(data, lookup, n, look.moves)
+        let glyph = w.slots[i].glyph
+        if kind == CONTEXT || kind == CHAIN { w = inCompany(w, font, look, at, kind == CHAIN, i) } else {
+            let place = coverOf(data, at + at16(data, at + 2), glyph)
+            if place < 0 { continue }
+            w = match kind {
+                SINGLE { changedTo(w, font, i, if at16(data, at) == 1 { bitAnd(glyph + at16(data, at + 4), 65535) } else { at16(data, at + 6 + 2 * place) }) }
+                MULTIPLE { split(w, font, i, at + at16(data, at + 6 + 2 * place)) }
+                // Of several forms the first one counts.
+                ALTERNATE { changedTo(w, font, i, at16(data, at + at16(data, at + 6 + 2 * place) + 2)) }
+                LIGATURE { ligature(w, font, look, i, at + at16(data, at + 6 + 2 * place)) }
+                BACKWARDS { backwardsChanged(w, font, look, i, at, place) }
+                MOVE { moved(w, font, i, at16(data, at + 4), at + (if at16(data, at) == 1 { 6 } else { 8 + place * valueSize(at16(data, at + 4)) })) }
+                PAIR { pairMoved(w, font, look, i, at, place) }
+                CURSIVE { joinedOn(w, font, look, i, at, place) }
+                ON_BASE { onBase(w, font, look, i, at, place) }
+                ON_LIGATURE { onLigature(w, font, look, i, at, place) }
+                ON_MARK { onMark(w, font, look, i, at, place) }
+                else { w }
+            }
+        }
+        if w.end >= 0 { return w }
+    }
+    return w
+}
+
+private fn changedTo(before: Work, font: Font, i: Int, glyph: Int) -> Work {
+    var w = before
+    w.slots[i].glyph = glyph
+    w.slots[i].changed = true
+    if font.kinds > 0 { w.slots[i].kind = glyphKind(font, glyph, 0) }
+    w.end = i + 1
+    return w
+}
+
+// One glyph becomes several ones, or none.
+private fn split(before: Work, font: Font, i: Int, list: Int) -> Work {
+    var w = before
+    let count = at16(font.data, list)
+    w.steps -= count * (16 + w.slots.len)
+    if count == 0 { w.slots[i].glyph = -1 } else if w.steps > 0 {
+        let old = w.slots[i]
+        for n in 1..count { w.slots.insert(i + n, old) }
+        for n in 0..count {
+            w = changedTo(w, font, i + n, at16(font.data, list + 2 + 2 * n))
+            if count > 1 {
+                w.slots[i + n].multiplied = true
+                if old.family == 0 { w.slots[i + n].piece = n }
+            }
+        }
+    }
+    w.end = i + max(count, 1)
+    return w
+}
+
+private fn ligature(before: Work, font: Font, look: Look, i: Int, set: Int) -> Work {
+    var w = before
+    let data = font.data
+    for n in 0..at16(data, set) {
+        w.steps -= 1
+        if w.steps < 0 { break }
+        let rule = set + at16(data, set + 2 + 2 * n)
+        let count = at16(data, rule + 2) - 1
+        if count < 0 || lastFit(font, w.slots, look, i, 1, false, BY_GLYPH, 0, rule + 4, count) < 0 { continue }
+        let places = allFits(font, w.slots, look, i, BY_GLYPH, 0, rule + 4, count)
+        if oneFamily(w.slots, places) { return joined(w, font, places, at16(data, rule)) }
+    }
+    return w
+}
+
+// Marks on different parts of a ligature never become one glyph.
+private fn oneFamily(slots: List<Slot>, places: List<Int>) -> Bool {
+    let first = slots[places[0]]
+    return places.all(i => if first.family > 0 && first.piece > 0 { slots[i].family == first.family && slots[i].piece == first.piece } else { slots[i].family == 0 || slots[i].piece == 0 || slots[i].family == first.family })
+}
+
+private fn joined(before: Work, font: Font, places: List<Int>, glyph: Int) -> Work {
+    var w = before
+    let first = places[0]
+    let last = places[places.len - 1]
+    let kind = w.slots[first].kind % 256
+    // A letter with its marks, or marks alone, count as what they were.
+    let real = !(kind == BASE || kind == MARK) || places.len == 1 || places.slice(1).any(i => w.slots[i].kind % 256 != MARK)
+    w = changedTo(w, font, first, glyph)
+    if font.kinds == 0 && real { w.slots[first].kind = JOINED_LETTERS }
+    w.slots[first].ligated = true
+    w.slots[first].multiplied = false
+    // It stands for all its letters together, also for the marks in between.
+    var at = w.slots[first].at
+    for i in first..last + 1 { at = min(at, w.slots[i].at) }
+    for i in first..last + 1 { w.slots[i].at = at }
+    if real { w.families += 1 }
+    // The marks in between now belong to one part of the whole.
+    var family = w.slots[first].family
+    var pieces = w.slots[first].pieces
+    var sum = pieces
+    var n = 1
+    var i = first + 1
+    while i < w.slots.len && (i <= last || kind != MARK && family > 0 && w.slots[i].family == family && w.slots[i].piece > 0) {
+        if n < places.len && places[n] == i {
+            family = w.slots[i].family
+            pieces = w.slots[i].pieces
+            sum += pieces
+            n += 1
+            w.slots[i].glyph = -1
+        } else if real {
+            let piece = if w.slots[i].piece == 0 { pieces } else { min(w.slots[i].piece, pieces) }
+            w.slots[i].family = w.families
+            w.slots[i].piece = sum - pieces + piece
+        }
+        i += 1
+    }
+    if real {
+        w.slots[first].family = w.families
+        w.slots[first].piece = 0
+        w.slots[first].pieces = sum
+    }
+    w.end = last + 1
+    return w
+}
+
+private fn backwardsChanged(before: Work, font: Font, look: Look, i: Int, at: Int, place: Int) -> Work {
+    let data = font.data
+    let backs = at16(data, at + 4)
+    let ahead = at + 6 + 2 * backs
+    let aheads = at16(data, ahead)
+    if lastFit(font, before.slots, look, i, -1, true, BY_LIST, at, at + 6, backs) < 0 || lastFit(font, before.slots, look, i, 1, true, BY_LIST, at, ahead + 2, aheads) < 0 { return before }
+    return changedTo(before, font, i, at16(data, ahead + 4 + 2 * aheads + 2 * place))
+}
+
+// Rules for a glyph in the company of others. They name other lookups for some of them.
+private fn inCompany(before: Work, font: Font, look: Look, at: Int, chain: Bool, i: Int) -> Work {
+    var w = before
+    let data = font.data
+    let form = at16(data, at)
+    let glyph = w.slots[i].glyph
+    if form == 3 {
+        let first = at + (if chain { 6 + 2 * at16(data, at + 2) } else { 6 })
+        return if coverOf(data, at + at16(data, first), glyph) < 0 { w } else { byRule(w, font, look, at + 2, chain, BY_LIST, at, at, at, i) }
+    }
+    let place = coverOf(data, at + at16(data, at + 2), glyph)
+    if place < 0 { return w }
+    let classes = form == 2
+    let inside = at + at16(data, at + (if chain { 6 } else { 4 }))
+    let sets = at + (if !classes { 4 } else if chain { 10 } else { 6 })
+    let n = if classes { classOf(data, inside, glyph) } else { place }
+    if n >= at16(data, sets) || at16(data, sets + 2 + 2 * n) == 0 { return w }
+    let rules = at + at16(data, sets + 2 + 2 * n)
+    for k in 0..at16(data, rules) {
+        w.steps -= 1
+        if w.steps < 0 { break }
+        w = byRule(w, font, look, rules + at16(data, rules + 2 + 2 * k), chain, if classes { BY_CLASS } else { BY_GLYPH }, at + at16(data, at + 4), inside, at + at16(data, at + 8), i)
+        if w.end >= 0 { break }
+    }
+    return w
+}
+
+private fn byRule(before: Work, font: Font, look: Look, rule: Int, chain: Bool, how: Int, behind: Int, inside: Int, ahead: Int, i: Int) -> Work {
+    var w = before
+    let data = font.data
+    // Lists of glyphs also name the first one, which fits already.
+    let named = if how == BY_LIST { 1 } else { 0 }
+    let backs = if chain { at16(data, rule) } else { 0 }
+    let own = if chain { rule + 2 + 2 * backs } else { rule }
+    let count = at16(data, own) - 1
+    if count < 0 { return w }
+    let list = own + (if chain { 2 } else { 4 }) + 2 * named
+    let follows = list + 2 * count
+    let aheads = if chain { at16(data, follows) } else { 0 }
+    let many = at16(data, if chain { follows + 2 + 2 * aheads } else { own + 2 })
+    let changes = if chain { follows + 4 + 2 * aheads } else { follows }
+    var last = lastFit(font, w.slots, look, i, 1, false, how, inside, list, count)
+    if last < 0 || lastFit(font, w.slots, look, i, -1, true, how, behind, rule + 2, backs) < 0 || lastFit(font, w.slots, look, last, 1, true, how, ahead, follows + 2, aheads) < 0 { return w }
+    var places = allFits(font, w.slots, look, i, how, inside, list, count)
+    let lookups = (if look.moves { font.gpos } else { font.gsub }) + at16(data, (if look.moves { font.gpos } else { font.gsub }) + 8)
+    for n in 0..many {
+        let place = at16(data, changes + 4 * n)
+        let next = at16(data, changes + 4 * n + 2)
+        if w.steps < 0 { break }
+        if place >= places.len || next >= at16(data, lookups) || look.depth > 15 { continue }
+        let lookup = lookups + at16(data, lookups + 2 + 2 * next)
+        let long = w.slots.len
+        w = workedAt(w, font, lookOf(font, lookup, look.wants, look.strict, look.own, look.moves, look.back, look.depth + 1), lookup, places[place])
+        let more = w.slots.len - long
+        for k in place + 1..places.len { places[k] += more }
+        for k in 0..more { places.insert(place + 1 + k, places[place] + 1 + k) }
+        places = places.filter(k => w.slots[k].glyph >= 0)
+        last += more
+    }
+    w.end = last + 1
+    return w
+}
+
+// The numbers of a value: how far a glyph moves and how much wider it is.
+private fn moved(before: Work, font: Font, i: Int, form: Int, at: Int) -> Work {
+    var w = before
+    let data = font.data
+    var next = at
+    if bitAnd(form, 1) != 0 {
+        w.slots[i].x += toFloat(signed(data, next))
+        next += 2
+    }
+    if bitAnd(form, 2) != 0 {
+        w.slots[i].y += toFloat(signed(data, next))
+        next += 2
+    }
+    if bitAnd(form, 4) != 0 { w.slots[i].width += toFloat(signed(data, next)) }
+    w.end = i + 1
+    return w
+}
+
+private fn pairMoved(before: Work, font: Font, look: Look, i: Int, at: Int, place: Int) -> Work {
+    var w = before
+    let data = font.data
+    let first = at16(data, at + 4)
+    let second = at16(data, at + 6)
+    let size = valueSize(first) + valueSize(second)
+    var next = i + 1
+    while next < w.slots.len && next - i < MOST_BETWEEN && (unseen(font, w.slots[next], look.flags, look.set) || passes(w.slots[next], look, true)) { next += 1 }
+    if next == w.slots.len || next - i == MOST_BETWEEN { return w }
+    let glyph = w.slots[next].glyph
+    var value = 0
+    if at16(data, at) == 1 {
+        let set = at + at16(data, at + 10 + 2 * place)
+        var low = 0
+        var high = at16(data, set)
+        while low < high && value == 0 {
+            let middle = (low + high) / 2
+            let entry = set + 2 + middle * (size + 2)
+            let found = at16(data, entry)
+            if glyph < found { high = middle } else if glyph > found { low = middle + 1 } else { value = entry + 2 }
+        }
+    } else {
+        let column = classOf(data, at + at16(data, at + 10), glyph)
+        if column < at16(data, at + 14) { value = at + 16 + size * (classOf(data, at + at16(data, at + 8), w.slots[i].glyph) * at16(data, at + 14) + column) }
+    }
+    if value == 0 { return w }
+    w = moved(w, font, i, first, value)
+    if second > 0 { w = moved(w, font, next, second, value + valueSize(first)) }
+    w.end = if second > 0 { next + 1 } else { next }
+    return w
+}
+
+// A letter that begins where the one before it ends, such as in Nastaliq.
+private fn joinedOn(before: Work, font: Font, look: Look, i: Int, at: Int, place: Int) -> Work {
+    var w = before
+    let data = font.data
+    let entry = at16(data, at + 6 + 4 * place)
+    let j = seenBefore(font, w.slots, look, i, look.flags)
+    if entry == 0 || j < 0 { return w }
+    let other = coverOf(data, at + at16(data, at + 2), w.slots[j].glyph)
+    let exit = if other < 0 { 0 } else { at16(data, at + 8 + 4 * other) }
+    if exit == 0 { return w }
+    let inX = toFloat(signed(data, at + entry + 2))
+    let inY = toFloat(signed(data, at + entry + 4))
+    let outX = toFloat(signed(data, at + exit + 2))
+    let outY = toFloat(signed(data, at + exit + 4))
+    if look.back {
+        let d = outX + w.slots[j].x
+        w.slots[j].width -= d
+        w.slots[j].x -= d
+        w.slots[i].width = inX + w.slots[i].x
+    } else {
+        w.slots[j].width = outX + w.slots[j].x
+        let d = inX + w.slots[i].x
+        w.slots[i].width -= d
+        w.slots[i].x -= d
+    }
+    // One of both stays on the line, as the lookup says.
+    let stays = bitAnd(look.flags, 1) != 0
+    let child = if stays { j } else { i }
+    let parent = if stays { i } else { j }
+    // What the child hung on before hangs on the child now.
+    var k = child
+    var link = parent - child
+    var y = if stays { inY - outY } else { outY - inY }
+    for _ in 0..w.slots.len {
+        let old = w.slots[k]
+        w.slots[k].link = link
+        w.slots[k].cursive = true
+        w.slots[k].y = y
+        if !old.cursive || old.link == 0 || k + old.link == parent { break }
+        k += old.link
+        link = -old.link
+        y = 0.0 - old.y
+    }
+    if w.slots[parent].cursive && parent + w.slots[parent].link == child {
+        w.slots[parent].link = 0
+        w.slots[parent].y = 0.0
+    }
+    w.end = i + 1
+    return w
+}
+
+// Put a mark on a glyph, so that the point of the one lies on that of the other.
+private fn placed(before: Work, font: Font, i: Int, j: Int, marks: Int, place: Int, anchor: Int) -> Work {
+    var w = before
+    let data = font.data
+    let own = marks + at16(data, marks + 4 + 4 * place)
+    w.slots[i].x = toFloat(signed(data, anchor + 2) - signed(data, own + 2))
+    w.slots[i].y = toFloat(signed(data, anchor + 4) - signed(data, own + 4))
+    w.slots[i].link = j - i
+    w.slots[i].cursive = false
+    w.end = i + 1
+    return w
+}
+
+private fn onBase(before: Work, font: Font, look: Look, i: Int, at: Int, place: Int) -> Work {
+    let data = font.data
+    var j = seenBefore(font, before.slots, look, i, 8)
+    // Of a letter that became several glyphs the first one carries the marks.
+    while j > 0 && before.slots[j].multiplied && before.slots[j].piece > 0 && before.slots[j - 1].multiplied && before.slots[j - 1].kind % 256 != MARK && before.slots[j - 1].family == before.slots[j].family && before.slots[j - 1].piece + 1 == before.slots[j].piece { j = seenBefore(font, before.slots, look, j, 8) }
+    return if j < 0 { before } else { onRow(before, font, i, j, at, place, at + at16(data, at + 10), coverOf(data, at + at16(data, at + 4), before.slots[j].glyph)) }
+}
+
+// The points of a glyph stand in a row, one for each class of marks.
+private fn onRow(before: Work, font: Font, i: Int, j: Int, at: Int, place: Int, rows: Int, row: Int) -> Work {
+    let data = font.data
+    let marks = at + at16(data, at + 8)
+    let classes = at16(data, at + 6)
+    let class = at16(data, marks + 2 + 4 * place)
+    if row < 0 || row >= at16(data, rows) || class >= classes { return before }
+    let anchor = at16(data, rows + 2 + 2 * (row * classes + class))
+    return if anchor == 0 { before } else { placed(before, font, i, j, marks, place, rows + anchor) }
+}
+
+private fn onLigature(before: Work, font: Font, look: Look, i: Int, at: Int, place: Int) -> Work {
+    let data = font.data
+    let j = seenBefore(font, before.slots, look, i, 8)
+    let row = if j < 0 { -1 } else { coverOf(data, at + at16(data, at + 4), before.slots[j].glyph) }
+    let list = at + at16(data, at + 10)
+    if row < 0 || row >= at16(data, list) { return before }
+    let parts = list + at16(data, list + 2 + 2 * row)
+    let mark = before.slots[i]
+    let known = before.slots[j].family > 0 && before.slots[j].family == mark.family && mark.piece > 0
+    return onRow(before, font, i, j, at, place, parts, (if known { min(mark.piece, at16(data, parts)) } else { at16(data, parts) }) - 1)
+}
+
+private fn onMark(before: Work, font: Font, look: Look, i: Int, at: Int, place: Int) -> Work {
+    let data = font.data
+    let j = seenBefore(font, before.slots, look, i, look.flags - bitAnd(look.flags, 14))
+    if j < 0 || before.slots[j].kind % 256 != MARK { return before }
+    let a = before.slots[i]
+    let b = before.slots[j]
+    // Both have to stand on the same letter.
+    let same = if a.family == b.family { a.family == 0 || a.piece == b.piece } else { a.family > 0 && a.piece == 0 || b.family > 0 && b.piece == 0 }
+    return if same { onRow(before, font, i, j, at, place, at + at16(data, at + 10), coverOf(data, at + at16(data, at + 4), b.glyph)) } else { before }
+}
+
+/// The glyphs of letters of one script in the order of the text, after the rules of the font.
+/// `places` says where each character stands in the text, and `back` that the letters run
+/// from right to left.
+fn shaped(font: Font, script: Int, codes: List<Int>, places: List<Int>, back: Bool) -> List<Glyph> {
+    var slots = emptyList<Slot>()
+    for i, code in codes { slots = withLetter(slots, font, script, code, places[i], back) }
+    slots = inMarkOrder(slots, script)
+    var plan = Plan { script: script, kind: PLAIN, old: false, glyphs: [], moves: [], consonants: [] }
+    for known in font.plans { if known.script == script { plan = known } }
+    var w = Work { slots: slots, steps: 20000 + 20000 * slots.len }
+    if plan.kind == JOINING { w.slots = withJoins(w.slots) }
+    if plan.kind == SYLLABIC { w.slots = withSyllables(w.slots, font) }
+    let stages = if plan.kind == JOINING { JOINED.len } else if plan.kind == SYLLABIC { SYLLABLES.len } else { 1 }
+    for stage in 0..stages {
+        if plan.kind == SYLLABIC && (stage == 1 || stage == stages - 1) {
+            var from = 0
+            while from < w.slots.len {
+                var to = from
+                while to < w.slots.len && w.slots[to].syllable == w.slots[from].syllable { to += 1 }
+                w.slots = if stage == 1 { inFirstOrder(w.slots, font, plan, from, to) } else { inLastOrder(w.slots, font, plan, from, to) }
+                from = to
+            }
+        }
+        w = worked(w, font, plan.glyphs, stage, false, back)
+    }
+    for i in 0..w.slots.len { w.slots[i].width = widthOf(font, w.slots[i].glyph) }
+    w.steps = 20000 + 20000 * w.slots.len
+    if plan.moves.len > 0 { w = worked(w, font, plan.moves, 0, true, back) } else {
+        // Without rules of its own the script uses those that Latin letters use.
+        for i in 1..w.slots.len { if w.slots[i].glyph >= 0 && w.slots[i - 1].glyph >= 0 { w.slots[i - 1].width += pairMove(font, w.slots[i - 1].glyph, w.slots[i].glyph) } }
+    }
+    return finished(w.slots, font, plan, back)
+}
+
+private fn widthOf(font: Font, glyph: Int) -> Float { return if glyph >= 0 && glyph < font.widths.len { font.widths[glyph] } else { 0.0 } }
+
+// Marks go where their letter goes.
+private fn finished(before: List<Slot>, font: Font, plan: Plan, back: Bool) -> List<Glyph> {
+    var slots = before
+    for i in 0..slots.len {
+        // Marks take no room, except in the scripts of India, whose fonts say it themselves.
+        if slots[i].kind % 256 == MARK && plan.kind != SYLLABIC {
+            if plan.moves.len == 0 && !back { slots[i].x -= slots[i].width }
+            slots[i].width = 0.0
+        }
+        if slots[i].glyph >= font.glyphs { slots[i].glyph = 0 }
+        if isHidden(slots[i].code) && !slots[i].changed {
+            slots[i].glyph = -1
+            slots[i].width = 0.0
+        }
+    }
+    for i in 0..slots.len {
+        // First comes the glyph on which all others up to this one stand.
+        var chain = emptyList<Int>()
+        var at = i
+        while slots[at].link != 0 && chain.len < slots.len {
+            chain.push(at)
+            at += slots[at].link
+        }
+        for child in chain.reversed() {
+            let parent = child + slots[child].link
+            slots[child].link = 0
+            slots[child].y += slots[parent].y
+            if slots[child].cursive { continue }
+            slots[child].x += slots[parent].x
+            if back { for k in parent + 1..child + 1 { slots[child].x += slots[k].width } } else { for k in parent..child { slots[child].x -= slots[k].width } }
+        }
+    }
+    // Where letters changed places, the glyphs stand for all of them together.
+    for n in 2..slots.len + 1 { slots[slots.len - n].at = min(slots[slots.len - n].at, slots[slots.len - n + 1].at) }
+    return slots.map(s => Glyph { glyph: s.glyph, at: s.at, width: s.width, x: s.x, y: s.y })
+}
+
+private fn formOf(code: Int) -> Int {
+    var low = 0
+    var high = FORMS.len
+    while low < high {
+        let middle = (low + high) / 2
+        if FORMS[middle] / 1024 <= code { low = middle + 1 } else { high = middle }
+    }
+    return if low == 0 { 0 } else { FORMS[low - 1] % 1024 }
+}
+
+// The place of a letter with two parts in SPLITS, or -1.
+private fn splitOf(code: Int) -> Int {
+    var low = 0
+    var high = SPLITS.len / 3
+    while low < high {
+        let middle = (low + high) / 2
+        let found = abs(SPLITS[3 * middle])
+        if code < found { high = middle } else if code > found { low = middle + 1 } else { return 3 * middle }
+    }
+    return -1
+}
+
+private fn withLetter(before: List<Slot>, font: Font, script: Int, code: Int, at: Int, back: Bool) -> List<Slot> {
+    var slots = before
+    // The sign am of Thai and Lao begins with a ring, which stands below the marks of tones.
+    if code == 3635 || code == 3763 {
+        var place = slots.len
+        while place > 0 && isAbove(slots[place - 1].code) { place -= 1 }
+        slots.insert(place, letterSlot(font, code + 26, at))
+        slots.push(letterSlot(font, code - 1, at))
+        return slots
+    }
+    let parts = if script == ARABIC || isSyllabic(script) { splitOf(code) } else { -1 }
+    if parts >= 0 && (SPLITS[parts] > 0 || glyphOf(font, code) == 0) && glyphOf(font, SPLITS[parts + 2]) > 0 { return withLetter(withLetter(slots, font, script, SPLITS[parts + 1], at, back), font, script, SPLITS[parts + 2], at, back) }
+    if code >= 1619 && code <= 1621 || code == 2364 || code == 2492 {
+        // A letter and its sign become one where the font has both together. Vowels may stand
+        // in between.
+        var last = slots.len - 1
+        while last > 0 && script == ARABIC && formOf(slots[last].code) / 32 > 2 && formOf(slots[last].code) / 32 < 13 { last -= 1 }
+        for n in 0..SPLITS.len / 3 {
+            if last >= 0 && SPLITS[3 * n] < 0 && SPLITS[3 * n + 1] == slots[last].code && SPLITS[3 * n + 2] == code && glyphOf(font, -SPLITS[3 * n]) > 0 {
+                slots[last] = letterSlot(font, -SPLITS[3 * n], slots[last].at)
+                return slots
+            }
+        }
+    }
+    let other = if back { mirrored(code) } else { code }
+    slots.push(letterSlot(font, if glyphOf(font, other) > 0 { other } else { code }, at))
+    return slots
+}
+
+private fn isAbove(code: Int) -> Bool {
+    let n = if code >= 3712 { code - 128 } else { code }
+    return n == 3633 || n == 3643 || n >= 3636 && n <= 3639 || n >= 3655 && n <= 3662
+}
+
+private fn letterSlot(font: Font, code: Int, at: Int) -> Slot {
+    let glyph = glyphOf(font, code)
+    return Slot { glyph: glyph, code: code, at: at, kind: glyphKind(font, glyph, code), class: classFor(code) }
+}
+
+// The marks of a letter in the order in which the fonts expect them.
+private fn inMarkOrder(before: List<Slot>, script: Int) -> List<Slot> {
+    var slots = before
+    if isSyllabic(script) { return slots }
+    var from = 0
+    for i in 0..slots.len + 1 {
+        if i < slots.len && formOf(slots[i].code) / 32 > 0 { continue }
+        if i - from > 1 { for k, slot in slots.slice(from, i).sortedBy(s => formOf(s.code) / 32) { slots[from + k] = slot } }
+        from = i + 1
+    }
+    return slots
+}
+
+// One glyph goes to another place, and all in between make room.
+private fn carried(before: List<Slot>, from: Int, to: Int) -> List<Slot> {
+    var slots = before
+    let one = slots[from]
+    slots.remove(from)
+    slots.insert(to, one)
+    return slots
+}
+
+// How letters join their neighbours: 0 not at all, 1 the one before, then both, the one
+// behind, both without a form of their own, or not taking part at all.
+private const BOTH = 2
+private const BEHIND = 3
+private const LINE = 4
+private const NO_PART = 5
+
+private fn withJoins(before: List<Slot>) -> List<Slot> {
+    var slots = before
+    var last = -1
+    var join = 0
+    for i in 0..slots.len {
+        let code = slots[i].code
+        let here = if code == 8205 { LINE } else if code == 8204 { 0 } else if isMark(code) || isHidden(code) { NO_PART } else { formOf(code) % 32 }
+        if here == NO_PART { continue }
+        if here != 0 { slots[i].wants = 1 + markOf("isol") }
+        if here != 0 && here != BEHIND && (join == BOTH || join == BEHIND || join == LINE) {
+            slots[last].wants = 1 + markOf(if slots[last].wants == 1 + markOf("fina") { "medi" } else { "init" })
+            slots[i].wants = 1 + markOf("fina")
+        }
+        last = i
+        join = here
+    }
+    return slots
+}
+
+// The classes of letters in the syllables of India. The table FORMS has the same numbers.
+private const CONSONANT = 1
+private const RA = 2
+private const VOWEL = 3
+private const NUKTA = 4
+private const HALANT = 5
+private const SIGN = 6
+private const SYLLABLE_MARK = 7
+private const ACCENT = 8
+private const SYMBOL = 9
+private const PLACEHOLDER = 10
+private const CIRCLE = 11
+private const REPHA = 12
+private const STACKER = 13
+private const MEDIAL = 14
+private const KEEPS_APART = 15
+private const JOINER = 16
+
+private fn classFor(code: Int) -> Int {
+    if code == 8204 { return KEEPS_APART }
+    if code == 8205 { return JOINER }
+    if code == 9676 { return CIRCLE }
+    if code == 160 || code == 215 || code >= 8208 && code <= 8213 || code == 8226 { return PLACEHOLDER }
+    return formOf(code) % 32
+}
+
+private fn classAt(slots: List<Slot>, i: Int) -> Int { return if i >= 0 && i < slots.len { slots[i].class } else { 0 } }
+
+private fn isJoiner(slots: List<Slot>, i: Int) -> Bool { return classAt(slots, i) >= KEEPS_APART }
+
+private fn isConsonant(class: Int) -> Bool { return class > 0 && class <= VOWEL || class == PLACEHOLDER || class == CIRCLE || class == STACKER || class == MEDIAL }
+
+// Each syllable gets a number. One without a letter gets a circle of dots for it.
+private fn withSyllables(before: List<Slot>, font: Font) -> List<Slot> {
+    var slots = before
+    var from = 0
+    var number = 0
+    while from < slots.len {
+        var end = syllableEnd(slots, from)
+        if end < 0 {
+            end = -end
+            if glyphOf(font, 9676) > 0 {
+                slots.insert(from + (if slots[from].class == REPHA { 1 } else { 0 }), letterSlot(font, 9676, slots[from].at))
+                end += 1
+            }
+        }
+        number += 1
+        for i in from..end { slots[i].syllable = number }
+        from = end
+    }
+    return slots
+}
+
+// The place behind a syllable, after the grammar in the OpenType descriptions for these
+// scripts: consonants with a halant in between, and then signs and marks. Below 0 when the
+// syllable has no letter.
+private fn syllableEnd(slots: List<Slot>, from: Int) -> Int {
+    let first = slots[from].class
+    if first == SYMBOL { return marksEnd(slots, from + (if classAt(slots, from + 1) == NUKTA { 2 } else { 1 })) }
+    // A ra with a halant may belong to the letter behind it, also to a vowel.
+    let behind = if first == RA && classAt(slots, from + 1) == HALANT { from + 2 } else if first == REPHA || first == STACKER { from + 1 } else { from }
+    let class = classAt(slots, behind)
+    if class == VOWEL || class == PLACEHOLDER && behind < from + 2 || class == CIRCLE {
+        let at = nuktasEnd(slots, behind + 1)
+        return if class == VOWEL && classAt(slots, at) == JOINER { max(at + 1, tailEnd(slots, at)) } else { tailEnd(slots, at) }
+    }
+    let start = if behind < from + 2 { behind } else { from }
+    let whole = if consonantEnd(slots, start) > 0 { tailEnd(slots, consonantEnd(slots, start)) } else { from }
+    let bare = tailEnd(slots, nuktasEnd(slots, behind))
+    return if first != 0 && bare > max(whole, behind) || bare == whole && first == REPHA { -bare } else { max(whole, from + 1) }
+}
+
+private fn nuktasEnd(slots: List<Slot>, from: Int) -> Int {
+    if classAt(slots, from) != NUKTA { return from }
+    return if classAt(slots, from + 1) == NUKTA { from + 2 } else { from + 1 }
+}
+
+// The place behind a consonant, or -1 when there is none.
+private fn consonantEnd(slots: List<Slot>, from: Int) -> Int {
+    if classAt(slots, from) != CONSONANT && classAt(slots, from) != RA { return -1 }
+    return nuktasEnd(slots, if classAt(slots, from + 1) == JOINER { from + 2 } else { from + 1 })
+}
+
+private fn halantEnd(slots: List<Slot>, from: Int) -> Int {
+    let at = if isJoiner(slots, from) { from + 1 } else { from }
+    if classAt(slots, at) != HALANT { return -1 }
+    if classAt(slots, at + 1) != JOINER { return at + 1 }
+    return if classAt(slots, at + 2) == NUKTA { at + 3 } else { at + 2 }
+}
+
+private fn tailEnd(slots: List<Slot>, from: Int) -> Int {
+    var at = from
+    while halantEnd(slots, at) > 0 && consonantEnd(slots, halantEnd(slots, at)) > 0 { at = consonantEnd(slots, halantEnd(slots, at)) }
+    if classAt(slots, at) == MEDIAL { at += 1 }
+    if classAt(slots, at) == HALANT && classAt(slots, at + 1) == KEEPS_APART { return marksEnd(slots, at + 2) }
+    if halantEnd(slots, at) > 0 { return marksEnd(slots, halantEnd(slots, at)) }
+    while true {
+        var sign = at
+        while isJoiner(slots, sign) { sign += 1 }
+        if classAt(slots, sign) == SYLLABLE_MARK && classAt(slots, sign + 1) == SIGN && slots[sign + 1].code == 2624 { sign += 1 }
+        if classAt(slots, sign) != SIGN { return marksEnd(slots, at) }
+        at = if classAt(slots, sign + 1) == NUKTA { sign + 2 } else { sign + 1 }
+        if classAt(slots, at) == HALANT { at += 1 }
+    }
+}
+
+private fn marksEnd(slots: List<Slot>, from: Int) -> Int {
+    var at = if isJoiner(slots, from) { from + 1 } else { from }
+    if classAt(slots, at) == SYLLABLE_MARK {
+        at += if classAt(slots, at + 1) == SYLLABLE_MARK { 2 } else { 1 }
+        if classAt(slots, at) == KEEPS_APART { at += 1 }
+    } else { at = from }
+    while classAt(slots, at) == ACCENT { at += 1 }
+    return at
+}
+
+// The places in a syllable, from left to right.
+private const REPH_FIRST = 1
+private const SIGN_BEFORE = 2
+private const CONSONANT_BEFORE = 3
+private const MAIN = 4
+private const AFTER_MAIN = 5
+private const BEFORE_BELOW = 7
+private const BELOW = 8
+private const AFTER_BELOW = 9
+private const BEFORE_BEHIND = 10
+private const BEHIND_MAIN = 11
+private const AFTER_BEHIND = 12
+private const MARKS = 13
+private const LAST = 14
+
+// Where each script puts its vowel signs on the top, at the bottom and on the right, and
+// where the small ra goes that stands for a ra at the beginning.
+private const SIGN_PLACES: List<List<Int>> = [[9, 9, 9], [9, 9, 12], [12, 12, 12], [9, 12, 12], [5, 9, 12], [9, 12, 12], [7, 7, 9], [7, 7, 9], [9, 12, 12]]
+private const REPH_PLACES: List<Int> = [BEFORE_BEHIND, AFTER_BELOW, BEFORE_BELOW, BEFORE_BEHIND, AFTER_MAIN, AFTER_BEHIND, AFTER_BEHIND, AFTER_BEHIND, AFTER_MAIN]
+
+private fn placeOf(slot: Slot, plan: Plan) -> Int {
+    let class = slot.class
+    if class == SIGN {
+        let side = formOf(slot.code) / 32
+        if side < 2 { return SIGN_BEFORE }
+        // Some signs on the right stand closer in these two scripts.
+        if side == 4 && (plan.script == TELUGU && slot.code <= 3138 || plan.script == KANNADA && (slot.code < 3267 || slot.code > 3286)) { return BEFORE_BELOW }
+        return SIGN_PLACES[plan.script - DEVANAGARI][side - 2]
+    }
+    // The moon of Oriya stands on its letter.
+    if slot.code == 2817 { return BEFORE_BELOW }
+    if class == SYLLABLE_MARK || class == ACCENT || class == SYMBOL { return MARKS }
+    if class == CONSONANT || class == RA { return plan.consonants[(slot.code - 2304) % 128] }
+    return if isConsonant(class) { MAIN } else { LAST }
+}
+
+// Whether a feature makes one form of these glyphs.
+private fn would(font: Font, plan: Plan, feature: Text, glyphs: List<Int>) -> Bool {
+    let stage = SYLLABLES.indexOf(feature)
+    let w = Work { slots: glyphs.map(glyph => Slot { glyph: glyph, code: 0, at: 0, wants: -1, kind: glyphKind(font, glyph, 0) }), steps: 1000 }
+    for lookup in plan.glyphs { if lookup.stage == stage && mayBegin(lookup, glyphs[0]) && workedAt(w, font, lookOf(font, lookup.at, -1, true, false, false, false, 0), lookup.at, 0).end == glyphs.len { return true } }
+    return false
+}
+
+// Where the font puts each consonant that follows another one: below, behind or as it is.
+private fn consonantPlaces(font: Font, plan: Plan) -> List<Int> {
+    var out = filledList(128, MAIN)
+    let block = 2304 + 128 * (plan.script - DEVANAGARI)
+    let halant = glyphOf(font, block + 77)
+    for i in 0..128 {
+        let glyph = glyphOf(font, block + i)
+        let class = formOf(block + i) % 32
+        if glyph == 0 || class != CONSONANT && class != RA { continue }
+        // Old fonts want the halant behind the consonant.
+        for pair in [[halant, glyph], [glyph, halant]] {
+            if would(font, plan, "blwf", pair) || would(font, plan, "vatu", pair) { out[i] = BELOW } else if out[i] == MAIN && (would(font, plan, "pstf", pair) || would(font, plan, "pref", pair)) { out[i] = BEHIND_MAIN }
+        }
+    }
+    return out
+}
+
+// Before the features for the forms: the signs on the left go to the front, and every glyph
+// learns which forms it takes.
+private fn inFirstOrder(before: List<Slot>, font: Font, plan: Plan, from: Int, to: Int) -> List<Slot> {
+    var slots = before
+    let first = slots[from].class
+    if first == 0 || first == SYMBOL || first >= KEEPS_APART && to == from + 1 { return slots }
+    // Kannada writes a ra that keeps its form with the joiner behind the halant.
+    if plan.script == KANNADA && first == RA && from + 3 <= to && slots[from + 1].class == HALANT && slots[from + 2].class == JOINER { slots = carried(slots, from + 2, from + 1) }
+    for i in from..to { slots[i].place = placeOf(slots[i], plan) }
+    // A ra with a halant at the beginning may become the small ra on top, the reph.
+    var reph = false
+    var start = from
+    if first == REPHA {
+        start = from + 1
+        reph = true
+    } else if first == RA && from + 3 <= to && classAt(slots, from + 1) == HALANT && plan.script != MALAYALAM {
+        let explicit = plan.script == TELUGU
+        if explicit == (slots[from + 2].class == JOINER) && (explicit || !isJoiner(slots, from + 2)) {
+            reph = would(font, plan, "rphf", [slots[from].glyph, slots[from + 1].glyph]) || explicit && would(font, plan, "rphf", [slots[from].glyph, slots[from + 1].glyph, slots[from + 2].glyph])
+            if reph { start = from + 2 }
+        }
+    }
+    if reph { while start < to && isJoiner(slots, start) { start += 1 } }
+    // The main consonant is the last one that has no form below or behind another.
+    var main = if reph { from } else { to }
+    var below = false
+    var i = to - 1
+    while i >= start {
+        if isConsonant(slots[i].class) {
+            main = i
+            if slots[i].place != BELOW && (slots[i].place != BEHIND_MAIN || below) { break }
+            below = below || slots[i].place == BELOW
+        } else if i > from && slots[i].class == JOINER && slots[i - 1].class == HALANT { break }
+        i -= 1
+    }
+    if reph && main == from && start - main <= 2 { reph = false }
+    for k in from..main { slots[k].place = min(CONSONANT_BEFORE, slots[k].place) }
+    if main < to { slots[main].place = MAIN }
+    if reph { slots[from].place = REPH_FIRST }
+    if plan.old {
+        // Old fonts want the first halant behind the last consonant.
+        var halant = main + 1
+        while halant < to && slots[halant].class != HALANT { halant += 1 }
+        var last = to - 1
+        while last > halant && !isConsonant(slots[last].class) && !(plan.script == KANNADA && slots[last].class == HALANT) { last -= 1 }
+        if halant < last && slots[last].class != HALANT { slots = carried(slots, halant, last) }
+    }
+    // Small signs stay with what stands in front of them, and the halant not with a vowel
+    // sign on the left.
+    var place = 0
+    for k in from..to {
+        let class = slots[k].class
+        if class >= KEEPS_APART || class == NUKTA || class == MEDIAL || class == HALANT {
+            slots[k].place = place
+            if class == HALANT && place == SIGN_BEFORE {
+                var j = k
+                while j > from && slots[j - 1].place == SIGN_BEFORE { j -= 1 }
+                if j > from { slots[k].place = slots[j - 1].place }
+            }
+        } else if slots[k].place != MARKS {
+            if slots[k].code == 2624 && k > from && slots[k - 1].class == SYLLABLE_MARK { slots[k - 1].place = slots[k].place }
+            place = slots[k].place
+        }
+    }
+    // A consonant behind the main one takes along what stands between it and the last one.
+    var last = main
+    for k in main + 1..to {
+        if isConsonant(slots[k].class) {
+            for j in last + 1..k { if slots[j].place < MARKS { slots[j].place = slots[k].place } }
+            last = k
+        } else if slots[k].class == SIGN { last = k }
+    }
+    slots = inPlaces(slots, from, to)
+    main = from
+    while main < to && slots[main].place != MAIN { main += 1 }
+    // The forms that each glyph takes.
+    for k in from..to {
+        let want = if slots[k].place == REPH_FIRST { markOf("rphf") } else if k < main { markOf("half") + (if !plan.old && plan.script != TELUGU && plan.script != KANNADA { markOf("blwf") } else { 0 }) } else if k > main { markOf("blwf") + markOf("abvf") + markOf("pstf") } else { 0 }
+        slots[k].wants = 1 + want
+    }
+    if plan.old && plan.script == DEVANAGARI { for k in from..main - 1 { if slots[k].class == RA && slots[k + 1].class == HALANT && (k + 2 == main || slots[k + 2].class != JOINER) { for j in k..k + 2 { slots[j].wants = bitOr(slots[j].wants, markOf("blwf")) } } } }
+    for k in main + 1..to - 1 {
+        if would(font, plan, "pref", [slots[k].glyph, slots[k + 1].glyph]) {
+            for j in k..k + 2 { slots[j].wants = bitOr(slots[j].wants, markOf("pref")) }
+            break
+        }
+    }
+    // The sign that keeps letters apart also forbids the half form in front of it.
+    for k in from + 1..to {
+        if slots[k].class != KEEPS_APART { continue }
+        var j = k - 1
+        while j >= from {
+            slots[j].wants = bitAnd(slots[j].wants, -1 - markOf("half"))
+            if isConsonant(slots[j].class) { break }
+            j -= 1
+        }
+    }
+    return slots
+}
+
+// The glyphs of a syllable in the order of their places. Those on the left keep the one
+// that was written last in front.
+private fn inPlaces(before: List<Slot>, from: Int, to: Int) -> List<Slot> {
+    var slots = before
+    var order = emptyList<Int>()
+    for i in from..to { order.push(i) }
+    order = order.sortedBy(i => slots[i].place)
+    let lefts = order.filter(i => slots[i].place == SIGN_BEFORE)
+    if lefts.count(i => slots[i].class == SIGN) > 1 {
+        var turned = emptyList<Int>()
+        for i in lefts {
+            if slots[i].class == SIGN { turned.insert(0, i) } else { turned.insert(turned.indexOf(i - 1) + 1, i) }
+        }
+        let at = order.indexOf(lefts[0])
+        for k, i in turned { order[at + k] = i }
+    }
+    var first = 0
+    while first < order.len && order[first] == from + first { first += 1 }
+    if first == order.len { return slots }
+    var end = order.len
+    while order[end - 1] == from + end - 1 { end -= 1 }
+    let old = slots
+    for k in first..end { slots[from + k] = old[order[k]] }
+    return slots
+}
+
+private fn isHalant(s: Slot) -> Bool { return s.class == HALANT && !s.ligated }
+
+// What is a ligature only now and did not fall apart again.
+private fn isFormed(s: Slot) -> Bool { return s.ligated && !s.multiplied }
+
+// After the features for the forms: the signs on the left go close to the main letter, and
+// the reph to its place.
+private fn inLastOrder(before: List<Slot>, font: Font, plan: Plan, from: Int, to: Int) -> List<Slot> {
+    var slots = before
+    let first = slots[from].class
+    if first == 0 || first == SYMBOL || first >= KEEPS_APART && to == from + 1 { return slots }
+    let halant = glyphOf(font, 2381 + 128 * (plan.script - DEVANAGARI))
+    for i in from..to {
+        // A halant that was in a ligature and came out of it counts again.
+        if slots[i].glyph == halant && halant > 0 && slots[i].ligated && slots[i].multiplied {
+            slots[i].class = HALANT
+            slots[i].ligated = false
+            slots[i].multiplied = false
+        }
+    }
+    let wantsPref = markOf("pref")
+    var pref = false
+    for i in from..to { if bitAnd(slots[i].wants, wantsPref) != 0 { pref = true } }
+    var main = from
+    while main < to && slots[main].place < MAIN { main += 1 }
+    if main < to {
+        if pref && main + 1 < to {
+            for i in main + 1..to {
+                if bitAnd(slots[i].wants, wantsPref) == 0 { continue }
+                if !isFormed(slots[i]) {
+                    // Without a form of its own this one is the main consonant.
+                    main = i
+                    while main < to && isHalant(slots[main]) { main += 1 }
+                    if main < to { slots[main].place = MAIN }
+                    pref = false
+                }
+                break
+            }
+        }
+        if plan.script == MALAYALAM && main < to {
+            var i = main + 1
+            while i < to {
+                while i < to && isJoiner(slots, i) { i += 1 }
+                if i == to || !isHalant(slots[i]) { break }
+                i += 1
+                while i < to && isJoiner(slots, i) { i += 1 }
+                if i < to && isConsonant(slots[i].class) && !slots[i].ligated && slots[i].place == BELOW {
+                    main = i
+                    slots[main].place = MAIN
+                }
+                i += 1
+            }
+        }
+        if main < to && from < main && slots[main].place > MAIN { main -= 1 }
+    }
+    if main == to && from < main && slots[main - 1].class == JOINER { main -= 1 }
+    if main < to { while from < main && !slots[main].ligated && (slots[main].class == NUKTA || slots[main].class == HALANT) { main -= 1 } }
+    let bare = plan.script == MALAYALAM || plan.script == TAMIL
+    if from + 1 < to && from < main {
+        // Behind a halant that is still there, or else at the front.
+        var goal = if main == to { main - 2 } else { main - 1 }
+        if !bare {
+            while goal > from && !(!slots[goal].ligated && (slots[goal].class == SIGN || slots[goal].class == HALANT)) || goal > from && isHalant(slots[goal]) && classAt(slots, goal + 1) == JOINER && goal + 1 < to { goal -= 1 }
+            if isHalant(slots[goal]) && slots[goal].place != SIGN_BEFORE { if goal + 1 < to && slots[goal + 1].class == KEEPS_APART { goal += 1 } } else { goal = from }
+        }
+        if from < goal && slots[goal].place != SIGN_BEFORE {
+            var i = goal
+            while i > from {
+                if slots[i - 1].place == SIGN_BEFORE {
+                    if i - 1 < main && main <= goal { main -= 1 }
+                    slots = carried(slots, i - 1, goal)
+                    goal -= 1
+                }
+                i -= 1
+            }
+        }
+    }
+    if from + 1 < to && slots[from].place == REPH_FIRST && (slots[from].class == REPHA) != isFormed(slots[from]) {
+        let goal = rephGoal(slots, REPH_PLACES[plan.script - DEVANAGARI], from, main, to)
+        slots = carried(slots, from, goal)
+        if from < main && main <= goal { main -= 1 }
+    }
+    if pref && main + 1 < to {
+        for i in main + 1..to {
+            if bitAnd(slots[i].wants, wantsPref) == 0 { continue }
+            if isFormed(slots[i]) {
+                var goal = main
+                if !bare { while goal > from && !(!slots[goal - 1].ligated && (slots[goal - 1].class == SIGN || slots[goal - 1].class == HALANT)) { goal -= 1 } }
+                if goal > from && isHalant(slots[goal - 1]) && isJoiner(slots, goal) { goal += 1 }
+                slots = carried(slots, i, goal)
+            }
+            break
+        }
+    }
+    // The form for the beginning of a word is only for signs on the left.
+    if slots[from].place == SIGN_BEFORE && (from == 0 || slots[from - 1].class == 0 && !isMark(slots[from - 1].code) && directionOf(slots[from - 1].code) != 0) { slots[from].wants = bitOr(slots[from].wants, markOf("init")) }
+    return slots
+}
+
+private fn rephGoal(slots: List<Slot>, place: Int, from: Int, main: Int, to: Int) -> Int {
+    var goal = from + 1
+    while goal < main && !isHalant(slots[goal]) { goal += 1 }
+    if goal < main && isHalant(slots[goal]) { return if goal + 1 < main && isJoiner(slots, goal + 1) { goal + 1 } else { goal } }
+    if place == AFTER_MAIN || place == AFTER_BELOW {
+        goal = main
+        while goal + 1 < to && (if place == AFTER_MAIN { slots[goal + 1].place <= AFTER_MAIN } else { slots[goal + 1].place != BEHIND_MAIN && slots[goal + 1].place != AFTER_BEHIND && slots[goal + 1].place != MARKS }) { goal += 1 }
+        if goal < to { return goal }
+    }
+    goal = to - 1
+    while goal > from && slots[goal].place == MARKS { goal -= 1 }
+    // In front of a halant behind a vowel sign, so that both can become one.
+    if isHalant(slots[goal]) { for i in main + 1..goal { if slots[i].class == SIGN { return goal - 1 } } }
+    return goal
+}
+
+// What scripts/unicode_tables.py knows about the letters of these scripts: the first
+// character of each range with the same form, times 1024, plus how it joins or its class, and
+// 32 times the order of a mark or the side of a sign. Each number is the distance from the
+// one before.
+private const FORMS: List<Int> = forms()
+private const FORMS_TEXT: Text = "1458176 1568 1120 4000 1120 3008 992 1120 6048 6240 1952 1120 1984 1056 1056 800 800 1056 1056 1216 864 1056 1056 1056 800 2368 640 1440 512 1152 896 1056 1056 960 1664 928 480 1408 640 57349 6139 10693 7968 1056 1056 731 1029 1019 3074 1022 1025 4097 1023 1025 1023 1025 5119 4097 13314 1022 7167 1025 2179 1056 1056 1056 1056 1056 832 1248 1152 640 992 1408 1056 640 1408 3040 1056 2016 603 14338 2403 668 3071 1025 3073 16383 18433 38911 1025 2047 9217 1023 1025 1023 1025 2047 2047 1025 1476 5760 960 1019 1477 3680 1440 571 2117 1979 1445 1056 2016 604 2047 10242 3070 2050 1022 15365 1020 1412 637 3071 5121 4095 1025 9215 1025 1023 1025 1023 1025 2047 1476 992 1056 2016 1056 2016 3104 992 2080 992 1056 3040 1056 992 1056 992 1056 992 1056 1595 2049 1025 11263 3073 15359 2049 4095 1025 1023 2049 3071 2049 6142 38917 11259 25602 34243 7136 1056 571 6148 1020 2469 603 25029 3643 1477 8763 1477 2619 1477 4667 18433 1025 5119 2049 1023 1025 10239 1025 1023 3492 2651 4098 1022 1026 4094 1025 1025 1023 2047 5121 19459 3070 1022 2050 5119 1023 1029 2043 5573 2016 3104 3645 10239 3071 1025 1025 2047 2049 6143 1025 15358 1093 2432 640 2016 1408 2688 1440 13888 1440 1056 2016 1056 2016 1056 3040 2784 1056 1056 896 1408 2016 1056 2016 2080 4674 4092 17406 27649 1023 9285 1088 894 1029 1149 928 1120 992 4064 4160 3967 1057 1120 890 1032 2040 2118 1056 1947 8194 2147 1946 2058 10230 2051 6142 8201 1021 3065 1027 8189 2051 2045 2051 2046 20479 1025 6145 1022 1025 1023 3073 4095 2052 1029 1149 928 1120 992 3994 2086 2010 2182 1919 1020 1023 8326 890 4097 2047 1025 1026 2147 1946 2058 10232 1023 1023 10247 1017 1031 1017 2055 3065 1027 6141 4099 2045 2051 2046 20479 1025 6145 1022 1025 2047 1025 2047 1025 2047 2052 1020 1158 928 1120 992 1946 4166 1978 2118 1983 1019 3080 1016 7169 4095 1025 1023 7178 10237 2051 2038 1038 1010 11271 3065 1027 9213 1027 3069 1027 2046 20479 1025 6145 1022 1025 2047 1025 5119 2052 1029 1149 928 1120 992 4064 954 1094 2112 890 1158 1919 1019 18435 2147 1946 2058 10230 9217 1031 1023 1025 1020 3068 1031 3065 1027 8189 2051 2045 2051 2046 20479 1025 6145 1022 1025 2047 1025 5119 2052 1029 1149 960 1088 992 3994 2086 1120 890 2182 1919 1019 7238 2112 890 4097 2047 1025 1026 2147 1946 2058 10230 1025 1023 16391 1017 2051 6141 3075 3069 1027 3070 1023 3073 2047 1025 1023 1025 2047 3073 2047 3073 3071 3073 2049 1023 9215 4230 1984 1088 1914 3110 3034 1158 2943 1019 9350 890 14346 10230 16391 5116 8189 1027 3069 1027 3070 20479 1025 6145 1023 9215 2052 1029 1085 3136 3962 1094 2112 890 1094 3007 1019 7238 1056 922 1025 3071 2049 1023 2051 2147 1946 2058 10230 16391 4089 1027 8189 1027 3069 1027 3070 20479 1025 6145 1023 3071 1025 5119 2052 1029 1149 960 1088 4986 1094 1088 1914 1158 1984 959 1019 7302 1914 6145 2047 1027 2147 1946 2058 10230 1037 2042 1017 12295 5116 8189 1027 3069 1027 3070 27649 1023 10309 1987 1149 3040 3994 1062 3034 1158 2943 1031 1012 5121 3205 890 7171 3171 1946 2058 10230 10241 6143 1031 3065 1027 18429 3073 24575 1025 9215 1025 1023 2049 7167 3077 1019 4230 3008 2080 922 1126 922 1158 928 1120 928 1120 3962 6154 10230 2182 1914 69664 2080 960 13408 4000 110624 2080 960 13408 4000 3674120 3064 1032 14328 16385 2055 1029 2043 3074 1014 36672520 18431 2041 10243 1091 964"
+
+private fn forms() -> List<Int> {
+    var out = emptyList<Int>()
+    var sum = 0
+    for word in FORMS_TEXT.split(" ") {
+        sum += parseInt(word).getOr(0)
+        out.push(sum)
+    }
+    return out
+}
+
+// Letters with two parts, and these. A minus says that the whole letter is better where the
+// font has it.
+private const SPLITS: List<Int> = [-1570, 1575, 1619, -1571, 1575, 1620, -1572, 1608, 1620, -1573, 1575, 1621, -1574, 1610, 1620, -1728, 1749, 1620, -1730, 1729, 1620, -1747, 1746, 1620, -2345, 2344, 2364, -2353, 2352, 2364, -2356, 2355, 2364, 2392, 2325, 2364, 2393, 2326, 2364, 2394, 2327, 2364, 2395, 2332, 2364, 2396, 2337, 2364, 2397, 2338, 2364, 2398, 2347, 2364, 2399, 2351, 2364, 2507, 2503, 2494, 2508, 2503, 2519, -2527, 2479, 2492, 2611, 2610, 2620, 2614, 2616, 2620, 2649, 2582, 2620, 2650, 2583, 2620, 2651, 2588, 2620, 2654, 2603, 2620, 2888, 2887, 2902, 2891, 2887, 2878, 2892, 2887, 2903, 2908, 2849, 2876, 2909, 2850, 2876, 3018, 3014, 3006, 3019, 3015, 3006, 3020, 3014, 3031, 3144, 3142, 3158, 3264, 3263, 3285, 3271, 3270, 3285, 3272, 3270, 3286, 3274, 3270, 3266, 3275, 3274, 3285, 3402, 3398, 3390, 3403, 3399, 3390, 3404, 3398, 3415]

@@ -286,6 +286,79 @@ fn serverCall(id: Int, sig: Int) -> Int uses workspace, console {
 }
 
 // Connections to other servers, and datagrams.
+fn screenCall(id: Int, sig: Int) -> Int uses workspace, console {
+    if named(id, "systemWindow") && sig == 311 {
+        effect(4096)
+        runtime("__systemWindow")
+        return typeOf(2, 1)
+    }
+    if named(id, "systemEvents") && sig == 11 {
+        effect(4096)
+        runtime("__systemEvents")
+        return typeOf(1, 1)
+    }
+    if named(id, "systemPicture") && sig == 1411111 {
+        effect(4096)
+        runtime("__systemPicture")
+        return 2
+    }
+    if named(id, "systemChange") && sig == 1113 {
+        effect(4096)
+        runtime("__systemChange")
+        return 2
+    }
+    if named(id, "systemClipboard") && sig == 1 {
+        effect(4096)
+        runtime("__systemClipboard")
+        return 3
+    }
+    if named(id, "systemScreen") && sig == 0 {
+        effect(4096)
+        runtime("__systemScreen")
+        return typeOf(1, 1)
+    }
+    if named(id, "systemIcon") && sig == 114 {
+        effect(4096)
+        runtime("__systemIcon")
+        return 2
+    }
+    if named(id, "systemValue") && sig == 33 {
+        effect(4)
+        runtime("__systemValue")
+        return 3
+    }
+    if named(id, "systemValue") && sig == 333 {
+        effect(4)
+        runtime("__setSystemValue")
+        return 2
+    }
+    if named(id, "systemForget") && sig == 33 {
+        effect(4)
+        runtime("__systemForget")
+        return 2
+    }
+    if named(id, "systemShortcut") && sig == 33 {
+        effect(4)
+        runtime("__systemShortcut")
+        return 2
+    }
+    if named(id, "systemStart") && sig == 331 {
+        effect(4096)
+        runtime("__systemStart")
+        return 2
+    }
+    if named(id, "systemStarted") && sig == 0 {
+        effect(4096)
+        runtime("__systemStarted")
+        return 3
+    }
+    if named(id, "systemName") && sig == 0 {
+        runtime("__systemName")
+        return 3
+    }
+    return -1
+}
+
 fn connectionCall(id: Int, sig: Int) -> Int uses workspace, console {
     if named(id, "openConnection") && sig == 4231 {
         effect(4096)

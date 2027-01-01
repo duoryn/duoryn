@@ -1,0 +1,626 @@
+// Windows on the screen of a Windows computer, in the simplest form: a window with its own pixels, and a row of
+// numbers for each thing that the user does. On Linux the same operations only say that they work there alone.
+
+fn __systemWindow(title: Int, _width: Int, _height: Int) -> Int {
+    __drop(title)
+    return __error("systemWindow works in programs for Windows")
+}
+fn __systemEvents(_id: Int, _wait: Int) -> Int { return __packed(0) }
+fn __systemPicture(_id: Int, pixels: Int, _width: Int, _x: Int, _y: Int, _columns: Int, _rows: Int) -> Bool {
+    __drop(pixels)
+    return false
+}
+fn __systemChange(_id: Int, _what: Int, _value: Int, text: Int) -> Bool {
+    __drop(text)
+    return false
+}
+fn __systemClipboard(_id: Int) -> Int { return __utf8(__bytes(0, 0)) }
+fn __systemName() -> Int { return "linux" }
+fn __winName() -> Int { return "windows" }
+fn __systemScreen() -> Int { return __packed(0) }
+fn __systemStart(name: Int, words: Int, _patience: Int) -> Bool {
+    __drop(name)
+    __drop(words)
+    return true
+}
+fn __systemStarted() -> Int { return __utf8(__bytes(0, 0)) }
+fn __systemIcon(_id: Int, _size: Int, pixels: Int) -> Bool {
+    __drop(pixels)
+    return false
+}
+
+// Windows tells a program what happens by calling a function of it, in the middle of other functions of its own.
+// While the user moves a window or drags its edge, such a function does not even come back before the button is
+// up. So these run on a stack of their own. When Windows calls, __windowProc leaves that stack, and the program
+// goes on with the message on its usual one. It can draw and do anything else before it gives the answer.
+const __PUMP = 267389952 // 1 when messages go to the program, 0 when Windows treats them alone
+const __PUMP_OWN = 267389960 // where the usual stack waits
+const __PUMP_STACK = 267389968 // where the other one waits
+const __MESSAGE = 267389976 // the window, the kind and two numbers, all from Windows
+const __PUMP_ANSWER = 267390008
+const __PUMP_USUAL = 267390016 // what Windows does with a message by itself
+const __PUMP_WAITS = 267390024 // 1 while a message waits for its answer
+const __PUMP_BOTH = 267390032 // 1 when Windows shall treat it as well
+const __PUMP_CALL = 267390040 // the function that runs there, how many arguments it has, and these
+const __PUMP_BLOCK = 267390168 // what Windows knows about the stack of this thread
+const __PUMP_TOP = 267390176 // the other stack
+const __EVENTS = 267390184 // what has happened, 64 bytes each, then how many and for how many there is room
+const __PICTURE = 267390208 // how the pixels stand, 40 bytes
+const __CURSOR = 267390248
+const __HIGH_UNIT = 267390256 // the first half of a character
+const __INSIDE = 267390272 // whether the pointer is in a window
+const __UNTIL = 267390280 // when the program wants to go on although nothing has happened
+const __PUMP_RESULT = 267390288
+const __NEXT_MESSAGE = 267390296 // 48 bytes
+const __STARTS = 267390352 // what later starts of the program have said
+const __STARTS_WINDOW = 267390360 // the window that hears it, which nobody sees
+
+const __RegisterClassExW = 130
+const __CreateWindowExW = 131
+const __DefWindowProcW = 132
+const __DestroyWindow = 133
+const __PeekMessageW = 134
+const __TranslateMessage = 135
+const __DispatchMessageW = 136
+const __MsgWaitForMultipleObjectsEx = 137
+const __GetDC = 138
+const __ReleaseDC = 139
+const __SetWindowTextW = 140
+const __LoadCursorW = 141
+const __SetCursor = 142
+const __SetClassLongPtrW = 143
+const __GetClientRect = 144
+const __AdjustWindowRectExForDpi = 145
+const __GetDpiForSystem = 146
+const __SetProcessDpiAwarenessContext = 147
+const __GetKeyState = 148
+const __SetCapture = 149
+const __ReleaseCapture = 150
+const __TrackMouseEvent = 151
+const __ScreenToClient = 152
+const __SetTimer = 153
+const __KillTimer = 154
+const __GetSystemMetrics = 155
+const __SetWindowPos = 156
+const __OpenClipboard = 157
+const __EmptyClipboard = 158
+const __SetClipboardData = 159
+const __GetClipboardData = 160
+const __CloseClipboard = 161
+const __MapVirtualKeyW = 162
+const __CreateIcon = 163
+const __DestroyIcon = 164
+const __SendMessageW = 165
+const __SetWindowLongPtrW = 166
+const __GetWindowLongPtrW = 167
+const __LoadIconW = 168
+const __SystemParametersInfoW = 169
+const __SetDIBitsToDevice = 170
+const __DwmSetWindowAttribute = 172
+const __GlobalAlloc = 174
+const __GlobalLock = 175
+const __GlobalUnlock = 176
+const __CreateMutexW = 178
+const __NtQueryInformationThread = 180
+const __FindWindowExW = 200
+const __SendMessageTimeoutW = 201
+const __AllowSetForegroundWindow = 202
+const __SetForegroundWindow = 203
+const __ShowWindow = 204
+const __IsIconic = 205
+
+fn __winOpenScreen() {
+    if __word(__PUMP_USUAL) != 0 { return }
+    __winLibrary("user32.dll", 130, "RegisterClassExW CreateWindowExW DefWindowProcW DestroyWindow PeekMessageW TranslateMessage DispatchMessageW MsgWaitForMultipleObjectsEx GetDC ReleaseDC SetWindowTextW LoadCursorW SetCursor SetClassLongPtrW GetClientRect AdjustWindowRectExForDpi GetDpiForSystem SetProcessDpiAwarenessContext GetKeyState SetCapture ReleaseCapture TrackMouseEvent ScreenToClient SetTimer KillTimer GetSystemMetrics SetWindowPos OpenClipboard EmptyClipboard SetClipboardData GetClipboardData CloseClipboard MapVirtualKeyW CreateIcon DestroyIcon SendMessageW SetWindowLongPtrW GetWindowLongPtrW LoadIconW")
+    __winLibrary("user32.dll", 169, "SystemParametersInfoW")
+    __winLibrary("gdi32.dll", 170, "SetDIBitsToDevice")
+    __winLibrary("dwmapi.dll", 172, "DwmSetWindowAttribute")
+    __winLibrary("kernel32.dll", 174, "GlobalAlloc GlobalLock GlobalUnlock GetModuleHandleW CreateMutexW")
+    __winLibrary("user32.dll", 200, "FindWindowExW SendMessageTimeoutW AllowSetForegroundWindow SetForegroundWindow ShowWindow IsIconic")
+    __winLibrary("ntdll.dll", 180, "NtQueryInformationThread")
+    __store(__PUMP_USUAL, __word(__LOADED + 8 * (__DefWindowProcW - 100)))
+    // Each pixel of the screen is one of ours, whatever size the user has chosen for letters.
+    __win(__SetProcessDpiAwarenessContext, -4, 0, 0, 0)
+    // The class of all windows: its size, a context of its own for each and double clicks, and the function
+    let class = __STARTING
+    for i in 0..10 { __store(class + 8 * i, 0) }
+    __store(class, 80 + 4294967296 * 43)
+    __windowProc(class + 8)
+    __store(class + 24, __win(__GetModuleHandleW, 0, 0, 0, 0))
+    // The icon that duoryn package has put into the program, if there is one
+    __store(class + 32, __win(__LoadIconW, __word(class + 24), 1, 0, 0))
+    __store(class + 40, __win(__LoadCursorW, 0, 32512, 0, 0))
+    __store(__CURSOR, __word(class + 40))
+    __wideText("Duoryn", __WIDE)
+    __store(class + 64, __WIDE)
+    if !__works(__win(__RegisterClassExW, class, 0, 0, 0)) { __fail("cannot register a class of windows\n") }
+    __store(__CALL + 32, 0)
+    __winFour(__NtQueryInformationThread, -2, 0, __ABOUT, 48, 5)
+    __store(__PUMP_BLOCK, __word(__ABOUT + 8))
+    let stack = __winMemory(0, 1048576)
+    if stack < 0 { __fail("no memory for the stack of the windows\n") }
+    __store(__PUMP_TOP, stack + 1048576)
+    __store(__EVENTS, __winMemory(0, 65536))
+    __store(__EVENTS + 16, 1024)
+}
+
+// Let the other stack go on, until it has an answer or a question.
+fn __winTurn() {
+    let block = __word(__PUMP_BLOCK)
+    let top = __word(block + 8)
+    let low = __word(block + 16)
+    let all = __word(block + 5240)
+    let limit = __word(__STACK_LIMIT)
+    // Windows wants to know which stack it is on.
+    __store(block + 8, __word(__PUMP_TOP))
+    __store(block + 16, __word(__PUMP_TOP) - 1048576)
+    __store(block + 5240, __word(__PUMP_TOP) - 1048576)
+    __store(__STACK_LIMIT, __word(__PUMP_TOP) - 1048576 + 65536)
+    if __word(__PUMP_STACK) != 0 { __switchStack(__PUMP_OWN, __word(__PUMP_STACK)) } else {
+        // The rest of this function runs on both stacks.
+        if __splitStack(__PUMP_OWN, __word(__PUMP_TOP) - 64) != 0 { __winPump() }
+    }
+    __store(block + 8, top)
+    __store(block + 16, low)
+    __store(block + 5240, all)
+    __store(__STACK_LIMIT, limit)
+}
+
+fn __winPump() {
+    while true {
+        __store(__PUMP_RESULT, __callWindows(__word(__PUMP_CALL), __PUMP_CALL + 16, __word(__PUMP_CALL + 8)))
+        __store(__PUMP, 0)
+        __store(__PUMP_WAITS, 0)
+        __switchStack(__PUMP_STACK, __word(__PUMP_OWN))
+    }
+}
+
+// Call a function that can ask the program something meanwhile, with the arguments at __CALL.
+fn __winAsking(function: Int, count: Int) {
+    __copy(__PUMP_CALL + 16, __CALL, 8 * count)
+    __store(__PUMP_CALL, __word(__LOADED + 8 * (function - 100)))
+    __store(__PUMP_CALL + 8, count)
+    __winGoOn()
+}
+
+fn __winGoOn() {
+    __store(__PUMP, 1)
+    __winTurn()
+}
+
+// Answer until the function is done, or until the program wants to go on and the function still runs.
+fn __winAnswers(id: Int) {
+    while __word(__PUMP_WAITS) != 0 {
+        __winMessage(__word(__MESSAGE), __number32(__MESSAGE + 8), __word(__MESSAGE + 16), __word(__MESSAGE + 24))
+        if id != 0 && (__winHas(id) || __word(__UNTIL) >= 0 && __nanos() >= __word(__UNTIL)) { return }
+        __winGoOn()
+    }
+}
+
+// Whether a window has events that nobody has taken, and with -1 any of them.
+fn __winHas(id: Int) -> Bool {
+    if id < 0 { return __word(__EVENTS + 8) > 0 }
+    for i in 0..__word(__EVENTS + 8) { if __winIsFor(__word(__EVENTS) + 64 * i, id) { return true } }
+    return false
+}
+
+// An event without a window is for the first one that asks.
+fn __winIsFor(event: Int, id: Int) -> Bool { return __word(event) == id || __word(event) == 0 }
+
+fn __halfAt(n: Int, half: Int) -> Int {
+    let part = if half == 0 { __and(n, 65535) } else { __and(__shiftRight(n, 16), 65535) }
+    return if part > 32767 { part - 65536 } else { part }
+}
+
+fn __winHappens(window: Int, kind: Int, a: Int, b: Int, c: Int, d: Int) {
+    var n = __word(__EVENTS + 8)
+    let list = __word(__EVENTS)
+    // Only the last place of the pointer and the last size count.
+    if n > 0 && (kind == 3 || kind == 8) && __word(list + 64 * n - 64) == window && __word(list + 64 * n - 56) == kind { n -= 1 }
+    if n == __word(__EVENTS + 16) {
+        let more = __winMemory(0, 128 * n)
+        if more < 0 { __fail("no memory for what the user does\n") }
+        __copy(more, list, 64 * n)
+        __winUnmap(list, 64 * n)
+        __store(__EVENTS, more)
+        __store(__EVENTS + 16, 2 * n)
+    }
+    let at = __word(__EVENTS) + 64 * n
+    __store(at, window)
+    __store(at + 8, kind)
+    __store(at + 16, a)
+    __store(at + 24, b)
+    __store(at + 32, c)
+    __store(at + 40, d)
+    __store(__EVENTS + 8, n + 1)
+}
+
+fn __winHeld(key: Int) -> Int { return if __and(__win(__GetKeyState, key, 0, 0, 0), 32768) != 0 { 1 } else { 0 } }
+
+fn __winMessage(window: Int, kind: Int, w: Int, l: Int) {
+    __store(__PUMP_ANSWER, 0)
+    __store(__PUMP_BOTH, 0)
+    let x = __halfAt(l, 0)
+    let y = __halfAt(l, 1)
+    if kind == 512 {
+        if __word(__INSIDE) != window {
+            __store(__INSIDE, window)
+            // Windows only tells when the pointer leaves if somebody asks each time.
+            __store(__STARTING, 24 + 4294967296 * 2)
+            __store(__STARTING + 8, window)
+            __store(__STARTING + 16, 0)
+            __win(__TrackMouseEvent, __STARTING, 0, 0, 0)
+        }
+        __winHappens(window, 3, x, y, 0, 0)
+    } else if kind == 675 {
+        __store(__INSIDE, 0)
+        __winHappens(window, 4, 0, 0, 0, 0)
+    } else if kind > 512 && kind < 522 {
+        // Down, up and double for the left, the right and the middle button, which are 1, 3 and 2
+        let button = if kind < 516 { 1 } else if kind < 519 { 3 } else { 2 }
+        if (kind - 513) % 3 == 1 {
+            if __and(w, 19) == 0 { __win(__ReleaseCapture, 0, 0, 0, 0) }
+            __winHappens(window, 6, x, y, button, 0)
+        } else {
+            __win(__SetCapture, window, 0, 0, 0)
+            __winHappens(window, 5, x, y, button, if (kind - 513) % 3 == 2 { 2 } else { 1 })
+        }
+    } else if kind == 522 || kind == 526 {
+        // This one counts from the corner of the screen.
+        __store32(__ABOUT, if x < 0 { x + 4294967296 } else { x })
+        __store32(__ABOUT + 4, if y < 0 { y + 4294967296 } else { y })
+        __win(__ScreenToClient, window, __ABOUT, 0, 0)
+        let way = __halfAt(w, 1)
+        __winHappens(window, 7, __signed32(__ABOUT), __signed32(__ABOUT + 4), if kind == 526 { way } else { 0 }, if kind == 522 { -way } else { 0 })
+    } else if kind == 256 || kind == 257 || kind == 260 || kind == 261 {
+        let held = __winHeld(16) + 2 * __winHeld(17) + 4 * __winHeld(18)
+        // What the key writes without others. A key that waits for the next letter has the highest bit as well.
+        let sign = __and(__win(__MapVirtualKeyW, w, 2, 0, 0), 65535)
+        __winHappens(window, if kind % 2 == 0 { 1 } else { 2 }, w, held, __and(__shiftRight(l, 16), 511), sign)
+        // Alt and F4 close a window, and Windows does that.
+        if kind > 257 { __store(__PUMP_BOTH, 1) }
+    } else if kind == 258 {
+        if w >= 55296 && w < 56320 { __store(__HIGH_UNIT, w) } else {
+            let code = if w >= 56320 && w < 57344 { 65536 + (__word(__HIGH_UNIT) - 55296) * 1024 + w - 56320 } else { w }
+            if code > 31 && code != 127 { __winHappens(window, 12, code, 0, 0, 0) }
+        }
+    } else if kind == 5 {
+        if w != 1 { __winHappens(window, 8, __and(l, 65535), __and(__shiftRight(l, 16), 65535), 0, 0) }
+    } else if kind == 15 {
+        __winHappens(window, 9, 0, 0, 0, 0)
+        __store(__PUMP_BOTH, 1)
+    } else if kind == 7 || kind == 8 { __winHappens(window, 10, 8 - kind, 0, 0, 0) } else if kind == 16 { __winHappens(window, 11, 0, 0, 0, 0) } else if kind == 20 { __store(__PUMP_ANSWER, 1) } else if kind == 36 {
+        // This comes before the window is there, too.
+        let least = __win(__GetWindowLongPtrW, window, -21, 0, 0)
+        if least != 0 { __store(l + 24, least) } else { __store(__PUMP_BOTH, 1) }
+    } else if kind == 736 {
+        __winHappens(window, 13, __and(w, 65535), 0, 0, 0)
+        __winPlaced(window, l)
+    } else if kind == 74 && window == __word(__STARTS_WINDOW) {
+        // Another start of the program hands over its words.
+        let words = __bytes(__number32(l + 8), 0)
+        __copy(__start(words), __word(l + 16), __word(words))
+        let before = __word(__STARTS)
+        __store(__STARTS, if before == 0 { words } else { __join(before, words) })
+        __store(__PUMP_ANSWER, 1)
+        __winHappens(0, 14, 0, 0, 0, 0)
+    } else if kind == 274 && __and(w, 65520) == 61696 && l != 32 {
+        // Alt alone would take the keyboard away for a menu that is not there. With the space bar it opens that of the frame.
+    } else if kind != 275 || w != 1 {
+        // While the user holds the frame or a menu, a timer wakes the program for what it does by itself.
+        if kind == 561 || kind == 529 { __win(__SetTimer, window, 1, 10, 0) }
+        if kind == 562 || kind == 530 { __win(__KillTimer, window, 1, 0, 0) }
+        __store(__PUMP_BOTH, 1)
+    }
+}
+
+fn __signed32(at: Int) -> Int {
+    let n = __number32(at)
+    return if n > 2147483647 { n - 4294967296 } else { n }
+}
+
+// Another screen can have other pixels, and there Windows proposes a place and a size.
+fn __winPlaced(window: Int, place: Int) {
+    __store(__CALL + 32, __signed32(place + 8) - __signed32(place))
+    __store(__CALL + 40, __signed32(place + 12) - __signed32(place + 4))
+    __store(__CALL + 48, 20)
+    __winFour(__SetWindowPos, window, 0, __signed32(place), __signed32(place + 4), 7)
+    __winSizeOf(window)
+}
+
+fn __winSizeOf(window: Int) {
+    __win(__GetClientRect, window, __ABOUT, 0, 0)
+    __winHappens(window, 8, __number32(__ABOUT + 8), __number32(__ABOUT + 12), 0, 0)
+}
+
+fn __winWindow(title: Int, width: Int, height: Int) -> Int {
+    if width < 1 || width > 32767 || height < 1 || height > 32767 {
+        __drop(title)
+        return __error(__found("expected a window of 1 to 32767 pixels", if width < 1 || width > 32767 { width } else { height }))
+    }
+    __winOpenScreen()
+    __winFinish()
+    // The size is that of the inside, and the frame comes on top.
+    __winFramed(width, height)
+    __wideText("Duoryn", __WIDE)
+    __wideText(title, __WIDE_MORE)
+    __drop(title)
+    __store(__CALL + 32, 2147483648)
+    __store(__CALL + 40, 2147483648)
+    __store(__CALL + 48, __signed32(__ABOUT + 8) - __signed32(__ABOUT))
+    __store(__CALL + 56, __signed32(__ABOUT + 12) - __signed32(__ABOUT + 4))
+    for i in 8..12 { __store(__CALL + 8 * i, 0) }
+    __store(__CALL, 0)
+    __store(__CALL + 8, __WIDE)
+    __store(__CALL + 16, __WIDE_MORE)
+    __store(__CALL + 24, 282001408)
+    __winAsking(__CreateWindowExW, 12)
+    __winAnswers(0)
+    let window = __word(__PUMP_RESULT)
+    if window == 0 { return __error("the system opens no window") }
+    __winSizeOf(window)
+    return __success(window, 0)
+}
+
+// Whether this is the first start with this name. Otherwise the first one gets the words. Windows gives the name back
+// when the program ends in any way, and no other user of the computer sees it.
+fn __winStart(name: Int, words: Int, patience: Int) -> Bool {
+    __winOpenScreen()
+    __winFinish()
+    let end = __nanos() + patience * 1000000
+    let all = __join("Duoryn start ", name)
+    while true {
+        __wideText(all, __WIDE_MORE)
+        let owned = __win(__CreateMutexW, 0, 0, __WIDE_MORE, 0)
+        if __low(__win(__GetLastError, 0, 0, 0, 0)) != 183 || __nanos() >= end { break }
+        __win(__CloseHandle, owned, 0, 0, 0)
+        __wideText("Duoryn", __WIDE)
+        let first = __win(__FindWindowExW, -3, 0, __WIDE, __WIDE_MORE)
+        if first != 0 {
+            // It may come to the front, which Windows only allows to the program that the user has just started.
+            __win(__AllowSetForegroundWindow, 4294967295, 0, 0, 0)
+            __store(__STARTING, 0)
+            __store(__STARTING + 8, __word(words))
+            __store(__STARTING + 16, __start(words))
+            __touch(__start(words), __word(words))
+            __store(__COUNT, 0)
+            __store(__CALL + 32, 2)
+            __store(__CALL + 40, __max(1, (end - __nanos()) / 1000000))
+            __store(__CALL + 48, __COUNT)
+            if __winFour(__SendMessageTimeoutW, first, 74, 0, __STARTING, 7) != 0 && __word(__COUNT) == 1 {
+                __drop(all)
+                __drop(words)
+                return false
+            }
+        }
+        // It has not opened this window yet, or it is about to end.
+        __win(__Sleep, 20, 0, 0, 0)
+    }
+    __drop(all)
+    __drop(words)
+    __wideText("Duoryn", __WIDE)
+    for i in 4..12 { __store(__CALL + 8 * i, 0) }
+    __store(__CALL, 0)
+    __store(__CALL + 8, __WIDE)
+    __store(__CALL + 16, __WIDE_MORE)
+    __store(__CALL + 24, 0)
+    __store(__CALL + 64, -3)
+    __winAsking(__CreateWindowExW, 12)
+    __winAnswers(0)
+    __store(__STARTS_WINDOW, __word(__PUMP_RESULT))
+    return true
+}
+
+fn __winStarted() -> Int {
+    let words = __word(__STARTS)
+    __store(__STARTS, 0)
+    return __utf8(if words == 0 { __bytes(0, 0) } else { words })
+}
+
+// A function that still runs there has to come to its end before the next one.
+fn __winFinish() {
+    while __word(__PUMP_WAITS) != 0 {
+        __winGoOn()
+        if __word(__PUMP_WAITS) != 0 { __winMessage(__word(__MESSAGE), __number32(__MESSAGE + 8), __word(__MESSAGE + 16), __word(__MESSAGE + 24)) }
+    }
+}
+
+// Each event is a row of six numbers: its kind and five more, see the reference.
+fn __winEvents(id: Int, wait: Int) -> Int {
+    if __word(__PUMP_USUAL) == 0 { return __packed(0) }
+    let end = if wait < 0 { -1 } else { __nanos() + __min(wait, 86400000) * 1000000 }
+    __store(__UNTIL, end)
+    while true {
+        if __word(__PUMP_WAITS) != 0 {
+            if __winHas(id) { break }
+            __winGoOn()
+            __winAnswers(id)
+            if __word(__PUMP_WAITS) != 0 { break }
+        } else {
+            __store(__CALL, __NEXT_MESSAGE)
+            for i in 1..4 { __store(__CALL + 8 * i, 0) }
+            __store(__CALL + 32, 1)
+            __winAsking(__PeekMessageW, 5)
+            __winAnswers(0)
+            if __works(__word(__PUMP_RESULT)) {
+                __win(__TranslateMessage, __NEXT_MESSAGE, 0, 0, 0)
+                __store(__CALL, __NEXT_MESSAGE)
+                __winAsking(__DispatchMessageW, 1)
+                __winAnswers(id)
+                if __word(__PUMP_WAITS) != 0 { break }
+            } else {
+                if __winHas(id) { break }
+                let left = if end < 0 { 4294967295 } else { __max(0, (end - __nanos() + 999999) / 1000000) }
+                if left == 0 { break }
+                // The other functions of together have their turn, and when all of them only wait for
+                // wakeOthers the process rests until the next message.
+                if __othersWork() {
+                    __awaitsOthers(0, 0, __min(left, 5))
+                    if __word(__word(__FIBER) + 136) == 2 { break }
+                } else {
+                    __store(__CALL + 32, 4)
+                    __winFour(__MsgWaitForMultipleObjectsEx, 0, 0, left, 1279, 5)
+                }
+            }
+        }
+    }
+    let list = __word(__EVENTS)
+    let count = __word(__EVENTS + 8)
+    var found = 0
+    for i in 0..count { if __winIsFor(list + 64 * i, id) { found += 1 } }
+    var out = __packed(6 * found)
+    var kept = 0
+    for i in 0..count {
+        let at = list + 64 * i
+        if __winIsFor(at, id) { for j in 1..7 { out = __listPush(out, if j < 6 { __word(at + 8 * j) } else { 0 }) } } else {
+            if kept != i { __copy(list + 64 * kept, at, 64) }
+            kept += 1
+        }
+    }
+    __store(__EVENTS + 8, kept)
+    return out
+}
+
+// Show this part of a picture at the same place of the window. Its rows have `width` pixels of 4 bytes.
+fn __winPicture(id: Int, pixels: Int, width: Int, x: Int, y: Int, columns: Int, rows: Int) -> Bool {
+    let fits = width > 0 && width < 32768 && x >= 0 && y >= 0 && columns > 0 && rows > 0 && x + columns <= width && y < 32768 && rows < 32768 && 4 * width * (y + rows) <= __word(pixels)
+    var shown = false
+    if fits && __word(__PUMP_USUAL) != 0 {
+        let from = __start(pixels)
+        __touch(from, __word(pixels))
+        // 32 bits for a pixel, and the first row is the upper one
+        __store(__PICTURE, 40 + 4294967296 * width)
+        __store(__PICTURE + 8, 4294967296 - rows + 4294967296 * (1 + 65536 * 32))
+        for i in 2..5 { __store(__PICTURE + 8 * i, 0) }
+        let canvas = __win(__GetDC, id, 0, 0, 0)
+        if canvas != 0 {
+            __store(__CALL + 32, rows)
+            __store(__CALL + 40, x)
+            __store(__CALL + 48, 0)
+            __store(__CALL + 56, 0)
+            __store(__CALL + 64, rows)
+            __store(__CALL + 72, from + 4 * width * y)
+            __store(__CALL + 80, __PICTURE)
+            __store(__CALL + 88, 0)
+            shown = __winFour(__SetDIBitsToDevice, canvas, x, y, columns, 12) != 0
+            __win(__ReleaseDC, id, canvas, 0, 0)
+        }
+    }
+    __drop(pixels)
+    return shown
+}
+
+// How many pixels there are for 96 points, the size of the screen, and 1 when the user wants movements
+fn __winScreen() -> Int {
+    __winOpenScreen()
+    var out = __listPush(__packed(4), __low(__win(__GetDpiForSystem, 0, 0, 0, 0)))
+    for i in 0..2 { out = __listPush(out, __low(__win(__GetSystemMetrics, i, 0, 0, 0))) }
+    __store(__ABOUT, 1)
+    __win(__SystemParametersInfoW, 4162, 0, __ABOUT, 0)
+    return __listPush(out, __low(__word(__ABOUT)))
+}
+
+// A frame and a caption around an inside of this size, at __ABOUT as the places of its edges
+fn __winFramed(width: Int, height: Int) {
+    __store(__ABOUT, 0)
+    __store(__ABOUT + 8, width + 4294967296 * height)
+    __store(__CALL + 32, __low(__win(__GetDpiForSystem, 0, 0, 0, 0)))
+    __winFour(__AdjustWindowRectExForDpi, __ABOUT, 282001408, 0, 0, 5)
+}
+
+// The picture of the window, a square of pixels with blue, green, red and how solid each is
+fn __winIcon(id: Int, size: Int, pixels: Int) -> Bool {
+    var done = false
+    if __word(__PUMP_USUAL) != 0 && size > 0 && size < 1025 && __word(pixels) == 4 * size * size {
+        // One bit for each pixel that the screen keeps: none, because the last byte of each pixel tells it.
+        let none = __bytes((size + 15) / 16 * 2 * size, 0)
+        __touch(__start(pixels), __word(pixels))
+        __store(__CALL + 32, 32)
+        __store(__CALL + 40, __start(none))
+        __store(__CALL + 48, __start(pixels))
+        let icon = __winFour(__CreateIcon, 0, size, size, 1, 7)
+        if icon != 0 {
+            let old = __win(__SendMessageW, id, 128, 1, icon)
+            __win(__SendMessageW, id, 128, 0, icon)
+            if old != 0 { __win(__DestroyIcon, old, 0, 0, 0) }
+            done = true
+        }
+        __drop(none)
+    }
+    __drop(pixels)
+    return done
+}
+
+// 1 the title, 2 the form of the pointer by its number in Windows, 3 a dark frame, 4 how small its inside may get, 5 the text
+// on the clipboard, and 6 closes it.
+fn __winChanged(id: Int, what: Int, value: Int, text: Int) -> Bool {
+    if __word(__PUMP_USUAL) == 0 {
+        __drop(text)
+        return false
+    }
+    var done = false
+    if what == 1 {
+        __wideText(text, __WIDE)
+        done = __works(__win(__SetWindowTextW, id, __WIDE, 0, 0))
+    }
+    if what == 2 {
+        let form = __win(__LoadCursorW, 0, value, 0, 0)
+        if form != 0 {
+            __win(__SetClassLongPtrW, id, -12, form, 0)
+            __win(__SetCursor, form, 0, 0, 0)
+            done = true
+        }
+    }
+    if what == 3 {
+        __store(__COUNT, value)
+        done = __low(__win(__DwmSetWindowAttribute, id, 20, __COUNT, 4)) == 0
+    }
+    if what == 4 {
+        __winFramed(__and(value, 4294967295), __shiftRight(value, 32))
+        __win(__SetWindowLongPtrW, id, -21, __signed32(__ABOUT + 8) - __signed32(__ABOUT) + 4294967296 * (__signed32(__ABOUT + 12) - __signed32(__ABOUT + 4)), 0)
+        done = true
+    }
+    if what == 5 {
+        let n = __word(text)
+        let block = __win(__GlobalAlloc, 2, 2 * n + 2, 0, 0)
+        let place = if block == 0 { 0 } else { __win(__GlobalLock, block, 0, 0, 0) }
+        if place != 0 {
+            let units = __utf16Of(__start(text), n, place, n + 1)
+            __writeByte(place + 2 * units, 0)
+            __writeByte(place + 2 * units + 1, 0)
+            __win(__GlobalUnlock, block, 0, 0, 0)
+            if __works(__win(__OpenClipboard, id, 0, 0, 0)) {
+                __win(__EmptyClipboard, 0, 0, 0, 0)
+                done = __win(__SetClipboardData, 13, block, 0, 0) != 0
+                __win(__CloseClipboard, 0, 0, 0, 0)
+            }
+        }
+    }
+    if what == 6 { done = __works(__win(__DestroyWindow, id, 0, 0, 0)) }
+    if what == 7 {
+        if __works(__win(__IsIconic, id, 0, 0, 0)) { __win(__ShowWindow, id, 9, 0, 0) }
+        done = __works(__win(__SetForegroundWindow, id, 0, 0, 0))
+    }
+    __drop(text)
+    return done
+}
+
+// The text on the clipboard, empty without one
+fn __winClipboard(id: Int) -> Int {
+    var text = __bytes(0, 0)
+    if __word(__PUMP_USUAL) != 0 && __works(__win(__OpenClipboard, id, 0, 0, 0)) {
+        let block = __win(__GetClipboardData, 13, 0, 0, 0)
+        let place = if block == 0 { 0 } else { __win(__GlobalLock, block, 0, 0, 0) }
+        if place != 0 {
+            var units = 0
+            while __number16(place + 2 * units) != 0 { units += 1 }
+            if units > 0 {
+                let room = __bytes(3 * units, 0)
+                text = __take(room, __utf8Of(place, units, __addr(room, 0), 3 * units))
+            }
+            __win(__GlobalUnlock, block, 0, 0, 0)
+        }
+        __win(__CloseClipboard, 0, 0, 0, 0)
+    }
+    return __utf8(text)
+}

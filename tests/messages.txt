@@ -64,8 +64,18 @@ fn main() { let x = 1e }
 fn main() { let x = 99999999999999999999 }
 => 1:21 E108 99999999999999999999 is outside of Int, which ends at 9223372036854775807
 
-fn main() { for i, x in [1] { } }
-=> 1:18 E100 expected in behind the name i, found a comma, a loop has one name, write for i in 0..items.len { } and read items[i]
+fn main() { for a, b, c in [1] { } }
+=> 1:21 E100 expected in behind the name b, found a comma, a loop has one name for the item, or two for the position and the item, such as for i, item in items { }
+
+fn main() { for i, n in 0..3 { print(i, n) } }
+=> 1:25 E206 two names in front of in are the position and the item of a list, a range needs one, such as for n in 0..10 { }
+
+fn main() { for key, value in emptyMap<Text, Int>() { print(key, value) } }
+=> 1:31 E206 for needs a List, Bytes or a range, write for key in map.keys() { } and read map[key]
+
+enum Shape { Circle(size: Float) Nothing }
+fn main() { print(Shape.all.len) }
+=> 2:25 E210 Shape.all needs an enum without values, because Shape.Circle(size: Float) has many
 
 fn main() { for i of [1] { } }
 => 1:19 E100 expected in behind the name i, found of, a loop is written for item in items { } or for i in 0..n { }
@@ -136,7 +146,7 @@ fn main() { A = 2 }
 => 2:13 E208 A is a constant and cannot change, copy it into a var first
 
 fn main() uses file { }
-=> 1:16 E303 there is no permission file, did you mean files? The words are console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process
+=> 1:16 E303 there is no permission file, did you mean files? The words are console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process, machine
 
 fn main() uses { }
 => 1:16 E303 expected a permission, found {
@@ -498,22 +508,14 @@ fn main() { let f = "a" < 5 }
 fn main() { elseif true { } }
 => 1:13 E205 unknown variable: elseif, write else if
 
-record Pair<A, B> { first: A, second: B }
-fn main() { }
-=> 1:12 E212 Pair has no type parameters, only functions have them, so write one record or enum for each type, such as PairOfText
-
-enum Tree<T> { Leaf(value: T), Empty }
-fn main() { }
-=> 1:10 E212 Tree has no type parameters, only functions have them, so write one record or enum for each type, such as TreeOfText
-
 record Page { size: Int }
 fn show(p: Page<Int>) -> Int { return p.size }
 fn main() { print(show(Page { size: 1 })) }
-=> 2:16 E212 Page has no type parameters, only functions have them, so write one record or enum for each type, such as PageOfText
+=> 2:16 E212 Page has no type parameters, they stand in its declaration, such as record Page<T>
 
 record Box { value: T }
 fn main() { }
-=> 1:21 E210 unknown type: T, only a function has type parameters, and they stand behind its name, such as fn first<T>(items: List<T>) -> Option<T>
+=> 1:21 E210 unknown type: T, a type parameter stands behind the name of its function, record or enum, such as fn first<T>(items: List<T>) -> Option<T> or record Page<T> { items: List<T> }
 
 fn swap(a: Int, b: Text) -> (Text, Int) { return (b, a) }
 fn main() { }
@@ -1713,3 +1715,124 @@ fn main() { print(f(None)) }
 
 fn main() { print([1].map(n => { if n > 2 { return Err("no") } Ok(n) }).len) }
 => 1:52 E209 the type of Err is open here, write Err<Int>(message) or the type that Ok has behind this =>
+
+fn f() -> Int { return 1 }
+fn main() { if f()? == 1 { print("x") } }
+=> 2:19 E209 ? stands behind a Result or an Option, got Int, which cannot fail, so leave the ? out
+
+enum Op { Equal Less }
+fn main() { print(Op.from("Equal")) }
+=> 2:13 E206 print cannot show an Option<Op>, take it apart with match, or write print(value.map(one => one.name).getOr(""))
+
+use decimal
+fn main() { print(Decimal(0)) }
+=> 2:19 E205 a Decimal is written let price: Decimal = 12.50, or decimal(n) for another value
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn size(queue: Queue) -> Int { return queue.items.len }
+fn main() { }
+=> 2:16 E212 Queue needs a type behind its name, such as Queue<Int>
+
+record Pair<A, B> { first: A, second: B }
+fn show(pair: Pair<Int>) { print(pair.first) }
+fn main() { }
+=> 2:15 E212 Pair<A, B> needs 2 types, got 1, such as Pair<Int, Text>
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn size(queue: Queue<Int, Text>) -> Int { return queue.items.len }
+fn main() { }
+=> 2:16 E212 Queue<T> needs 1 type, got 2, such as Queue<Int>
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn main() {
+    let queue = Queue { most: 3 }
+    print(queue.most)
+}
+=> 3:17 E212 nothing tells the type T of Queue, write Queue<Type> { ... }
+
+record Pair<A, B> { first: List<A> = [], second: B }
+fn main() { print(Pair { second: 3 }.second) }
+=> 2:19 E212 nothing tells the type A of Pair, write Pair<Type, Int> { ... }
+
+enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }
+fn main() { print(Tree.Leaf.name) }
+=> 2:19 E212 nothing tells the type T of Tree, write Tree<Type>.Leaf
+
+enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }
+fn main() { print(Tree.Node(Tree<Int>.Leaf, "a").name) }
+=> 2:45 E206 type mismatch: expected Int, got Text, parseInt(text) reads a number
+
+enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }
+fn main() { match Tree<Int>.Leaf { Tree<Int>.Leaf { } Node(_, _) { } } }
+=> 2:36 E214 an arm starts with the variant alone, its types are those of the value, so leave out Tree<Int>.
+
+enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }
+fn main() { print(Tree<Int>.Lef.name) }
+=> 2:29 E210 unknown variant Lef of Tree, it has Leaf, Node
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn main() { print(Queue<Int>().most) }
+=> 2:29 E205 Queue<Int> is a record, a value is written Queue<Int> { items: List<Int>, most: Int }
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn main() { print(Queue<Int> { }.most) }
+=> 2:32 E210 missing field most of Queue<Int>
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn first(queue: Queue<Int>) -> Int { return queue.items[0] }
+fn main() { print(first(Queue<Text> { most: 3 })) }
+=> 3:19 E206 wrong arguments to first: got (Queue<Text>), it is declared as fn first(queue: Queue<Int>) -> Int
+
+record Queue<T> { items: List<T> = [], most: Int }
+fn push<T>(queue: Queue<T>, value: T) -> Queue<T> { return queue }
+fn main() { print(Queue<Int> { most: 3 }.push("a").most) }
+=> 3:42 E212 one type parameter stands for Int and for Text
+
+record Link<T> { value: T, next: Option<Link<List<T>>> }
+fn main() { }
+=> 1:8 E212 the types of Link never end, because each one needs Link with another type inside, so use the same type again, such as Link<T>
+
+enum Tree<T> { Leaf Node(left: Tree<Option<T>>, value: T) }
+fn main() { }
+=> 1:6 E212 the types of Tree never end, because each one needs Tree with another type inside, so use the same type again, such as Tree<T>
+
+record Link<T> { value: T, next: Link<T> }
+fn main() { }
+=> 1:28 E215 no value of Link can exist, because its field next always needs another Link<T> first, so use Option<Link<T>> or List<Link<T>>
+
+enum Color<T> { Red Green Blue }
+fn main() { }
+=> 1:6 E212 no variant of Color has a value, so nothing needs a type, write enum Color without <T>
+
+record Pair<A, A> { first: A }
+fn main() { }
+=> 1:16 E212 the type parameter A stands twice
+
+record Wide<A, B, C, D, E, F, G, H, I> { a: A }
+fn main() { }
+=> 1:38 E212 a record or an enum has at most 8 type parameters
+
+enum Color { Red Green }
+fn show(color: Color<Int>) { print(color.name) }
+fn main() { }
+=> 2:21 E212 Color has no type parameters, they stand in its declaration, such as enum Color<T>
+
+fn main() { print(Stack<Int> { }.len) }
+=> 1:19 E210 unknown type: Stack
+
+enum Found { Nothing One(item: Int) }
+fn main() { match Found.One(3) { Nothing { } else(x) { print(x) } } }
+=> 2:50 E214 else stands for all other variants and gives no names, write its body in braces { }
+
+record Pair<A, B> { first: A, second: B }
+record Link<T> { value: T, next: Option<Link<Pair<T, T>>> }
+fn main() { }
+=> 2:8 E212 the types of Link never end, because each one needs Link with another type inside, so use the same type again, such as Link<T>
+
+record Pair<A, B> { first: A, second: B }
+fn deep<T>(x: T, n: Int) -> Int {
+    if n == 0 { return 0 }
+    return deep(Pair { first: x, second: x }, n - 1)
+}
+fn main() { print(deep(1, 3)) }
+=> 4:12 E212 endless versions of deep, it calls itself with another type each time

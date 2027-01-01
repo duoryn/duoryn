@@ -11,6 +11,8 @@
 // started it, at +96 what its functions have left of their stacks, and at +104, +112 and +120 what to
 // call, with which item, and where the answer goes. The block of a function that is an item itself
 // stands at +48, and at +32 how many words of a record the answer has, 0 for its value alone.
+// At +128 is 1 when another one has called wakeOthers since this one last waited for that, and at +136
+// 1 as long as it waits so, and 2 when that was the reason to go on.
 //
 // Each item goes to the function, or it is one itself, and then words is -1. An item takes so many
 // words in its list, 0 for a value of its own. The answers do as well, with -1 for those that somebody owns.
@@ -27,9 +29,9 @@ fn __together(items: Int, block: Int, code: Int, atOnce: Int, words: Int, made: 
         return answers
     }
     let outer = __word(__FIBER)
-    let me = if outer != 0 { outer } else { __room(128) }
+    let me = if outer != 0 { outer } else { __room(144) }
     if outer == 0 {
-        __fill(me, 0, 128)
+        __fill(me, 0, 144)
         __store(me, me)
         __store(__FIBER, me)
     }
@@ -48,11 +50,11 @@ fn __together(items: Int, block: Int, code: Int, atOnce: Int, words: Int, made: 
     while left != 0 {
         let f = left
         left = __word(f)
-        __sys(11, __word(f + 80), f + 128 - __word(f + 80), 0, 0, 0, 0)
+        __sys(11, __word(f + 80), f + 144 - __word(f + 80), 0, 0, 0, 0)
     }
     if outer == 0 {
         __store(__FIBER, 0)
-        __free(me, 128)
+        __free(me, 144)
     }
     if words >= 0 { __dropPair(callback) }
     __drop(items)
@@ -93,11 +95,11 @@ fn __fiberStart(me: Int, callback: Int, item: Int, place: Int, made: Int, isWork
     var f = __word(me + 96)
     if f != 0 { __store(me + 96, __word(f)) } else {
         // As large as the stack of the process. The system gives only the pages that are used.
-        let size = if __word(me + 80) != 0 { me + 128 - __word(me + 80) } else { __max(1048576, (__word(__STACK_START) - __word(__STACK_LIMIT)) / 4096 * 4096) }
+        let size = if __word(me + 80) != 0 { me + 144 - __word(me + 80) } else { __max(1048576, (__word(__STACK_START) - __word(__STACK_LIMIT)) / 4096 * 4096) }
         let from = __sys(9, 0, size, 3, 16418, -1, 0)
         if from <= 0 { __fail("no memory for the stack of another function\n") }
-        f = from + size - 128
-        __fill(f, 0, 128)
+        f = from + size - 144
+        __fill(f, 0, 144)
         __store(f + 80, from)
     }
     __store(f + 16, __word(f + 80) + 65536)
@@ -109,6 +111,8 @@ fn __fiberStart(me: Int, callback: Int, item: Int, place: Int, made: Int, isWork
     __store(f + 104, callback)
     __store(f + 112, item)
     __store(f + 120, place)
+    __store(f + 128, 0)
+    __store(f + 136, 0)
     __store(f, __word(me))
     __store(me, f)
     __store(me + 56, __word(me + 56) + 1)
@@ -176,6 +180,8 @@ fn __fiberPoll(from: Int) {
         f = __word(f)
         more = f != from
     }
+    // Nobody else could ever wake one of them.
+    if entries == 0 && end - __nanos() > __NO_END / 2 { __end("all functions of together wait for each other") }
     let set = __room(8 * entries + 8)
     var at = 0
     more = true
@@ -187,7 +193,7 @@ fn __fiberPoll(from: Int) {
         f = __word(f)
         more = f != from
     }
-    let count = __waitAll(set, entries, __httpLater(0, end - __nanos() + 999999) / 1000000)
+    let count = __waitAll(set, entries, __min(2000000000, __httpLater(0, end - __nanos() + 999999) / 1000000))
     let now = __nanos()
     at = 0
     more = count != -4
@@ -226,9 +232,56 @@ fn __awaits(set: Int, entries: Int, left: Int) -> Int {
     return __word(me + 48)
 }
 
+// The same, but wakeOthers of another function ends it as well.
+fn __awaitsOthers(set: Int, entries: Int, left: Int) -> Int {
+    let me = __word(__FIBER)
+    if me == 0 { return __awaits(set, entries, left) }
+    __store(me + 136, 1)
+    let count = __awaits(set, entries, if __word(me + 128) != 0 { 0 } else { left })
+    __store(me + 136, 2 * __word(me + 128))
+    __store(me + 128, 0)
+    return count
+}
+
+fn __waitForOthers(wait: Int) -> Bool {
+    let me = __word(__FIBER)
+    if me == 0 { __end("waitForOthers belongs into a function of together, where another one can call wakeOthers") }
+    __awaitsOthers(0, 0, if wait < 0 { __NO_END / 1000000 } else { __min(wait, __NO_END / 1000000) })
+    return __word(me + 136) == 2
+}
+
+// Each of them has its turn when this one waits. Who is not waiting now finds the mark later.
+fn __wakeOthers() {
+    let me = __word(__FIBER)
+    if me == 0 { return }
+    var f = __word(me)
+    while f != me {
+        __store(f + 128, 1)
+        if __word(f + 72) == 1 && __word(f + 136) == 1 {
+            __store(f + 48, 0)
+            __store(f + 72, 0)
+        }
+        f = __word(f)
+    }
+}
+
 fn __waitAll(set: Int, entries: Int, left: Int) -> Int {
     if left > 0 { __handlerWaits() }
     let count = __sys(7, set, entries, left, 0, 0, 0)
     __handlerGoesOn()
     return count
+}
+
+// Whether another one can go on without this one: now, later, or when something comes for it. Or it has
+// woken this one already.
+fn __othersWork() -> Bool {
+    let me = __word(__FIBER)
+    if me == 0 { return false }
+    if __word(me + 128) != 0 { return true }
+    var f = __word(me)
+    while f != me {
+        if __word(f + 72) == 0 || __word(f + 72) == 1 && (__word(f + 32) > 0 || __word(f + 40) - __nanos() < __NO_END / 2) { return true }
+        f = __word(f)
+    }
+    return false
 }

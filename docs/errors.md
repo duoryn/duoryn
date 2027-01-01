@@ -4,7 +4,7 @@ Every error has the form `FILE:LINE:COLUMN  CODE  MESSAGE`. The message says wha
 
 `duoryn check FILE --all` shows all errors of a program at once and leaves out what only follows from another error. With `--json` every error is one line with `code`, `file`, `line`, `column` and `message`.
 
-The codes from E100 to E115 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E307 about permissions and memory, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
+The codes from E100 to E115 are about the form of the text, those from E204 to E216 about names, types and values, those from E301 to E308 about permissions, memory and the system, those from E402 to E414 about the limits of the compiler, and those from E501 to E602 about code that is probably not meant like this.
 
 ## E100 A sign or a word is missing
 
@@ -15,7 +15,6 @@ The message names what has to stand here and what stands there instead. When a l
 | `P { x: 1 y: 2 }` | `P { x: 1, y: 2 }` |
 | `if ready print(1)` | `if ready { print(1) }` |
 | `if ready and late { }` | `if ready && late { }` |
-| `for i, item in items { }` | `for i in 0..items.len { }` and `items[i]` |
 | `let pair = (1, 2)` | a record with two fields |
 | `Ok(value) => { }` | `Ok(value) { }` |
 
@@ -170,9 +169,23 @@ The message lists the fields or variants that the type has, or the fields that a
 
 A program cannot have two declarations with one name, and none with the name of an operation that has no value in front, such as `print`. The names of two modules can be the same. Write `name.fn()` with the name of the module then, or load one of them with `use path as other`.
 
-## E212 The type of a generic function is not clear
+## E212 A type parameter is not clear
 
-The arguments decide what a type parameter stands for, and all of them have to agree. When no argument tells it, write it down, such as `first<Int>(...)`. The types of the names in front of `=>` come from the other arguments.
+The arguments of a call decide what a type parameter stands for, and all of them have to agree. When no argument tells it, write it down, such as `first<Int>(...)`. The types of the names in front of `=>` come from the other arguments.
+
+A record or an enum with type parameters needs as many types behind its name as its declaration has: `Queue<Int>`, `Pair<Int, Text>`. Only a value can leave them out, when its place or its fields tell them:
+
+```duoryn
+record Queue<T> { items: List<T> = [], most: Int }
+fn open() -> Queue<Text> { return Queue { most: 5 } }
+fn main() {
+    let numbers = Queue<Int> { most: 5 }
+    let filled = Queue { most: 5, items: ["a"] }
+    print(numbers.items.len, filled.items.len, open().most)
+}
+```
+
+Types that never end, such as `record Link<T> { next: Option<Link<List<T>>> }`, are not possible. Use the same type again, `Option<Link<T>>`.
 
 ## E213 This line does nothing
 
@@ -247,6 +260,10 @@ prices = { path = "../prices", uses = ["files"] }
 
 The message names the function and the permission. When you did not expect it, look at the function before you add the word.
 
+## E308 Something does not work on Windows
+
+The program is built with `--target windows` and needs something that only works on Linux until now, such as `serveHttp`, `parallelMap` or the database. The message names it, and the place is where your program uses it. Build the program for Linux, or leave this part out of the one for Windows.
+
 ## E402, E403, E404, E405, E406, E407, E408, E409, E410, E411, E412 A program is too large
 
 The compiler has fixed limits, and the message names the number: for the source text (E402), its words and signs (E403), functions (E404), names (E405), machine code (E406), calls (E407), the length of a function (E408), the explanations of `explain --memory` (E409), types, fields and variants (E410), the items of one list in brackets (E411) and the variables of one function (E412). Data belongs into a file, and long functions into several ones.
@@ -262,6 +279,14 @@ More than 128 blocks and brackets stand inside each other, an update such as `pa
 ## E415 The translation for ARM64 has a mistake
 
 The compiler makes a program for ARM64 out of its own machine code for x86-64, and here it found an instruction that it does not know. Please report the message with the program, if you can.
+
+## E416 The program needs a system, and there is none
+
+With `--target kernel` a program runs directly on the machine. There it can print, compute, wait, take random numbers and use `machine`, but there are no files, connections, arguments or other processes. The message names the function that needs them. [The guide](language.md#programs-without-a-system) tells what there is instead.
+
+## E417 Only a program without a system has the machine
+
+`uses machine` gives ports, the memory of devices, interrupts and the memory of other programs. A system does not let a program have them, so build it with `duoryn build app.duo -o app --target kernel`.
 
 ## E501 Nothing uses this
 

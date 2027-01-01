@@ -481,7 +481,7 @@ fn __followProgram(room: Int, file: Int, envp: Int, folder: Int, input: Int, tim
             __store(fds + 16, 4294967296 + __number32(ends + 16))
             __store(fds + 24, 4294967296 + __number32(ends + 24))
             __store(fds + 32, 4294967296 + signals)
-            __sys(7, fds, 5, pause, 0, 0, 0)
+            if __word(__WORKER) != 0 { __sys(7, fds, 5, pause, 0, 0, 0) } else { __awaits(fds, 5, pause) }
             stopped = __word(fds + 32) / 281474976710656 != 0
             let ended = !known || __word(fds + 24) / 281474976710656 != 0
             if sent < all {
@@ -665,12 +665,17 @@ fn __launchProgram(words: Int, variables: Int, folder: Int, input: Int, timeoutM
         let file = __programFile(begin, __word(room + 224), at + c)
         var problem = __startFailure(2)
         if file != 0 && stays { problem = if limit == 3 { __letReplace(room, file, begin, at) } else if limit == 2 || limit == 4 { __letTalk(room, file, begin, at, limit == 4) } else { __letGo(room, file, begin, at, input, limit == 1) } } else if file != 0 {
+            // Another function of together may follow a program already. Only one at a time can hold the signals.
+            let shares = __word(__FIBER) != 0 && __word(__WORKER) == 0
+            while shares && __word(__FOLLOWS) != 0 { __awaits(0, 0, 1) }
+            if shares { __store(__FOLLOWS, 1) }
             let signals = __holdSignals(room)
             problem = __startFailure(-signals)
             if signals >= 0 {
                 problem = __followProgram(room, file, begin, at, input, timeoutMs, limit, at + c + 4160, signals)
                 __releaseSignals(room, signals)
             }
+            if shares { __store(__FOLLOWS, 0) }
         }
         let output = __word(room + 208)
         let errors = __word(room + 216)

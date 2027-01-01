@@ -1,0 +1,16 @@
+/// The program that `tests/pictures.py` gives PNG files: it prints the size of each one
+/// and writes its pixels beside it, or prints the reason why there are none.
+use draw
+use png
+
+fn main() uses args, console, files {
+    for i in 0..argCount() {
+        match readPng(readFile(arg(i), 1000000)?, 10000) {
+            Ok(image) {
+                writeFile(arg(i) + ".pixels", image.levels[0])?
+                print(image.width, image.height)
+            }
+            Err(reason) { print("error:", reason) }
+        }
+    }
+}

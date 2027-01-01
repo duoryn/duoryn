@@ -1285,9 +1285,11 @@ fn clientTime(end: Int) -> Int uses clock {
     return left
 }
 
-/// Open a connection to a host by name. Each address gets its share of the
-/// time until `end` on the monotonic clock. An error ends with the host and the
-/// port.
+/// A connection to a server with a protocol of its own, for `sendData` and `receiveData`.
+/// Each address of the host gets its share of the time. `name` groups the connections that
+/// `keepConnection` puts aside to be used again, "" when there are none.
+/// `end` is the moment of `monotonicNanos()` at which it gives up:
+/// `dial("192.0.2.7", 6000, "", monotonicNanos() + 5000000000)?` waits for 5 seconds.
 fn dial(host: Text, port: Int, name: Text, end: Int) -> Result<Int> uses connect, files, clock, random {
     let found = addresses(host, port, end)?
     var problem = "no address for this host"

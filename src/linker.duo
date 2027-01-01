@@ -1,4 +1,4 @@
-fn permissionWords() -> List<Text> { return ["console", "args", "files", "input", "workspace", "executable", "", "net", "database", "env", "random", "clock", "connect", "process"] }
+fn permissionWords() -> List<Text> { return ["console", "args", "files", "input", "workspace", "executable", "", "net", "database", "env", "random", "clock", "connect", "process", "machine"] }
 
 // The permissions that a function needs but does not declare, by name.
 fn permissionNames(needed: Int, declared: Int) -> Text {
@@ -57,6 +57,7 @@ fn findLive() uses workspace {
         let f = func(i)
         workSet(f + 12, if workGet(17) == 1 && chosenTest(f) || workGet(17) == 0 && f == workGet(8) { 1 } else { 0 })
     }
+    if forWindows() { useWindows() }
     // What systemRoutine calls
     if workGet(ARM64) == 1 { workSet(workGet(symbol("__armSys") + 4) + 12, 1) }
     var changed = true
@@ -227,6 +228,7 @@ fn moveCode(f: Int) uses workspace, console {
 }
 
 fn link() uses workspace, console {
+    if forWindows() { refuseWindows() }
     workSet(9, workGet(12))
     var f = workGet(CODE_FIRST)
     while f != 0 {
@@ -250,6 +252,7 @@ fn link() uses workspace, console {
     if workGet(ARM64) == 1 { room = (room + 65535) / 65536 * 65536 + 65536 }
     patch(workGet(GLOBAL_ROOM), room)
     if workGet(ARM64) == 1 { linkArm64(268435456 + room) }
+    if forWindows() { callSystem() }
     var tables = emptyList<Int>()
     if workGet(DEBUG) == 1 { tables = debugTables() }
     if workGet(23) == 1 { linkSymbols(tables) }
@@ -402,7 +405,9 @@ fn linkNumber(value: Int) uses workspace, console {
 
 fn signed(value: Int) -> Int { return if value < 0 { -2 * value - 1 } else { 2 * value } }
 
-fn image() -> Bytes uses workspace {
+fn image() -> Bytes uses workspace { return if forWindows() { windowsProgram(linkedCode(), []) } else { linkedCode() } }
+
+fn linkedCode() -> Bytes uses workspace {
     let n = pc()
     let code = workGet(1016)
     var data = bytes(n)

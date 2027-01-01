@@ -1,0 +1,108 @@
+// Programs that have the machine for themselves, without a system under them: build --target kernel.
+// The image is the same as for Linux, with a start of its own from scripts/bare.s in front. That makes the tables of
+// the processor, and then the usual start runs. What the runtime asks the system for arrives in src/core/bare.duo.
+
+// 1 for such a program
+const BARE = 997
+
+// console, workspace, random, clock, machine, and that a function takes memory
+const BARE_EFFECTS = 19537
+
+// Operations whose permissions are allowed but that need other processes, with what the runtime calls them
+const BARE_MISSING: List<List<Text>> = [
+    ["__parallel", "parallelMap"], ["__timeLimit", "timeLimit"], ["__wakeOn", "wakeOn"], ["__wake", "wake"], ["__stopping", "stopping"],
+    ["__workWait", "workWait"], ["__workWake", "workWake"], ["__sharedWait", "sharedWait"], ["__sharedWake", "sharedWake"],
+    ["__sealMemory", "sealMemory"], ["__unmapShared", "unmapShared"], ["__largePages", "largePages"],
+]
+
+// The note for the loader stands in the first 32 bytes of the code, and the second program header leads there.
+fn bareHeader() uses workspace, console {
+    emit("04 00 00 00 04 00 00 00")
+    bits(FIRST_CODE, 8)
+    bits(IMAGE + FIRST_CODE, 8)
+    bits(IMAGE + FIRST_CODE, 8)
+    bits(32, 8)
+    bits(32, 8)
+    bits(4, 8)
+}
+
+// RBX has the address of the words in scripts/bare.s, and RDI what the loader tells.
+fn bareStart() uses workspace, console {
+    bareCode()
+    emit("48 8d 05")
+    failsAt("__bareSystem")
+    emit("48 89 03 48 8d 05")
+    failsAt("__bareFault")
+    emit("48 89 43 08 e8")
+    failsAt("__bareBegin")
+    // The stack is the answer, and from here on interrupts may come.
+    emit("48 89 c4 fb")
+}
+
+// Whether the program can run where it is built for.
+fn checkMachine() uses workspace, console {
+    let main = workGet(8)
+    if workGet(BARE) == 0 {
+        for i in 0..workGet(6) {
+            let f = func(i)
+            if workGet(f + 12) == 1 && has(workGet(f + 7), 16384) {
+                workSet(2, workGet(f + 15))
+                stop("E417 a program that uses machine has no system under it, so build it with duoryn build --target kernel")
+            }
+        }
+        return
+    }
+    workSet(2, workGet(main + 15))
+    let needed = workGet(main + 7)
+    if bitAnd(needed, BARE_EFFECTS) != needed {
+        stop("E416 without a system there is no " + permissionNames(needed, BARE_EFFECTS) + neededBy(main, BARE_EFFECTS))
+    }
+    for names in BARE_MISSING {
+        let f = workGet(symbol(names[0]) + 4)
+        if f != 0 && workGet(f + 12) == 1 { stop("E416 without a system there are no other processes, and " + names[1] + " needs them") }
+    }
+}
+
+private record Operation { name: Text, takes: Int, gives: Int }
+
+// The operations of such a program: what they take, as in dispatch, and what they give. From 11 on that is a list (1) or
+// a Result (2) of the type in the last digit.
+private const OPERATIONS: List<Operation> = [
+    Operation { name: "portRead", takes: 11, gives: 1 },
+    Operation { name: "portWrite", takes: 111, gives: 0 },
+    Operation { name: "deviceRead", takes: 11, gives: 1 },
+    Operation { name: "deviceWrite", takes: 111, gives: 0 },
+    Operation { name: "deviceBytes", takes: 11, gives: 4 },
+    Operation { name: "devicePut", takes: 14, gives: 0 },
+    Operation { name: "controlRegister", takes: 1, gives: 1 },
+    Operation { name: "setControlRegister", takes: 11, gives: 0 },
+    Operation { name: "modelRegister", takes: 1, gives: 1 },
+    Operation { name: "setModelRegister", takes: 11, gives: 0 },
+    Operation { name: "processorFacts", takes: 1, gives: 11 },
+    Operation { name: "machineMemory", takes: 0, gives: 11 },
+    Operation { name: "bootLine", takes: 0, gives: 23 },
+    Operation { name: "bootFiles", takes: 0, gives: 1 },
+    Operation { name: "bootFile", takes: 1, gives: 4 },
+    Operation { name: "interruptLine", takes: 12, gives: 0 },
+    Operation { name: "nextInterrupt", takes: 1, gives: 1 },
+    Operation { name: "userOpen", takes: 0, gives: 21 },
+    Operation { name: "userClose", takes: 1, gives: 0 },
+    Operation { name: "userMap", takes: 1111, gives: 22 },
+    Operation { name: "userUnmap", takes: 111, gives: 0 },
+    Operation { name: "userRead", takes: 111, gives: 24 },
+    Operation { name: "userWrite", takes: 114, gives: 22 },
+    Operation { name: "userRegister", takes: 11, gives: 1 },
+    Operation { name: "setUserRegister", takes: 111, gives: 0 },
+    Operation { name: "userRun", takes: 11, gives: 11 },
+]
+
+fn machineCall(id: Int, sig: Int) -> Int uses workspace, console {
+    for one in OPERATIONS {
+        if sig == one.takes && named(id, one.name) {
+            effect(16384)
+            runtime("__" + one.name)
+            return if one.gives > 10 { typeOf(one.gives / 10, one.gives % 10) } else { one.gives }
+        }
+    }
+    return -1
+}

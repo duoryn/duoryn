@@ -25,6 +25,9 @@ export interface Disk {
 	syncDir(path: string): void;
 	mayWrite(path: string): void;
 	mode(path: string, mode: number): void;
+	// What a symbolic link says, or EINVAL for what is none
+	target(path: string): string;
+	link(path: string, target: string): void;
 	space(path: string): { size: number; free: number };
 	// How this file is locked from now on. False when somebody else has it.
 	lock(file: number, how: "alone" | "shared" | "none"): boolean;
@@ -214,6 +217,14 @@ export abstract class Tree implements Disk {
 	}
 	mayWrite(path: string) {
 		this.find(path);
+	}
+	// A browser has no links.
+	target(path: string): string {
+		this.find(path);
+		throw new DiskError("EINVAL");
+	}
+	link() {
+		throw new DiskError("EPERM");
 	}
 	mode(path: string, mode: number) {
 		this.find(path).mode = mode;

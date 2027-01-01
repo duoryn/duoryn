@@ -575,6 +575,19 @@ const FIRST_CODE = 176
 // Whether a function is a test that runs. chooseTests leaves some out.
 fn chosenTest(f: Int) -> Bool uses workspace { return workGet(f + 48) == 1 && workGet(f + 52) == 0 }
 
+// Take the place of the global words, or jump away when somebody else has it, and note where the stack is.
+fn takeWords() -> Int uses workspace, console {
+    // mmap(268435456, size, read and write, private, anonymous and nothing else there, -1, 0)
+    emit("bf 00 00 00 10 be")
+    workSet(GLOBAL_ROOM, pc())
+    bits(0, 4)
+    emit("ba 03 00 00 00 41 ba 22 00 10 00 49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05")
+    emit("48 3d 00 00 00 10 0f 85")
+    let taken = reserve()
+    emit("48 89 24 25 00 00 00 10")
+    return taken
+}
+
 fn elfStart() uses workspace, console {
     // ELF64, ET_DYN, EM_X86_64. Two program headers and no sections.
     emit("7f 45 4c 46 02 01 01 00")
@@ -595,21 +608,17 @@ fn elfStart() uses workspace, console {
     bits(0, 8)
     bits(0, 8)
     bits(4096, 8)
-    // PT_GNU_STACK with no executable bit
-    emit("51 e5 74 64 06 00 00 00")
-    for i in 0..5 {
-        bits(0, 8)
+    if workGet(BARE) == 1 { bareHeader() } else {
+        // PT_GNU_STACK with no executable bit
+        emit("51 e5 74 64 06 00 00 00")
+        for i in 0..5 {
+            bits(0, 8)
+        }
+        bits(16, 8)
     }
-    bits(16, 8)
     assert(pc() == FIRST_CODE)
-    // mmap(268435456, size, read and write, private, anonymous and nothing else there, -1, 0)
-    emit("bf 00 00 00 10 be")
-    workSet(GLOBAL_ROOM, pc())
-    bits(0, 4)
-    emit("ba 03 00 00 00 41 ba 22 00 10 00 49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05")
-    emit("48 3d 00 00 00 10 0f 85")
-    let taken = reserve()
-    emit("48 89 24 25 00 00 00 10")
+    if workGet(BARE) == 1 { bareStart() }
+    let taken = if forWindows() { windowsStart() } else { takeWords() }
     // Where the program stands: LEA RAX with the distance to its first byte
     emit("48 8d 05")
     bits(-pc() - 4, 4)
@@ -656,16 +665,20 @@ fn elfStart() uses workspace, console {
         immediate(workGet(21))
         enterWith("__report")
     }
-    emit("31 ff b8 3c 00 00 00 0f 05 0f 0b")
+    emit("31 ff b8 3c 00 00 00")
+    systemCall()
+    emit("0f 0b")
     // Somebody else has the place of the global words. Write that and end with status 1.
     let message = "cannot start: the memory at 0x10000000 is taken\n"
     bind(taken)
-    emit("bf 02 00 00 00 48 8d 35 0e 00 00 00 ba")
-    bits(message.len, 4)
-    emit("b8 01 00 00 00 0f 05 eb")
-    out(message.len)
-    for ch in message.asBytes() { out(ch) }
-    emit("bf 01 00 00 00 b8 3c 00 00 00 0f 05 0f 0b")
+    if forWindows() { windowsRefusal(message) } else {
+        emit("bf 02 00 00 00 48 8d 35 0e 00 00 00 ba")
+        bits(message.len, 4)
+        emit("b8 01 00 00 00 0f 05 eb")
+        out(message.len)
+        for ch in message.asBytes() { out(ch) }
+        emit("bf 01 00 00 00 b8 3c 00 00 00 0f 05 0f 0b")
+    }
     if workGet(24) == 2 {
         workSet(PROFILE + 1, pc())
         // The handler of the timer: the place of the processor counts from the start of

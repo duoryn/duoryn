@@ -651,7 +651,7 @@ class Run:
         if options.proxy:
             front = build / "front"
             subprocess.run([options.compiler, "build", ROOT / "tests/server_front.duo", "-o", front], check=True, stdout=subprocess.DEVNULL)
-            self.behind = subprocess.Popen([app, f"unix:{folder}/behind", str(options.workers), folder / "round", self.mark], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.behind = subprocess.Popen([app, f"unix:{folder}/behind", str(options.workers), folder / "round", self.mark], stdout=subprocess.PIPE, stderr=open(f"{log}-behind", "w"))
             self.behind.stdout.readline()
             self.server = subprocess.Popen([front, str(options.workers), folder / "behind", *files], stdout=subprocess.PIPE, stderr=written)
         else:

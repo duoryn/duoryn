@@ -517,7 +517,7 @@ fn hasField(t: Int, name: Int) -> Bool uses workspace {
 fn takes(f: Int, t: Int) -> Bool uses workspace {
     if f == 0 || workGet(f + 3) == 0 { return false }
     let formal = workGet(f + 17)
-    return suits(t, formal) || workGet(f + 50) != 0 && (kind(formal) == 4 || kind(formal) == kind(t))
+    return suits(t, formal) || workGet(f + 50) != 0 && (kind(formal) == 4 || sameForm(formal, t))
 }
 
 // The function of the program that a call with a first value of type t means, or

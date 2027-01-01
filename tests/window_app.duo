@@ -1,0 +1,43 @@
+/// The program that `tests/windows.py` uses like a person: it prints what has changed.
+use ui
+use window
+
+fn main() uses args, clock, connect, console, env, files, workspace {
+    openUi(WindowOptions { title: "Trial", width: 500, height: 420, scale: parseFloat(arg(0))? })?
+    var name = ""
+    var secret = "geheim"
+    var note = "A longer text over several lines, which goes on where the room ends.\n\nThird paragraph."
+    var clicks = 0
+    var on = false
+    var chosen = 0
+    var asks = false
+    var seen = ""
+    while picture()? {
+        scroll("all", Look { grow: 1.0, pad: 16.0, gap: 10.0 })
+        heading("Trial with accents: é ß ñ")
+        name = field("name", name, Entry { hint: "Your name", width: 220.0 })
+        secret = field("secret", secret, Entry { secret: true, width: 220.0 })
+        note = field("note", note, Entry { lines: 4 })
+        row(Look {})
+        if buttonWith("Click", Push { main: true }) { clicks += 1 }
+        if button("Ask") { asks = true }
+        on = tick("On", on)
+        chosen = choice(["One", "Two"], chosen)
+        end()
+        for i in 0..12 { label("Row " + intText(i)) }
+        if button("Last") { clicks += 100 }
+        end()
+        if asks {
+            dialog(Look { width: 200.0 })
+            label("Sure?")
+            if button("Yes") || pressed("Escape") { asks = false }
+            end()
+        }
+        if pressed("Control+d") { useTheme(plainTheme(!theme().dark)) }
+        if entered("name") { print("entered", name) }
+        let state = [name, secret, note.replace("\n", "/"), intText(clicks), toJson(on), intText(chosen), toJson(asks)].join("|")
+        if state != seen { print(state) }
+        seen = state
+    }
+    print("closed")
+}

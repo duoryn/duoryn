@@ -7,7 +7,7 @@ const GIVES = -1
 
 // What a function for parallelMap cannot use: input, executable, net, connect and process. It runs
 // in processes of its own, which have none of that in common with their caller.
-const NOT_PARALLEL = 12456
+const NOT_PARALLEL = 28840
 
 // A cell with the type of a function here whose permissions are those of the function around.
 const AS_AROUND = 87

@@ -15,7 +15,9 @@ const plain: Record<string, string> = { Int: "number", Float: "number", Bool: "b
 export function declarations(api: Api) {
 	const known = new Map(api.types.map((t) => [t.name, t]));
 	const fieldsOf = (t: Type) => (t.kind === "record" ? t.fields : t.variants.flatMap((v) => v.fields));
-	const named = (type: string) => [...known.keys()].filter((n) => type.split(/[<>, ]+/).includes(n));
+	// The type around another one and what stands inside, such as List and Queue<Int> for List<Queue<Int>>
+	const parts = (type: string) => (known.has(type) ? [] : /^(List|Option|Result|Map<Text|Map<Int)[<,] ?(.*)>$/.exec(type)?.slice(1) ?? []);
+	const named = (type: string): string => parts(type)[1] === undefined ? type : named(parts(type)[1]!);
 
 	// Who calls a function may leave optional fields out, but a result has them
 	// all. So a type with such a field anywhere inside has two forms.
@@ -23,7 +25,7 @@ export function declarations(api: Api) {
 	for (let before = -1; before !== loose.size; ) {
 		before = loose.size;
 		for (const t of api.types)
-			if (fieldsOf(t).some((f) => f.optional || named(f.type).some((n) => loose.has(n)))) loose.add(t.name);
+			if (fieldsOf(t).some((f) => f.optional || loose.has(named(f.type)))) loose.add(t.name);
 	}
 	const taken = new Set(["DuorynError", "BrowserFiles"]);
 	const names = new Map<string, string>();
@@ -31,7 +33,7 @@ export function declarations(api: Api) {
 		const id = type + (given && loose.has(type) ? " given" : "");
 		let name = names.get(id);
 		if (!name) {
-			name = type.replace(/\W/g, "_") + (id === type ? "" : "Input");
+			name = type.replace(/\W+$/, "").replace(/\W+/g, "_") + (id === type ? "" : "Input");
 			while (taken.has(name)) name += "_";
 			taken.add(name);
 			names.set(id, name);
@@ -44,7 +46,7 @@ export function declarations(api: Api) {
 	function typeText(type: string, given: boolean): string {
 		if (type === "Decimal" && !known.has(type)) return given ? "number | string" : "number";
 		if (plain[type]) return plain[type];
-		const [, outer, inner] = /^(List|Option|Result|Map<Text|Map<Int)[<,] ?(.*)>$/.exec(type) ?? [];
+		const [outer, inner] = parts(type);
 		if (!outer || !inner) return nameOf(type, given);
 		const text = typeText(inner, given);
 		if (outer === "Result") return text;

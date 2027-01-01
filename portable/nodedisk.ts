@@ -94,6 +94,12 @@ class NodeDisk implements Disk {
 	mayWrite(path: string) {
 		fs.accessSync(local(path), fs.constants.W_OK);
 	}
+	link(path: string, target: string) {
+		fs.symlinkSync(target, local(path));
+	}
+	target(path: string) {
+		return fs.readlinkSync(local(path)).replaceAll(windows ? "\\" : "/", "/");
+	}
 	mode(path: string, mode: number) {
 		fs.chmodSync(local(path), mode);
 	}

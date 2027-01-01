@@ -940,8 +940,7 @@ fn writeClosed(n: Int) uses workspace, console {
         doMoves()
     }
     if workGet(n) == SYSTEM {
-        out(15)
-        out(5)
+        systemCall()
     } else { copyRaw(workGet(n + 5), workGet(n + 6)) }
     deliver(n, 0)
     saveAcross(workGet(n + 16), true)

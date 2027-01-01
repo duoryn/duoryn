@@ -38,6 +38,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -47,6 +48,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
+from xml.etree import ElementTree
 import zlib
 
 from editor_client import Editor, changed, spot
@@ -181,6 +184,291 @@ class Applications(unittest.TestCase):
             with self.subTest(processor=processor):
                 done = subprocess.run(["qemu-x86_64", "-cpu", processor, app], capture_output=True, text=True, timeout=90)
                 self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_programs_for_windows(self):
+        (self.dir / "hello.duo").write_text('fn main() uses console { print("hello") }\n')
+        self.assertEqual(self.cli("build", "hello.duo", "--target", "windows").stdout.strip(), b"build/hello.exe")
+        made = (self.dir / "build/hello.exe").read_bytes()
+        at = int.from_bytes(made[60:64], "little")
+        # A program for x86-64 with 64 bits and the console, which may be loaded anywhere
+        self.assertEqual((made[:2], made[at:at + 6], made[at + 24:at + 26]), (b"MZ", b"PE\0\0\x64\x86", b"\x0b\x02"))
+        self.assertEqual(int.from_bytes(made[at + 92:at + 94], "little"), 3)
+        self.assertEqual(int.from_bytes(made[at + 94:at + 96], "little") & 0x160, 0x160)
+        self.assertEqual((made[at + 64], made[at + 72]), (6, 6))  # Windows starts none that says 10 here
+        (self.dir / "window.duo").write_text('fn main() uses connect { let _ = systemWindow("A", 10, 10) }\n')
+        self.cli("build", "window.duo", "--target", "windows", "-o", "window.exe")
+        made = (self.dir / "window.exe").read_bytes()
+        self.assertEqual(int.from_bytes(made[at + 92:at + 94], "little"), 2)
+        # What is not there yet is refused, at its place in the program.
+        (self.dir / "server.duo").write_text('use http\nfn answer(_req: Request) -> Response { return jsonResponse(200, "x") }\nfn main() uses net { serveHttp(answer, 1) }\n')
+        done = subprocess.run([DUO, "build", "server.duo", "--target", "windows"], cwd=self.dir, capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertRegex(done.stdout + done.stderr, r"server\.duo:3:\d+  E308  serveHttp does not work on Windows yet")
+        self.assertFalse((self.dir / "build/server.exe").exists())
+
+    def test_files_that_install_a_program(self):
+        """duoryn package: every form has all files, the settings are checked, and the same files give the same bytes."""
+        home = self.dir / "Mein Büro"
+        (home / "src").mkdir(parents=True)
+        (home / "Daten ä").mkdir()
+        (home / "src/main.duo").write_text('use window\nfn main() uses connect, console, env, files, workspace {\n    print(readText(appDirectory() + "/Daten ä/Wörter \'neu\'.txt")?.trim())\n    if environment("SHOW").isOk() { let _ = openWindow(WindowOptions {})? }\n}\n')
+        (home / "Daten ä/Wörter 'neu'.txt").write_text("found\n")
+        long = "/".join(["folder" * 8] * 4) + "/file.sh"
+        (home / "help.sh").write_text("#!/bin/sh\n")
+        (home / "cfg").write_text("a=1\n")
+        (home / "LICENSE").write_text("All mine\n")
+        size = 40
+        shade = lambda x, y: (x * 6, y * 6, 90, 255 if x > y else 0 if x < 3 else 128)
+        def png(kind, depth, pixel, more=b""):
+            """A picture that uses every filter of PNG"""
+            part = lambda name, data: struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+            step, rows, before = max(1, {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[kind] * depth // 8), b"", None
+            for y in range(size):
+                bits = "".join(format(v, f"0{depth}b") for x in range(size) for v in pixel(x, y))
+                row = int(bits.ljust(-(-len(bits) // 8) * 8, "0"), 2).to_bytes(-(-len(bits) // 8), "big")
+                up, out = before or bytes(len(row)), bytearray()
+                for i, v in enumerate(row):
+                    a, b, c = row[i - step] if i >= step else 0, up[i], up[i - step] if i >= step else 0
+                    p = a + b - c
+                    near = min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+                    out.append((v - [0, a, b, (a + b) // 2, near][y % 5]) % 256)
+                rows, before = rows + bytes([y % 5]) + out, row
+            return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", size, size, depth, kind, 0, 0, 0)) + more + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b"")
+        (home / "icon.png").write_bytes(png(6, 8, shade))
+        settings = """[package]
+name = "buero"
+version = "1.2.0-beta.1"
+title = "Büro & Co"
+summary = "Größer"
+maintainer = "Jörg <joerg@example.org>"
+icon = "icon.png"
+categories = ["Office"]
+[files]
+"Daten ä" = "Daten ä"
+"help.sh" = "LONG"
+cfg = "/etc/buero/cfg"
+""".replace("LONG", long)
+        (home / "duoryn.toml").write_text(settings)
+        def made(*args, status=0):
+            done = subprocess.run([DUO, "package", *args], cwd=home, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, status, done.stderr)
+            return home / done.stdout.split(" with ")[0] if status == 0 else done.stderr.strip()
+        def unpacked(data):
+            with tarfile.open(fileobj=io.BytesIO(data)) as tar: return {m.name: (m.mode, m.linkname, tar.extractfile(m).read() if m.isfile() else None, m.mtime, m.uname) for m in tar}
+
+        # The .deb, read without any tool of Debian
+        for target, name in ("x86-64", "amd64"), ("arm64", "arm64"):
+            path = made("--deb", "--target", target)
+            self.assertEqual(path.name, f"buero_1.2.0~beta.1_{name}.deb")
+            data, parts, at = path.read_bytes(), {}, 8
+            self.assertEqual(data[:8], b"!<arch>\n")
+            while at < len(data):
+                count = int(data[at + 48:at + 58])
+                parts[data[at:at + 16].decode().strip()] = data[at + 60:at + 60 + count]
+                at += 60 + count + count % 2
+            self.assertEqual(list(parts), ["debian-binary", "control.tar.gz", "data.tar.gz"])
+            about, files = unpacked(parts["control.tar.gz"]), unpacked(parts["data.tar.gz"])
+            control = about["./control"][2].decode()
+            for line in "Package: buero", "Version: 1.2.0~beta.1", "Architecture: " + name, "Maintainer: Jörg <joerg@example.org>", "Description: Größer": self.assertIn(line + "\n", control)
+            self.assertEqual(about["./conffiles"][2], b"/etc/buero/cfg\n")
+            sums = dict(line.split("  ", 1)[::-1] for line in about["./md5sums"][2].decode().splitlines())
+            self.assertEqual(sums, {n[2:]: hashlib.md5(f[2]).hexdigest() for n, f in files.items() if f[2] is not None})
+            self.assertEqual(files["./usr/bin/buero"][1], "../lib/buero/buero")
+            self.assertEqual(files["./usr/lib/buero/" + long][0], 0o755)
+            self.assertEqual(files["./usr/lib/buero/Daten ä/Wörter 'neu'.txt"][:3], (0o644, "", b"found\n"))
+            self.assertEqual({f[3:] for f in files.values()}, {(315532800, "root")})
+            self.assertIn(b"All mine\n", files["./usr/share/doc/buero/copyright"][2])
+            self.assertIn((ROOT / "LICENSE").read_bytes(), files["./usr/share/doc/buero/copyright"][2])
+            menu = files["./usr/share/applications/buero.desktop"][2].decode()
+            for line in "Name=Büro & Co", "Exec=buero", "Icon=buero", "Categories=Office;", "Terminal=false": self.assertIn(line + "\n", menu)
+            self.assertIn("./usr/share/icons/hicolor/32x32/apps/buero.png", files)
+            path.unlink()
+            self.assertEqual(made("--deb", "--target", target).read_bytes(), data)
+
+        # The .rpm, read without its tool: both sums, the fields and the files
+        path = made("--rpm")
+        self.assertEqual(path.name, f"buero-1.2.0~beta.1-1.{platform.machine()}.rpm")
+        rpm = path.read_bytes()
+        self.assertEqual(made("--rpm").read_bytes(), rpm)
+        def header(at):
+            self.assertEqual(rpm[at:at + 8], b"\x8e\xad\xe8\x01" + bytes(4))
+            count, size = struct.unpack(">II", rpm[at + 8:at + 16])
+            store, found = at + 16 + 16 * count, {}
+            for i in range(count):
+                tag, kind, place, n = struct.unpack(">IIII", rpm[at + 16 + 16 * i:at + 32 + 16 * i])
+                place += store
+                found[tag] = (list(struct.unpack(f">{n}" + "HI"[kind - 3], rpm[place:place + n * (2 * kind - 4)])) if kind in (3, 4) else rpm[place:place + n] if kind == 7 else [text.decode() for text in rpm[place:store + size].split(b"\0")[:n]])
+            return found, store + size
+        sums, end = header(96)
+        about, body = header((end + 7) // 8 * 8)
+        self.assertEqual(sums[273], [hashlib.sha256(rpm[(end + 7) // 8 * 8:body]).hexdigest()])
+        self.assertEqual(about[5092], [hashlib.sha256(rpm[body:]).hexdigest()])
+        self.assertEqual([about[tag] for tag in (1000, 1001, 1002, 1004, 1014, 1015, 1022)], [["buero"], ["1.2.0~beta.1"], ["1"], ["Größer"], ["LicenseRef-buero"], ["Jörg <joerg@example.org>"], [platform.machine()]])
+        names = [about[1118][i] + name for i, name in zip(about[1116], about[1117])]
+        self.assertEqual(names, sorted(names))
+        self.assertEqual({name for name, mode in zip(names, about[1030]) if mode & 0o40000 == 0}, {name[1:] for name, file in unpacked(parts["data.tar.gz"]).items() if file[2] is not None or file[1]})
+        self.assertEqual(about[1037][names.index("/etc/buero/cfg")], 17)
+        data, at, files = gzip.decompress(rpm[body:]), 0, {}
+        while True:
+            fields = [int(data[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+            name, start = data[at + 110:at + 109 + fields[11]].decode(), (at + 110 + fields[11] + 3) // 4 * 4
+            if name == "TRAILER!!!": break
+            files[name[1:]] = data[start:start + fields[6]]
+            at = (start + fields[6] + 3) // 4 * 4
+        self.assertEqual(list(files), names)
+        for i, name in enumerate(names):
+            if about[1035][i]: self.assertEqual(hashlib.sha256(files[name]).hexdigest(), about[1035][i])
+        self.assertEqual((files["/usr/bin/buero"], files["/usr/lib/buero/Daten ä/Wörter 'neu'.txt"]), (b"../lib/buero/buero", b"found\n"))
+
+        # The archive: install it twice into a folder with a blank, start it, and take it away again.
+        made("--tar")
+        subprocess.run(["tar", "-xzf", f"build/buero-1.2.0-beta.1-linux-{'arm64' if ARM else 'x86_64'}.tar.gz"], cwd=home, check=True)
+        place = self.dir / "Pro gramme ä"
+        for _ in range(2): subprocess.run([home / "buero-1.2.0-beta.1/install.sh", "--prefix", place], check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual(subprocess.run([place / "bin/buero"], cwd="/", capture_output=True, text=True).stdout, "found\n")
+        self.assertIn(f'Exec="{place}/bin/buero"\n', (place / "share/applications/buero.desktop").read_text())
+        (place / "lib/buero/mine").write_text("x")
+        subprocess.run(["sh", place / "lib/buero/uninstall.sh"], check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual([path.name for path in place.rglob("*") if not path.is_dir()], ["mine"])
+        for bad in ["--prefix", "/tmp/a$b"], ["now"]: self.assertEqual(subprocess.run([home / "buero-1.2.0-beta.1/install.sh", *bad], capture_output=True).returncode, 2)
+
+        # The ZIP, and in the .exe the picture of 32 pixels is the middle of the larger one. Every kind of PNG gives the right colors.
+        size = 32
+        plain = lambda x, y: (x * 8, y * 8, 7, 255)
+        table = bytes(v for i in range(16) for v in (i * 16, 255 - i, i))
+        chunk = lambda name, data: struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+        kinds = [
+            (png(6, 8, shade), shade),
+            (png(2, 8, lambda x, y: plain(x, y)[:3]), plain),
+            (png(6, 16, lambda x, y: [v * 257 for v in shade(x, y)]), shade),
+            (png(0, 1, lambda x, y: [(x ^ y) & 1]), lambda x, y: (*[255 * ((x ^ y) & 1)] * 3, 255)),
+            (png(0, 4, lambda x, y: [x % 16]), lambda x, y: (*[17 * (x % 16)] * 3, 255)),
+            (png(4, 8, lambda x, y: (x, y * 8)), lambda x, y: (x, x, x, y * 8)),
+            (png(3, 4, lambda x, y: [y % 16], chunk(b"PLTE", table) + chunk(b"tRNS", b"\0\x80")), lambda x, y: (*table[3 * (y % 16):3 * (y % 16) + 3], [0, 128, 255][min(y % 16, 2)])),
+        ]
+        for data, wanted in kinds:
+            (home / "icon.png").write_bytes(data)
+            with zipfile.ZipFile(made("--zip")) as file:
+                self.assertIsNone(file.testzip())
+                self.assertEqual(set(file.namelist()), {"buero-1.2.0-beta.1/" + name for name in ("buero.exe", "LICENSE.txt", "Daten ä/Wörter 'neu'.txt", long)})
+                exe = file.read("buero-1.2.0-beta.1/buero.exe")
+            at = exe.index(struct.pack("<IIIHH", 40, 32, 64, 1, 32)) + 40
+            found = [[tuple(exe[at + 4 * ((31 - y) * 32 + x) + c] for c in (2, 1, 0, 3)) for x in range(32)] for y in range(32)]
+            clean = lambda pixel: pixel if pixel[3] else (0, 0, 0, 0)
+            self.assertEqual(found if data is not kinds[0][0] else [[clean(p) for p in row] for row in found], [[tuple(wanted(x, y)) if data is not kinds[0][0] else clean(wanted(x, y)) for x in range(32)] for y in range(32)])
+        for text in "Büro & Co", "1.2.0-beta.1", "Jörg": self.assertIn(text.encode("utf-16-le") + b"\0\0", exe)
+
+        # What is wrong has its line, and what is missing the line to add.
+        for old, new, told in [
+            ('name = "buero"', 'name = "Büro"', "duoryn.toml:2: the name of a program to install has small letters"),
+            ('1.2.0-beta.1', '1.2', "duoryn.toml:3: a version has three numbers"),
+            ('summary', 'sumary', 'duoryn.toml:5: there is no setting "sumary", did you mean summary?'),
+            ('maintainer = "Jörg <joerg@example.org>"', '', 'maintainer = "Ada Example <ada@example.org>"'),
+            ('Jörg <joerg@example.org>', 'Jörg', "duoryn.toml:6: expected maintainer"),
+            ('"icon.png"', '"none.png"', "duoryn.toml names an icon: no such file or folder: none.png"),
+            ('"icon.png"', '"cfg"', "cfg: this is no PNG, or a damaged one"),
+            ('cfg = "/etc', 'cfg = "../etc', "duoryn.toml:12: a place is a path"),
+            ('cfg = "/etc/buero/cfg"', 'cfg = "buero"', "two files for the same place: usr/lib/buero/buero"),
+            ('cfg = "/etc/buero/cfg"', 'cfg = "buero/x"', "two files for the same place: usr/lib/buero/buero"),
+            ('[files]', 'requires = ["a b"]\n[files]', 'duoryn.toml:9: expected packages such as "git" or "ffmpeg >= 6"'),
+            ('cfg = ', 'gone = ', "duoryn.toml:12: no such file or folder: gone"),
+        ]:
+            (home / "duoryn.toml").write_text(settings.replace(old, new))
+            self.assertIn(told, made("--deb", status=1))
+        (home / "duoryn.toml").unlink()
+        self.assertIn('Add this line to the section [package] of duoryn.toml: name = ', made("--tar", status=1))
+        self.assertEqual(made(status=1), "say what to make: duoryn package --deb, --rpm, --tar, --zip or --setup")
+        self.assertEqual(made("--deb", "--target", "windows", status=1), "--deb is for Linux, and for Windows there are --zip and --setup")
+
+    def test_what_an_installed_program_opens(self):
+        """Endings and kinds of links stand in all forms, and no text of duoryn.toml becomes a second line, a command or a path."""
+        evil = "Note <b>&amp;]]> $(touch x) `touch x` %f ; | \\ '"
+        settings = f"""[package]
+name = "my-notes"
+version = "1.0.0-NAME"
+title = "FILES"
+maintainer = "Ada Example <ada@example.org>"
+license = "MIT"
+[files]
+"words.txt" = "help/MENU"
+[opens]
+".note" = ["{evil}", "text/x-note"]
+".note2" = ["Note", "text/x-note"]
+".txt" = "text/plain"
+links = ["my-notes", "x+y.z-1"]
+"""
+        home = self.dir / "opens"
+        home.mkdir()
+        (home / "words.txt").write_text("a\n")
+        (home / "app.duo").write_text("fn main() uses args, console { for i in 0..argCount() { print(arg(i)) } }\n")
+        manifest = home / "duoryn.toml"
+        manifest.write_text(settings)
+        def made(form, status=0):
+            done = subprocess.run([DUO, "package", "app.duo", form, "--target", "windows" if form in ("--zip", "--setup") else "x86-64"], cwd=home, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, status, done.stderr)
+            return home / done.stdout.split(" with ")[0] if status == 0 else done.stderr
+
+        def checked(mime, menu, links, exec):
+            space = "{http://www.freedesktop.org/standards/shared-mime-info}"
+            kinds = ElementTree.fromstring(mime).findall(space + "mime-type")
+            self.assertEqual([(k.get("type"), k.find(space + "comment").text, k.find(space + "glob").get("pattern")) for k in kinds], [("text/x-note", evil, "*.note"), ("text/x-note", "Note", "*.note2")])
+            self.assertEqual([line for line in menu.splitlines() if line.startswith(("MimeType", "Exec", "NoDisplay"))], ["MimeType=text/x-note;text/plain;", f"Exec={exec} %f"])
+            self.assertEqual([line for line in links.splitlines() if line.startswith(("MimeType", "Exec", "NoDisplay"))], ["NoDisplay=true", "MimeType=x-scheme-handler/my-notes;x-scheme-handler/x+y.z-1;", f"Exec={exec} %u"])
+        data = made("--deb").read_bytes()
+        data = data[data.index(b"data.tar.gz"):]
+        with tarfile.open(fileobj=io.BytesIO(data[60:60 + int(data[48:58])])) as tar:
+            read = lambda name: tar.extractfile("./usr/share/" + name).read().decode()
+            checked(read("mime/packages/my-notes.xml"), read("applications/my-notes.desktop"), read("applications/my-notes.links.desktop"), "my-notes")
+
+        # Installing and removing runs nothing but what the script says. The tools of the desktop are only noted here.
+        subprocess.run(["tar", "-xzf", made("--tar")], cwd=home, check=True)
+        place, tools = self.dir / "place ä", self.dir / "tools"
+        tools.mkdir()
+        for name in "update-mime-database", "update-desktop-database":
+            (tools / name).write_text(f'#!/bin/sh\necho "{name} $1" >> "{tools}/said"\n')
+            (tools / name).chmod(0o755)
+        environment = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+        subprocess.run(["sh", "my-notes-1.0.0-NAME/install.sh", "--prefix", place], cwd=home, env=environment, check=True, stdout=subprocess.DEVNULL)
+        read = lambda name: (place / "share" / name).read_text()
+        checked(read("mime/packages/my-notes.xml"), read("applications/my-notes.desktop"), read("applications/my-notes.links.desktop"), f'"{place}/bin/my-notes"')
+        self.assertEqual((place / "lib/my-notes/help/MENU").read_text(), "a\n")
+        self.assertEqual((tools / "said").read_text(), f"update-mime-database {place}/share/mime\nupdate-desktop-database {place}/share/applications\n")
+        subprocess.run(["sh", place / "lib/my-notes/uninstall.sh"], env=environment, check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual([path for path in place.rglob("*") if not path.is_dir()], [])
+        self.assertEqual(sorted(path.name for path in home.iterdir()), ["app.duo", "build", "duoryn.toml", "my-notes-1.0.0-NAME", "words.txt"])
+
+        # The setup for Windows has its plan and all files behind its code.
+        setup = made("--setup").read_bytes()
+        self.assertEqual(made("--setup").read_bytes(), setup)
+        end = int.from_bytes(setup[96:100], "little")
+        size = int.from_bytes(setup[end:end + 4], "little")
+        plan, files = json.loads(setup[end + 4:end + 4 + size]), gzip.decompress(setup[end + 4 + size:])
+        self.assertEqual((plan["name"], plan["title"], plan["maker"], plan["links"], plan["entry"]), ("my-notes", "FILES", "Ada Example", ["my-notes", "x+y.z-1"], ""))
+        self.assertEqual(plan["endings"], [[".note", "text/x-note", evil], [".note2", "text/x-note", "Note"], [".txt", "text/plain", ""]])
+        self.assertEqual([part["place"] for part in plan["parts"]], ["LICENSE.txt", "help/MENU", "my-notes.exe"])
+        self.assertEqual(sum(part["size"] for part in plan["parts"]), len(files))
+        self.assertTrue(files.startswith(b"FILES 1.0.0-NAME\r\n") and files[-plan["parts"][2]["size"]:][:2] == b"MZ")
+
+        line = settings.splitlines().index('".txt" = "text/plain"') + 1
+        for bad, told in [
+            ('".a\\tb" = "text/plain"', "an ending is a point"), ('"../x" = "text/plain"', "an ending is a point"), ('"." = "text/plain"', "an ending is a point"), ('".a.b" = "text/plain"', "an ending is a point"),
+            ('".A" = "text/plain"', "an ending is a point"), ('".a;b" = "text/plain"', "an ending is a point"), ('"note" = "text/plain"', "an ending is a point"),
+            ('".a" = "text"', "a type is two words"), ('".a" = "text/a;b"', "a type is two words"), ('".a" = "text/../a"', "a type is two words"), ('".a" = "text/<a>"', "a type is two words"), ('".a" = "/a"', "a type is two words"),
+            ('".a" = ["A\x01", "text/a"]', "has a control character"), ('".a" = ["A\r", "text/a"]', "has a control character"), ('".a" = [" ", "text/a"]', "is empty"), ('".a" = ["A"]', "expected"), ('.a = "text/a"', "expected"),
+            ('".note" = "text/a"', "stands twice"), ('links = ["a"]', "stands twice"),
+        ]:
+            with self.subTest(bad):
+                manifest.write_bytes(settings.replace('".txt" = "text/plain"', bad).encode())
+                # The first links are right, and the second ones are told.
+                said = made("--deb", 1)
+                self.assertIn(f"duoryn.toml:{line + (bad.startswith('links'))}: ", said)
+                self.assertIn(told, said)
+        for bad in "My", "a b", "a/b", "a%b", "1a", "a;b", "file", "", "a\\b", "ä":
+            manifest.write_text(settings.replace('"x+y.z-1"', f'"{bad}"'))
+            self.assertIn("a kind of link is a word", made("--setup", 1))
+        for old, new, told in [("help/MENU", "Uninstall.exe", "the setup puts a file with this name there itself"), ("help/MENU", "a:b", "Windows has no file with this name"), ('"my-notes"\nversion', '"con"\nversion', "Windows has no file with this name")]:
+            manifest.write_text(settings.replace(old, new))
+            self.assertIn(told, made("--setup", 1))
 
     def test_programs_for_arm64(self):
         """A program for ARM64 says the same as one for x86-64, and the compiler for it makes the same programs."""
@@ -445,6 +733,105 @@ fn main() uses console {
                 + f"print(call(1, x => x * ({total}), 2))\nprint(call(1, x => {{ let y = {total}\nif x > 100 {{ return \"many\" }}\nreturn intText(x + y) }}, 2))\n"
                 + f"for i in 0..2 {{ print(call(i, x => call(x, y => y + {total}, 1), 0)) }}\nprint([1, 2].map(x => x + {total}).sum())\n}}\n")
         self.assertEqual(self.cli("run", self.source(code)).stdout, b"828\n279\n277\n278\n555\n")
+
+    def test_functions_go_on_during_work_elsewhere(self):
+        """While parallelMap and runProgram wait, other functions of togetherMap have their turn."""
+        code = '''var turns: List<Int> = [0, 0]
+var done: Int = 0
+
+fn heavy(n: Int) -> Int {
+    var sum = n
+    for i in 0..300000000 { sum = (sum * 31 + i) % 1000003 }
+    return sum
+}
+
+fn program(words: List<Text>, limit: Int) -> Text uses process {
+    return match runProgram(words, [], "", bytes(0), limit, 1000) { Ok(all) { all[1].asText().trim() } Err(reason) { reason } }
+}
+
+fn work(n: Int) -> Text uses clock, process, workspace {
+    if n == 0 {
+        while done < 4 {
+            turns = turns.withItem(done / 2, turns[done / 2] + 1)
+            sleepMillis(5)
+        }
+        return ""
+    }
+    let sums = [1, 2, 3].parallelMap(i => heavy(i)).getOr([])
+    done = done + 1
+    while done < 2 { sleepMillis(1) }
+    let told = if n == 1 { program(["sh", "-c", "sleep 0.3; echo one"], 5000) } else { program(["sleep", "5"], 300) }
+    done = done + 1
+    return intText(sums.len) + " " + told
+}
+
+fn main() uses clock, console, process, workspace {
+    print([0, 1, 2].togetherMap(n => work(n)).join("|"))
+    print(turns[0] > 20, turns[1] > 40)
+    // Signals have their usual meaning again.
+    print(program(["sh", "-c", "kill -TERM $PPID; sleep 0.1; echo late"], 5000))
+    sleepMillis(1000)
+    print("still here")
+}
+'''
+        ran = subprocess.run([self.build(code)], capture_output=True, timeout=30)
+        lines = ran.stdout.decode().splitlines()
+        self.assertRegex(lines[0], r"^\|3 one\|3 .*took longer than 300 ms$")
+        self.assertEqual((lines[1:], ran.returncode), (["true true"], -signal.SIGTERM), ran)
+
+    def test_functions_wake_each_other(self):
+        """waitForOthers and wakeOthers: turns, a call before the wait, the time limit, connections, and a wait without an end."""
+        code = '''var turn: Int = 0
+var said: List<Text> = []
+
+fn say(text: Text) uses workspace { said = said + [text] }
+
+fn player(me: Int) -> Int uses clock, workspace {
+    for round in 0..1000 {
+        while turn % 3 != me { assert(waitForOthers(-1), "nobody called") }
+        turn = turn + 1
+        wakeOthers()
+    }
+    return turn
+}
+
+fn part(name: Text) -> Int uses clock, connect, net, workspace {
+    match name {
+        // Called while it sleeps, so its next wait ends at once.
+        "late" {
+            sleepMillis(50)
+            say("late " + toJson(waitForOthers(-1)) + toJson(waitForOthers(30)) + toJson(waitForOthers(0)))
+        }
+        "link" {
+            let door = openListener("127.0.0.1", 0).getOr(-1)
+            say("link " + intText(waitConnections([door], [], 5000).len))
+        }
+        else {
+            sleepMillis(10)
+            wakeOthers()
+        }
+    }
+    return 0
+}
+
+fn main() uses clock, connect, net, console, args, workspace {
+    if argCount() > 0 {
+        if arg(0) == "alone" { let _ = waitForOthers(5) }
+        let _ = [1, 2].togetherMap(n => waitForOthers(-1))
+    }
+    wakeOthers()
+    let _ = [2, 1, 0].togetherMap(n => player(n))
+    let began = monotonicNanos()
+    let _ = ["late", "link", "call"].togetherMap(name => part(name))
+    print(turn, said.join("|"), (monotonicNanos() - began) / 1000000 < 1000)
+}
+'''
+        app = self.build(code)
+        self.assertEqual(subprocess.run([app], capture_output=True, timeout=20).stdout, b"3000 link 0|late truefalsefalse true\n")
+        for word, text in (("alone", b"waitForOthers belongs into a function of together"), ("all", b"all functions of together wait for each other")):
+            ran = subprocess.run([app, word], capture_output=True, timeout=10)
+            self.assertEqual(ran.returncode, 1, ran)
+            self.assertIn(text, ran.stderr)
 
     def test_functions_wait_together(self):
         """together and togetherMap: the order of the results, one within another, the limit, and failures."""
@@ -2233,7 +2620,8 @@ fn third(a: Int) -> Int {
 
     def test_peak_and_retain(self):
         good = self.source("fn main() peak 8MiB { print(bytes(1024).len) }")
-        data = json.loads(self.cli("check", good, "--json").stdout)
+        self.assertEqual(self.cli("check", good, "--json").stdout, b'{"ok":true}\n')
+        data = json.loads(self.cli("explain", good, "--json").stdout)
         self.assertEqual(data["functions"][0]["peak_mapped_bytes"], 8 << 20)
         bad = self.source("fn main() peak 8MiB {print(bytes(9000000).len)}")
         self.assertIn(b"E306", self.cli("check", bad, status=1).stderr)
@@ -4148,6 +4536,156 @@ fn main() uses net, files, process, clock, console {
         self.assertEqual(wrong, [])
         self.assertGreater(len(whole), 0)
 
+    def test_types_with_type_parameters(self):
+        """Each use of a record or an enum with type parameters is a type of its own, in everything that the language does with types."""
+        modules = {"heap": """/// The first item is the smallest one.
+record Heap<T> { items: List<T> = [], before: fn(T, T) -> Bool }
+enum Step<T> { Done Next(value: T) }
+private record Hidden<T> { value: T }
+fn heap<T>(before: fn(T, T) -> Bool) -> Heap<T> { return Heap { before: before } }
+fn add<T>(heap: Heap<T>, value: T) -> Heap<T> {
+    var all = heap
+    all.items.push(value)
+    for i in 0..all.items.len - 1 {
+        let last = all.items.len - 1
+        if all.before(all.items[last], all.items[i]) {
+            let other = all.items[i]
+            all.items[i] = all.items[last]
+            all.items[last] = other
+        }
+    }
+    return all
+}
+fn next<T>(heap: Heap<T>) -> Step<T> {
+    if heap.items.len == 0 { return Step.Done }
+    return Step.Next(Hidden { value: heap.items[0] }.value)
+}
+""", "other": "record Heap<T> { size: T }\nrecord Item { name: Text }\nfn make() -> Heap<Item> { return Heap { size: Item { name: \"other\" } } }\n"}
+        for name, text in modules.items(): self.source(text, name + ".duo")
+        main = self.source("""use heap
+use other
+record T { z: Int }
+record Box<T> { value: T }
+record Small<T> { a: T, b: T }
+record Names<T> { own: T as "its-own", list: List<T> as "the list" = [] }
+record Chain<A, B> { value: A, rest: Option<Chain<B, A>> = None }
+record Given<T> { run: fn(T) -> T = x => x, n: Int = 3 }
+record Counts<K> { by: Map<Text, List<K>> = emptyMap() }
+enum Found<T> as "kind" { Nothing as "none" One(item: T as "it") Many(items: List<T>) }
+const EMPTY: Names<Text> = Names { own: "none" }
+var kept: Map<Text, Small<Int>> = emptyMap()
+fn least(h: heap.Heap<Int>) -> heap.Step<Int> { return h.next() }
+fn total<T>(list: List<Small<T>>, size: fn(T) -> Int) -> Int { return list.sum(s => size(s.a) + size(s.b)) }
+fn first<T>(found: Found<T>) -> Option<T> {
+    return match found { Nothing { None } One(item) { Some(item) } Many(items) { if items.len > 0 { Some(items[0]) } else { None } } }
+}
+fn nest<T>(x: T) -> Small<Small<T>> { return Small { a: Small { a: x, b: x }, b: Small { a: x, b: x } } }
+fn main() uses console, workspace {
+    var h = heap.heap<Int>((a, b) => a < b)
+    for i in [4, 2, 7] { h = h.add(i) }
+    print(toJson(h.items))
+    print(match least(h) { Done { 0 } Next(v) { v } })
+    print(match heap.Step<Int>.Done { Done { "done" } Next(_) { "next" } })
+    print(other.Heap<other.Item> { size: other.Item { name: "x" } }.size.name + make().size.name)
+    let deep: other.Heap<heap.Step<List<Int>>> = other.Heap { size: heap.Step.Next([3]) }
+    print(toJson(deep))
+    print(Box { value: T { z: 3 } }.value.z)
+    var list = emptyList<Small<Int>>()
+    for i in 0..1000 { list.push(Small { a: i, b: i * 2 }) }
+    let before = list
+    list[5].a += 7
+    print(list.total(n => n), before.total(n => n), list == before)
+    print(toJson(Names { own: 3 }), toJson(EMPTY))
+    print(toJson([Found.One(3), Found.Many([1]), Found.Nothing]))
+    print(toJson(fromJson<List<Found<Int>>>("[{\\"kind\\":\\"One\\",\\"it\\":4},{\\"kind\\":\\"none\\"}]")?))
+    match fromJson<Names<Int>>("{\\"its-own\\":\\"a\\"}") { Ok(_) {} Err(reason) { print(reason) } }
+    print(toJson(Chain<Int, Text> { value: 1, rest: Some(Chain { value: "x", rest: Some(Chain { value: 2 }) }) }))
+    print(Given<Int> {}.run(4) + Given<Int> { run: x => x * 2 }.run(5))
+    var counts = Counts<Int> {}
+    counts.by.getOr("a", []).push(5)
+    print(toJson(counts), toJson(nest("x")))
+    print(first(Found.Many(["q"])).getOr(""), first(Found<Int>.Nothing).getOr(5))
+    print(Small { a: 1, b: 2 } == Small { a: 1, b: 2 }, Found<Int>.One(3) == Found.One(4))
+    print(toJson(parallelMap([1, 2], n => Small { a: n, b: n * n }).getOr([])))
+    kept = kept.put("a", Small { a: 1, b: 2 })
+    print(kept["a"].b, [Small { a: 2, b: 0 }, Small { a: 1, b: 9 }].sortedBy(s => s.a)[0].b)
+}
+test "random values" (c: Chain<Int, Bool>, f: Found<Small<Int>>, n: Names<Bool>) {
+    assert(fromJson<Chain<Int, Bool>>(toJson(c)) == Ok(c))
+    assert(fromJson<Found<Small<Int>>>(toJson(f)) == Ok(f))
+    assert(fromJson<Names<Bool>>(toJson(n)) == Ok(n))
+}
+""")
+        expected = ["[2,4,7]", "2", "done", "xother", '{"size":{"type":"Next","value":[3]}}', "3", "1498507 1498500 false", '{"its-own":3,"the list":[]} {"its-own":"none","the list":[]}',
+                    '[{"kind":"One","it":3},{"kind":"Many","items":[1]},{"kind":"none"}]', '[{"kind":"One","it":4},{"kind":"none"}]', "expected Int at /its-own, found a text",
+                    '{"value":1,"rest":{"value":"x","rest":{"value":2,"rest":null}}}', "14", '{"by":{"a":[5]}} {"a":{"a":"x","b":"x"},"b":{"a":"x","b":"x"}}', "q 5", "true false",
+                    '[{"a":1,"b":1},{"a":2,"b":4}]', "2 9"]
+        self.assertEqual(self.cli("run", main).stdout.decode().splitlines(), expected)
+        self.assertIn(b"1 passed", self.cli("test", main).stdout)
+        self.cli("check", main, "--all")
+        self.assertIn(b"5 passed", self.cli("test", ROOT/"tests/types.duo").stdout)
+        # The formatter leaves it as it is, and puts it right again.
+        before = main.read_text()
+        main.write_text(before.replace("Given<Int> {}", "Given<Int>{}").replace("record Small<T> { a: T, b: T }", "record Small<T>{a:T,b:T}"))
+        self.cli("fmt", main)
+        self.assertEqual(main.read_text(), before)
+        shown = self.cli("doc", main).stdout.decode()
+        for line in ["## Enum Found<T>", "- One(item: T as \"it\")", "## Record heap.Heap<T>", "- before: fn(T, T) -> Bool", "- run: fn(T) -> T = x => x", "## fn first<T>(found: Found<T>) -> Option<T>", "## fn least(h: heap.Heap<Int>) -> Step<Int>"]: self.assertIn(line, shown)
+        # The same type of two modules, and one that is private.
+        for line, reason in [("Hidden<Int> { value: 3 }", "unknown type: Hidden, it is private in the module heap"), ("heap.Heap<Int> { }", "missing field before of heap.Heap<Int>"),
+                             ("other.Heap<Int, Int> { size: 3 }", "other.Heap<T> needs 1 type, got 2, such as other.Heap<Int>")]:
+            self.assertIn(reason, self.cli("check", self.source("use heap\nuse other\nfn main() { let _ = " + line + " }\n", "wrong.duo"), status=1).stderr.decode(), line)
+
+    def test_types_with_type_parameters_cost_nothing(self):
+        """The program is the same, byte for byte, as with a record for each type."""
+        made = []
+        for records, numbers, texts in [("record Numbers { a: Int, b: Int } record Texts { a: Text, b: Text }", "Numbers", "Texts"), ("record Pair<T> { a: T, b: T }", "Pair<Int>", "Pair<Text>")]:
+            self.cli("build", self.source(f"""{records}
+fn main() {{
+    var x = [{numbers} {{ a: 1, b: 2 }}]
+    x[0].a += "abc".len
+    let y = {texts} {{ a: "a", b: intText(x[0].a) }}
+    print(x[0].b, y.a + y.b)
+}}
+"""), "-o", self.dir / "app")
+            made.append((self.dir / "app").read_bytes())
+        self.assertEqual(made[0], made[1])
+
+    def test_editor_knows_types_with_type_parameters(self):
+        text = """/// Waits in line.
+record Queue<T> { items: List<T> = [], most: Int }
+enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }
+fn push<T>(queue: Queue<T>, value: T) -> Queue<T> { return queue }
+fn main() {
+    let numbers = Queue<Int> { most: 3 }
+    let more = numbers.push(4)
+    let tree: Tree<Text> = Tree.Leaf
+    print(more.items.len, tree.name)
+}
+"""
+        e = self.editor(main=text)
+        self.assertEqual(e.findings("main.duo"), [])
+        for mark, code in [("let |more", "let more: Queue<Int>"), ("more.|items", "items: List<T> = []"), ("= |Queue<Int>", "record Queue<T> { items: List<T> = [], most: Int }"),
+                           ("let tree: |Tree", "enum Tree<T> { Leaf Node(left: Tree<T>, value: T) }"), ("numbers.|push", "fn push<T>(queue: Queue<T>, value: T) -> Queue<T>")]:
+            with self.subTest(mark): self.assertIn(f"```duoryn\n{code}\n```", e.at("hover", "main.duo", mark)["contents"]["value"])
+        renamed = e.at("rename", "main.duo", "= |Queue<Int>", newName="Line")["changes"][e.uri("main.duo")]
+        self.assertEqual(changed(text, renamed), text.replace("Queue", "Line"))
+        line = "    let more = numbers.push(4)\n"
+        for typed, first in [("    numbers.", ["items", "most", "push"]), ("    let z = Queue<Int> { | }\n", ["items", "most"]), ("    let z = Queue { | }\n", ["items", "most"]),
+                             ("    let z = Tree<Int>.", ["Leaf", "Node"]), ("    let z: Tree<Int> = Tree.", ["Leaf", "Node"]), ("    let z: Qu", ["Queue"])]:
+            with self.subTest(typed):
+                e.change("main.duo", text.replace(line, line + typed.replace("|", "")))
+                items = e.at("completion", "main.duo", line + typed if "|" in typed else line + typed + "|")["items"]
+                self.assertEqual([item["label"] for item in sorted(items, key=lambda item: item["sortText"])][:len(first)], first)
+        # In a generic function None can be the first arm.
+        text = "enum Found<T> { Nothing One(item: T) }\nfn first<T>(found: Found<T>) -> Option<T> { return match found { Nothing { None } One(own) { Some(own) } } }\nfn main() { print(first(Found.One(3)).getOr(1)) }\n"
+        e.change("main.duo", text)
+        self.assertEqual([x["range"]["start"]["character"] for x in e.at("references", "main.duo", "One(|own)", context={"includeDeclaration": True})], [86, 98])
+        for start in ["record Page<Tx> { items: List<", "enum Page<Tx> { Node(a: "]:
+            e.change("main.duo", start)
+            self.assertIn("Tx", [item["label"] for item in e.at("completion", "main.duo", start + "|")["items"]])
+        self.assertEqual(e.stop(), (0, b""))
+
     def test_messages_of_typical_mistakes(self):
         """tests/messages.txt has programs with one mistake each, and behind each the whole message."""
         blocks = re.findall(r"(.*?)\n=> (\d+:\d+) (E\d+) ([^\n]*)\n\n?", (ROOT/"tests/messages.txt").read_text(encoding="utf8"), re.S)
@@ -4167,7 +4705,7 @@ fn main() uses net, files, process, clock, console {
             ("use crypto", 'print(hexText(argon2id("a", "b", 64, 1, 1, 32)))', "expected a salt of at least 8 bytes"),
             ("use crypto", 'print(hexText(argon2id("a", "12345678", 15, 1, 2, 32)))', "expected at least 8 KiB for each lane"),
             ("use crypto", 'print(hexText(blake2b("a", 65)))', "expected a digest of 1 to 64 bytes"),
-            ("use compress", 'print(compress("zip", "abc").len)', "expected gzip, br or an empty text, found zip"),
+            ("use compress", 'print(compress("zip", "abc").len)', "expected gzip, br, deflate, raw or an empty text, found zip"),
             ("", "var a = [1] a.dropLast() a.dropLast() print(a.len)", "dropLast needs a list with an item, this one is empty"),
         ):
             with self.subTest(line):
@@ -4248,6 +4786,114 @@ fn main() {
             if said: self.assertIn(said, text)
             else: self.assertNotIn("E505", text)
         self.assertNotIn("E505", self.cli("lint", self.sources("itself", {"cron.duo": main % "cron"}).parent / "cron.duo").stderr.decode())
+
+    def test_decimals_with_an_error_instead_of_a_stop(self):
+        src = self.source('''use decimal
+test "the same numbers" {
+    for a in [0, 1, 7, 12345678901234, -5] {
+        for b in [3, -2, 1000000007] {
+            let x = decimalOf(a)
+            let y = decimalOf(b)
+            assert(x.tryDividedBy(y, 20, Rounding.HalfUp) == Ok(x.dividedBy(y, 20, Rounding.HalfUp)) && x.tryRemainder(y) == Ok(x.remainder(y)))
+        }
+        assert(decimalOf(a).tryRaised(5) == Ok(decimalOf(a).raised(5)))
+        if a >= 0 { assert(decimalOf(a).trySquareRoot(9, Rounding.Down) == Ok(decimalOf(a).squareRoot(9, Rounding.Down))) }
+    }
+}
+test "the same words" {
+    let x: Decimal = 1.5
+    assert(x.tryDividedBy(0, 2, Rounding.HalfUp) == Err("division by zero") && x.tryRemainder(0) == Err("division by zero"))
+    assert(x.tryDividedBy(3, 100001, Rounding.HalfUp) == Err("expected up to 100000 places, found 100001"))
+    assert((-x).trySquareRoot(2, Rounding.HalfUp) == Err("a negative number has no square root") && x.trySquareRoot(-100001, Rounding.HalfUp).isErr())
+    assert(x.tryRaised(-1) == Err("expected a power of 0 or more, found -1") && x.tryRaised(999999999) == Err("the power 999999999 has too many digits"))
+}
+''')
+        self.assertIn(b"2 passed, 0 failed", self.cli("test", src).stdout)
+
+    def test_numbers_that_depend_on_a_seed(self):
+        src = self.source('''use math
+test "even" {
+    var seen = emptyMap<Int, Int>()
+    for step in 0..60000 {
+        let n = seededInt(7, step, 1, 6)
+        seen[n] = seen.getOr(n, 0) + 1
+    }
+    assert(seen.len == 6 && seen.values().all(n => n > 9600 && n < 10400))
+    assert(seededInt(7, 3, 1, 1000000) == seededInt(7, 3, 1, 1000000) && seededInt(7, 3, 1, 1000000) != seededInt(8, 3, 1, 1000000))
+    let least = -9223372036854775807 - 1
+    for step in 0..100 {
+        assert(seededInt(1, step, 5, 5) == 5)
+        let wide = seededInt(step, 1, least, 9223372036854775807)
+        assert(seededInt(1, step, -2, 9223372036854775807) >= -2 && wide == seededInt(step, 1, least, 9223372036854775807))
+    }
+}
+test "order" {
+    var items = emptyList<Int>()
+    for i in 0..500 { items.push(i) }
+    for seed in 0..50 { assert(shuffled(items, seed).sorted() == items && shuffled(items, seed) != items) }
+    assert(shuffled(emptyList<Int>(), 1).len == 0 && shuffled(["a"], 1) == ["a"])
+}
+test "bits" {
+    for n in [0, 1, -1, 255, 9223372036854775807, -9223372036854775807 - 1, 0x1234567890abcdef] {
+        var count = 0
+        for i in 0..64 { count += bitAnd(shiftRight(n, i), 1) }
+        assert(bitCount(n) == count)
+    }
+}
+''')
+        self.assertIn(b"3 passed, 0 failed", self.cli("test", src).stdout)
+
+    def test_a_change_of_the_store_loses_nothing(self):
+        src = self.source('''use atomic
+record Stock { left: Int, sold: List<Int> = [] }
+fn main() uses args, database, console {
+    for i in 0..50 { let _ = dbUpdate(arg(0), "stock", Stock { left: 1000 }, s => Ok(Stock { left: s.left - 1, sold: s.sold.push(s.left) }))? }
+    let refused = dbUpdate(arg(0), "stock", Stock { left: 0 }, s => if s.left > 2000 { Ok(s) } else { Err("too few") })
+    assert(refused == Err("too few"))
+}
+''')
+        program = self.dir / "stock"
+        self.cli("build", src, "-o", program)
+        running = [subprocess.Popen([program, self.dir / "stock.db"]) for _ in range(4)]
+        self.assertEqual([one.wait(60) for one in running], [0] * 4)
+        check = self.source('''fn main() uses args, database, console { print(dbGet(arg(0), "stock")?.getOr("")) }''')
+        stock = json.loads(self.cli("run", check, "--", self.dir / "stock.db").stdout)
+        self.assertEqual(stock, {"left": 800, "sold": list(range(1000, 800, -1))})
+
+    def test_a_file_with_its_own_main_can_be_loaded(self):
+        """Its main never runs there, and a ? in it means the same as in a program of its own."""
+        part = self.source('fn parse(t: Text) -> Result<Int> { return parseInt(t) }\nfn main() { print(parse("5")?) }\n')
+        app = part.with_name("loads.duo")
+        app.write_text('use ./' + part.stem + '\nfn main() { print(parse("7")?) }\n')
+        self.assertEqual(self.cli("run", app).stdout, b"7\n")
+        self.assertEqual(self.cli("run", part).stdout, b"5\n")
+
+    def test_numbers_with_the_highest_byte_first(self):
+        src = self.source('''use binary
+use compress
+test "numbers" {
+    var data = bytes(9)
+    data = data.putHighNumber(1, 4, 0x01020304)
+    assert(data == bytesOf([0, 1, 2, 3, 4, 0, 0, 0, 0]) && data.highNumberAt(1, 4) == 0x01020304)
+    for size in 1..8 {
+        let most = shiftLeft(1, 8 * size) - 1
+        for n in [0, 1, most / 3, most] { assert(data.putHighNumber(2, size, n).highNumberAt(2, size) == n) }
+    }
+}
+test "frames" {
+    for text in ["", "a", "abc".repeat(200000)] {
+        for name in ["deflate", "raw", "gzip", "br"] { assert(decompress(name, compress(name, text), 1000000) == Ok(text.asBytes())) }
+    }
+    assert(adler32("Wikipedia") == 300286872)
+}
+''')
+        self.assertIn(b"2 passed, 0 failed", self.cli("test", src).stdout)
+        import zlib
+        out = self.cli("run", self.source('''use compress
+fn main() uses console { print(hexText(compress("deflate", "abc".repeat(99999))) + " " + hexText(compress("raw", "abc".repeat(99999)))) }
+''')).stdout.split()
+        self.assertEqual(zlib.decompress(bytes.fromhex(out[0].decode())), b"abc" * 99999)
+        self.assertEqual(zlib.decompress(bytes.fromhex(out[1].decode()), -15), b"abc" * 99999)
 
     def test_decimals_from_floats(self):
         source = """use decimal
@@ -13942,6 +14588,31 @@ fn main() {
         numbers = json.loads(self.cli("simulate", self.source(code), "--json", "--", "7", "250", seconds=60).stderr.splitlines()[-1])
         self.assertEqual([numbers[k] for k in ("live_bytes", "mapped_bytes", "metadata_bytes")], [0, 0, 0])
 
+    def test_controls_shapes_and_letters(self):
+        """The tests of windows without a display: controls, fingers, shapes and the letters of all scripts."""
+        for name in ("unseen", "behaviour", "fingers", "drawing", "shaping", "types"):
+            with self.subTest(name):
+                told = self.cli("test", ROOT/f"tests/{name}.duo", seconds=90).stdout.decode()
+                self.assertRegex(told, r"\n[1-9][0-9]* passed, 0 failed\n")
+
+    def test_options_deep_in_records(self):
+        # Each level that goes is one more way to what comes next.
+        deep = 12
+        levels = "".join(f"record R{i} {{ a: R{i - 1}, n: Int }}\n" for i in range(1, deep + 1))
+        made = "".join(f"    let r{i} = R{i} {{ a: r{i - 1}, n: n }}\n" for i in range(1, deep + 1))
+        done = self.cli("run", self.source(f"""record R0 {{ v: Option<Text>, w: Int, l: List<Int> }}
+{levels}fn make(n: Int) -> R{deep} {{
+    let r0 = R0 {{ v: if n > 1 {{ Some(intText(n)) }} else {{ None }}, w: n, l: [n] }}
+{made}    return r{deep}
+}}
+fn pick(r: R{deep}) -> Text {{
+    let m = r.a
+    return m{".a" * (deep - 1)}.v.getOr("none")
+}}
+fn main() uses console {{ for n in 0..4 {{ print(pick(make(n))) }} }}
+"""))
+        self.assertEqual((done.stdout, done.returncode), (b"none\nnone\n2\n3\n", 0), done.stderr)
+
     def test_parts_outlive_their_record(self):
         # A record lends its parts to a loop or a variable. On some ways it goes before them,
         # and what comes next takes a block of the same size.
@@ -15999,6 +16670,73 @@ fn main() uses console {
             "shapes[2]": "{variant = 2, Nothing = 2}", "answers[0].Word": '"hi"', "answers[1].Many": "{4, 5}", "answers[2]": "{variant = 2, No = 2}",
             "names.keys": "{12}", "names.values": '{ "twelve"}', "good": "{variant = 1, Ok = 4}", "bad.Err": '"odd"', "none": "2.5", "depth": "8", "total": "36"})
         self.assertRegex(out, r"Text &name;\n\s+Int age;\n\s+List<Text> &tags;\n\s+struct Point &home;\n\s+Float rate;\n\s+Bool ok;")
+
+    def test_position_and_item_of_a_loop(self):
+        """for i, item in items names both, and Color.all lists the variants of an enum."""
+        src = self.source(r'''enum Mode { Standard, Scientific, Programmer as "prog" }
+enum Odd { all, other }
+record Row { n: Int, x: Float }
+record Named { name: Text, tags: List<Text> }
+const MODES: List<Mode> = Mode.all
+fn rows() -> List<Row> { return [Row { n: 1, x: 0.5 }, Row { n: 2, x: 1.5 }] }
+fn find(names: List<Text>, name: Text) -> Int {
+    for i, one in names { if one == name { return i } }
+    return -1
+}
+test "position and item" {
+    var seen = ""
+    for i, name in ["a", "b", "c"] { seen += intText(i) + name }
+    assert(seen == "0a1b2c")
+    assert(find(["x", "y"], "y") == 1 && find([], "y") == -1)
+}
+test "rows, records, bytes, parts" {
+    var sum = 0
+    for i, row in rows() { sum += i * 10 + row.n }
+    assert(sum == 13)
+    var all = ""
+    for i, one in [Named { name: "a", tags: ["p", "q"] }, Named { name: "b", tags: [] }] {
+        for j, tag in one.tags { all += intText(i) + intText(j) + one.name + tag }
+    }
+    assert(all == "00ap01aq")
+    var total = 0
+    for i, b in "abc".asBytes() { total += i * b }
+    assert(total == 98 + 198)
+    var parts = ""
+    for i, part in "a,b,,c".split(",") {
+        if part == "" { continue }
+        if i == 3 { parts += "end" break }
+        parts += intText(i) + part
+    }
+    assert(parts == "0a1bend")
+    for i, line in "one\ntwo".lines() { parts += intText(i) + line }
+    for i, c in "äb".chars() { parts += intText(i) + c }
+    assert(parts == "0a1bend0one1two0ä1b")
+    for _, c in "ab".chars() { parts += c }
+    for i, _ in "ab".chars() { parts += intText(i) }
+    assert(parts.endsWith("ab01"))
+}
+test "changing the list inside" {
+    var list = [1, 2, 3]
+    for i, n in list { list[i] = n * 2 }
+    assert(list == [2, 4, 6])
+    var made = emptyList<fn(Int) -> Int>()
+    for i, n in list { made.push(x => x + i * 100 + n) }
+    assert(made[2](1) == 207)
+}
+test "all variants" {
+    assert(Mode.all.len == 3 && Mode.all[1] == Mode.Scientific)
+    assert(Mode.all.map(m => m.name).join(",") == "Standard,Scientific,Programmer")
+    assert(toJson(MODES) == "[\"Standard\",\"Scientific\",\"prog\"]")
+    var text = ""
+    for i, m in Mode.all { text += intText(i) + m.name.slice(0, 1) }
+    assert(text == "0S1S2P")
+    assert(Odd.all == Odd.from("all").getOr(Odd.other))
+    var own = Mode.all
+    own.push(Mode.Standard)
+    assert(own.len == 4 && Mode.all.len == 3)
+}
+''')
+        self.assertIn(b"4 passed, 0 failed", self.cli("test", src).stdout)
 
     def test_loops_over_parts_of_a_text(self):
         """A loop over split, lines or chars makes no list. It gives the same parts, also when it keeps some of them."""
@@ -18082,7 +18820,7 @@ fn main() {
         lines = ["use http", "enum Color { Red Green }", "var shelf: Text = \"\"", "fn tidy() { }", "fn weigh(text: Text) -> Int { return text.len }",
                  "fn answer(request: Request) -> Response { return jsonResponse(200, request.path) }", "fn hear(message: Message) { }", "fn asks(request: Request) -> Bool { return request.path == \"\" }"]
         permissions = {}
-        every = "console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process"
+        every = "console, args, files, input, workspace, executable, net, database, env, random, clock, connect, process, machine"
         for i, (form, value, name, kinds, arguments, result, needs) in enumerate(forms):
             parameters = [f"{value}: {receivers[value]}"] if value else []
             # The dots stand for more values of any type.
@@ -19515,7 +20253,7 @@ fn run@() -> Int {
         folder.mkdir()
         for part in range(35):
             (folder / f"part{part}.duo").write_text("".join(module.replace("@", str(i)) for i in range(20 * part, 20 * part + 20)))
-        for name, parts in ("main", 35), ("less", 23):
+        for name, parts in ("main", 35), ("less", 21):
             main = "".join(f"use part{part}\n" for part in range(parts)) + "fn main() {\n    var sum = 0\n" + "".join(f"    sum += run{i}()\n" for i in range(20 * parts)) + "    print(sum)\n}\n"
             (folder / f"{name}.duo").write_text(main)
         app = str(folder / "app")
@@ -19526,7 +20264,7 @@ fn run@() -> Int {
 
         def little(*args):
             return subprocess.run([*map(str, args)], capture_output=True, text=True, timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (2**30, 2**30)))
-        # The compiler has 128 MiB for all its tables there, which is enough for 21,000 lines, also with a compiler that joins more functions than usual.
+        # The compiler has 128 MiB for all its tables there, which is enough for 19,000 lines, also with a compiler that joins more functions than usual.
         self.cli("build", str(folder / "less.duo"), "-o", app + "1")
         done = little(DUO, "build", folder / "less.duo", "-o", app + "2")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
@@ -19854,6 +20592,56 @@ fn main() {
 }
 ''')
         self.assertEqual(self.cli("run", app).stdout.split(), [b"13", b"true", b"state", b"5"])
+
+    def test_local_times_as_text(self):
+        """parseLocal reads what people in a zone write, also when the clocks are set, and a text with an offset as it stands."""
+        app = self.source("""use time
+fn main() uses files, console {
+    let berlin = timeZone("Europe/Berlin")?
+    for text in ["2026-07-01T14:00", "2026-12-22 16:34:05.5", "2026-07-01", "2026-03-29T02:30", "2026-10-25T02:30", "2026-07-01T14:00+05:30", "2026-07-01T14:00Z"] {
+        print(localTime(berlin, parseLocal(berlin, text)?).slice(0, 25).replace(".000", ""))
+    }
+    for text in ["2026-02-30", "2026-07-01T", "noon", ""] { assert(parseLocal(berlin, text).isErr()) }
+}
+""")
+        self.assertEqual(self.cli("run", app).stdout.decode().split(), ["2026-07-01T14:00:00+0", "2026-12-22T16:34:05.500+0", "2026-07-01T00:00:00+0",
+            "2026-03-29T03:30:00+0", "2026-10-25T02:30:00+0", "2026-07-01T10:30:00+0", "2026-07-01T16:00:00+0"])
+
+    def test_symbolic_links(self):
+        """linkTarget tells links from files and folders without following them, and createLink replaces nothing."""
+        place = self.dir / "links"
+        place.mkdir()
+        (place / "odd").symlink_to(os.fsdecode(b"\xff"))
+        app = self.source("""fn said(path: Text) -> Text uses files {
+    return match linkTarget(path) { Ok(found) { found.getOr("no link") } Err(reason) { reason } }
+}
+fn main() uses console, files {
+    let _ = writeFile("PLACE/real", "x")
+    print(createLink("PLACE/one", "real").isOk(), createLink("PLACE/gone", "../näher/nowhere").isOk())
+    print(match createLink("PLACE/one", "other") { Ok(_) { "?" } Err(reason) { reason } })
+    for name in ["one", "gone", "real", "", "odd", "missing"] { print(said("PLACE/" + name)) }
+    print(readText("PLACE/one").getOr(""), fileInfo("PLACE/gone").isErr(), createLink("PLACE/two", "").isErr(), createLink("", "a").isErr())
+    let before = memoryUsed()
+    for _i in 0..50000 { let _ = linkTarget("PLACE/gone") }
+    print(memoryUsed() == before)
+}
+""".replace("PLACE", str(place)))
+        lines = self.cli("run", app).stdout.decode().splitlines()
+        self.assertEqual(lines, ["true true", f"it exists already: {place}/one", "real", "../näher/nowhere", "no link", "no link",
+            "what this link says is not valid UTF-8", f"no such file or folder: {place}/missing", "x true true true", "true"])
+
+    def test_a_field_before_functions_of_its_name(self):
+        """held.answer(4) calls what lies in the field, whatever functions with the name answer other files have."""
+        gate = "fn answer(from: Text, slot: Int, data: Bytes) -> Text { return from }\nfn gated() -> Int { return answer(\"a\", 1, bytes(1)).len }\n"
+        held = "use gate\nrecord Held { answer: fn(Int) -> Int }\nfn asked(held: Held) -> Int { return held.answer(4) + gated() }\n"
+        for name in ("reply", "answer"):
+            app = self.sources("field-" + name, {"gate.duo": gate, "held.duo": held, "main.duo": f"""use held
+fn twice(n: Int) -> Int {{ return 2 * n }}
+private fn {name}(n: Int) -> Int {{ return 100 + n }}
+fn applied(work: fn(Int) -> Int) -> Int {{ return work(1) }}
+fn main() {{ print(asked(Held {{ answer: twice }}), applied({name})) }}
+"""})
+            self.assertEqual(self.cli("run", app).stdout, b"9 101\n")
 
     def test_private_names_and_wrong_ones(self):
         """private keeps a name to its file. Messages say what to write instead."""

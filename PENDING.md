@@ -1,6 +1,6 @@
-# Open points after 0.21.0
+# Open points after 0.22.0
 
-Duoryn 0.21.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
+Duoryn 0.22.0 is experimental. This page says what is missing before a version can be called ready for production, and what would help most in everyday work. [Production readiness](docs/production-readiness.md) says what has been tested.
 
 ## Before a version for production
 
@@ -15,6 +15,9 @@ Duoryn 0.21.0 is experimental. This page says what is missing before a version c
 | Point | Now | Done when |
 | --- | --- | --- |
 | Counting words | Counting 200,000 words in a map takes about 1.5 times as long as in Zig, as long as in Rust and less than in C++. | It takes at most 1.2 times as long as the best of them. |
+| Windows on the desktop | Programs with windows run on Linux with X11, also below Wayland, and on Windows. | Screen readers and input methods for Chinese, Japanese and Korean can use them, and they run on macOS. |
+| Programs for Windows | Files, connections, windows and a setup work. Servers, databases and `parallelMap` are refused. | They work there as on Linux. |
+| Programs without a system | They start in QEMU on x86-64, with one processor and from memory. | They start from a disk on real machines, with all processors. |
 
 ## Work beside the language
 

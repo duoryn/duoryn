@@ -1,0 +1,183 @@
+use draw
+use ui
+
+/// Tables with a header for windows of the module `ui`. However many rows there are, only
+/// those that can be seen are described:
+///
+///     var files = Table { columns: [Column { title: "Name", grow: 1.0 }, Column { title: "Size", align: Align.Right }] }
+///     files = table("files", files, names.len, Look { grow: 1.0 }, (i, column) => label(if column == 0 { names[i] } else { intText(sizes[i]) }))
+///     if files.sorted { files = inOrder(files, if files.sort == 0 { numbers.sortedBy(i => names[i]) } else { numbers.sortedBy(i => sizes[i]) }) }
+///
+/// A click on a title sorts, a line between two titles can be dragged, and Control and Shift
+/// choose several rows, with the mouse and with the arrow keys.
+
+/// A column of a table.
+record Column {
+    title: Text
+    width: Float = 120.0
+    /// The share of the room that is left.
+    grow: Float = 0.0
+    align: Align = Align.Left
+    /// A click on the title sorts.
+    sorts: Bool = true
+    least: Float = 40.0
+}
+
+/// A table as the program keeps it between two rounds.
+record Table {
+    columns: List<Column>
+    /// The column after which it is sorted, -1 for none, and whether the largest comes first.
+    sort: Int = -1
+    down: Bool = false
+    /// The user has just asked for another order, so the program gives it with `inOrder`.
+    sorted: Bool = false
+    /// The numbers of the items in the order of the rows. Empty for 0, 1, 2 and so on.
+    order: List<Int> = []
+    /// The chosen items by their numbers, which stay the same in another order, and the one
+    /// that was chosen last, -1 for none.
+    picked: Map<Int, Bool> = emptyMap()
+    at: Int = -1
+    /// The item that the user has just opened with a double click or Enter, or -1.
+    opened: Int = -1
+    /// Only one row at a time.
+    single: Bool = false
+    /// The height of a row. 0 is that of the theme.
+    tall: Float = 0.0
+    /// Where a choice of several rows began, and the width of a column when its edge was pressed.
+    from: Int = -1
+    held: Float = -1.0
+}
+
+/// The chosen items, the smallest number first.
+fn pickedItems(table: Table) -> List<Int> { return table.picked.keys().sortedBy(i => i) }
+
+/// The table with its items in this order, or the other way round when its largest come first.
+fn inOrder(before: Table, order: List<Int>) -> Table {
+    var now = before
+    now.order = if before.down { order.reversed() } else { order }
+    return now
+}
+
+/// The table with this item chosen and nothing else.
+fn pickItem(before: Table, item: Int) -> Table {
+    var now = before
+    now.picked = emptyMap()
+    if item >= 0 { now.picked.put(item, true) }
+    now.at = item
+    now.from = item
+    return now
+}
+
+private fn itemAt(table: Table, row: Int) -> Int { return if row < table.order.len { table.order[row] } else { row } }
+
+private fn rowOf(table: Table, item: Int) -> Int { return if table.order.len == 0 { item } else { table.order.indexOf(item) } }
+
+// All from the row where the choice began up to this one.
+private fn pickedTo(before: Table, row: Int) -> Table {
+    var now = before
+    let from = if before.from < 0 { row } else { rowOf(before, before.from) }
+    now.picked = emptyMap()
+    for i in min(from, row)..max(from, row) + 1 { now.picked.put(itemAt(before, i), true) }
+    now.at = itemAt(before, row)
+    if now.from < 0 { now.from = now.at }
+    return now
+}
+
+private fn turned(before: Table, item: Int) -> Table {
+    var now = before
+    if now.picked.has(item) { now.picked.remove(item) } else { now.picked.put(item, true) }
+    now.at = item
+    now.from = item
+    return now
+}
+
+/// A table with so many items. `cell` describes what stands in a cell: it gets the number of
+/// the item and that of the column. The table that comes back has what the user has changed.
+/// A `contextMenu` behind it belongs to the row in `at`.
+fn table(name: Text, before: Table, count: Int, look: Look, cell: fn(Int, Int) uses clock, connect, workspace) -> Table uses clock, connect, workspace {
+    var now = before
+    now.opened = -1
+    now.sorted = false
+    let t = theme()
+    let tall = if before.tall > 0.0 { before.tall } else { t.sizes.item + 2.0 }
+    var frame = look
+    if look.color == 0 { frame.color = t.colors.panel }
+    if look.line == 0.0 { frame.line = t.sizes.border }
+    if look.lineColor == 0 { frame.lineColor = t.colors.line }
+    if look.pad == 0.0 { frame.pad = t.sizes.border }
+    let touch = control(name, frame)
+    says(Says { role: "table", name: name, value: intText(count) })
+    scrollWide(name + " across", Look { grow: 1.0, gap: 0.0 })
+    row(Look { gap: 0.0, height: t.sizes.control, color: faded(t.colors.hover, 0.6) })
+    var pressing = false
+    for c in 0..now.columns.len {
+        let column = now.columns[c]
+        let head = control(name + " title " + intText(c), Look { width: column.width - 7.0, grow: column.grow, height: t.sizes.control - 4.0, pad: t.sizes.gap, padY: 0.0, gap: 4.0, align: column.align, radius: t.sizes.radiusSmall })
+        says(Says { role: "column", name: column.title, value: if now.sort != c { "" } else if now.down { "down" } else { "up" } })
+        words(column.title, Type { size: t.sizes.small, bold: true, color: if head.hot { t.colors.text } else { t.colors.soft } })
+        if now.sort == c { drawing(t.sizes.small, t.sizes.small, [Shape { path: if now.down { "M6 9l6 6 6-6" } else { "M6 15l6-6 6 6" }, zoom: t.sizes.small / 24.0, line: t.sizes.iconLine, lineColor: t.colors.soft }]) }
+        end()
+        if head.clicked && column.sorts {
+            now.down = now.sort == c && !now.down
+            now.sort = c
+            now.sorted = true
+            if head.hot { focusControl(name) }
+        }
+        let line = zone(name + " edge " + intText(c), Look { width: 7.0, height: t.sizes.control, align: Align.Center })
+        pointer("wide")
+        drawing(1.0, t.sizes.text, [Shape { width: 1.0, height: t.sizes.text, color: if line.hot || line.held { t.colors.accent.strong } else { t.colors.line } }])
+        end()
+        pressing = pressing || line.held
+        // With the keys: Shift and an arrow on the title.
+        if line.held && now.held < 0.0 { now.held = head.width + 7.0 }
+        let more = if line.held { now.held + (if t.fromRight { -line.goneX } else { line.goneX }) - column.width } else if head.focused && head.key.shift && head.key.name == "Right" { 10.0 } else if head.focused && head.key.shift && head.key.name == "Left" { -10.0 } else { 0.0 }
+        if more != 0.0 {
+            now.columns[c].width = max(column.least, (if column.grow > 0.0 && !line.held { head.width + 7.0 } else { column.width }) + more)
+            now.columns[c].grow = 0.0
+        }
+    }
+    if !pressing { now.held = -1.0 }
+    end()
+    row(Look { height: t.sizes.border, color: t.colors.line })
+    end()
+    if touch.focused && count > 0 {
+        let at = if now.at < 0 { -1 } else { rowOf(now, now.at) }
+        let page = max(1, (lastSize(name + " rows").height / tall).toInt() - 1)
+        let to = match touch.key.name { "Down" { at + 1 } "Up" { at - 1 } "PageDown" { at + page } "PageUp" { at - page } "Home" { 0 } "End" { count - 1 } else { -2 } }
+        if to > -2 && !touch.key.alt {
+            let row = max(0, min(count - 1, to))
+            now = if touch.key.shift && !now.single { pickedTo(now, row) } else { pickItem(now, itemAt(now, row)) }
+            showRow(name + " rows", row, tall)
+            useKey()
+        }
+        if touch.key.name == "a" && touch.key.control && !now.single {
+            for i in 0..count { now.picked.put(i, true) }
+            useKey()
+        }
+        if touch.key.name == "Enter" && now.at >= 0 { now.opened = now.at }
+        if touch.key.name == "Space" && now.at >= 0 { now = turned(now, now.at) }
+    }
+    for i in rows(name + " rows", count, tall, Look { grow: 1.0 }) {
+        let item = itemAt(now, i)
+        let on = now.picked.has(item)
+        let line = zone(name + " row " + intText(item), Look { height: tall, gap: 0.0 })
+        says(Says { role: "row", name: intText(item), on: on, at: i + 1, of: count })
+        if line.clicked {
+            now = if holdsShift() && !now.single { pickedTo(now, i) } else if holdsControl() && !now.single { turned(now, item) } else { pickItem(now, item) }
+            if line.clicks == 2 { now.opened = item }
+            focusControl(name)
+        }
+        if line.right && !on { now = pickItem(now, item) } else if line.right { now.at = item }
+        paintBox(if now.picked.has(item) { t.colors.chosen } else if line.hot { t.colors.hover } else { 0 })
+        for c in 0..now.columns.len {
+            row(Look { width: now.columns[c].width, grow: now.columns[c].grow, pad: t.sizes.gap, padY: 0.0, align: now.columns[c].align })
+            cell(item, c)
+            end()
+        }
+        end()
+    }
+    end()
+    end()
+    end()
+    return now
+}

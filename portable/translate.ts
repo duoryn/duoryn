@@ -780,7 +780,7 @@ class Image {
 		const b = this.byte(), w = rex & 8 ? 8 : 4;
 		if (b === 0x05) {
 			// UD2 follows when the program ends here. Then the other registers hold anything.
-			const all = this.view.getUint16(this.pc, true) === 0x0b0f ? [RAX, RDI] : [RAX, RDI, RSI, RDX, 10, 8, 9];
+			const all = this.view.getUint16(this.pc + 3, true) === 0x0b0f ? [RAX, RDI] : [RAX, RDI, RSI, RDX, 10, 8, 9];
 			this.pure = false;
 			const code = [...all.flatMap((r) => this.from(r)), ...Array(7 - all.length).fill(i64(0)).flat(), 0x10, SYS, ...this.into(RAX)];
 			// The runtime only compares an address that the system gives back.

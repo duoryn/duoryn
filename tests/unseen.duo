@@ -1,0 +1,616 @@
+/// Screens of the module `ui` without a display.
+use draw
+use font
+use png
+use ui
+use uiparts
+use window
+
+// A window of one's own: a count, a name and a button that looks as the program wants.
+record Screen { count: Int = 0, name: Text = "", saved: Text = "", rings: Int = 0, keys: Bool = false }
+
+fn screen(before: Screen) -> Screen uses clock, connect, workspace {
+    var s = before
+    column(Look { pad: 20.0, align: Align.Left })
+    if button("Once more") { s.count += 1 }
+    label(intText(s.count))
+    s.name = field("name", s.name, Entry {})
+    let plain = Look { width: 120.0, height: 40.0, pad: 8.0, color: rgb(200, 0, 0), ring: false }
+    let touch = control("save", plain)
+    restyle(if touch.hot { Look { width: 500.0, pad: 90.0, color: rgb(0, 200, 0), radius: 20.0 } } else if touch.byKeys { Look { color: rgb(0, 0, 200) } } else { plain })
+    words("Save", Type { color: rgb(255, 255, 255) })
+    end()
+    s.keys = touch.byKeys
+    if touch.clicked { s.saved = s.name }
+    end()
+    return s
+}
+
+fn after(before: Screen, acts: List<Act>) -> Result<Screen> uses clock, connect, workspace {
+    var s = before
+    act(acts)
+    while picture()? { s = screen(s) }
+    return Ok(s)
+}
+
+fn inMiddle(name: Text) -> Int uses workspace {
+    let f = described().filter(one => one.name == name)[0].frame
+    return colorAt(lastPicture(), (f.x + f.width / 2.0).toInt(), (f.y + 4.0).toInt())
+}
+
+test "a test clicks and types without a display" uses clock, connect, env, files, workspace {
+    assert(openUnseen(Unseen { width: 400, height: 300 }) == Ok(true))
+    var s = after(Screen {}, [Act.Click("Once more"), Act.Click("button Once more"), Act.Click("field name"), Act.Type("Ann B"), Act.Press("Control+a"), Act.Press("Control+c"), Act.Press("Control+v"), Act.Press("Control+v"), Act.Click("save")])?
+    assert(s.count == 2)
+    assert(s.saved == "Ann BAnn B")
+    assert(after(s, [Act.Click("nothing")]).getOr(Screen { count: -1 }).count == -1)
+}
+
+test "the look follows the pointer and the keys, and nothing jumps" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 300 })?
+    var s = after(Screen {}, [])?
+    let before = described().map(one => one.frame)
+    assert(inMiddle("save") == rgb(200, 0, 0))
+    s = after(s, [Act.Over("save")])?
+    assert(inMiddle("save") == rgb(0, 200, 0))
+    assert(described().map(one => one.frame) == before)
+    s = after(s, [Act.Click("save"), Act.Over("Once more")])?
+    assert(!s.keys && inMiddle("save") == rgb(200, 0, 0))
+    s = after(s, [Act.Press("Tab"), Act.Press("Shift+Tab")])?
+    assert(s.keys && inMiddle("save") == rgb(0, 0, 200))
+}
+
+test "two runs give the same picture, and time goes on only when the test wants it" uses clock, connect, env, files, workspace {
+    var pictures = emptyList<Image>()
+    for _ in 0..2 {
+        openUnseen(Unseen { width: 400, height: 300, scale: 1.5, moves: true })?
+        let s = after(Screen {}, [Act.Click("Once more"), Act.Wait(40)])?
+        assert(uiMillis() == 1040)
+        pictures.push(lastPicture())
+        let _ = after(s, [Act.Wait(1000)])?
+        assert(uiMillis() == 2040)
+        pictures.push(lastPicture())
+    }
+    assert(pictures[0].width == 600 && pictures[0] == pictures[2] && pictures[1] == pictures[3])
+    assert(pictures[0] != pictures[1])
+}
+
+test "a picture goes into a PNG file and comes back" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 200, height: 150 })?
+    let _ = after(Screen {}, [])?
+    let back = readPng(writePng(lastPicture()), 100000)?
+    assert(back.width == 200 && back.height == 150 && back.levels[0] == lastPicture().levels[0])
+    // A pixel of nothing, and one that lets half of what lies below through.
+    let clear = imageOf(2, 1, bytes(4) + bytes(3, 100) + bytes(1, 128))?
+    assert(readPng(writePng(clear), 100)? == clear)
+}
+
+// A field with surroundings of one's own.
+fn search(before: Text, lines: Int) -> Text uses clock, connect, workspace {
+    column(Look { pad: 20.0 })
+    let around = zone("around", Look { pad: 10.0, padY: 12.0, radius: 20.0, color: rgb(250, 240, 200) })
+    if around.clicked { focusField("search") }
+    if isFocused("search") { restyle(Look { color: rgb(200, 250, 200) }) }
+    let text = field("search", before, Entry { bare: true, lines: lines, size: 20.0, color: rgb(200, 0, 0), grow: 1.0 })
+    end()
+    label("below")
+    end()
+    return text
+}
+
+fn searched(before: Text, lines: Int, acts: List<Act>) -> Result<Text> uses clock, connect, workspace {
+    var text = before
+    act(acts)
+    while picture()? { text = search(text, lines) }
+    return Ok(text)
+}
+
+test "a bare field leaves its surroundings to the program" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 300 })?
+    assert(searched("", 1, [])? == "")
+    let box = described().filter(one => one.name == "search")[0].frame
+    assert(box.x == 30.0 && box.width == 340.0 && box.height < 32.0 && lastSize("around").height == box.height + 24.0)
+    assert(colorAt(lastPicture(), 200, 25) == rgb(250, 240, 200) && colorAt(lastPicture(), 200, 45) == rgb(250, 240, 200))
+    let typed = searched("", 1, [Act.Happen(Event.Down(25, 40, 1, 1)), Act.Happen(Event.Up(25, 40, 1)), Act.Type("one two"), Act.Press("Control+Backspace"), Act.Press("Control+z"), Act.Press("Shift+Home")])?
+    assert(typed == "one two" && selectedIn("search") == [0, 7])
+    assert(colorAt(lastPicture(), 200, 25) == rgb(200, 250, 200))
+    openUnseen(Unseen { width: 400, height: 300 })?
+    assert(searched("", 3, [Act.Click("search"), Act.Type("a\nb\nc\nd"), Act.Press("Control+Home"), Act.Press("Down"), Act.Type("x")])? == "a\nxb\nc\nd")
+}
+
+fn told(name: Text) -> Says uses workspace { return described().filter(one => one.name == name)[0] }
+
+test "controls say their states, and texts and groups can say what they are" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 400 })?
+    act([Act.Click("src")])
+    while picture()? {
+        column(Look { pad: 20.0, grow: 1.0 })
+        heading("All")
+        words("Part", Type { bold: true })
+        says(Says { role: "heading", name: "Part", level: 2 })
+        label("only text")
+        let _ = choice(["Day", "Week", "Month"], 1)
+        let _ = field("mail", "ann", Entry { wrong: true })
+        hint("An address has an @")
+        tree("files", Look { grow: 1.0 })
+        if branch("src") {
+            let _ = leaf("main")
+            end()
+        }
+        end()
+        let save = control("save", Look {})
+        says(Says { role: "button", name: "Save", busy: save.hot, fixed: true })
+        label("Save")
+        end()
+        end()
+    }
+    assert(told("All").level == 1 && told("Part").level == 2 && told("Part").role == "heading" && told("Part").frame.width > 0.0)
+    assert(lastTexts().contains("only text") && !described().any(one => one.name == "only text"))
+    assert(told("Week").on && told("Week").at == 2 && told("Week").of == 3)
+    assert(told("mail").wrong && !told("mail").fixed && told("mail").about == "An address has an @")
+    assert(told("src").opens && told("src").open && told("src").on && told("src").level == 1)
+    assert(told("main").level == 2 && !told("main").opens)
+    assert(told("Save").fixed && !told("Save").busy)
+}
+
+test "a box lets something through with all that is in it, and only there" uses clock, connect, env, files, workspace {
+    var colors = emptyList<Int>()
+    for solid in [1.0, 0.5, 0.0] {
+        openUnseen(Unseen { width: 300, height: 200 })?
+        while picture()? {
+            column(Look { gap: 0.0 })
+            column(Look { height: 50.0, color: rgb(0, 0, 0), solid: solid })
+            row(Look { height: 20.0, color: rgb(200, 0, 0) })
+            end()
+            end()
+            row(Look { height: 50.0, color: rgb(0, 0, 200) })
+            end()
+            end()
+        }
+        for y in [10, 40, 70] { colors.push(colorAt(lastPicture(), 100, y)) }
+    }
+    let back = theme().colors.back
+    assert(colors[0] == rgb(200, 0, 0) && colors[1] == rgb(0, 0, 0) && colors[2] == rgb(0, 0, 200))
+    assert(bitAnd(shiftRight(colors[3], 16), 255) > 215 && bitAnd(shiftRight(colors[4], 16), 255) < 130 && colors[5] == colors[2])
+    assert(colors[6] == back && colors[7] == back && colors[8] == colors[2])
+}
+
+const LONG: Text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen"
+
+test "texts have a thickness, room between letters and lines, and end after so many lines" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 300, height: 400 })?
+    while picture()? {
+        column(Look { pad: 20.0 })
+        for spacing in [0.0, 0.1, -0.05] {
+            words("Ten chars.", Type { size: 20.0, spacing: spacing })
+            says(Says { role: "text", name: "room " + intText((spacing * 100.0).round().toInt()) })
+        }
+        for weight in [400, 700] {
+            words("Thickness", Type { size: 20.0, weight: weight })
+            says(Says { role: "text", name: intText(weight) })
+        }
+        words(LONG, Type { lines: 2, line: 2.0, size: 10.0 })
+        says(Says { role: "text", name: "two lines" })
+        words("short", Type { lines: 2, size: 10.0, line: 1.0 })
+        says(Says { role: "text", name: "short" })
+        words("first\nlast of two", Type { lines: 2 })
+        end()
+    }
+    let usual = told("room 0").frame.width
+    assert((told("room 10").frame.width - usual - 20.0).abs() <= 1.0 && (told("room -5").frame.width - usual + 10.0).abs() <= 1.0)
+    assert(told("700").frame.width > told("400").frame.width)
+    assert(told("two lines").frame.height == 40.0 && told("short").frame.height == 10.0)
+    let texts = lastTexts()
+    assert(texts.filter(text => text.startsWith("one two")).len == 1 && texts.filter(text => text.endsWith("…")).len == 1)
+    assert(texts.contains("first") && texts.contains("last of two"))
+}
+
+// A box that says its name, of this least width and height.
+fn part(name: Text, look: Look) uses workspace {
+    row(look)
+    says(Says { role: "part", name: name })
+    end()
+}
+
+// Left, top, right and bottom of something.
+fn edges(name: Text) -> List<Int> uses workspace {
+    let f = told(name).frame
+    return [f.x, f.y, f.x + f.width, f.y + f.height].map(n => n.round().toInt())
+}
+
+fn baseline(name: Text) -> Float uses workspace {
+    // The lowest row of dark pixels of a text without letters that reach below the line.
+    let f = told(name).frame
+    var low = 0
+    for y in f.y.toInt()..(f.y + f.height).toInt() { for x in f.x.toInt()..(f.x + f.width).toInt() { if bitAnd(colorAt(lastPicture(), x, y), 255) < 120 { low = y } } }
+    return toFloat(low)
+}
+
+test "boxes have a least and a most size and sides of their own" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 1000, height: 600 })?
+    while picture()? {
+        column(Look { gap: 0.0 })
+        row(Look { gap: 0.0, height: 20.0 })
+        part("a", Look { grow: 1.0, mostWidth: 100.0 })
+        part("b", Look { grow: 1.0, leastWidth: 500.0 })
+        part("c", Look { grow: 1.0 })
+        part("d", Look { grow: 3.0 })
+        end()
+        column(Look { gap: 0.0, padLeft: 10.0, padTop: 20.0, pad: 5.0 })
+        says(Says { role: "part", name: "sides" })
+        part("inside", Look { height: 30.0, mostWidth: 300.0 })
+        end()
+        column(Look { leastHeight: 50.0, mostHeight: 60.0 })
+        says(Says { role: "part", name: "low" })
+        end()
+        scroll("short", Look { mostHeight: 80.0, gap: 0.0 })
+        part("one", Look { height: 30.0 })
+        end()
+        scroll("long", Look { mostHeight: 80.0, gap: 0.0 })
+        for i in 0..10 { part("line " + intText(i), Look { height: 30.0 }) }
+        end()
+        part("last", Look { height: 1.0 })
+        end()
+    }
+    assert(edges("a") == [0, 0, 100, 20] && edges("b") == [100, 0, 600, 20] && edges("c") == [600, 0, 700, 20] && edges("d") == [700, 0, 1000, 20])
+    assert(edges("sides") == [0, 20, 1000, 75] && edges("inside") == [10, 40, 310, 70])
+    assert(edges("low") == [0, 75, 1000, 125] && edges("one") == [0, 125, 1000, 155])
+    assert(edges("last") == [0, 235, 1000, 236])
+}
+
+test "a row puts its contents at the top, the bottom or on one line of text" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 600, height: 500 })?
+    while picture()? {
+        column(Look { gap: 0.0 })
+        for stand in [Stand.Usual, Stand.Top, Stand.Middle, Stand.Bottom] {
+            let name = toJson(stand)
+            row(Look { height: 60.0, stand: stand })
+            part(name + "free", Look { leastWidth: 10.0, leastHeight: 20.0 })
+            part(name + "high", Look { width: 10.0, height: 20.0 })
+            end()
+        }
+        row(Look { stand: Stand.Baseline })
+        for size in [12.0, 40.0, 20.0] {
+            words("HE", Type { size: size })
+            says(Says { role: "part", name: "size " + intText(size.toInt()) })
+        }
+        let _ = button("HEH")
+        let _ = field("field", "HE", Entry { width: 60.0 })
+        end()
+        end()
+    }
+    let places = [Stand.Usual, Stand.Top, Stand.Middle, Stand.Bottom].map(stand => [edges(toJson(stand) + "free")[1], edges(toJson(stand) + "free")[3], edges(toJson(stand) + "high")[1]])
+    assert(places == [[0, 60, 20], [60, 80, 60], [140, 160, 140], [220, 240, 220]])
+    let line = baseline("size 40")
+    assert((baseline("size 12") - line).abs() <= 1.0 && (baseline("size 20") - line).abs() <= 1.0)
+}
+
+test "a grid has columns of every kind, and boxes that fill several of them" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 500, height: 400 })?
+    while picture()? {
+        grid([Track { width: 100.0 }, Track { grow: 1.0 }, Track { grow: 2.0, least: 50.0 }, Track {}], Look { gap: 10.0, pad: 10.0 })
+        part("a", Look { height: 30.0 })
+        part("b", Look {})
+        span(2, 1)
+        part("c", Look { width: 40.0, height: 20.0 })
+        part("d", Look {})
+        span(1, 2)
+        part("e", Look { height: 20.0 })
+        part("f", Look { height: 20.0 })
+        span(2, 1)
+        part("g", Look { height: 50.0, width: 5.0 })
+        part("h", Look {})
+        span(9, 1)
+        end()
+    }
+    assert(edges("a") == [10, 10, 110, 40] && edges("b") == [120, 10, 440, 40] && edges("c") == [450, 15, 490, 35])
+    assert(edges("d") == [10, 50, 110, 130] && edges("e") == [120, 50, 223, 70] && edges("f") == [233, 50, 490, 70])
+    assert(edges("g") == [120, 80, 125, 130] && edges("h")[0] == 10 && edges("h")[2] == 490)
+}
+
+test "a movement has the speed that the theme wants, and none without motion" uses clock, connect, env, files, workspace {
+    assert(curved(0.0, [0.4, 0.0, 0.2, 1.0]) == 0.0 && curved(1.0, [0.4, 0.0, 0.2, 1.0]) == 1.0 && curved(0.3, []) == 0.3)
+    assert((curved(0.5, [0.25, 0.1, 0.25, 1.0]) - 0.8024).abs() < 0.001 && (curved(0.5, [0.0, 0.0, 1.0, 1.0]) - 0.5).abs() < 0.001)
+    // One that goes farther than its end for a moment.
+    assert(curved(0.7, [0.34, 1.56, 0.64, 1.0]) > 1.0)
+    for moves in [true, false] {
+        openUnseen(Unseen { moves: moves })?
+        var parts = emptyList<Float>()
+        act([Act.Wait(20), Act.Wait(20), Act.Wait(400)])
+        while picture()? { parts.push(easedFor("far", parts.len > 0, 200)) }
+        assert(uiMoves() == moves && parts[parts.len - 1] == 1.0)
+        assert(parts.any(part => part > 0.0 && part < 1.0) == moves)
+    }
+}
+
+// A button with a menu made of a popup, which has a menu inside and a field beside it.
+record Shop { done: Text = "", query: Text = "", search: Bool = false }
+
+fn shop(before: Shop) -> Shop uses clock, connect, workspace {
+    var s = before
+    row(Look { pad: 10.0 })
+    if button("File") { openPopup("file") }
+    if popup("file", Look { line: 3.0, lineColor: rgb(200, 0, 0) }) {
+        if s.search { s.query = field("find", s.query, Entry { width: 100.0 }) }
+        if item("Open") { s.done = "Open" }
+        let _ = itemWith("Gone", Item { off: true })
+        menu("Share")
+        if item("Mail") { s.done = "Mail" }
+        if item("Link") { s.done = "Link" }
+        end()
+        if item("Close") { s.done = "Close" }
+        end()
+    }
+    let _ = button("Next")
+    end()
+    return s
+}
+
+fn shopped(before: Shop, acts: List<Act>) -> Result<Shop> uses clock, connect, workspace {
+    var s = before
+    act(acts)
+    while picture()? { s = shop(s) }
+    return Ok(s)
+}
+
+test "entries in a popup have the keys of a menu" uses clock, connect, env, files, workspace {
+    let none = Shop {}
+    for way in [["Enter", "Enter", "Open"], ["Enter", "Down", "Enter", "Enter", "Mail"], ["Enter", "s", "Right", "Down", "Enter", "Link"], ["Enter", "Up", "Enter", "Close"], ["Enter", "Down", "Right", "Left", "Down", "Space", "Close"], ["Enter", "Escape", ""]] {
+        openUnseen(Unseen { width: 400, height: 300 })?
+        act([Act.Press("Tab")])
+        for key in way.slice(0, way.len - 1) { act([Act.Press(key)]) }
+        assert(shopped(none, [])?.done == way[way.len - 1], way.join(" "))
+        assert(!popupOpen("file") && told("File").opens && !told("File").open)
+        // The keys are at the button again.
+        assert(shopped(none, [Act.Press("Enter")])? == none && popupOpen("file") && told("File").open)
+    }
+    // A field beside the entries keeps its letters, and the arrow keys go on to the entries.
+    openUnseen(Unseen { width: 400, height: 300 })?
+    let s = shopped(Shop { search: true }, [Act.Click("File"), Act.Type("so x"), Act.Press("Down"), Act.Press("Down"), Act.Press("Down"), Act.Press("Enter")])?
+    assert(s.query == "so x" && s.done == "Close")
+}
+
+test "the line of a popup is the one of its look" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 300 })?
+    let _ = shopped(Shop {}, [Act.Click("File")])?
+    let f = told("Open").frame
+    assert(colorAt(lastPicture(), (f.x - theme().sizes.floatPad + 1.5).toInt(), (f.y + 10.0).toInt()) == rgb(200, 0, 0))
+}
+
+test "texts have their exact width and are never cut in it" uses clock, connect, env, files, workspace {
+    let fonts = systemFonts()
+    let usual = openFont(firstFont(fonts, ["DejaVuSans", "LiberationSans-Regular", "FreeSans"])?, 400)?
+    let texts = ["Save", "Once more", "fi AV To 12", "Cancel", "Ä ö é", "iiii", "WWWW"]
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        // One font is enough for texts of every kind.
+        openUnseen(Unseen { width: 900, height: 200, scale: scale, fonts: [usual] })?
+        while picture()? {
+            for size in [11.0, 13.6, 15.3] {
+                row(Look { gap: 0.0 })
+                for text in texts {
+                    let _ = control(text + toJson(size), Look { align: Align.Center })
+                    words(text, Type { size: size, weight: 600 })
+                    end()
+                }
+                words("code", Type { code: true })
+                end()
+            }
+        }
+        assert(lastTexts().filter(text => text != "code") == texts + texts + texts)
+        for size in [11.0, 13.6, 15.3] { for text in texts { assert((told(text + toJson(size)).frame.width - textWidth(Painter { width: 1, height: 1, fonts: [usual] }, 0, size, text)).abs() < 0.001) } }
+    }
+}
+
+private fn shadedAt(shade: Shade, line: Float, y: Int) -> Result<Int> uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 60, height: 70 })?
+    while picture()? {
+        column(Look { pad: 10.0 })
+        column(Look { height: 40.0, color: rgb(200, 200, 200), line: line, lineColor: rgb(0, 255, 0), shadows: [shade] })
+        end()
+        end()
+    }
+    return Ok(colorAt(lastPicture(), 30, y))
+}
+
+test "a shadow without blur is a sharp edge, and one inside begins behind the line" uses clock, connect, env, files, workspace {
+    let red = rgb(255, 0, 0)
+    let ground = rgb(200, 200, 200)
+    let below = Shade { y: 4.0, blur: 0.0, color: red }
+    assert(shadedAt(below, 0.0, 53)? == red && shadedAt(below, 0.0, 55)? != red && shadedAt(below, 0.0, 12)? == ground)
+    let into = Shade { y: 4.0, blur: 0.0, color: red, inside: true }
+    assert(shadedAt(into, 0.0, 10)? == red && shadedAt(into, 0.0, 13)? == red && shadedAt(into, 0.0, 14)? == ground)
+    assert(shadedAt(into, 1.0, 10)? == rgb(0, 255, 0) && shadedAt(into, 1.0, 11)? == red && shadedAt(into, 1.0, 14)? == red && shadedAt(into, 1.0, 15)? == ground)
+}
+
+test "fields, buttons and boxes to tick have shadows and corners of their own" uses clock, connect, env, files, workspace {
+    let red = rgb(255, 0, 0)
+    for raised in [false, true] {
+        openUnseen(Unseen { width: 300, height: 160 })?
+        var design = theme()
+        design.sizes.radiusTick = 0.0
+        if raised { design.shadows.control = [Shade { y: 4.0, blur: 0.0, color: red }] } else { design.shadows.field = [Shade { y: 4.0, blur: 0.0, color: red }] }
+        useTheme(design)
+        while picture()? {
+            column(Look { pad: 10.0, gap: 12.0 })
+            let _ = button("Save")
+            let _ = field("name", "", Entry {})
+            let _ = dropDown(["One"], 0, Drop {})
+            end()
+        }
+        // Each is 34 high with 12 below it.
+        let found = [46, 92, 138].map(y => colorAt(lastPicture(), 40, y) == red)
+        assert(found == [raised, !raised, !raised])
+    }
+}
+
+test "from right to left a text stands at the right, also when it wraps" uses clock, connect, env, files, workspace {
+    for wraps in [false, true] {
+        openUnseen(Unseen { width: 300, height: 60 })?
+        var t = plainTheme(false)
+        t.fromRight = true
+        useTheme(t)
+        while picture()? {
+            row(Look { pad: 10.0 })
+            words("A", Type {})
+            words("Words", Type { grow: 1.0, wrap: wraps })
+            end()
+        }
+        let p = lastPicture()
+        for x in 0..200 { for y in 10..50 { assert(colorAt(p, x, y) == colorAt(p, 0, 0)) } }
+    }
+}
+
+test "a dialog that a menu opens has the keys until it closes" uses clock, connect, env, files, workspace {
+    for from in ["menu", "context"] {
+        openUnseen(Unseen {})?
+        act([if from == "menu" { Act.Click("File") } else { Act.RightClick("field name") }, Act.Click("Ask"), Act.Type("new"), Act.Press("Tab"), Act.Press("Enter"), Act.Type("!")])
+        var asks = false
+        var name = ""
+        var word = ""
+        while picture()? {
+            menuBar()
+            menu("File")
+            if item("Ask") { asks = true }
+            end()
+            end()
+            name = field("name", name, Entry {})
+            if from == "context" {
+                contextMenu()
+                if item("Ask") { asks = true }
+                end()
+            }
+            if asks {
+                dialog(Look {})
+                word = field("word", word, Entry {})
+                if button("Close") { asks = false }
+                end()
+            }
+        }
+        // Behind the dialog the keys go back to who had them.
+        assert(!asks && word == "new" && name == (if from == "context" { "!" } else { "" }))
+    }
+}
+
+test "a program can ask before it closes" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Happen(Event.Close), Act.Click("Stay"), Act.Happen(Event.Close), Act.Click("Close anyway")])
+    var asks = false
+    var stayed = 0
+    while true {
+        if !picture()? {
+            assert(!asks)
+            asks = true
+        }
+        label("Work")
+        if asks {
+            dialog(Look {})
+            if button("Stay") {
+                asks = false
+                stayed += 1
+            }
+            if button("Close anyway") { break }
+            end()
+        }
+    }
+    assert(stayed == 1)
+}
+
+test "the same wish in every round lets the window rest" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Type("x")])
+    var rounds = 0
+    var text = "ab"
+    while picture()? {
+        rounds += 1
+        assert(rounds < 50)
+        useTheme(plainTheme(true))
+        text = field("text", text, Entry {})
+        focusField("text")
+        let _ = button("Open")
+        openPopup("more")
+        if popup("more", Look {}) {
+            label("More")
+            end()
+        }
+    }
+    assert(text == "abx" || text == "xab")
+}
+
+test "a button can copy, and a field takes it" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Click("Copy"), Act.Click("field text"), Act.Press("Control+v")])
+    var text = ""
+    while picture()? {
+        if button("Copy") { setClipboard("Grüße")? }
+        text = field("text", text, Entry {})
+    }
+    assert(text == "Grüße" && clipboardText() == "Grüße")
+}
+
+test "a number goes to the next step, and an empty day opens at one that can be chosen" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen {})?
+    act([Act.Click("field n"), Act.Press("Up"), Act.Press("Up"), Act.Press("Down"), Act.Click("field day"), Act.Press("Down")])
+    var n = 2.5
+    var seen = emptyList<Float>()
+    var day = ""
+    while picture()? {
+        let now = numberField("n", n, Range { from: 1.0, to: 10.0, step: 1.0 })
+        if now != n { seen.push(now) }
+        n = now
+        day = dateField("day", day, Days { from: "2950-03-04" })
+    }
+    assert(seen == [3.0, 4.0, 3.0])
+    assert(lastTexts().contains("March 2950"))
+}
+
+fn blackAt(x: Int, y: Int) -> Bool uses workspace { return colorAt(lastPicture(), x, y) == rgb(0, 0, 0) }
+
+test "a group of shapes moves and turns with its drawing" uses clock, connect, env, files, workspace {
+    for turned in [false, true] {
+        openUnseen(Unseen { width: 100, height: 100 })?
+        var t = plainTheme(false)
+        t.fromRight = turned
+        useTheme(t)
+        act([])
+        let inner = Shape { x: 0.0, width: 10.0, height: 20.0, color: rgb(0, 0, 0) }
+        while picture()? {
+            column(Look { pad: 40.0, color: rgb(255, 255, 255) })
+            drawing(20.0, 20.0, mirrored(20.0, [Shape { width: 20.0, height: 20.0, shapes: [Shape { width: 10.0, height: 20.0, shapes: [inner] }] }]))
+            end()
+        }
+        assert(!blackAt(5, 5) && blackAt(45, 50) == !turned && blackAt(55, 50) == turned)
+    }
+}
+
+test "the Tab key stops once at a row of tabs" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 200 })?
+    var at = 1
+    var text = ""
+    act([Act.Press("Tab"), Act.Press("Tab"), Act.Press("Right"), Act.Press("Tab"), Act.Type("b"), Act.Press("Shift+Tab"), Act.Press("Shift+Tab"), Act.Press("Tab"), Act.Press("Left")])
+    while picture()? {
+        column(Look { pad: 10.0 })
+        let _ = button("Before")
+        at = tabs("pages", ["One", "Two", "Three", "Four"], at)
+        text = field("text", text, Entry {})
+        end()
+    }
+    assert(at == 1 && text == "b")
+}
+
+fn isGreen(color: Int) -> Bool { return bitAnd(shiftRight(color, 16), 255) < 120 && bitAnd(shiftRight(color, 8), 255) > 110 && bitAnd(color, 255) < 120 }
+
+test "a notice shows a sign" uses clock, connect, env, files, workspace {
+    openUnseen(Unseen { width: 400, height: 200 })?
+    var told = false
+    act([])
+    while picture()? {
+        label("Here")
+        if !told { noticeWith("Saved", Notice { color: rgb(0, 128, 0), sign: "M0 12H24" }) }
+        told = true
+    }
+    let f = described().filter(one => one.role == "notice")[0].frame
+    // The edge at the left is 4 points wide, and the sign stands behind it.
+    var green = 0
+    for x in f.x.toInt() + 24..(f.x + f.width).toInt() { for y in f.y.toInt()..(f.y + f.height).toInt() { if isGreen(colorAt(lastPicture(), x, y)) { green += 1 } } }
+    assert(green > 5)
+}

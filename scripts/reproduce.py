@@ -13,10 +13,10 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-# The compiler to begin with. A newer release takes its place when the sources need more than it knows. The one of 0.20.0
-# comes from 0.5.1 in the same way: this file in its sources says so.
-SEED = "0.20.0"
-SEED_SHA256 = "2e27023e7da2b1ff20de9342920a289bae004c7e1b926e16d349de70452cac87"
+# The compiler to begin with. A newer release takes its place when the sources need more than it knows. The one of 0.21.0
+# comes from 0.20.0 in the same way: this file in its sources says so.
+SEED = "0.21.0"
+SEED_SHA256 = "407f82c49f745334482dc88592f817f85ec7333dc3f2015a08879a1169e297f6"
 ARCHIVE = f"duoryn-{SEED}-linux-x86_64.tar.gz"
 ADDRESS = f"https://github.com/duoryn/duoryn/releases/download/v{SEED}/{ARCHIVE}"
 
